@@ -594,52 +594,116 @@ func TestVolumeController_PreserveOnDeleteSkipsLocalDriverDelete(t *testing.T) {
 	}
 }
 
-// Production runs on the Badger store, which emits a deleted row as an
-// untyped map. Reclaim must still run; the test store's typed bodies hid
-// that it did not.
-func TestVolumeController_ReclaimsOnDeleteWithBadgerStore(t *testing.T) {
+// newBadgerVolumeController runs the controller on a real Badger store,
+// which is what production uses and the only store whose delete events
+// carry an untyped body.
+func newBadgerVolumeController(t *testing.T, reclaimEvery time.Duration) (context.Context, *store.BadgerStore) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 	bs := store.NewBadgerStore(log.NewLogger())
 	require.NoError(t, bs.Open(t.TempDir()))
 	t.Cleanup(func() { _ = bs.Close() })
-
-	root := t.TempDir()
 	controller, err := NewController(Options{
-		Store:         bs,
-		Logger:        log.NewLogger(),
-		DriverConfigs: map[string]map[string]any{local.DriverNameLocal: {"localVolumeRoot": root}},
+		Store:                bs,
+		Logger:               log.NewLogger(),
+		DriverConfigs:        map[string]map[string]any{local.DriverNameLocal: {"localVolumeRoot": t.TempDir()}},
+		ReclaimRetryInterval: reclaimEvery,
 	})
 	require.NoError(t, err)
 	require.NoError(t, controller.Start(ctx))
 	t.Cleanup(func() { _ = controller.Stop() })
-
 	class := &types.StorageClass{ID: "sc-b", Name: "sc-b", Driver: local.DriverNameLocal, CreatedAt: time.Now().UTC()}
 	require.NoError(t, bs.Create(ctx, types.ResourceTypeStorageClass, "", class.Name, class))
+	return ctx, bs
+}
+
+func provisionDeletePolicyVolume(t *testing.T, ctx context.Context, bs *store.BadgerStore, name string) types.Volume {
+	t.Helper()
 	vol := &types.Volume{
-		ID: "v-b", Name: "ephemeral", Namespace: "default", StorageClassName: "sc-b",
+		ID: "v-" + name, Name: name, Namespace: "default", StorageClassName: "sc-b",
 		AccessMode: types.AccessModeRWO, ReclaimPolicy: types.ReclaimPolicyDelete, Status: types.VolumeStatusPending,
 	}
 	require.NoError(t, bs.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
-
-	var provisioned types.Volume
+	var got types.Volume
 	waitFor(t, 3*time.Second, func() error {
-		if err := bs.Get(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &provisioned); err != nil {
+		if err := bs.Get(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &got); err != nil {
 			return err
 		}
-		if provisioned.Status != types.VolumeStatusAvailable || provisioned.Handle == "" {
+		if got.Status != types.VolumeStatusAvailable || got.Handle == "" {
 			return errors.New("not yet available")
 		}
 		return nil
 	})
+	return got
+}
 
-	require.NoError(t, bs.Delete(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name))
-	waitFor(t, 3*time.Second, func() error {
-		if _, err := os.Stat(provisioned.Handle); err == nil {
+func gone(path string) func() error {
+	return func() error {
+		if _, err := os.Stat(path); err == nil {
 			return errors.New("backing directory still present")
 		}
 		return nil
-	})
+	}
+}
+
+// Production runs on the Badger store, which emits a deleted row as an
+// untyped map. Reclaim must still run; the test store's typed bodies hid
+// that it did not.
+func TestVolumeController_ReclaimsOnDeleteWithBadgerStore(t *testing.T) {
+	ctx, bs := newBadgerVolumeController(t, 0)
+	vol := provisionDeletePolicyVolume(t, ctx, bs, "ephemeral")
+	require.NoError(t, bs.Delete(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name))
+	waitFor(t, 3*time.Second, gone(vol.Handle))
+}
+
+// A volume row can be deleted while an instance still mounts it. Its
+// storage must survive until that instance is gone, then be reclaimed.
+func TestVolumeController_DefersReclaimWhileInUse(t *testing.T) {
+	ctx, bs := newBadgerVolumeController(t, 50*time.Millisecond)
+	vol := provisionDeletePolicyVolume(t, ctx, bs, "busy")
+	inst := &types.Instance{
+		ID: "i-1", Name: "api-0", Namespace: "default", ServiceID: "svc", ServiceName: "api",
+		Status: types.InstanceStatusRunning,
+		Metadata: &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{
+			{Name: "data", MountPath: "/data", Source: vol.Handle, VolumeName: vol.Name},
+		}},
+	}
+	require.NoError(t, bs.Create(ctx, types.ResourceTypeInstance, inst.Namespace, inst.Name, inst))
+
+	require.NoError(t, bs.Delete(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name))
+	time.Sleep(300 * time.Millisecond)
+	_, err := os.Stat(vol.Handle)
+	require.NoError(t, err, "storage must survive while an instance mounts it")
+
+	inst.Status = types.InstanceStatusDeleted
+	require.NoError(t, bs.Update(ctx, types.ResourceTypeInstance, inst.Namespace, inst.Name, inst))
+	waitFor(t, 3*time.Second, gone(vol.Handle))
+}
+
+// A deferred reclaim whose volume comes back (same name and handle) must
+// not delete the storage it now uses.
+func TestVolumeController_DeferredReclaimDroppedWhenVolumeReturns(t *testing.T) {
+	ctx, bs := newBadgerVolumeController(t, 50*time.Millisecond)
+	vol := provisionDeletePolicyVolume(t, ctx, bs, "back")
+	inst := &types.Instance{
+		ID: "i-2", Name: "api-1", Namespace: "default", ServiceID: "svc", ServiceName: "api",
+		Status: types.InstanceStatusRunning,
+		Metadata: &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{{Name: "data", MountPath: "/data", VolumeName: vol.Name}}},
+	}
+	require.NoError(t, bs.Create(ctx, types.ResourceTypeInstance, inst.Namespace, inst.Name, inst))
+	require.NoError(t, bs.Delete(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name))
+	time.Sleep(150 * time.Millisecond)
+
+	// The volume returns with its storage, then the old user goes away.
+	back := vol
+	require.NoError(t, bs.Create(ctx, types.ResourceTypeVolume, back.Namespace, back.Name, &back))
+	time.Sleep(150 * time.Millisecond)
+	inst.Status = types.InstanceStatusDeleted
+	require.NoError(t, bs.Update(ctx, types.ResourceTypeInstance, inst.Namespace, inst.Name, inst))
+	time.Sleep(300 * time.Millisecond)
+	_, err := os.Stat(vol.Handle)
+	assert.NoError(t, err, "a returned volume's storage must not be reclaimed")
 }
 
 func TestDeletedVolume(t *testing.T) {
