@@ -164,11 +164,14 @@ You must provide --server and --token (or --token-file) to configure the context
 			// Normalize server address for gRPC default port
 			normalizedServer := ensureDefaultGRPCPort(server)
 
-			// Create or update the context
-			ctx := Context{
-				Server:           normalizedServer,
-				Token:            token,
-				DefaultNamespace: namespace,
+			// Merge onto the existing context so re-running `context set`
+			// keeps fields it doesn't manage — TLS, pin, CA file. An empty
+			// --default-namespace leaves the stored one untouched.
+			ctx := config.Contexts[contextName]
+			ctx.Server = normalizedServer
+			ctx.Token = token
+			if namespace != "" {
+				ctx.DefaultNamespace = namespace
 			}
 
 			config.Contexts[contextName] = ctx

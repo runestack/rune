@@ -96,7 +96,7 @@ If --set-current is provided, the new context will become the current context.`,
 				// Redeem a one-time enrollment code: the refresh secret is minted
 				// server-side and returned directly to us — the admin who issued
 				// the code never handled it.
-				api, err := newAPIClient(server, "")
+				api, err := newAPIClientNoAuth(server)
 				if err != nil {
 					return fmt.Errorf("failed to connect to server %s: %w", server, err)
 				}
@@ -120,7 +120,7 @@ If --set-current is provided, the new context will become the current context.`,
 					return fmt.Errorf("server returned no session credentials")
 				}
 			} else if asRefresh {
-				api, err := newAPIClient(server, "")
+				api, err := newAPIClientNoAuth(server)
 				if err != nil {
 					return fmt.Errorf("failed to connect to server %s: %w", server, err)
 				}
@@ -151,12 +151,16 @@ If --set-current is provided, the new context will become the current context.`,
 				}
 			}
 
-			// Create or update the context
-			ctx := Context{
-				Server:           server,
-				Token:            token,
-				RefreshToken:     refreshTokenVal,
-				DefaultNamespace: defaultNamespace,
+			// Merge onto any existing context so logging in again (e.g. after a
+			// token expires) keeps its TLS settings — tls, caFingerprint,
+			// caFile, insecurePlaintext — rather than silently dropping to
+			// plaintext on the next command.
+			ctx := config.Contexts[contextName]
+			ctx.Server = server
+			ctx.Token = token
+			ctx.RefreshToken = refreshTokenVal
+			if defaultNamespace != "" {
+				ctx.DefaultNamespace = defaultNamespace
 			}
 
 			// If server not specified, try to get from current context, else default to gRPC host:port
