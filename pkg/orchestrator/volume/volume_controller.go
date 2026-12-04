@@ -2,8 +2,10 @@ package volume
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -79,6 +81,10 @@ type Options struct {
 	MaxProvisionAttempts int
 	ProvisionBaseBackoff time.Duration
 	ProvisionMaxBackoff  time.Duration
+
+	// ReclaimRetryInterval is how often a reclaim deferred because an
+	// instance still used the volume is retried. Defaults to 30s.
+	ReclaimRetryInterval time.Duration
 }
 
 // volumeController is the default Controller.
@@ -120,12 +126,21 @@ type volumeController struct {
 	// Provision retry/backoff state. Indexed by "<namespace>/<name>".
 	// retries holds the attempt count so far; retryTimers holds the
 	// pending re-arm timer (if any). Both are protected by retryMu.
-	retryMu     sync.Mutex
-	retries     map[string]int
-	retryTimers map[string]*time.Timer
-	maxAttempts int
-	baseBackoff time.Duration
-	maxBackoff  time.Duration
+	retryMu sync.Mutex
+
+	// pendingReclaims holds deleted reclaimPolicy: delete volumes whose
+	// storage could not be deleted yet because an instance still used
+	// them, keyed "<namespace>/<name>". The row is already gone, so this
+	// is the only record; it does not survive a restart (Stop logs what
+	// is left). Guarded by pendingMu.
+	pendingMu            sync.Mutex
+	pendingReclaims      map[string]*types.Volume
+	reclaimRetryInterval time.Duration
+	retries              map[string]int
+	retryTimers          map[string]*time.Timer
+	maxAttempts          int
+	baseBackoff          time.Duration
+	maxBackoff           time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -155,19 +170,25 @@ func NewController(opts Options) (Controller, error) {
 	if max < base {
 		max = base
 	}
+	reclaimEvery := opts.ReclaimRetryInterval
+	if reclaimEvery <= 0 {
+		reclaimEvery = 30 * time.Second
+	}
 	return &volumeController{
-		store:               opts.Store,
-		logger:              opts.Logger.WithComponent("volume-controller"),
-		driverConfigs:       opts.DriverConfigs,
-		secretLookup:        opts.SecretLookup,
-		defaultStorageClass: opts.DefaultStorageClass,
-		preserveOnDelete:    opts.PreserveOnDelete,
-		drivers:             make(map[string]driver.Driver),
-		retries:             make(map[string]int),
-		retryTimers:         make(map[string]*time.Timer),
-		maxAttempts:         maxAttempts,
-		baseBackoff:         base,
-		maxBackoff:          max,
+		store:                opts.Store,
+		logger:               opts.Logger.WithComponent("volume-controller"),
+		driverConfigs:        opts.DriverConfigs,
+		secretLookup:         opts.SecretLookup,
+		defaultStorageClass:  opts.DefaultStorageClass,
+		preserveOnDelete:     opts.PreserveOnDelete,
+		drivers:              make(map[string]driver.Driver),
+		retries:              make(map[string]int),
+		retryTimers:          make(map[string]*time.Timer),
+		maxAttempts:          maxAttempts,
+		baseBackoff:          base,
+		maxBackoff:           max,
+		pendingReclaims:      make(map[string]*types.Volume),
+		reclaimRetryInterval: reclaimEvery,
 	}, nil
 }
 
@@ -219,6 +240,12 @@ func (c *volumeController) Stop() error {
 	}
 	c.retryMu.Unlock()
 	c.wg.Wait()
+	c.pendingMu.Lock()
+	for key, vol := range c.pendingReclaims {
+		c.logger.Warn("Deferred volume reclaim not done before stop; backing storage is left in place",
+			log.Str("volume", key), log.Str("handle", vol.Handle))
+	}
+	c.pendingMu.Unlock()
 	c.logger.Info("Volume controller stopped")
 	return nil
 }
@@ -226,10 +253,14 @@ func (c *volumeController) Stop() error {
 func (c *volumeController) run(initial <-chan store.WatchEvent) {
 	defer c.wg.Done()
 	watchCh := initial
+	reclaimTick := time.NewTicker(c.reclaimRetryInterval)
+	defer reclaimTick.Stop()
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
+		case <-reclaimTick.C:
+			c.retryPendingReclaims(c.ctx)
 		case ev, ok := <-watchCh:
 			if !ok {
 				// Re-establish watch on close — the badger store recreates
@@ -274,12 +305,14 @@ func (c *volumeController) handle(ctx context.Context, ev store.WatchEvent) erro
 		}
 		return c.reconcile(ctx, vol)
 	case store.WatchEventDeleted:
-		vol, ok := ev.Resource.(*types.Volume)
-		if !ok {
-			// Some store backends omit the body on delete events.
-			c.logger.Warn("Volume delete event missing body",
+		vol, err := deletedVolume(ev.Resource)
+		if err != nil {
+			// Without the row there is no handle or reclaim policy, so a
+			// reclaimPolicy: delete volume's backing storage is left behind.
+			c.logger.Warn("Volume delete event has no usable body; backing storage is not reclaimed",
 				log.Str("namespace", ev.Namespace),
-				log.Str("name", ev.Name))
+				log.Str("name", ev.Name),
+				log.Err(err))
 			return nil
 		}
 		return c.handleDeleted(ctx, vol)
@@ -506,6 +539,30 @@ func (c *volumeController) clearRetry(key string) {
 	delete(c.retries, key)
 }
 
+// deletedVolume recovers the Volume from a delete event. The Badger store
+// emits the deleted row as it decodes it without a target type, a
+// map[string]interface{}, so it is re-decoded here; a failed type
+// assertion used to skip reclaim entirely.
+func deletedVolume(resource interface{}) (*types.Volume, error) {
+	switch r := resource.(type) {
+	case *types.Volume:
+		return r, nil
+	case types.Volume:
+		return &r, nil
+	case nil:
+		return nil, errors.New("event carries no resource")
+	}
+	b, err := json.Marshal(resource)
+	if err != nil {
+		return nil, fmt.Errorf("re-encode %T: %w", resource, err)
+	}
+	var vol types.Volume
+	if err := json.Unmarshal(b, &vol); err != nil {
+		return nil, fmt.Errorf("decode %T as a volume: %w", resource, err)
+	}
+	return &vol, nil
+}
+
 // handleDeleted runs the reclaim path. The store has already removed the
 // Volume row; we only need to honour the policy that was on it.
 func (c *volumeController) handleDeleted(ctx context.Context, vol *types.Volume) error {
@@ -529,7 +586,19 @@ func (c *volumeController) handleDeleted(ctx context.Context, vol *types.Volume)
 			log.Str("name", vol.Name))
 		return nil
 	}
+	// The row can be deleted while instances still mount the volume
+	// (a service teardown tombstones them asynchronously). Deleting the
+	// storage then would pull it from under a running container, so the
+	// reclaim waits until nothing uses it.
+	if users := c.volumeUsers(ctx, vol); len(users) > 0 {
+		c.deferReclaim(vol, users)
+		return nil
+	}
+	return c.reclaim(ctx, vol)
+}
 
+// reclaim deletes a deleted volume's backing storage through its driver.
+func (c *volumeController) reclaim(ctx context.Context, vol *types.Volume) error {
 	// Resolve driver: prefer the StorageClass on the dying volume, but
 	// it may already be gone if the operator deleted both at once. Fall
 	// back to the volume's parameters / cached driver.
@@ -585,6 +654,80 @@ func (c *volumeController) handleDeleted(ctx context.Context, vol *types.Volume)
 		log.Str("handle", vol.Handle),
 		log.Str("driver", driverName))
 	return nil
+}
+
+// volumeUsers lists the instances, in any namespace and any state but
+// Deleted, that still mount vol. If instances cannot be listed it
+// reports the error as a user, so the reclaim waits rather than guesses.
+func (c *volumeController) volumeUsers(ctx context.Context, vol *types.Volume) []string {
+	var insts []types.Instance
+	if err := c.store.ListAll(ctx, types.ResourceTypeInstance, &insts); err != nil {
+		return []string{"(cannot list instances: " + err.Error() + ")"}
+	}
+	var users []string
+	for i := range insts {
+		inst := &insts[i]
+		if inst.Status == types.InstanceStatusDeleted || inst.Metadata == nil {
+			continue
+		}
+		for _, m := range inst.Metadata.VolumeMounts {
+			ns := m.VolumeNamespace
+			if ns == "" {
+				ns = inst.Namespace
+			}
+			if m.VolumeName == vol.Name && types.NS(ns) == types.NS(vol.Namespace) {
+				users = append(users, inst.Namespace+"/"+inst.Name)
+				break
+			}
+		}
+	}
+	return users
+}
+
+func (c *volumeController) deferReclaim(vol *types.Volume, users []string) {
+	c.pendingMu.Lock()
+	c.pendingReclaims[vol.Namespace+"/"+vol.Name] = vol
+	c.pendingMu.Unlock()
+	c.logger.Info("Deferring volume reclaim: still in use",
+		log.Str("namespace", vol.Namespace),
+		log.Str("name", vol.Name),
+		log.Str("used_by", strings.Join(users, ", ")))
+}
+
+// retryPendingReclaims reclaims deferred volumes that nothing uses any
+// more. One that has come back (a row with the same name and handle) is
+// dropped: its storage is live again.
+func (c *volumeController) retryPendingReclaims(ctx context.Context) {
+	c.pendingMu.Lock()
+	pending := make(map[string]*types.Volume, len(c.pendingReclaims))
+	for k, v := range c.pendingReclaims {
+		pending[k] = v
+	}
+	c.pendingMu.Unlock()
+	for key, vol := range pending {
+		var live types.Volume
+		if err := c.store.Get(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &live); err == nil && live.Handle == vol.Handle {
+			c.dropPending(key)
+			continue
+		}
+		if len(c.volumeUsers(ctx, vol)) > 0 {
+			continue
+		}
+		if err := c.reclaim(ctx, vol); err != nil {
+			c.logger.Warn("Deferred volume reclaim failed; will retry",
+				log.Str("namespace", vol.Namespace),
+				log.Str("name", vol.Name),
+				log.Err(err))
+			continue
+		}
+		c.dropPending(key)
+	}
+}
+
+func (c *volumeController) dropPending(key string) {
+	c.pendingMu.Lock()
+	delete(c.pendingReclaims, key)
+	c.pendingMu.Unlock()
 }
 
 // ---------------------------------------------------------------------------
