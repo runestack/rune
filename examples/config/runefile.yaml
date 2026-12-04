@@ -93,10 +93,10 @@ secret:
       # Path to base64-encoded 32-byte KEK (0600 permissions recommended)
       file: "/etc/rune/kek.b64"
       
-      # Optional: protect on-disk KEK with a passphrase-derived key (Argon2id)
+      # NOTE: passphrase-derived KEKs are NOT implemented — enabling this
+      # stops runed at startup (see runestack/rune#324). Leave it off.
       passphrase:
         enabled: false
-        # If enabled, provide passphrase via this env var (non-interactive)
         env: RUNE_KEK_PASSPHRASE
 
 # Alternative: provide KEK via environment variable when source: env
