@@ -203,11 +203,18 @@ func (r *SecretRepo) Rollback(ctx context.Context, namespace, name string, toVer
 	if err != nil {
 		return nil, err
 	}
+	cur, err := r.Get(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	// A rollback restores data, not ownership: the release that owns the
+	// secret still owns it.
 	desired := &types.Secret{
 		Name:      name,
 		Namespace: namespace,
 		Type:      prior.Type,
 		Data:      prior.Data,
+		OwnedBy:   cur.OwnedBy,
 	}
 	if err := r.Update(ctx, namespace, name, desired, opts...); err != nil {
 		return nil, err

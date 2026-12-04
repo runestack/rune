@@ -161,9 +161,10 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		// returns, and a recreate after a teardown wait is admitted then.
 		admitCtx: context.WithoutCancel(ctx),
 		stamp: types.OwnedBy{
-			Release:  spec.Name,
-			Revision: revision,
-			Manager:  types.ManagerRuneset,
+			Release:   spec.Name,
+			Namespace: spec.Namespace,
+			Revision:  revision,
+			Manager:   types.ManagerRuneset,
 		},
 	}
 	recs := &records{repo: c.releases}
@@ -231,7 +232,7 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 	case types.ResourceTypeService:
 		svc, err := l.c.orch.GetService(context.Background(), ref.Namespace, ref.Name)
 		if err != nil {
-			return release.LiveState{Exists: false}, nil
+			return absentOr(err)
 		}
 		var ob *types.OwnedBy
 		if svc.Metadata != nil {
@@ -241,19 +242,19 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 	case types.ResourceTypeSecret:
 		s, err := l.c.secrets.Get(context.Background(), ref.Namespace, ref.Name)
 		if err != nil {
-			return release.LiveState{Exists: false}, nil
+			return absentOr(err)
 		}
 		return release.LiveState{Exists: true, OwnedBy: s.OwnedBy}, nil
 	case types.ResourceTypeConfigmap:
 		cm, err := l.c.configs.Get(context.Background(), ref.Namespace, ref.Name)
 		if err != nil {
-			return release.LiveState{Exists: false}, nil
+			return absentOr(err)
 		}
 		return release.LiveState{Exists: true, OwnedBy: cm.OwnedBy}, nil
 	case types.ResourceTypeVolume:
 		v, err := l.c.volumes.Get(context.Background(), ref.Namespace, ref.Name)
 		if err != nil {
-			return release.LiveState{Exists: false}, nil
+			return absentOr(err)
 		}
 		return release.LiveState{Exists: true, OwnedBy: v.OwnedBy}, nil
 	default:
@@ -261,6 +262,16 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 		// live lookup; anything else is treated as absent.
 		return release.LiveState{Exists: false}, nil
 	}
+}
+
+// absentOr reports a resource as absent when the lookup found nothing, and
+// fails otherwise: planning a store error as "absent" would create over, or
+// skip the ownership check on, whatever is really there.
+func absentOr(err error) (release.LiveState, error) {
+	if errors.Is(err, orchestrator.ErrServiceNotFound) || store.IsNotFoundError(err) {
+		return release.LiveState{Exists: false}, nil
+	}
+	return release.LiveState{}, err
 }
 
 // --- Applier: materialize/prune/verify against the cluster ---
@@ -353,7 +364,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 	ref := change.Ref
 	switch ref.ResourceType {
 	case types.ResourceTypeService:
-		err := a.applyService(ctx, ref, "")
+		err := a.applyService(ctx, change, "")
 		var td *teardownError
 		// Without an ID the retry could not tell the torn-down record from
 		// one someone else created, so legacy records are refused as before.
@@ -373,7 +384,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		}
 		// Only the torn-down record, or none: anything else under this name
 		// was created by someone else while the cast waited.
-		return a.applyService(ctx, ref, td.id)
+		return a.applyService(ctx, change, td.id)
 	case types.ResourceTypeSecret:
 		s := a.p.Secrets[ref.Key()]
 		if s == nil {
@@ -428,11 +439,36 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 	}
 }
 
+// mayWriteOver refuses a stored service this apply must not overwrite. One
+// being torn down would take the new spec with it: a green cast and no
+// service. One with an ID other than onlyID was created by someone else
+// during a teardown wait. And one that changed hands since the plan is not
+// taken over without --adopt.
+func (a *applier) mayWriteOver(stored *types.Service, change release.PlannedChange, onlyID string) error {
+	ref := change.Ref
+	if stored.Metadata != nil && stored.Metadata.DeletionTimestamp != nil {
+		return &teardownError{ref: ref, id: stored.ID, since: *stored.Metadata.DeletionTimestamp,
+			finalizers: stored.Metadata.Finalizers}
+	}
+	if onlyID != "" && stored.ID != onlyID {
+		return fmt.Errorf("%s was created by someone else while this cast waited for its teardown; not taking it over", ref.Key())
+	}
+	var owner *types.OwnedBy
+	if stored.Metadata != nil {
+		owner = stored.Metadata.OwnedBy
+	}
+	if change.Action != release.ActionAdopt && !owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+		return fmt.Errorf("%s is no longer owned by this release; cast again to see who owns it", ref.Key())
+	}
+	return nil
+}
+
 // applyService writes the rendered service over the stored one, carrying
 // server-owned state, or creates it. It returns a *teardownError when the
 // stored service is being deleted. With onlyID set, it refuses to write over
 // a stored service with any other ID.
-func (a *applier) applyService(ctx context.Context, ref types.OwnerRef, onlyID string) error {
+func (a *applier) applyService(ctx context.Context, change release.PlannedChange, onlyID string) error {
+	ref := change.Ref
 	svc := a.p.Services[ref.Key()]
 	if svc == nil {
 		return fmt.Errorf("no rendered payload for service %s", ref.Key())
@@ -446,16 +482,10 @@ func (a *applier) applyService(ctx context.Context, ref types.OwnerRef, onlyID s
 	var captured *types.Service
 	var appliedGen, appliedTemplateGen int64
 	err := a.c.orch.UpdateServiceFunc(ctx, ref.Namespace, ref.Name, func(stored *types.Service) error {
-		// Inside the transaction: a delete landing between a read and this
-		// write would be erased by it. Writing a spec onto a record the
-		// reconciler is tearing down persists something deleted along with
-		// it — a green cast and no service.
-		if stored.Metadata != nil && stored.Metadata.DeletionTimestamp != nil {
-			return &teardownError{ref: ref, id: stored.ID, since: *stored.Metadata.DeletionTimestamp,
-				finalizers: stored.Metadata.Finalizers}
-		}
-		if onlyID != "" && stored.ID != onlyID {
-			return fmt.Errorf("%s was created by someone else while this cast waited for its teardown; not taking it over", ref.Key())
+		// Inside the transaction, so nothing can change between the check
+		// and the write.
+		if err := a.mayWriteOver(stored, change, onlyID); err != nil {
+			return err
 		}
 		captured = deepCopy(stored)
 		// Start from the payload each attempt: a retry re-runs this on a
@@ -500,9 +530,20 @@ func (a *applier) applyService(ctx context.Context, ref types.OwnerRef, onlyID s
 }
 
 func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
-	// Capture the pre-image first so an atomic rollback can restore a pruned
-	// resource (capture is first-touch-wins, so this never clobbers a pre-image
-	// taken before an earlier Apply of the same ref).
+	// The plan checked ownership, but a cast verifies before it prunes, which
+	// can take minutes. Something recreated under the name since is not ours
+	// to delete.
+	state, err := (&liveLookup{c: a.c}).Lookup(ref)
+	if err != nil {
+		return err
+	}
+	if state.Exists && !state.OwnedBy.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+		a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
+		return nil
+	}
+	// Capture the pre-image before deleting so an atomic rollback can restore
+	// a pruned resource (capture is first-touch-wins, so this never clobbers a
+	// pre-image taken before an earlier Apply of the same ref).
 	a.capturePreDelete(ctx, ref)
 	alreadyTerminating := false
 	if pi, ok := a.pre[ref.Key()]; ok && pi.Service != nil && pi.Service.Metadata != nil {
