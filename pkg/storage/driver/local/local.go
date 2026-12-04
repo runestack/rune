@@ -397,11 +397,15 @@ func (d *managedDriver) snapshotPath(handle string) (string, error) {
 
 // ownSnapshotPath is snapshotPath pinned to snap's own directory,
 // <snapshotRoot>/<namespace>/<name>, so a handle cannot name another
-// namespace's snapshot. Without a snapshot it falls back to snapshotPath.
+// namespace's snapshot. A call that does not say which snapshot it is
+// for is refused rather than checked only against the root.
 func (d *managedDriver) ownSnapshotPath(snap *types.Snapshot, handle string) (string, error) {
+	if snap == nil {
+		return "", fmt.Errorf("no snapshot given for handle %q: %w", handle, driver.ErrInvalidConfig)
+	}
 	p, err := d.snapshotPath(handle)
-	if err != nil || snap == nil {
-		return p, err
+	if err != nil {
+		return "", err
 	}
 	ns := types.NS(snap.Namespace)
 	if err := pathSegments(ns, snap.Name); err != nil {
