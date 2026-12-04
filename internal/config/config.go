@@ -407,8 +407,8 @@ func defaultDataDir() string {
 // in the tree); see runestack/rune#324.
 func (c *Config) ValidateKEK() error {
 	if c.Secret.Encryption.KEK.Passphrase.Enabled {
-		return fmt.Errorf("[secret.encryption.kek.passphrase] enabled=true is not implemented " +
-			"(no passphrase-derived KEK exists); remove it or use source file/env/generated — see rune#324")
+		return fmt.Errorf("secret.encryption.kek.passphrase.enabled is not implemented " +
+			"(no passphrase-derived KEK exists); remove it or use secret.encryption.kek.source file/env/generated — see rune#324")
 	}
 	return nil
 }

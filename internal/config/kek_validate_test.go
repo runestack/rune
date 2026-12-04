@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateKEK(t *testing.T) {
 	var c Config
@@ -18,17 +21,8 @@ func TestValidateKEK(t *testing.T) {
 	}
 	// The operator needs to find the issue and the alternative.
 	for _, want := range []string{"passphrase", "324"} {
-		if !contains(err.Error(), want) {
+		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err.Error(), want)
 		}
 	}
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }
