@@ -688,7 +688,7 @@ func TestVolumeController_DeferredReclaimDroppedWhenVolumeReturns(t *testing.T) 
 	vol := provisionDeletePolicyVolume(t, ctx, bs, "back")
 	inst := &types.Instance{
 		ID: "i-2", Name: "api-1", Namespace: "default", ServiceID: "svc", ServiceName: "api",
-		Status: types.InstanceStatusRunning,
+		Status:   types.InstanceStatusRunning,
 		Metadata: &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{{Name: "data", MountPath: "/data", VolumeName: vol.Name}}},
 	}
 	require.NoError(t, bs.Create(ctx, types.ResourceTypeInstance, inst.Namespace, inst.Name, inst))
