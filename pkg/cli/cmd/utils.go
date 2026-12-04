@@ -3,7 +3,9 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -203,12 +205,12 @@ func matchInstanceByIDPrefix(insts []*types.Instance, target, namespace string) 
 func buildClientOptions(addressOverride string) *client.ClientOptions {
 	opts := client.DefaultClientOptions()
 	// Address precedence: explicit override > context server (normalized) > default
-	if addressOverride != "" {
-		opts.Address = ensureDefaultGRPCPort(addressOverride)
-	} else {
-		if s := viper.GetString("contexts.default.server"); s != "" {
-			opts.Address = ensureDefaultGRPCPort(s)
-		}
+	rawTarget := addressOverride
+	if rawTarget == "" {
+		rawTarget = viper.GetString("contexts.default.server")
+	}
+	if rawTarget != "" {
+		opts.Address = ensureDefaultGRPCPort(rawTarget)
 	}
 	// Token from context/env
 	if t := viper.GetString("contexts.default.token"); t != "" {
@@ -228,7 +230,64 @@ func buildClientOptions(addressOverride string) *client.ClientOptions {
 			return persistRefreshedTokens(accessToken, refreshToken)
 		}
 	}
+	applyTLSOptions(opts, rawTarget)
 	return opts
+}
+
+// applyTLSOptions threads the current context's TLS transport settings onto
+// opts for the given raw target (an --api-server override, else the context's
+// server). A grpcs:// scheme on the target turns TLS on. The context's pin and
+// CA file are applied only when the target IS the context's own server: a pin
+// is bound to one server, so a --server override to a different host must not
+// reuse it (and context.tls is likewise that server's). The plaintext warning
+// is deferred to warnIfPlaintextCredential, run after any --token override.
+func applyTLSOptions(opts *client.ClientOptions, rawTarget string) {
+	ctxServer := viper.GetString("contexts.default.server")
+	sameServer := ctxServer != "" && ensureDefaultGRPCPort(rawTarget) == ensureDefaultGRPCPort(ctxServer)
+
+	opts.UseTLS = sameServer && viper.GetBool("contexts.default.tls")
+	if strings.HasPrefix(rawTarget, "grpcs://") {
+		opts.UseTLS = true
+	}
+	if sameServer {
+		opts.TLSPinSHA256 = viper.GetString("contexts.default.caFingerprint")
+		opts.TLSCertFile = viper.GetString("contexts.default.caFile")
+	}
+}
+
+// warnIfPlaintextCredential warns when a credential would cross a non-loopback
+// link in clear with TLS off, unless the context set insecurePlaintext.
+// Warn-only for now; a later release refuses.
+func warnIfPlaintextCredential(opts *client.ClientOptions) {
+	if opts.UseTLS || viper.GetBool("contexts.default.insecurePlaintext") {
+		return
+	}
+	if hasCredential(opts) && !isLoopbackAddress(opts.Address) {
+		ctx := viper.GetString("current-context")
+		if ctx == "" {
+			ctx = "default"
+		}
+		fmt.Fprintf(os.Stderr,
+			"warning: sending credentials over plaintext gRPC to %s; enable TLS with `rune context trust %s`, "+
+				"or set insecurePlaintext on the context to silence this.\n",
+			opts.Address, ctx)
+	}
+}
+
+func hasCredential(o *client.ClientOptions) bool { return o.Token != "" || o.RefreshToken != "" }
+
+// isLoopbackAddress reports whether addr (host:port) targets loopback.
+func isLoopbackAddress(addr string) bool {
+	host := addr
+	if h, _, err := netSplitHostPortSafe(addr); err == nil {
+		host = h
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[") // bare "[::1]"
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // newAPIClient creates a new client using buildClientOptions with optional address and token overrides.
@@ -237,6 +296,19 @@ func newAPIClient(addressOverride string, tokenOverride string) (*client.Client,
 	if tokenOverride != "" {
 		opts.Token = tokenOverride
 	}
+	warnIfPlaintextCredential(opts)
+	return client.NewClient(opts)
+}
+
+// newAPIClientNoAuth dials addressOverride with no ambient credential. Used by
+// the enrollment-code and refresh-grant login flows, which authenticate with
+// the code/grant in the RPC body and must not attach the current context's
+// bearer (which may belong to a different server) to the new connection.
+func newAPIClientNoAuth(addressOverride string) (*client.Client, error) {
+	opts := buildClientOptions(addressOverride)
+	opts.Token = ""
+	opts.RefreshToken = ""
+	opts.OnRefresh = nil
 	return client.NewClient(opts)
 }
 
@@ -246,6 +318,7 @@ func createAPIClient(opts *cmdOptions) (*client.Client, error) {
 	if opts.tokenOverride != "" {
 		clientOpts.Token = opts.tokenOverride
 	}
+	warnIfPlaintextCredential(clientOpts)
 	return client.NewClient(clientOpts)
 }
 
