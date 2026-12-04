@@ -19,7 +19,8 @@ func storeLegacyService(t *testing.T, ctx context.Context, c *Controller, svc *t
 	t.Helper()
 	require.NoError(t, c.orch.CreateService(ctx, svc))
 	zeroed := *svc
-	zeroed.Metadata = &types.ServiceMetadata{}
+	// Zeroed counters, but stamped: a release has always stamped what it owns.
+	zeroed.Metadata = &types.ServiceMetadata{OwnedBy: svc.Metadata.OwnedBy}
 	require.NoError(t, c.orch.UpdateService(ctx, &zeroed))
 }
 
@@ -93,7 +94,7 @@ func TestApply_ScaleChangeDoesNotMoveTheTemplate(t *testing.T) {
 	ctx := context.Background()
 
 	stored := stateService("STABLE-ID", "nginx:1", 1)
-	stored.Metadata = &types.ServiceMetadata{Generation: 12, TemplateGeneration: 9}
+	stored.Metadata = &types.ServiceMetadata{OwnedBy: &appStamp, Generation: 12, TemplateGeneration: 9}
 	require.NoError(t, c.orch.CreateService(ctx, stored))
 
 	ref := svcRef("default", "web")
@@ -114,7 +115,7 @@ func TestApply_UnchangedSpecChangesNothing(t *testing.T) {
 	ctx := context.Background()
 
 	stored := stateService("STABLE-ID", "nginx:1", 2)
-	stored.Metadata = &types.ServiceMetadata{Generation: 12, TemplateGeneration: 9}
+	stored.Metadata = &types.ServiceMetadata{OwnedBy: &appStamp, Generation: 12, TemplateGeneration: 9}
 	require.NoError(t, c.orch.CreateService(ctx, stored))
 
 	ref := svcRef("default", "web")
@@ -204,7 +205,7 @@ func TestApply_RefusesAServiceBeingDeleted(t *testing.T) {
 	stored := stateService("STABLE-ID", "nginx:1", 1)
 	// Timestamp only: the finalizers may already have drained, and the record
 	// is still being torn down.
-	stored.Metadata = &types.ServiceMetadata{DeletionTimestamp: &deleting}
+	stored.Metadata = &types.ServiceMetadata{OwnedBy: &appStamp, DeletionTimestamp: &deleting}
 	require.NoError(t, c.orch.CreateService(ctx, stored))
 
 	ref := svcRef("default", "web")
@@ -237,7 +238,7 @@ func TestRevert_MovesTheTemplateForwardNotBack(t *testing.T) {
 	ctx := context.Background()
 
 	stored := stateService("STABLE-ID", "nginx:1", 1)
-	stored.Metadata = &types.ServiceMetadata{Generation: 12, TemplateGeneration: 9}
+	stored.Metadata = &types.ServiceMetadata{OwnedBy: &appStamp, Generation: 12, TemplateGeneration: 9}
 	require.NoError(t, c.orch.CreateService(ctx, stored))
 
 	ref := svcRef("default", "web")
@@ -326,7 +327,7 @@ func TestRevert_RecreatesAboveTheGenerationTheFailedCastReached(t *testing.T) {
 	ctx := context.Background()
 
 	stored := stateService("STABLE-ID", "nginx:1", 1)
-	stored.Metadata = &types.ServiceMetadata{Generation: 9, TemplateGeneration: 9}
+	stored.Metadata = &types.ServiceMetadata{OwnedBy: &appStamp, Generation: 9, TemplateGeneration: 9}
 	require.NoError(t, c.orch.CreateService(ctx, stored))
 
 	ref := svcRef("default", "web")
@@ -487,7 +488,7 @@ func TestRevert_RecreateDoesNotRollSurvivorsAScaleCastNeverTouched(t *testing.T)
 	ctx := context.Background()
 
 	stored := stateService("STABLE-ID", "nginx:1", 2)
-	stored.Metadata = &types.ServiceMetadata{Generation: 12, TemplateGeneration: 9}
+	stored.Metadata = &types.ServiceMetadata{OwnedBy: &appStamp, Generation: 12, TemplateGeneration: 9}
 	require.NoError(t, c.orch.CreateService(ctx, stored))
 
 	ref := svcRef("default", "web")
@@ -563,7 +564,7 @@ func TestApply_RefusesAServiceWhoseGenerationIsExhausted(t *testing.T) {
 	ctx := context.Background()
 
 	stored := stateService("STABLE-ID", "nginx:1", 1)
-	stored.Metadata = &types.ServiceMetadata{Generation: math.MaxInt64, TemplateGeneration: math.MaxInt64}
+	stored.Metadata = &types.ServiceMetadata{OwnedBy: &appStamp, Generation: math.MaxInt64, TemplateGeneration: math.MaxInt64}
 	require.NoError(t, c.orch.CreateService(ctx, stored))
 
 	ref := svcRef("default", "web")

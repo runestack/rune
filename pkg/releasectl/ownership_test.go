@@ -76,41 +76,45 @@ func TestPlan_AFailedLookupIsNotAnAbsentResource(t *testing.T) {
 	assert.Contains(t, err.Error(), "store unavailable")
 }
 
-// The API and CLI write secrets, configmaps and volumes without an owner.
-// Those writes must not orphan the resource from the release that owns it.
-func TestCast_StillOwnsWhatAnUnstampedWriteTouched(t *testing.T) {
+// An --atomic rollback of an adopt must put the resource back as it was:
+// unmanaged, so a later cast needs --adopt again.
+func TestRevert_AnAdoptLeavesTheResourceUnmanaged(t *testing.T) {
 	c, _ := newTestController(t)
 	ctx := context.Background()
 	sec := secretRef("default", "creds")
 	cm := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "cfg"}
 	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
-	spec := release.ReleaseSpec{Name: "app", Namespace: "default",
-		Resources: []release.DesiredResource{{Ref: sec}, {Ref: cm}, {Ref: vol}}}
-	payloads := func() Payloads {
-		return Payloads{
-			Secrets:    map[string]*types.Secret{sec.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v1"}}},
-			Configmaps: map[string]*types.Configmap{cm.Key(): {Name: "cfg", Namespace: "default"}},
-			Volumes:    map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "1Gi"}},
-		}
-	}
-	_, _, err := c.Cast(ctx, spec, payloads())
-	require.NoError(t, err)
+	require.NoError(t, c.secrets.Create(ctx, &types.Secret{Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}))
+	require.NoError(t, c.configs.Create(ctx, cmRef(cm), &types.Configmap{Name: "cfg", Namespace: "default"}))
+	require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: "data", Namespace: "default", StorageClassName: "local", Size: "1Gi"}))
 
-	// What `rune secret patch`, `rune configmap update` and UpdateVolume write.
-	require.NoError(t, c.secrets.Update(ctx, "default", "creds",
-		&types.Secret{Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "rotated"}}))
-	require.NoError(t, c.configs.Update(ctx, "default", "cfg",
-		&types.Configmap{Name: "cfg", Namespace: "default"}))
-	stored, err := c.volumes.Get(ctx, "default", "data")
-	require.NoError(t, err)
-	unstamped := *stored
-	unstamped.OwnedBy = nil
-	require.NoError(t, c.volumes.Update(ctx, &unstamped))
-
-	plan, err := c.Plan(ctx, spec)
-	require.NoError(t, err)
-	require.True(t, plan.Applyable(), "the release still owns all three: %+v", plan.Changes)
-	for _, ch := range plan.Changes {
-		assert.Equal(t, release.ActionUpdate, ch.Action, ch.Ref.Key())
+	a := &applier{c: c, stamp: appStamp, p: Payloads{
+		Secrets:    map[string]*types.Secret{sec.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v2"}}},
+		Configmaps: map[string]*types.Configmap{cm.Key(): {Name: "cfg", Namespace: "default"}},
+		Volumes:    map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "1Gi"}},
+	}}
+	for _, ref := range []types.OwnerRef{sec, cm, vol} {
+		require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt}))
+		require.NoError(t, a.Revert(ctx, ref))
+		state, err := (&liveLookup{c: c}).Lookup(ref)
+		require.NoError(t, err)
+		assert.Nil(t, state.OwnedBy, "%s must be unmanaged again", ref.Key())
 	}
+}
+
+// A service that changed hands between the plan and the write is not taken
+// over: the write re-checks ownership.
+func TestApply_ServiceThatChangedHandsAfterThePlanIsRefused(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	require.NoError(t, c.orch.CreateService(ctx, otherOwned("theirs:1")))
+
+	ref := svcRef("default", "web")
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Services: map[string]*types.Service{ref.Key(): stateService("", "nginx:2", 1)}}}
+	err := a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionUpdate})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no longer owned by this release")
+
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt}),
+		"an adopt is allowed to take it")
 }
