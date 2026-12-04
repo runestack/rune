@@ -234,10 +234,9 @@ func buildClientOptions(addressOverride string) *client.ClientOptions {
 	return opts
 }
 
-// applyTLSOptions threads the context's TLS settings onto opts and, with TLS
-// off, warns when credentials would cross a non-loopback link in clear
-// (unless the context opted in with insecurePlaintext). Warn-only for now; a
-// later release refuses.
+// applyTLSOptions threads the context's TLS transport settings onto opts. The
+// plaintext warning is deferred to warnIfPlaintextCredential, run after any
+// --token override is applied so it reflects the real credential.
 func applyTLSOptions(opts *client.ClientOptions) {
 	opts.UseTLS = viper.GetBool("contexts.default.tls")
 	if s := viper.GetString("contexts.default.server"); strings.HasPrefix(s, "grpcs://") {
@@ -245,17 +244,24 @@ func applyTLSOptions(opts *client.ClientOptions) {
 	}
 	opts.TLSPinSHA256 = viper.GetString("contexts.default.caFingerprint")
 	opts.TLSCertFile = viper.GetString("contexts.default.caFile")
-	if opts.UseTLS {
-		return
-	}
-	if viper.GetBool("contexts.default.insecurePlaintext") {
+}
+
+// warnIfPlaintextCredential warns when a credential would cross a non-loopback
+// link in clear with TLS off, unless the context set insecurePlaintext.
+// Warn-only for now; a later release refuses.
+func warnIfPlaintextCredential(opts *client.ClientOptions) {
+	if opts.UseTLS || viper.GetBool("contexts.default.insecurePlaintext") {
 		return
 	}
 	if hasCredential(opts) && !isLoopbackAddress(opts.Address) {
+		ctx := viper.GetString("current-context")
+		if ctx == "" {
+			ctx = "default"
+		}
 		fmt.Fprintf(os.Stderr,
 			"warning: sending credentials over plaintext gRPC to %s; enable TLS with `rune context trust %s`, "+
 				"or set insecurePlaintext on the context to silence this.\n",
-			opts.Address, viper.GetString("current-context"))
+			opts.Address, ctx)
 	}
 }
 
@@ -267,6 +273,7 @@ func isLoopbackAddress(addr string) bool {
 	if h, _, err := netSplitHostPortSafe(addr); err == nil {
 		host = h
 	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[") // bare "[::1]"
 	if host == "localhost" {
 		return true
 	}
@@ -280,6 +287,7 @@ func newAPIClient(addressOverride string, tokenOverride string) (*client.Client,
 	if tokenOverride != "" {
 		opts.Token = tokenOverride
 	}
+	warnIfPlaintextCredential(opts)
 	return client.NewClient(opts)
 }
 
@@ -289,6 +297,7 @@ func createAPIClient(opts *cmdOptions) (*client.Client, error) {
 	if opts.tokenOverride != "" {
 		clientOpts.Token = opts.tokenOverride
 	}
+	warnIfPlaintextCredential(clientOpts)
 	return client.NewClient(clientOpts)
 }
 

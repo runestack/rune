@@ -199,6 +199,12 @@ func loadCurrentContextIntoViper() error {
 	if ctx.DefaultNamespace != "" {
 		viper.Set("contexts.default.defaultNamespace", ctx.DefaultNamespace)
 	}
+	// TLS settings travel with the current context too; without these the
+	// client read them only when the context was literally named "default".
+	viper.Set("contexts.default.tls", ctx.TLS)
+	viper.Set("contexts.default.caFingerprint", ctx.CAFingerprint)
+	viper.Set("contexts.default.caFile", ctx.CAFile)
+	viper.Set("contexts.default.insecurePlaintext", ctx.InsecurePlaintext)
 	return nil
 }
 

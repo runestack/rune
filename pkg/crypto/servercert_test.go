@@ -212,3 +212,19 @@ func TestLoadOrCreateServerCert_RefusesSymlinkedKey(t *testing.T) {
 		t.Fatal("a symlinked key was accepted")
 	}
 }
+
+// A symlinked tls dir is refused too, not followed and chmodded.
+func TestLoadOrCreateServerCert_RefusesSymlinkedDir(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil { // wide, so tighten would try to chmod
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "tls")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateServerCert(link, []string{"a"}, time.Now()); err == nil {
+		t.Fatal("a symlinked tls dir was accepted")
+	}
+}

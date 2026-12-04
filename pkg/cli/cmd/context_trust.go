@@ -6,11 +6,20 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
+
+// isInteractive reports whether stdin is a terminal, so a no-prompt run can
+// fail instead of hanging or silently declining.
+func isInteractive() bool {
+	return term.IsTerminal(int(os.Stdin.Fd()))
+}
 
 // newContextTrustCmd adds `rune context trust`: it connects to a context's
 // server, shows the SPKI fingerprint of the certificate the server presents,
@@ -30,57 +39,76 @@ Non-interactively, pass --yes to pin without the prompt, or set the
 fingerprint yourself via the context's caFingerprint.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := "default"
+			arg := ""
 			if len(args) > 0 {
-				name = args[0]
+				arg = args[0]
 			}
-			cfg, err := loadContextConfig()
-			if err != nil {
-				return fmt.Errorf("load config: %w", err)
-			}
-			ctx, ok := cfg.Contexts[name]
-			if !ok {
-				return fmt.Errorf("context %q not found", name)
-			}
-			if ctx.Server == "" {
-				return fmt.Errorf("context %q has no server", name)
-			}
-
-			fp, err := fetchServerFingerprint(ensureDefaultGRPCPort(ctx.Server))
-			if err != nil {
-				return err
-			}
-			fmt.Printf("Server:      %s\nFingerprint: %s\n", ctx.Server, fp)
-
-			if !yes {
-				fmt.Print("Trust this certificate and pin it? [y/N]: ")
-				reader := bufio.NewReader(os.Stdin)
-				line, _ := reader.ReadString('\n')
-				if s := strings.ToLower(strings.TrimSpace(line)); s != "y" && s != "yes" {
-					fmt.Println("Not trusted; context unchanged.")
-					return nil
-				}
-			}
-
-			ctx.TLS = true
-			ctx.CAFingerprint = fp
-			cfg.Contexts[name] = ctx
-			if err := saveContextConfig(cfg); err != nil {
-				return fmt.Errorf("save config: %w", err)
-			}
-			fmt.Printf("Context %q now uses TLS, pinned to %s\n", name, fp)
-			return nil
+			return runContextTrust(arg, yes)
 		},
 	}
 	cmd.Flags().BoolVar(&yes, "yes", false, "Pin without the interactive prompt (trust on first use)")
 	return cmd
 }
 
+// runContextTrust resolves the target context (arg, else the current one),
+// fetches and shows the server's fingerprint, and pins it after confirmation.
+func runContextTrust(arg string, yes bool) error {
+	cfg, err := loadContextConfig()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	name := cfg.CurrentContext
+	if arg != "" {
+		name = arg
+	}
+	if name == "" {
+		name = "default"
+	}
+	ctx, ok := cfg.Contexts[name]
+	if !ok {
+		return fmt.Errorf("context %q not found", name)
+	}
+	if ctx.Server == "" {
+		return fmt.Errorf("context %q has no server", name)
+	}
+
+	fp, err := fetchServerFingerprint(ensureDefaultGRPCPort(ctx.Server))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Context:     %s\nServer:      %s\nFingerprint: %s\n", name, ctx.Server, fp)
+	if ctx.CAFingerprint != "" && ctx.CAFingerprint != fp {
+		fmt.Printf("Replaces pinned fingerprint: %s\n", ctx.CAFingerprint)
+	}
+
+	if !yes {
+		if !isInteractive() {
+			return fmt.Errorf("stdin is not a terminal; re-run with --yes to pin %s", fp)
+		}
+		fmt.Print("Trust this certificate and pin it? [y/N]: ")
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		if s := strings.ToLower(strings.TrimSpace(line)); s != "y" && s != "yes" {
+			fmt.Println("Not trusted; context unchanged.")
+			return nil
+		}
+	}
+
+	ctx.TLS = true
+	ctx.CAFingerprint = fp
+	cfg.Contexts[name] = ctx
+	if err := saveContextConfig(cfg); err != nil {
+		return fmt.Errorf("save config: %w", err)
+	}
+	fmt.Printf("Context %q now uses TLS, pinned to %s\n", name, fp)
+	return nil
+}
+
 // fetchServerFingerprint completes a TLS handshake with addr (verification
 // off — we are establishing trust, not relying on it) and returns the SPKI
 // fingerprint of the leaf certificate, as "sha256:<hex>".
 func fetchServerFingerprint(addr string) (string, error) {
-	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // TOFU: we show the fingerprint for the operator to confirm
+	d := &net.Dialer{Timeout: 10 * time.Second}
+	conn, err := tls.DialWithDialer(d, "tcp", addr, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // TOFU: we show the fingerprint for the operator to confirm
 	if err != nil {
 		return "", fmt.Errorf("tls handshake with %s: %w", addr, err)
 	}
