@@ -207,11 +207,14 @@ func testLifecycle(t *testing.T, cfg Config) {
 		}
 		t.Cleanup(func() { _ = cfg.Driver.Delete(context.Background(), restoreOpCtx, restoredHandle) })
 
-		// DeleteSnapshot must be idempotent — calling twice is OK.
-		if err := cfg.Driver.DeleteSnapshot(ctx, opctx, snapHandle); err != nil {
+		// DeleteSnapshot must be idempotent — calling twice is OK. It is
+		// told which snapshot it is deleting, as the controller does.
+		snapOpCtx := opctx
+		snapOpCtx.Snapshot = snap
+		if err := cfg.Driver.DeleteSnapshot(ctx, snapOpCtx, snapHandle); err != nil {
 			t.Fatalf("DeleteSnapshot: %v", err)
 		}
-		if err := cfg.Driver.DeleteSnapshot(ctx, opctx, snapHandle); err != nil {
+		if err := cfg.Driver.DeleteSnapshot(ctx, snapOpCtx, snapHandle); err != nil {
 			t.Fatalf("DeleteSnapshot (second call must be idempotent): %v", err)
 		}
 	}

@@ -193,6 +193,7 @@ func TestManagedDeleteSnapshot_Containment(t *testing.T) {
 	victim := mustMkdir(t, filepath.Join(outside, "keep"))
 	mustMkdir(t, filepath.Join(snaps, "prod", "s1"))
 	mustSymlink(t, outside, filepath.Join(snaps, "prod", "s1", "link"))
+	s1 := &types.Snapshot{Name: "s1", Namespace: "prod"}
 
 	for name, h := range map[string]string{
 		"through a preserved symlink": filepath.Join(snaps, "prod", "s1", "link", "keep"),
@@ -200,14 +201,14 @@ func TestManagedDeleteSnapshot_Containment(t *testing.T) {
 		"a namespace":                 filepath.Join(snaps, "prod"),
 		"outside the store":           outside,
 	} {
-		if err := d.DeleteSnapshot(context.Background(), driver.OpContext{}, driver.SnapshotHandle(h)); err == nil {
+		if err := d.DeleteSnapshot(context.Background(), driver.OpContext{Snapshot: s1}, driver.SnapshotHandle(h)); err == nil {
 			t.Errorf("DeleteSnapshot %s (%q) succeeded", name, h)
 		}
 	}
 	if _, err := os.Stat(victim); err != nil {
 		t.Errorf("data outside the store was removed: %v", err)
 	}
-	if err := d.DeleteSnapshot(context.Background(), driver.OpContext{}, driver.SnapshotHandle(filepath.Join(snaps, "prod", "s1"))); err != nil {
+	if err := d.DeleteSnapshot(context.Background(), driver.OpContext{Snapshot: s1}, driver.SnapshotHandle(filepath.Join(snaps, "prod", "s1"))); err != nil {
 		t.Errorf("DeleteSnapshot of a real snapshot: %v", err)
 	}
 }
@@ -236,5 +237,58 @@ func TestManaged_TraversalNames(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape")); err == nil {
 		t.Error("something was written outside the root")
+	}
+}
+
+// A forged snapshot handle naming another namespace's snapshot is
+// refused for restore and delete: each is tied to its own snapshot.
+func TestManaged_SnapshotPinnedToItsSource(t *testing.T) {
+	d, root := newManagedDriver(t)
+	ctx := context.Background()
+	src := mustMkdir(t, filepath.Join(root, "other", "data"))
+	theirs, err := d.Snapshot(ctx, driver.OpContext{Volume: &types.Volume{Name: "data", Namespace: "other"}},
+		driver.SnapshotRequest{Handle: driver.VolumeHandle(src), Snapshot: &types.Snapshot{Name: "theirs", Namespace: "other"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := &types.Snapshot{Name: "mine", Namespace: "prod"}
+
+	target := driver.OpContext{Volume: &types.Volume{Name: "restored", Namespace: "prod"}}
+	if _, err := d.RestoreFromSnapshot(ctx, target, driver.RestoreRequest{Source: mine, SourceHandle: theirs}); err == nil {
+		t.Error("restore from another namespace's snapshot succeeded")
+	}
+	if err := d.DeleteSnapshot(ctx, driver.OpContext{Snapshot: mine}, theirs); err == nil {
+		t.Error("delete of another namespace's snapshot succeeded")
+	}
+	if _, err := os.Stat(string(theirs)); err != nil {
+		t.Errorf("the other snapshot was removed: %v", err)
+	}
+	owner := &types.Snapshot{Name: "theirs", Namespace: "other"}
+	if err := d.DeleteSnapshot(ctx, driver.OpContext{Snapshot: owner}, theirs); err != nil {
+		t.Errorf("delete by its own snapshot: %v", err)
+	}
+}
+
+// A restore or delete that does not say which snapshot it is for is
+// refused: there is nothing to pin the handle to.
+func TestManaged_SnapshotOpsRequireTheSnapshot(t *testing.T) {
+	d, root := newManagedDriver(t)
+	ctx := context.Background()
+	src := mustMkdir(t, filepath.Join(root, "prod", "data"))
+	snap := &types.Snapshot{Name: "s1", Namespace: "prod"}
+	h, err := d.Snapshot(ctx, driver.OpContext{Volume: &types.Volume{Name: "data", Namespace: "prod"}},
+		driver.SnapshotRequest{Handle: driver.VolumeHandle(src), Snapshot: snap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := driver.OpContext{Volume: &types.Volume{Name: "restored", Namespace: "prod"}}
+	if _, err := d.RestoreFromSnapshot(ctx, target, driver.RestoreRequest{SourceHandle: h}); err == nil {
+		t.Error("restore without its Source succeeded")
+	}
+	if err := d.DeleteSnapshot(ctx, driver.OpContext{}, h); err == nil {
+		t.Error("delete without OpContext.Snapshot succeeded")
+	}
+	if _, err := os.Stat(string(h)); err != nil {
+		t.Errorf("the snapshot was removed: %v", err)
 	}
 }
