@@ -205,12 +205,12 @@ func matchInstanceByIDPrefix(insts []*types.Instance, target, namespace string) 
 func buildClientOptions(addressOverride string) *client.ClientOptions {
 	opts := client.DefaultClientOptions()
 	// Address precedence: explicit override > context server (normalized) > default
-	if addressOverride != "" {
-		opts.Address = ensureDefaultGRPCPort(addressOverride)
-	} else {
-		if s := viper.GetString("contexts.default.server"); s != "" {
-			opts.Address = ensureDefaultGRPCPort(s)
-		}
+	rawTarget := addressOverride
+	if rawTarget == "" {
+		rawTarget = viper.GetString("contexts.default.server")
+	}
+	if rawTarget != "" {
+		opts.Address = ensureDefaultGRPCPort(rawTarget)
 	}
 	// Token from context/env
 	if t := viper.GetString("contexts.default.token"); t != "" {
@@ -230,20 +230,29 @@ func buildClientOptions(addressOverride string) *client.ClientOptions {
 			return persistRefreshedTokens(accessToken, refreshToken)
 		}
 	}
-	applyTLSOptions(opts)
+	applyTLSOptions(opts, rawTarget)
 	return opts
 }
 
-// applyTLSOptions threads the context's TLS transport settings onto opts. The
-// plaintext warning is deferred to warnIfPlaintextCredential, run after any
-// --token override is applied so it reflects the real credential.
-func applyTLSOptions(opts *client.ClientOptions) {
-	opts.UseTLS = viper.GetBool("contexts.default.tls")
-	if s := viper.GetString("contexts.default.server"); strings.HasPrefix(s, "grpcs://") {
+// applyTLSOptions threads the current context's TLS transport settings onto
+// opts for the given raw target (an --api-server override, else the context's
+// server). A grpcs:// scheme on the target turns TLS on. The context's pin and
+// CA file are applied only when the target IS the context's own server: a pin
+// is bound to one server, so a --server override to a different host must not
+// reuse it (and context.tls is likewise that server's). The plaintext warning
+// is deferred to warnIfPlaintextCredential, run after any --token override.
+func applyTLSOptions(opts *client.ClientOptions, rawTarget string) {
+	ctxServer := viper.GetString("contexts.default.server")
+	sameServer := ctxServer != "" && ensureDefaultGRPCPort(rawTarget) == ensureDefaultGRPCPort(ctxServer)
+
+	opts.UseTLS = sameServer && viper.GetBool("contexts.default.tls")
+	if strings.HasPrefix(rawTarget, "grpcs://") {
 		opts.UseTLS = true
 	}
-	opts.TLSPinSHA256 = viper.GetString("contexts.default.caFingerprint")
-	opts.TLSCertFile = viper.GetString("contexts.default.caFile")
+	if sameServer {
+		opts.TLSPinSHA256 = viper.GetString("contexts.default.caFingerprint")
+		opts.TLSCertFile = viper.GetString("contexts.default.caFile")
+	}
 }
 
 // warnIfPlaintextCredential warns when a credential would cross a non-loopback
@@ -288,6 +297,18 @@ func newAPIClient(addressOverride string, tokenOverride string) (*client.Client,
 		opts.Token = tokenOverride
 	}
 	warnIfPlaintextCredential(opts)
+	return client.NewClient(opts)
+}
+
+// newAPIClientNoAuth dials addressOverride with no ambient credential. Used by
+// the enrollment-code and refresh-grant login flows, which authenticate with
+// the code/grant in the RPC body and must not attach the current context's
+// bearer (which may belong to a different server) to the new connection.
+func newAPIClientNoAuth(addressOverride string) (*client.Client, error) {
+	opts := buildClientOptions(addressOverride)
+	opts.Token = ""
+	opts.RefreshToken = ""
+	opts.OnRefresh = nil
 	return client.NewClient(opts)
 }
 
