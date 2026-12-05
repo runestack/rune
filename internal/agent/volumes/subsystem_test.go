@@ -38,6 +38,7 @@ type fakeDriver struct {
 	attachErr     error
 	mountErr      error
 	rewriteTarget driver.MountTarget // when non-empty, Mount returns this instead of opts.Target
+	devPrefix     string             // when non-empty, Attach returns <devPrefix><handle>
 }
 
 func (f *fakeDriver) Name() string                      { return f.name }
@@ -54,6 +55,9 @@ func (f *fakeDriver) Attach(_ context.Context, _ driver.OpContext, handle driver
 	f.attachCalls = append(f.attachCalls, node)
 	if f.attachErr != nil {
 		return "", f.attachErr
+	}
+	if f.devPrefix != "" {
+		return driver.DevicePath(f.devPrefix + string(handle)), nil
 	}
 	return driver.DevicePath("/dev/" + handle), nil
 }
@@ -115,12 +119,15 @@ func newSubsystem(t *testing.T, nodeID string) (*Subsystem, *store.TestStore, *f
 		return drv, nil
 	}
 	root := t.TempDir()
+	// Most tests here exercise teardown, so they release on Stop; the
+	// keep-mounted default is tested where it is turned back off.
 	sub, err := New(Config{
-		Store:     ts,
-		NodeID:    nodeID,
-		Lookup:    lookup,
-		MountRoot: root,
-		Logger:    log.NewLogger(),
+		Store:         ts,
+		NodeID:        nodeID,
+		Lookup:        lookup,
+		MountRoot:     root,
+		ReleaseOnStop: true,
+		Logger:        log.NewLogger(),
 	})
 	require.NoError(t, err)
 	return sub, ts, drv
@@ -586,9 +593,10 @@ func newSlowSubsystem(t *testing.T, nodeID string, delay time.Duration, lookupSe
 			}
 			return drv, nil
 		},
-		SecretLookup: lookupSecret,
-		MountRoot:    t.TempDir(),
-		Logger:       log.NewLogger(),
+		SecretLookup:  lookupSecret,
+		MountRoot:     t.TempDir(),
+		ReleaseOnStop: true,
+		Logger:        log.NewLogger(),
 	})
 	require.NoError(t, err)
 	return sub, ts, drv
@@ -1366,4 +1374,162 @@ func TestSubsystem_UnknownDeviceDoesNotUnmountOccupiedPath(t *testing.T) {
 	_, parked := sub.parked["h"]
 	sub.stateMu.RUnlock()
 	assert.True(t, parked)
+}
+
+// keepSubsystem builds a subsystem with the default keep-mounted Stop,
+// over an existing store, driver and mount root, as a restarted runed
+// would have.
+func keepSubsystem(t *testing.T, ts *store.TestStore, drv *fakeDriver, root string) *Subsystem {
+	t.Helper()
+	sub, err := New(Config{
+		Store:     ts,
+		NodeID:    "node-a",
+		Lookup:    func(context.Context, *types.Volume) (driver.Driver, error) { return drv, nil },
+		MountRoot: root,
+		Logger:    log.NewLogger(),
+	})
+	require.NoError(t, err)
+	return sub
+}
+
+func parkedRecords(t *testing.T, root string) []parkedRecord {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, parkedFile))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	var recs []parkedRecord
+	require.NoError(t, json.Unmarshal(b, &recs))
+	return recs
+}
+
+// runed's shutdown leaves volumes mounted and attached for the
+// containers that keep running, and records them; a restart adopts them.
+func TestSubsystem_StopKeepsMountsAndRestartAdopts(t *testing.T) {
+	ts := store.NewTestStore()
+	drv := &fakeDriver{name: "fake"}
+	root := t.TempDir()
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+
+	first := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, first.Start(ctx))
+	target, ok := first.MountTargetFor(vol.MountKey())
+	require.True(t, ok)
+	require.NoError(t, first.Stop(ctx))
+	_, d, _, u := drv.snapshot()
+	assert.Zero(t, u, "shutdown must not unmount")
+	assert.Zero(t, d, "shutdown must not detach")
+	recs := parkedRecords(t, root)
+	require.Len(t, recs, 1)
+	assert.Equal(t, vol.Handle, recs[0].Handle)
+
+	next := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, next.Start(ctx))
+	t.Cleanup(func() { _ = next.Stop(context.Background()) })
+	got, ok := next.MountTargetFor(vol.MountKey())
+	require.True(t, ok, "the restart adopts the volume")
+	assert.Equal(t, target, got)
+	assert.Empty(t, parkedRecords(t, root), "an adopted volume is no longer pending")
+	_, d, _, _ = drv.snapshot()
+	assert.Zero(t, d)
+}
+
+// After a host reboot the record says mounted but the mount is gone, and
+// the cloud disk may come back under a different device path. Start
+// mounts it again, from the device Attach reports now.
+func TestSubsystem_RestartAfterRebootRemounts(t *testing.T) {
+	ts := store.NewTestStore()
+	drv := &fakeDriver{name: "fake"}
+	root := t.TempDir()
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	first := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, first.Start(ctx))
+	require.NoError(t, first.Stop(ctx))
+	_, _, mountsBefore, _ := drv.snapshot()
+
+	drv.devPrefix = "/dev/disk/by-id/after-reboot-"
+	next := keepSubsystem(t, ts, drv, root)
+	next.cfg.MountTable = fakeMountTable{} // nothing mounted after the reboot
+	require.NoError(t, next.Start(ctx))
+	t.Cleanup(func() { _ = next.Stop(context.Background()) })
+
+	_, ok := next.MountTargetFor(vol.MountKey())
+	require.True(t, ok)
+	drv.mu.Lock()
+	last := drv.mountCalls[len(drv.mountCalls)-1]
+	n := len(drv.mountCalls)
+	drv.mu.Unlock()
+	assert.Equal(t, mountsBefore+1, n, "mounted again")
+	assert.Equal(t, driver.DevicePath("/dev/disk/by-id/after-reboot-"+vol.Handle), last.Device, "from the device path Attach reports now")
+	assert.Empty(t, parkedRecords(t, root))
+}
+
+// A volume deleted or rebound while runed was down is released on the
+// next start; one still bound here whose bring-up fails is left alone.
+func TestSubsystem_RestartReleasesOnlyWhatIsNoLongerWanted(t *testing.T) {
+	ts := store.NewTestStore()
+	drv := &fakeDriver{name: "fake"}
+	root := t.TempDir()
+	ctx := context.Background()
+	gone := boundVolume("gone-0", "prod", "gone-0", "node-a")
+	stays := boundVolume("stays-0", "prod", "stays-0", "node-a")
+	for _, v := range []*types.Volume{gone, stays} {
+		require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, v))
+	}
+	first := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, first.Start(ctx))
+	require.NoError(t, first.Stop(ctx))
+
+	// While runed is down: one volume moves to another node, and the
+	// other's provider credentials stop working.
+	gone.BoundNode = "node-b"
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, gone.Namespace, gone.Name, gone))
+	drv.attachErr = errors.New("provider rejected credentials")
+
+	next := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, next.Start(ctx))
+	t.Cleanup(func() { _ = next.Stop(context.Background()) })
+	next.retryParked(ctx)
+
+	drv.mu.Lock()
+	detaches := len(drv.detachCalls)
+	drv.mu.Unlock()
+	assert.Equal(t, 1, detaches, "only the volume no longer bound here is released")
+	recs := parkedRecords(t, root)
+	require.Len(t, recs, 1)
+	assert.Equal(t, stays.Handle, recs[0].Handle, "the still-bound volume waits for its bring-up")
+}
+
+// The record file is the one #294 introduced; a runed upgraded from that
+// version reads it as written.
+func TestSubsystem_LoadsParkedFileFromEarlierVersion(t *testing.T) {
+	sub, _, _ := newSubsystem(t, "node-a")
+	old := `[
+  {
+    "key": "prod/data-db-0",
+    "namespace": "prod",
+    "name": "data-db-0",
+    "volumeId": "data-db-0",
+    "storageClass": "fake",
+    "handle": "h-data-db-0",
+    "device": "/dev/h-data-db-0",
+    "target": "/var/lib/rune/mounts/prod/data-db-0"
+  }
+]`
+	require.NoError(t, os.WriteFile(filepath.Join(sub.cfg.MountRoot, parkedFile), []byte(old), 0o600))
+	sub.loadParked()
+	sub.stateMu.RLock()
+	p, ok := sub.parked["h-data-db-0"]
+	sub.stateMu.RUnlock()
+	require.True(t, ok)
+	assert.Equal(t, parkedRecord{
+		Key: "prod/data-db-0", Namespace: "prod", Name: "data-db-0", VolumeID: "data-db-0",
+		StorageClass: "fake", Handle: "h-data-db-0", Device: "/dev/h-data-db-0",
+		Target: "/var/lib/rune/mounts/prod/data-db-0",
+	}, p.rec)
 }

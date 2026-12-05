@@ -152,7 +152,8 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		// and, for each volume the orchestrator has bound to this
 		// node, calls the registered driver's Attach + Mount under
 		// /var/lib/rune/mounts/<namespace>/<volume.ID>/. Symmetrically Unmount +
-		// Detach on unbind/delete and on agent Stop. The instance
+		// Detach on unbind/delete; agent Stop leaves volumes mounted for
+		// the next start to adopt. The instance
 		// controller's resolveVolumeMount consults the subsystem's
 		// MountTargetFor() and falls back to Volume.Handle when no
 		// mount is recorded yet (correct for the in-tree local /

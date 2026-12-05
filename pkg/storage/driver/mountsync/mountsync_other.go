@@ -12,3 +12,6 @@ import "errors"
 func unmountTarget(string, string) error {
 	return errors.New("mountsync: unmount is not supported on this platform")
 }
+
+// No volume filesystem is mounted off Linux, so there is nothing to flush.
+func syncMounted(string) error { return nil }
