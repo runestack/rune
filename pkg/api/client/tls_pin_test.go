@@ -148,9 +148,16 @@ func TestIsCertHostnameMismatch(t *testing.T) {
 	if IsCertUntrusted(hm) {
 		t.Error("a hostname mismatch must not be classified as untrusted (would wrongly advise pinning)")
 	}
-	flat := errors.New("x509: certificate is valid for a.com, not b.com")
-	if !IsCertHostnameMismatch(flat) || IsCertUntrusted(flat) {
-		t.Error("flattened hostname-mismatch string misclassified")
+	// gRPC flattens the HostnameError to a string; all three forms must still
+	// read as a mismatch, not as an untrusted cert.
+	for _, flat := range []error{
+		errors.New("x509: certificate is valid for a.com, not b.com"),
+		errors.New("x509: cannot validate certificate for 10.0.0.1 because it doesn't contain any IP SANs"),
+		errors.New("x509: certificate is not valid for any names, but wanted to match host"),
+	} {
+		if !IsCertHostnameMismatch(flat) || IsCertUntrusted(flat) {
+			t.Errorf("flattened hostname-mismatch string misclassified: %v", flat)
+		}
 	}
 	ua := fmt.Errorf("dial: %w", x509.UnknownAuthorityError{})
 	if IsCertHostnameMismatch(ua) || !IsCertUntrusted(ua) {

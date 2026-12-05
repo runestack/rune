@@ -29,7 +29,12 @@ func IsCertHostnameMismatch(err error) bool {
 	if errors.As(err, &host) {
 		return true
 	}
-	return strings.Contains(err.Error(), "x509: certificate is valid for")
+	// gRPC may flatten the HostnameError to a string; match the stable cores of
+	// its three forms (named SANs, no IP SAN, no names at all).
+	msg := err.Error()
+	return strings.Contains(msg, "x509: certificate is valid for") ||
+		strings.Contains(msg, "doesn't contain any IP SANs") ||
+		strings.Contains(msg, "not valid for any names")
 }
 
 // IsCertUntrusted reports whether err is a TLS certificate verification

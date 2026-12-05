@@ -395,8 +395,18 @@ func loginConnectError(server, contextName, credFlags string, enrollOrRefresh, c
 		return fmt.Errorf("server certificate for %s is not signed by the CA in the context's caFile; check the CA and that you are reaching the right host: %w",
 			server, err)
 	case client.IsCertUntrusted(err) && enrollOrRefresh:
-		return fmt.Errorf("server certificate for %s isn't trusted; the enrollment/refresh exchange can't be skipped, so create and pin the context first: "+
-			"`rune context set %s --server %s --token <token>` then `rune context trust %s`, then re-run: %w",
+		// The enroll/refresh exchange mints the token, so it can't be skipped
+		// with --no-verify; the context has to exist and be pinned first. It
+		// has no token yet, so the printed `context set` carries a literal
+		// throwaway: it's overwritten when the enroll/refresh login re-runs,
+		// and — since the context is plaintext until `trust` pins it — a real
+		// refresh grant pasted here would sit in the config as a bearer. Hence
+		// a harmless placeholder, not <token>.
+		return fmt.Errorf("server certificate for %s isn't trusted, and the enrollment/refresh exchange can't be skipped, so create and pin the context first, then re-run it. "+
+			"Use the literal placeholder token below — it's replaced when you re-run with --enroll/--refresh; do not paste your real refresh grant, as the context is plaintext until trust pins it:\n"+
+			"  rune context set %s --server %s --token placeholder\n"+
+			"  rune context trust %s\n"+
+			"then re-run your enroll/refresh login: %w",
 			server, contextName, server, contextName, err)
 	case client.IsCertUntrusted(err):
 		return fmt.Errorf("server certificate for %s isn't trusted: run `rune login %s --server %s %s --no-verify`, "+
@@ -405,6 +415,14 @@ func loginConnectError(server, contextName, credFlags string, enrollOrRefresh, c
 	default:
 		return fmt.Errorf("failed to connect to server %s: %w", server, err)
 	}
+}
+
+// shellSingleQuote wraps s so it pastes into a POSIX shell as a single
+// argument, whatever spaces or metacharacters a path holds. An embedded single
+// quote is closed, backslash-escaped, then reopened. Used for the path in a
+// hint the user is meant to copy and run.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // isLoopbackAddress reports whether addr (host:port) targets loopback.

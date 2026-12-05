@@ -112,13 +112,16 @@ If --set-current is provided, the new context will become the current context.`,
 			// back so the suggested verify command is runnable.
 			caFileSet := dialOpts("").TLSCertFile != ""
 			enrollOrRefresh := enrollCode != "" || asRefresh
-			// These are CLI flag names echoed into a hint, not secrets.
-			credFlags := "--token <token>" //nolint:gosec // G101: flag name, not a credential
+			// The credential flag echoed into a runnable hint. A bare placeholder
+			// word (not <token>, which the shell reads as redirection) for the
+			// user to replace; the file path shell-quoted so a space or
+			// metacharacter survives the paste. These are flag names, not secrets.
+			credFlags := "--token TOKEN" //nolint:gosec // G101: flag name + placeholder, not a credential
 			switch {
 			case tokenStdin:
 				credFlags = "--token-stdin" //nolint:gosec // G101: flag name, not a credential
 			case tokenFile != "":
-				credFlags = fmt.Sprintf("--token-file %s", tokenFile)
+				credFlags = "--token-file " + shellSingleQuote(tokenFile)
 			}
 			connectErr := func(err error) error {
 				return loginConnectError(server, contextName, credFlags, enrollOrRefresh, caFileSet, err)
