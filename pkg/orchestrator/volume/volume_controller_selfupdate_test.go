@@ -377,4 +377,30 @@ func TestVolumeController_StaleQueuedRetryIsDropped(t *testing.T) {
 
 	c.retryProvision(fresh)
 	assert.Equal(t, 1, d.callCount())
+
+	// A retry cleared (the volume deleted, say) after its timer fired.
+	require.NoError(t, c.handleProvisionFail(ctx, vol, errors.New("another failure")))
+	cleared := current()
+	c.clearRetry(key)
+	c.retryProvision(cleared)
+	assert.Equal(t, 1, d.callCount(), "a cleared retry does not provision")
+}
+
+// Deleting a volume forgets its pending retry.
+func TestVolumeController_DeleteClearsRetry(t *testing.T) {
+	ts := store.NewTestStore()
+	vol := &types.Volume{ID: "v1", Name: "data", Namespace: "default", Status: types.VolumeStatusProvisioning}
+	require.NoError(t, ts.Create(context.Background(), types.ResourceTypeVolume, "default", "data", vol))
+	ctrl, err := NewController(Options{Store: ts, Logger: log.NewLogger(),
+		ProvisionBaseBackoff: time.Hour, ProvisionMaxBackoff: time.Hour})
+	require.NoError(t, err)
+	c := ctrl.(*volumeController)
+	c.ctx = context.Background()
+	require.NoError(t, c.handleProvisionFail(context.Background(), vol, errors.New("failure")))
+
+	require.NoError(t, c.handleDeleted(context.Background(), vol))
+	c.retryMu.Lock()
+	defer c.retryMu.Unlock()
+	assert.Empty(t, c.retryTimers)
+	assert.Empty(t, c.retries)
 }

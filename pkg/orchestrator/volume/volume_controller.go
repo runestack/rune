@@ -239,6 +239,7 @@ func (c *volumeController) Stop() error {
 		t.Stop()
 		delete(c.retryTimers, k)
 	}
+	clear(c.retries)
 	c.retryMu.Unlock()
 	c.wg.Wait()
 	c.pendingMu.Lock()
@@ -605,6 +606,7 @@ func deletedVolume(resource interface{}) (*types.Volume, error) {
 // handleDeleted runs the reclaim path. The store has already removed the
 // Volume row; we only need to honour the policy that was on it.
 func (c *volumeController) handleDeleted(ctx context.Context, vol *types.Volume) error {
+	c.clearRetry(volumeKey(vol.Namespace, vol.Name))
 	if vol.Handle == "" {
 		// Never provisioned — nothing to clean up.
 		return nil
