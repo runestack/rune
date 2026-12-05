@@ -1594,3 +1594,43 @@ func TestRebuildParkedDropsUnstableDevicePath(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, driver.DevicePath(rec.Device), m.Device)
 }
+
+// The retry tick mounts a volume from a fresh listing while an older
+// event, from before the volume was bound here, is still queued. Handling
+// that event must not tear the volume down under its container.
+func TestSubsystem_StaleQueuedEventDoesNotUndoTheTick(t *testing.T) {
+	sub, ts, drv := newSubsystem(t, "node-a")
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	require.NoError(t, sub.initialReconcile(ctx)) // the tick mounts it
+	_, ok := sub.MountTargetFor(vol.MountKey())
+	require.True(t, ok)
+
+	stale := *vol
+	stale.BoundNode = "" // as the volume looked before it was bound here
+	require.NoError(t, sub.handle(ctx, store.WatchEvent{
+		Type: store.WatchEventUpdated, ResourceType: types.ResourceTypeVolume,
+		Namespace: vol.Namespace, Name: vol.Name, Resource: &stale,
+	}))
+
+	_, d, _, u := drv.snapshot()
+	assert.Zero(t, u, "a stale event must not unmount")
+	assert.Zero(t, d, "a stale event must not detach")
+	_, ok = sub.MountTargetFor(vol.MountKey())
+	assert.True(t, ok)
+}
+
+// An update event for a row that is gone by the time it is handled is
+// left to the delete event that follows.
+func TestSubsystem_UpdateForDeletedRowIsIgnored(t *testing.T) {
+	sub, _, drv := newSubsystem(t, "node-a")
+	vol := boundVolume("gone-0", "prod", "gone-0", "node-a")
+	require.NoError(t, sub.handle(context.Background(), store.WatchEvent{
+		Type: store.WatchEventUpdated, ResourceType: types.ResourceTypeVolume,
+		Namespace: vol.Namespace, Name: vol.Name, Resource: vol,
+	}))
+	a, _, m, _ := drv.snapshot()
+	assert.Zero(t, a)
+	assert.Zero(t, m, "nothing is mounted from a body whose row is gone")
+}

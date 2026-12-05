@@ -593,11 +593,20 @@ func (s *Subsystem) initialReconcile(ctx context.Context) error {
 func (s *Subsystem) handle(ctx context.Context, ev store.WatchEvent) error {
 	switch ev.Type {
 	case store.WatchEventCreated, store.WatchEventUpdated:
-		vol, ok := ev.Resource.(*types.Volume)
-		if !ok {
-			return fmt.Errorf("agent.volumes: expected *types.Volume, got %T", ev.Resource)
+		// Act on the volume as stored now, not on the event body. Events
+		// queue while the loop is busy, and the retry tick reconciles from
+		// a fresh listing in between, so an older event (one from before
+		// the volume was bound here, say) would otherwise undo what the
+		// tick just did: a teardown under a running container. The body is
+		// also the writer's own object, shared with other watchers.
+		var vol types.Volume
+		if err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &vol); err != nil {
+			if store.IsNotFoundError(err) {
+				return nil // deleted since; its delete event follows
+			}
+			return fmt.Errorf("agent.volumes: re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
-		return s.reconcile(ctx, vol)
+		return s.reconcile(ctx, &vol)
 	case store.WatchEventDeleted:
 		// Drop any mount tracked for this volume regardless of the
 		// event body shape — the volume row is gone, the operator
