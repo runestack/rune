@@ -115,25 +115,27 @@ func (r *VolumeRepo) Update(ctx context.Context, v *types.Volume, opts ...store.
 	if v == nil || v.Namespace == "" || v.Name == "" {
 		return fmt.Errorf("volume: namespace and name are required")
 	}
-	cur, err := r.base.Get(ctx, v.Namespace, v.Name)
-	if err != nil {
-		return err
-	}
-	if v.ID == "" {
-		v.ID = cur.ID
-	}
-	if v.ID != cur.ID {
-		return fmt.Errorf("volume %s/%s: id is immutable (have %q, got %q)", v.Namespace, v.Name, cur.ID, v.ID)
-	}
-	if err := types.CheckStorageClassChange(cur, v); err != nil {
-		return err
-	}
-	if v.StorageClassName == "" {
-		v.StorageClassName = cur.StorageClassName
-	}
-	v.CreatedAt = cur.CreatedAt
-	v.UpdatedAt = time.Now()
-	return r.base.Update(ctx, v.Namespace, v.Name, v, opts...)
+	// Check and write in one transaction: a check on an earlier read would
+	// let a write land after the controller started provisioning.
+	var stored types.Volume
+	return r.base.core.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+		if v.ID == "" {
+			v.ID = stored.ID
+		}
+		if v.ID != stored.ID {
+			return fmt.Errorf("volume %s/%s: id is immutable (have %q, got %q)", v.Namespace, v.Name, stored.ID, v.ID)
+		}
+		if err := types.CheckStorageClassChange(&stored, v); err != nil {
+			return err
+		}
+		if v.StorageClassName == "" {
+			v.StorageClassName = stored.StorageClassName
+		}
+		v.CreatedAt = stored.CreatedAt
+		v.UpdatedAt = time.Now()
+		stored = *v
+		return nil
+	}, opts...)
 }
 
 // UpdateIf is Update with a precondition on the current volume, checked

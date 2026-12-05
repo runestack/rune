@@ -2,6 +2,7 @@ package releasectl
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/authctx"
@@ -418,5 +419,25 @@ func TestCast_VolumePayloadClearsServerFields(t *testing.T) {
 	}
 	if stored.Handle != "" || stored.Status == types.VolumeStatusAvailable {
 		t.Fatalf("client Handle/Available survived the cast: handle=%q status=%q", stored.Handle, stored.Status)
+	}
+}
+
+// The class check reads only volumes the plan changes, each already admitted:
+// a payload the plan does not name, for a namespace the caller cannot touch,
+// must not reveal that volume's class or that it exists.
+func TestCast_ClassCheckReadsOnlyAdmittedVolumes(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	if err := c.volumes.Create(ctx, &types.Volume{Name: "db", Namespace: "secret-ns",
+		StorageClassName: "hidden-class", Size: "1Gi", Handle: "/h", Status: types.VolumeStatusAvailable}); err != nil {
+		t.Fatal(err)
+	}
+	c.SetAdmission(authz.NewGate(castScoped{}))
+
+	probe := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "secret-ns", Name: "db"}
+	_, _, err := c.Cast(authctx.WithSubject(ctx, "ci"), release.ReleaseSpec{Name: "app", Namespace: "default"},
+		Payloads{Volumes: map[string]*types.Volume{probe.Key(): {Name: "db", Namespace: "secret-ns", StorageClassName: "probe"}}})
+	if errors.Is(err, types.ErrStorageClassImmutable) {
+		t.Fatalf("the probe learned the volume is provisioned: %v", err)
 	}
 }

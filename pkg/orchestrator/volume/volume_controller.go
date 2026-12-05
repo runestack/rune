@@ -1099,7 +1099,7 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 			// volume so the change is not silently half-applied.
 			message = fmt.Sprintf("storage was provisioned under storage class %q, but the volume was changed to %q meanwhile; "+
 				"a volume's class cannot change once it is provisioned", vol.StorageClassName, stored.StorageClassName)
-			status, reason = types.VolumeStatusFailed, "StorageClassChanged"
+			status, reason = types.VolumeStatusFailed, types.VolumeReasonStorageClassChanged
 			stored.StorageClassName = vol.StorageClassName
 		}
 		stored.Status = status

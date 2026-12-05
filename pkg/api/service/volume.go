@@ -347,7 +347,7 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 	switch {
 	case v.Handle == "":
 		v.Status = types.VolumeStatusPending
-	case v.StatusReason == "StorageClassChanged":
+	case v.StatusReason == types.VolumeReasonStorageClassChanged:
 		v.Status = types.VolumeStatusAvailable
 	default:
 		return nil, status.Errorf(codes.FailedPrecondition,

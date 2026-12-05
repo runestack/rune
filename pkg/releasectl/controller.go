@@ -148,7 +148,13 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		if err := c.admitPlan(ctx, plan); err != nil {
 			return err
 		}
-		for _, v := range p.Volumes {
+		// Only the plan's own volume changes, each already admitted: a payload
+		// the plan does not name must not make this read another namespace.
+		for _, ch := range plan.Changes {
+			if ch.Ref.ResourceType != types.ResourceTypeVolume || ch.Action == release.ActionPrune {
+				continue
+			}
+			v := p.Volumes[ch.Ref.Key()]
 			if v == nil {
 				continue
 			}

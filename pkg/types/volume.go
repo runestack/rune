@@ -584,6 +584,10 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 // ErrStorageClassImmutable is what a write gets for changing the storage class
 // of a volume whose provisioning has started. Its storage belongs to that
 // class's driver, so delete, reclaim and mount must keep reaching it.
+// VolumeReasonStorageClassChanged marks a volume whose class changed while it
+// provisioned; it is recorded under the class whose driver made its storage.
+const VolumeReasonStorageClassChanged = "StorageClassChanged"
+
 var ErrStorageClassImmutable = errors.New("storage class cannot change once a volume is provisioned")
 
 // StorageClassChangeError names the volume and both classes. It matches

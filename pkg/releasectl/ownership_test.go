@@ -362,3 +362,29 @@ func TestCast_RefusesAClassChangeOnAProvisionedVolume(t *testing.T) {
 	_, _, err = c.Cast(ctx, spec, payload("local"))
 	require.NoError(t, err, "re-casting the same class is not a change")
 }
+
+// An --atomic revert cannot put back the class a cast changed once the
+// volume has started provisioning under the new one: that storage is the new
+// class's. The revert is refused rather than filing it under the old class.
+func TestRevert_RefusesAClassChangeOnceProvisioningStarted(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	stamp := appStamp
+	require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: "data", Namespace: "default",
+		StorageClassName: "local", Size: "1Gi", OwnedBy: &stamp}))
+	ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Volumes: map[string]*types.Volume{
+		ref.Key(): {Name: "data", Namespace: "default", StorageClassName: "fast", Size: "1Gi"},
+	}}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionUpdate}))
+
+	provisioning, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	provisioning.Status = types.VolumeStatusProvisioning
+	require.NoError(t, c.volumes.Update(ctx, provisioning))
+
+	assert.ErrorIs(t, a.Revert(ctx, ref), types.ErrStorageClassImmutable)
+	got, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	assert.Equal(t, "fast", got.StorageClassName)
+}
