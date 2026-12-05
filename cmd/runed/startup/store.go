@@ -100,7 +100,7 @@ func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string
 // config so the local storage drivers run cleanly on a developer
 // laptop under --dev-mode:
 //
-//   - allowCreateMissing is forced to true on the local-host driver
+//   - allowCreateMissing defaults to true on the local-host driver when unset
 //     (so MyService.volumes hostPath: ~/proj/data auto-mkdirs instead
 //     of failing with ErrInvalidConfig).
 //   - ~/.rune/volumes is appended to local-host.hostPathAllowlist if
