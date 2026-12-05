@@ -913,12 +913,15 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 	currentScale := service.Scale
 	targetScale := int(req.Scale)
 
-	// The cast-time check, at the new scale: one `claim:` volume cannot be
-	// shared by several replicas, and a replica past the first would only
-	// stall waiting for it.
-	owner := fmt.Sprintf("service %q", service.Name)
-	if err := types.ValidateMountPathConflicts(owner, targetScale, service.Volumes, service.SecretMounts, service.ConfigmapMounts); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+	// Cast's claim rule, applied when scaling up: one `claim:` volume cannot
+	// be shared by several replicas, and a replica past the first would only
+	// stall waiting for it. Scaling down is always allowed, so a service
+	// stored before the rule can still shrink.
+	if targetScale > currentScale {
+		owner := fmt.Sprintf("service %q", service.Name)
+		if err := types.ValidateClaimScale(owner, targetScale, service.Volumes); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
 
 	// Update last non-zero scale if scaling to >0
