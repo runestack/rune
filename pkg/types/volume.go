@@ -588,6 +588,10 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 // provisioned; it is recorded under the class whose driver made its storage.
 const VolumeReasonStorageClassChanged = "StorageClassChanged"
 
+// VolumeReasonProvisionFailedWillRetry marks a volume whose provision failed
+// with a retry scheduled: its class is about to be provisioned again.
+const VolumeReasonProvisionFailedWillRetry = "ProvisionFailedWillRetry"
+
 var ErrStorageClassImmutable = errors.New("storage class cannot change once a volume is provisioned")
 
 // StorageClassChangeError names the volume and both classes. It matches
@@ -605,17 +609,24 @@ func (e *StorageClassChangeError) Error() string {
 func (e *StorageClassChangeError) Is(target error) bool { return target == ErrStorageClassImmutable }
 
 // CheckStorageClassChange refuses a write that would change a volume's class
-// once provisioning has started, which is once it is Provisioning or has
-// storage. An unchanged or empty incoming class is not a change, so re-applying
-// the same spec, or a write that leaves the class out, always passes. A volume
-// that failed before any storage was made stays editable, so a wrong class can
-// still be fixed.
-func CheckStorageClassChange(stored, incoming *Volume) error {
+// once provisioning has started: once it is Provisioning, has storage, or has
+// a provision retry scheduled (the retry provisions the stored class without
+// writing Provisioning first). An unchanged or empty incoming class is not a
+// change, so re-applying the same spec, or a write that leaves the class out,
+// always passes. A volume that failed for good before any storage was made
+// stays editable, so a wrong class can still be fixed. defaultClass names the
+// cluster default: a volume provisioned before its class was recorded has an
+// empty one, and setting it to the default only records what made it.
+func CheckStorageClassChange(stored, incoming *Volume, defaultClass string) error {
 	if stored == nil || incoming == nil || incoming.StorageClassName == "" ||
 		incoming.StorageClassName == stored.StorageClassName {
 		return nil
 	}
-	if stored.Handle == "" && stored.Status != VolumeStatusProvisioning {
+	if stored.StorageClassName == "" && defaultClass != "" && incoming.StorageClassName == defaultClass {
+		return nil
+	}
+	retrying := stored.Status == VolumeStatusFailed && stored.StatusReason == VolumeReasonProvisionFailedWillRetry
+	if stored.Handle == "" && stored.Status != VolumeStatusProvisioning && !retrying {
 		return nil
 	}
 	return &StorageClassChangeError{Namespace: stored.Namespace, Name: stored.Name,

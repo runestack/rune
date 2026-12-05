@@ -482,7 +482,7 @@ func (c *volumeController) handleProvisionFail(ctx context.Context, vol *types.V
 		log.Duration("delay", delay),
 		log.Err(provErr))
 	return c.updateStatus(ctx, vol, types.VolumeStatusFailed,
-		"ProvisionFailedWillRetry",
+		types.VolumeReasonProvisionFailedWillRetry,
 		fmt.Sprintf("attempt %d/%d failed: %v (next retry in %s)", attempts, c.maxAttempts, provErr, delay))
 }
 

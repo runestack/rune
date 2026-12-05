@@ -19,9 +19,14 @@ func TestCheckStorageClassChange(t *testing.T) {
 		{"provisioning", Volume{StorageClassName: "a", Status: VolumeStatusProvisioning}, "b", true},
 		{"available with storage", Volume{StorageClassName: "a", Handle: "h", Status: VolumeStatusAvailable}, "b", true},
 		{"failed with storage", Volume{StorageClassName: "a", Handle: "h", Status: VolumeStatusFailed}, "b", true},
+		{"provision retry scheduled", Volume{StorageClassName: "a", Status: VolumeStatusFailed,
+			StatusReason: VolumeReasonProvisionFailedWillRetry}, "b", true},
+		{"stalled, retries exhausted", Volume{StorageClassName: "a", Status: VolumeStatusStalled}, "b", false},
+		{"class-less legacy volume set to the default", Volume{Handle: "h", Status: VolumeStatusAvailable}, "std", false},
+		{"class-less legacy volume set to another class", Volume{Handle: "h", Status: VolumeStatusAvailable}, "b", true},
 	}
 	for _, tc := range cases {
-		err := CheckStorageClassChange(&tc.stored, &Volume{StorageClassName: tc.class})
+		err := CheckStorageClassChange(&tc.stored, &Volume{StorageClassName: tc.class}, "std")
 		if got := err != nil; got != tc.refused {
 			t.Errorf("%s: refused=%v, want %v (%v)", tc.name, got, tc.refused, err)
 		}

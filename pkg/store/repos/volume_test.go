@@ -57,3 +57,28 @@ func TestVolumeRepo_ClassFrozenOnceProvisioned(t *testing.T) {
 	assert.Equal(t, "a", got.StorageClassName)
 	assert.Equal(t, "2Gi", got.Size)
 }
+
+// A volume provisioned before its class was recorded can be given the
+// default class's name, which is what made it, and no other.
+func TestVolumeRepo_ClasslessLegacyVolumeTakesOnlyTheDefault(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	require.NoError(t, st.Create(ctx, types.ResourceTypeStorageClass, "", "std", &types.StorageClass{Name: "std", Default: true}))
+	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", "old", &types.Volume{
+		ID: "old", Name: "old", Namespace: "default", Handle: "/h", Status: types.VolumeStatusAvailable,
+	}))
+	r := NewVolumeRepo(st)
+	cur, err := r.Get(ctx, "default", "old")
+	require.NoError(t, err)
+
+	other := *cur
+	other.StorageClassName = "fast"
+	assert.ErrorIs(t, r.Update(ctx, &other), types.ErrStorageClassImmutable)
+
+	repaired := *cur
+	repaired.StorageClassName = "std"
+	require.NoError(t, r.Update(ctx, &repaired))
+	got, err := r.Get(ctx, "default", "old")
+	require.NoError(t, err)
+	assert.Equal(t, "std", got.StorageClassName)
+}

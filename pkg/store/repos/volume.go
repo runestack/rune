@@ -115,6 +115,10 @@ func (r *VolumeRepo) Update(ctx context.Context, v *types.Volume, opts ...store.
 	if v == nil || v.Namespace == "" || v.Name == "" {
 		return fmt.Errorf("volume: namespace and name are required")
 	}
+	def, err := r.defaultClassFor(ctx, v)
+	if err != nil {
+		return err
+	}
 	// Check and write in one transaction: a check on an earlier read would
 	// let a write land after the controller started provisioning.
 	var stored types.Volume
@@ -125,7 +129,7 @@ func (r *VolumeRepo) Update(ctx context.Context, v *types.Volume, opts ...store.
 		if v.ID != stored.ID {
 			return fmt.Errorf("volume %s/%s: id is immutable (have %q, got %q)", v.Namespace, v.Name, stored.ID, v.ID)
 		}
-		if err := types.CheckStorageClassChange(&stored, v); err != nil {
+		if err := types.CheckStorageClassChange(&stored, v, def); err != nil {
 			return err
 		}
 		if v.StorageClassName == "" {
@@ -138,6 +142,35 @@ func (r *VolumeRepo) Update(ctx context.Context, v *types.Volume, opts ...store.
 	}, opts...)
 }
 
+// CheckStorageClassChange applies types.CheckStorageClassChange with the
+// current cluster default class.
+func (r *VolumeRepo) CheckStorageClassChange(ctx context.Context, stored, incoming *types.Volume) error {
+	def, err := r.defaultClassFor(ctx, incoming)
+	if err != nil {
+		return err
+	}
+	return types.CheckStorageClassChange(stored, incoming, def)
+}
+
+// defaultClassFor names the cluster default class when a write sets a class,
+// which a class-less legacy volume may take. It reads outside any write
+// transaction: a store read inside one deadlocks the lock-based stores.
+func (r *VolumeRepo) defaultClassFor(ctx context.Context, incoming *types.Volume) (string, error) {
+	if incoming == nil || incoming.StorageClassName == "" {
+		return "", nil
+	}
+	var classes []types.StorageClass
+	if err := r.base.core.List(ctx, types.ResourceTypeStorageClass, "", &classes); err != nil {
+		return "", fmt.Errorf("look up the default storage class: %w", err)
+	}
+	for _, c := range classes {
+		if c.Default {
+			return c.Name, nil
+		}
+	}
+	return "", nil
+}
+
 // UpdateIf is Update with a precondition on the current volume, checked
 // inside the write's transaction; a check error aborts the write. The
 // server-owned fields come from the stored record in that same transaction, so
@@ -147,15 +180,19 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 	if v == nil || v.Namespace == "" || v.Name == "" {
 		return fmt.Errorf("volume: namespace and name are required")
 	}
+	def, err := r.defaultClassFor(ctx, v)
+	if err != nil {
+		return err
+	}
 	var stored types.Volume
 	entered := false
-	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+	err = r.base.core.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
 		entered = true
 		cur := stored
 		if err := check(&cur); err != nil {
 			return err
 		}
-		if err := types.CheckStorageClassChange(&stored, v); err != nil {
+		if err := types.CheckStorageClassChange(&stored, v, def); err != nil {
 			return err
 		}
 		next := *v

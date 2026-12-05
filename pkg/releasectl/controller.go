@@ -162,7 +162,7 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 			if err != nil {
 				continue // absent: the cast creates it
 			}
-			if err := types.CheckStorageClassChange(stored, v); err != nil {
+			if err := c.volumes.CheckStorageClassChange(ctx, stored, v); err != nil {
 				return err
 			}
 		}
