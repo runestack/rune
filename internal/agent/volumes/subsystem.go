@@ -27,8 +27,10 @@
 //   - VolumeBound writeback: this Subsystem does not flip status to
 //     Bound or write BoundNode itself; that remains the controller's
 //     job in a later slice.
-//   - Persistence of the mount table across restarts: today every
-//     Stop/Start re-reconciles from scratch by walking the watch.
+//
+// Stop leaves volumes mounted (containers outlive runed) and records them
+// in parkedFile; Start adopts those still bound here and releases the
+// rest. Config.ReleaseOnStop restores a full teardown on Stop.
 package volumes
 
 import (
@@ -43,6 +45,7 @@ import (
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/storage/driver"
+	"github.com/runestack/rune/pkg/storage/driver/mountsync"
 	"github.com/runestack/rune/pkg/storage/driverparams"
 	"github.com/runestack/rune/pkg/storage/mountinfo"
 	"github.com/runestack/rune/pkg/store"
@@ -105,6 +108,12 @@ type Config struct {
 	// without a runed restart. Defaults to DefaultRetryInterval.
 	RetryInterval time.Duration
 
+	// ReleaseOnStop makes Stop unmount and detach every volume, for a
+	// node being decommissioned. By default Stop leaves volumes mounted:
+	// containers outlive runed, and the next start adopts what is still
+	// wanted and releases the rest.
+	ReleaseOnStop bool
+
 	// MountTable reports which devices are mounted at a path. Defaults
 	// to the host's /proc/self/mountinfo.
 	MountTable MountTable
@@ -163,11 +172,12 @@ type Subsystem struct {
 	// Cleared when the volume comes up. Guarded by stateMu.
 	lastErr map[string]mountFailure
 
-	// parked holds disks whose teardown left them attached (still
-	// mounted somewhere, or the detach failed), keyed by handle. Once
-	// untracked, nothing else would ever retry them, so the retry tick
-	// does. Mirrored to parkedFile so a restart does not forget them.
-	// Guarded by stateMu.
+	// parked holds disks attached to this node that nothing tracks,
+	// keyed by handle: ones whose teardown left them attached (still
+	// mounted somewhere, or the detach failed), and ones Stop kept
+	// mounted for the next start. A bring-up unparks a disk; the retry
+	// tick releases the rest once no longer wanted. Mirrored to
+	// parkedFile so a restart does not forget them. Guarded by stateMu.
 	parked map[driver.VolumeHandle]*parkedDisk
 
 	// saveMu serialises writes of parkedFile: drainMounts parks from
@@ -300,12 +310,14 @@ func (s *Subsystem) Start(ctx context.Context) error {
 	s.wg.Add(1)
 	go s.run(runCtx, watchCh)
 	s.log.Info("Volume subsystem started",
-		log.Str("mount_root", s.cfg.MountRoot))
+		log.Str("mount_root", s.cfg.MountRoot),
+		log.Bool("release_on_stop", s.cfg.ReleaseOnStop))
 	return nil
 }
 
-// Stop tears down the watch and unmounts every tracked volume. Safe
-// to call after a failed Start.
+// Stop tears down the watch and leaves every tracked volume mounted for
+// the next start (see keepMounts), or with ReleaseOnStop unmounts and
+// detaches them. Safe to call after a failed Start.
 func (s *Subsystem) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started || s.stopped {
@@ -322,8 +334,6 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	}
 	s.wg.Wait()
 
-	// Drain every tracked mount. Use the caller-supplied ctx so the
-	// outer agent shutdown deadline applies.
 	s.stateMu.Lock()
 	tracked := make(map[string]trackedMount, len(s.mounts))
 	for k, v := range s.mounts {
@@ -332,7 +342,13 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	s.mounts = make(map[string]trackedMount)
 	s.stateMu.Unlock()
 
-	s.drainMounts(ctx, tracked)
+	if s.cfg.ReleaseOnStop {
+		// Use the caller-supplied ctx so the outer agent shutdown
+		// deadline applies.
+		s.drainMounts(ctx, tracked)
+	} else {
+		s.keepMounts(ctx, tracked)
+	}
 
 	s.log.Info("Volume subsystem stopped")
 	return nil
@@ -349,6 +365,62 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 // legitimately outlive this and any deadline the caller sets. See
 // pkg/storage/driver/mountsync.
 const teardownFallbackTimeout = 8 * time.Second
+
+// keepMounts leaves every tracked volume mounted and attached across
+// runed's shutdown: containers are owned by the runtime and keep running,
+// and tearing a volume down would pull its disk from under them. Each
+// filesystem is flushed, so a host that powers off next loses nothing
+// already written, and each mount is recorded in parkedFile. The next
+// start adopts the volumes still bound to this node and releases the
+// ones that were deleted or rebound meanwhile.
+func (s *Subsystem) keepMounts(ctx context.Context, tracked map[string]trackedMount) {
+	if len(tracked) == 0 {
+		return
+	}
+	// Recorded first: a stop that is killed during the flush below must
+	// not lose track of what it left mounted.
+	s.stateMu.Lock()
+	for id, m := range tracked {
+		m := m
+		s.parked[m.Handle] = &parkedDisk{rec: recordFor(id, m), m: &m, lastWarn: time.Now()}
+	}
+	s.stateMu.Unlock()
+	s.saveParked()
+
+	flush := flushVolume
+	var wg sync.WaitGroup
+	for id, m := range tracked {
+		wg.Add(1)
+		go func(id string, m trackedMount) {
+			defer wg.Done()
+			if err := flush(string(m.Target)); err != nil {
+				s.log.Warn("Could not flush volume before shutdown",
+					log.Str("volume_id", id), log.Str("target", string(m.Target)), log.Err(err))
+			}
+		}(id, m)
+	}
+	// The volumes stay mounted, so the kernel keeps writing back after
+	// runed exits; the flush only narrows what a power-off right after
+	// would lose. It is capped on its own so it cannot spend the shutdown
+	// budget the subsystems stopping after this one share.
+	flushCtx, cancel := context.WithTimeout(ctx, keepFlushTimeout)
+	defer cancel()
+	flushed := make(chan struct{})
+	go func() { wg.Wait(); close(flushed) }()
+	select {
+	case <-flushed:
+	case <-flushCtx.Done():
+		s.log.Warn("Stopped waiting for volumes to flush; they stay mounted and the kernel keeps writing back",
+			log.Int("volumes", len(tracked)))
+	}
+	s.log.Info("Volumes left mounted across shutdown", log.Int("volumes", len(tracked)))
+}
+
+// keepFlushTimeout caps how long Stop waits for kept volumes to flush.
+const keepFlushTimeout = 3 * time.Second
+
+// flushVolume flushes a mounted filesystem; replaced in tests.
+var flushVolume = mountsync.Sync
 
 // drainMounts tears down every tracked mount concurrently.
 //

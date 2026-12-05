@@ -26,6 +26,13 @@ func syncTarget(path string) error {
 	return nil
 }
 
+func syncMounted(target string) error {
+	if !isMountPoint(target) {
+		return nil
+	}
+	return syncTarget(target)
+}
+
 func unmountTarget(driver, target string) error {
 	// Flush first, and before the unmount — see the package doc.
 	var (
