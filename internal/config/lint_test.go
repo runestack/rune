@@ -212,9 +212,21 @@ func TestLintFile_KEKFileDefaults(t *testing.T) {
 }
 
 func TestLintFile_DecodeErrorIsAFinding(t *testing.T) {
-	fs := lint(t, "runefile.yaml", "secret:\n  encryption: on\n")
+	fs := lint(t, "runefile.yaml", "log:\n  level: info\nsecret:\n  encryption: on\n")
 	require.Len(t, fs, 1)
 	assert.Contains(t, fs[0].Message, "runefile")
+	assert.Equal(t, 4, fs[0].Line, "line of secret.encryption")
+}
+
+// A legacy runefile is detected, and its dead sections reported.
+func TestLintFile_LegacyRunefileIsLinted(t *testing.T) {
+	body := "server:\n  grpc_address: \":7863\"\nclient:\n  timeout: 30s\nplugins:\n  dir: /x\n"
+	got, err := IsRunefile("node.yaml", []byte(body))
+	require.NoError(t, err)
+	require.True(t, got)
+	msgs := messages(lint(t, "node.yaml", body))
+	assert.Contains(t, msgs, "unknown key 'client'")
+	assert.Contains(t, msgs, "unknown key 'plugins'")
 }
 
 // A syntax error comes back with its line, for lint to report and --fix.
@@ -237,6 +249,8 @@ func TestIsRunefile(t *testing.T) {
 		{"castfile service", "web.yaml", "service:\n  name: web\n  image: nginx\n", false},
 		{"castfile with repeated keys", "app.yaml", "secrets:\n  - name: a\nsecrets:\n  - name: b\nservice:\n  name: web\n", false},
 		{"invalid castfile using a runefile key", "web.yaml", "service:\n  name: web\nnode:\n  role: edge\n", false},
+		{"castfile key among runefile sections", "web.yaml", "service:\n  name: web\nnode:\n  role: edge\ningress:\n  http_addr: \":80\"\n", false},
+		{"legacy runefile", "node.yaml", "server: {}\nclient:\n  timeout: 30s\nplugins:\n  dir: /x\n", true},
 		{"another tool's config", "application.yaml", "server:\n  port: 8080\nspring:\n  application:\n    name: api\n", false},
 		{"runefile with a misspelled section", "node.yaml", "server: {}\nnetworking: {}\nobservabilty: {}\n", true},
 	} {

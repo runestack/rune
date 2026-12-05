@@ -24,11 +24,15 @@ type Finding struct {
 // same notion of an unknown key, and the values runed would reject or
 // silently replace. data is the file's contents, used for line numbers.
 func LintFile(path string, data []byte) []Finding {
+	lines := keyLines(path, data)
 	cfg, unknown, err := LoadWithUnknownKeys(path)
 	if err != nil {
-		return []Finding{{Message: err.Error()}}
+		line := 0
+		if m := decodeErrKey.FindStringSubmatch(err.Error()); m != nil {
+			line = lines(m[1])
+		}
+		return []Finding{{Line: line, Message: err.Error()}}
 	}
-	lines := keyLines(path, data)
 	var out []Finding
 	for _, k := range unknown {
 		out = append(out, Finding{Line: lines(k), Message: fmt.Sprintf("unknown key '%s': runed ignores it", k)})
@@ -117,10 +121,18 @@ func IsRunefile(path string, data []byte) (bool, error) {
 	return matched > 0 && (matched == len(keys) || matched >= 2), nil
 }
 
-// runefileSections is every top-level runefile key: Config's own sections
-// plus the top-level keys read outside it.
+// legacySections were runefile sections nothing read, since removed from
+// Config. They still count for detection, so an older runefile is recognised
+// and its dead keys reported rather than it being linted as a castfile.
+var legacySections = []string{"client", "namespace", "plugins", "resources"}
+
+// runefileSections is every top-level runefile key: Config's own sections,
+// the top-level keys read outside it, and the legacy sections.
 func runefileSections() map[string]bool {
 	s := map[string]bool{}
+	for _, k := range legacySections {
+		s[k] = true
+	}
 	t := reflect.TypeOf(Config{})
 	for i := 0; i < t.NumField(); i++ {
 		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ","); name != "" && name != "-" {
@@ -164,6 +176,10 @@ func topLevelKeys(path string, data []byte) ([]string, error) {
 	}
 	return keys, nil
 }
+
+// decodeErrKey picks the key path out of a decode error such as
+// "'secret.encryption' expected a map or struct, got ...".
+var decodeErrKey = regexp.MustCompile(`'([^']+)' expected`)
 
 var pathSegment = regexp.MustCompile(`([^.\[\]]+)|\[(\d+)\]`)
 
