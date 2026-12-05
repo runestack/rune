@@ -51,7 +51,10 @@ func newBlockingController(t *testing.T, honorCtx bool) (*Controller, *blockingO
 		release:          make(chan struct{}),
 		honorCtx:         honorCtx,
 	}
-	c := NewController(o, store.NewTestStore(), log.NewTestLogger())
+	st := store.NewTestStoreWithOptions(store.StoreOptions{
+		ConfigLimits: store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256},
+	})
+	c := NewController(o, st, log.NewTestLogger())
 	c.verifyTimeout = 2 * time.Second
 	c.teardownWait = 500 * time.Millisecond
 	c.teardownPoll = 50 * time.Millisecond
@@ -440,4 +443,44 @@ func TestApplier_StopsOnceTheRecordIsTakenOver(t *testing.T) {
 	require.ErrorIs(t, a.Prune(ctx, ref), release.ErrReleaseConflict)
 	_, err := c.configs.Get(ctx, "default", "cfg")
 	require.NoError(t, err, "nothing was pruned")
+}
+
+// An uninstall that takes over a stuck atomic cast prunes what the cast
+// updated. When the cast wakes and rolls back, the configmap is gone, so
+// its revert would recreate it: no stamp is left to refuse that, only the
+// record's Operation.
+func TestCast_AStaleRollbackDoesNotRecreateWhatAnUninstallPruned(t *testing.T) {
+	c, bo := newBlockingController(t, false)
+	o := &createOnce{bo}
+	c.orch = o
+	ctx := context.Background()
+	cfg := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "cfg"}
+	cfgPayload := func(v string) map[string]*types.Configmap {
+		return map[string]*types.Configmap{cfg.Key(): {Name: "cfg", Namespace: "default", Data: map[string]string{"k": v}}}
+	}
+	_, _, err := c.Cast(ctx, release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: cfg}}}, Payloads{Configmaps: cfgPayload("v1")})
+	require.NoError(t, err)
+
+	c.castTimeout = 200 * time.Millisecond
+	c.castGrace = 100 * time.Millisecond
+	spec, p := webRelease(true)
+	spec.Atomic = true
+	spec.Resources = append(spec.Resources, release.DesiredResource{Ref: cfg})
+	p.Configmaps = cfgPayload("v2")
+	_, _, err = c.Cast(ctx, spec, p)
+	require.NoError(t, err)
+	<-o.entered
+
+	time.Sleep(350 * time.Millisecond)
+	c.castTimeout = 10 * time.Second
+	require.NoError(t, c.Uninstall(ctx, "default", "app", UninstallOptions{}))
+	_, err = c.configs.Get(ctx, "default", "cfg")
+	require.Error(t, err, "the uninstall pruned the configmap")
+
+	close(o.release)
+	assert.Never(t, func() bool {
+		_, err := c.configs.Get(ctx, "default", "cfg")
+		return err == nil
+	}, 500*time.Millisecond, 20*time.Millisecond, "the stale rollback recreated what the uninstall pruned")
 }
