@@ -382,10 +382,6 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 			return c.reconcile(ctx, vol)
 		}
 	}
-	// The final write compares the class as stored then against this one, so a
-	// class change that lands while the driver runs fails the volume instead of
-	// recording one driver's handle under another driver's class.
-	vol.StorageClassName = class.Name
 
 	// Restore-from-snapshot path: when a Volume carries the
 	// well-known parameter "rune.io/restoreFromSnapshot=<ns>/<name>",
@@ -486,7 +482,7 @@ func (c *volumeController) handleProvisionFail(ctx context.Context, vol *types.V
 		log.Duration("delay", delay),
 		log.Err(provErr))
 	return c.updateStatus(ctx, vol, types.VolumeStatusFailed,
-		"ProvisionFailedWillRetry",
+		types.VolumeReasonProvisionFailedWillRetry,
 		fmt.Sprintf("attempt %d/%d failed: %v (next retry in %s)", attempts, c.maxAttempts, provErr, delay))
 }
 
@@ -1103,7 +1099,7 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 			// volume so the change is not silently half-applied.
 			message = fmt.Sprintf("storage was provisioned under storage class %q, but the volume was changed to %q meanwhile; "+
 				"a volume's class cannot change once it is provisioned", vol.StorageClassName, stored.StorageClassName)
-			status, reason = types.VolumeStatusFailed, "StorageClassChanged"
+			status, reason = types.VolumeStatusFailed, types.VolumeReasonStorageClassChanged
 			stored.StorageClassName = vol.StorageClassName
 		}
 		stored.Status = status

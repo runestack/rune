@@ -139,6 +139,37 @@ func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	return rel, plan, err
 }
 
+// admitter admits the plan, then refuses a cast that would change the
+// storage class of a volume whose provisioning has started. It runs before
+// anything is recorded or applied, and after the verb checks, so a denied
+// caller learns nothing about a volume's class.
+func (c *Controller) admitter(p Payloads) release.Admit {
+	return func(ctx context.Context, plan *release.Plan) error {
+		if err := c.admitPlan(ctx, plan); err != nil {
+			return err
+		}
+		// Only the plan's own volume changes, each already admitted: a payload
+		// the plan does not name must not make this read another namespace.
+		for _, ch := range plan.Changes {
+			if ch.Ref.ResourceType != types.ResourceTypeVolume || ch.Action == release.ActionPrune {
+				continue
+			}
+			v := p.Volumes[ch.Ref.Key()]
+			if v == nil {
+				continue
+			}
+			stored, err := c.volumes.Get(ctx, v.Namespace, v.Name)
+			if err != nil {
+				continue // absent: the cast creates it
+			}
+			if err := c.volumes.CheckStorageClassChange(ctx, stored, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
 	// Admit before planning: nothing in this release reaches the store
 	// unless every payload passes.
@@ -171,7 +202,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	live := &liveLookup{c: c}
 
 	if !spec.Detach {
-		return release.Reconcile(ctx, spec, recs, live, a, c.admitPlan)
+		return release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 	}
 
 	// Detach (C3-a): plan + record the pending intent synchronously, then hand
@@ -179,7 +210,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// context (the request ctx is cancelled once Cast returns), and return the
 	// pending release immediately. Prepare already rejects a detach plan that
 	// prunes (ErrDetachWouldPrune), so the background half is never destructive.
-	prep, err := release.Prepare(ctx, spec, recs, live, c.admitPlan)
+	prep, err := release.Prepare(ctx, spec, recs, live, c.admitter(p))
 	if err != nil {
 		if prep != nil {
 			return nil, prep.Plan, err

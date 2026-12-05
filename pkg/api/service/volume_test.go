@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/authctx"
@@ -405,5 +406,42 @@ func TestRetryProvision_KeepsAVolumeWithStorageAvailable(t *testing.T) {
 	}
 	if resp.Volume.Handle != "/made/by/local" {
 		t.Fatalf("handle changed to %q", resp.Volume.Handle)
+	}
+}
+
+func TestVolumeService_UpdateRefusesAClassChangeOnAProvisionedVolume(t *testing.T) {
+	ctx := context.Background()
+	svc := newVolumeTestService(t)
+	seedRawVolume(t, svc, &types.Volume{
+		ID: "v1", Name: "data", Namespace: "ns", StorageClassName: "local", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusAvailable, Handle: "/h",
+	})
+	_, err := svc.UpdateVolume(ctx, &generated.UpdateVolumeRequest{Volume: &generated.Volume{
+		Name: "data", Namespace: "ns", StorageClassName: "local-host", Size: "1Gi", AccessMode: "ReadWriteOnce",
+	}})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("want FailedPrecondition, got %v", err)
+	}
+	for _, want := range []string{`"local"`, `"local-host"`, "create a new volume"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("message %q lacks %s", err.Error(), want)
+		}
+	}
+	got, err := svc.repo.Get(ctx, "ns", "data")
+	if err != nil || got.StorageClassName != "local" {
+		t.Fatalf("class was written: %+v %v", got, err)
+	}
+}
+
+func TestRetryProvision_RefusesAVolumeWithStorageThatFailedOtherwise(t *testing.T) {
+	ctx := context.Background()
+	svc := newVolumeTestService(t)
+	seedRawVolume(t, svc, &types.Volume{
+		ID: "v1", Name: "data", Namespace: "ns", StorageClassName: "local", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusFailed, StatusReason: "SomethingElse", Handle: "/h",
+	})
+	_, err := svc.RetryProvisionVolume(ctx, &generated.RetryProvisionVolumeRequest{Name: "data", Namespace: "ns"})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("want FailedPrecondition, got %v", err)
 	}
 }
