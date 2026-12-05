@@ -144,3 +144,190 @@ func TestUpdateStatus_TagsItsEvent(t *testing.T) {
 		t.Fatal("no event for the status write")
 	}
 }
+
+// timerRetryDriver fails its first Provision, then holds the second open
+// until release, standing in for a slow cloud provision on the timer retry.
+type timerRetryDriver struct {
+	*retryTestDriver
+	mu      sync.Mutex
+	n       int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (d *timerRetryDriver) Provision(ctx context.Context, op driver.OpContext, req driver.ProvisionRequest) (driver.VolumeHandle, error) {
+	d.mu.Lock()
+	d.n++
+	n := d.n
+	d.mu.Unlock()
+	switch n {
+	case 1:
+		return "", errors.New("transient provider error")
+	case 2:
+		close(d.started)
+		<-d.release
+	}
+	return driver.VolumeHandle("/tmp/" + d.name), nil
+}
+
+func (d *timerRetryDriver) calls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.n
+}
+
+// An operator's retry-provision while the timer's retry is provisioning
+// must not start a second Provision: the timer has moved the row out of
+// Failed, so the retry (which accepts only Failed or Stalled) is refused.
+func TestVolumeController_OperatorRetryDuringTimerRetryProvisionsOnce(t *testing.T) {
+	name := uniqueRetryDriverName("timer-retry")
+	d := &timerRetryDriver{retryTestDriver: &retryTestDriver{name: name}, started: make(chan struct{}), release: make(chan struct{})}
+	driver.Register(name, func(map[string]any) (driver.Driver, error) { return d, nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ts := store.NewTestStore()
+	putStorageClass(t, ts, "sc-timer", name)
+	ctrl, err := NewController(Options{Store: ts, Logger: log.NewLogger(),
+		ProvisionBaseBackoff: 20 * time.Millisecond, ProvisionMaxBackoff: 20 * time.Millisecond})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Start(ctx))
+	t.Cleanup(func() { _ = ctrl.Stop() })
+
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", &types.Volume{
+		ID: "v1", Name: "data", Namespace: "default", StorageClassName: "sc-timer", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
+	}))
+	select {
+	case <-d.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the timer retry never provisioned")
+	}
+
+	// The operator's retry, as RetryProvisionVolume does it.
+	v := loadVolume(t, ts, "default", "data")
+	if v.Status == types.VolumeStatusFailed || v.Status == types.VolumeStatusStalled {
+		v.Status = types.VolumeStatusPending
+		require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v, store.WithSource(store.EventSourceAPI)))
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(d.release)
+
+	waitFor(t, 3*time.Second, func() error {
+		if loadVolume(t, ts, "default", "data").Status != types.VolumeStatusAvailable {
+			return errors.New("not yet available")
+		}
+		return nil
+	})
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, 2, d.calls(), "one failed attempt and one retry, no concurrent second retry")
+}
+
+// countingSnapDriver counts Snapshot calls.
+type countingSnapDriver struct {
+	*retryTestDriver
+	mu sync.Mutex
+	n  int
+}
+
+func (d *countingSnapDriver) Capabilities() driver.Capabilities {
+	return driver.Capabilities{Snapshots: true}
+}
+
+func (d *countingSnapDriver) Snapshot(context.Context, driver.OpContext, driver.SnapshotRequest) (driver.SnapshotHandle, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.n++
+	return driver.SnapshotHandle("/tmp/" + d.name + "-snap"), nil
+}
+
+// A snapshot's Created event and a queued Update whose body still says
+// Pending must lead to one Snapshot call, and the controller's own writes
+// must carry its source.
+func TestSnapshotController_StaleQueuedEventSnapshotsOnce(t *testing.T) {
+	name := uniqueRetryDriverName("snap-once")
+	d := &countingSnapDriver{retryTestDriver: &retryTestDriver{name: name}}
+	driver.Register(name, func(map[string]any) (driver.Driver, error) { return d, nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ts := store.NewTestStore()
+	putStorageClass(t, ts, "sc-snap-once", name)
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", &types.Volume{
+		ID: "v1", Name: "data", Namespace: "default", StorageClassName: "sc-snap-once", Handle: "h",
+		Status: types.VolumeStatusAvailable, CreatedAt: time.Now().UTC(),
+	}))
+	pending := &types.Snapshot{ID: "s1", Name: "s1", Namespace: "default", SourceVolume: "data",
+		Phase: types.SnapshotPhasePending, CreatedAt: time.Now().UTC()}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeSnapshot, "default", "s1", pending))
+	events, err := ts.Watch(ctx, types.ResourceTypeSnapshot, "default")
+	require.NoError(t, err)
+
+	c := &snapshotController{store: ts, logger: log.NewLogger(), drivers: map[string]driver.Driver{}}
+	// Each event has its own copy taken while the snapshot was Pending, as
+	// two separate writes would.
+	createdBody, staleBody := *pending, *pending
+	created := store.WatchEvent{Type: store.WatchEventCreated, ResourceType: types.ResourceTypeSnapshot,
+		Namespace: "default", Name: "s1", Resource: &createdBody}
+	stale := store.WatchEvent{Type: store.WatchEventUpdated, ResourceType: types.ResourceTypeSnapshot,
+		Namespace: "default", Name: "s1", Resource: &staleBody}
+	require.NoError(t, c.handle(ctx, created))
+	require.NoError(t, c.handle(ctx, stale))
+
+	d.mu.Lock()
+	n := d.n
+	d.mu.Unlock()
+	assert.Equal(t, 1, n, "the stale Pending event must not snapshot again")
+
+	select {
+	case ev := <-events:
+		assert.Equal(t, store.EventSourceSnapshotController, ev.Source, "the controller tags its own writes")
+		assert.True(t, c.isSelfUpdate(ev))
+	case <-time.After(2 * time.Second):
+		t.Fatal("no event for the controller's write")
+	}
+}
+
+// Any write while the timer's retry is provisioning (a label edit, the
+// binder, an adoption) is handled after the retry, against the row it
+// leaves: no Provision runs alongside it.
+func TestVolumeController_WriteDuringTimerRetryProvisionsOnce(t *testing.T) {
+	name := uniqueRetryDriverName("timer-label")
+	d := &timerRetryDriver{retryTestDriver: &retryTestDriver{name: name}, started: make(chan struct{}), release: make(chan struct{})}
+	driver.Register(name, func(map[string]any) (driver.Driver, error) { return d, nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ts := store.NewTestStore()
+	putStorageClass(t, ts, "sc-timer-label", name)
+	ctrl, err := NewController(Options{Store: ts, Logger: log.NewLogger(),
+		ProvisionBaseBackoff: 20 * time.Millisecond, ProvisionMaxBackoff: 20 * time.Millisecond})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Start(ctx))
+	t.Cleanup(func() { _ = ctrl.Stop() })
+
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", &types.Volume{
+		ID: "v1", Name: "data", Namespace: "default", StorageClassName: "sc-timer-label", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
+	}))
+	select {
+	case <-d.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the timer retry never provisioned")
+	}
+	labelled := loadVolume(t, ts, "default", "data")
+	labelled.Labels = map[string]string{"team": "data"}
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", labelled, store.WithSource(store.EventSourceAPI)))
+	time.Sleep(200 * time.Millisecond)
+	close(d.release)
+
+	waitFor(t, 3*time.Second, func() error {
+		if loadVolume(t, ts, "default", "data").Status != types.VolumeStatusAvailable {
+			return errors.New("not yet available")
+		}
+		return nil
+	})
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, 2, d.calls(), "one failed attempt and the retry, nothing alongside it")
+	assert.Equal(t, "data", loadVolume(t, ts, "default", "data").Labels["team"], "the label survives")
+}

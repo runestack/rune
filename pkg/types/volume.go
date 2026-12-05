@@ -610,8 +610,8 @@ func (e *StorageClassChangeError) Is(target error) bool { return target == ErrSt
 
 // CheckStorageClassChange refuses a write that would change a volume's class
 // once provisioning has started: once it is Provisioning, has storage, or has
-// a provision retry scheduled (the retry provisions the stored class without
-// writing Provisioning first). An unchanged or empty incoming class is not a
+// a provision retry scheduled (the retry, run on the volume controller's
+// watch loop, provisions the stored class without writing Provisioning first). An unchanged or empty incoming class is not a
 // change, so re-applying the same spec, or a write that leaves the class out,
 // always passes. A volume that failed for good before any storage was made
 // stays editable, so a wrong class can still be fixed. defaultClass names the
