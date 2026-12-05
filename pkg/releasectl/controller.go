@@ -824,6 +824,12 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		if _, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name); err == nil {
 			return a.c.volumes.Update(ctx, pi.Volume)
 		}
+		// A delete-policy volume's storage went with its record, so a
+		// recreated record would point at nothing. Report it instead.
+		if pi.Volume.ReclaimPolicy == types.ReclaimPolicyDelete {
+			return fmt.Errorf("volume %s was pruned with reclaimPolicy: delete, so its storage is gone; "+
+				"not recreating an empty record", ref.Key())
+		}
 		return a.c.volumes.Create(ctx, pi.Volume)
 	default:
 		return nil

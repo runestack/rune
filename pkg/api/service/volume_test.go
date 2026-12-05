@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/authctx"
@@ -357,5 +358,30 @@ func TestVolumeService_UpdatePreservesServerFields(t *testing.T) {
 	}
 	if resp.Volume.Size != "2Gi" {
 		t.Fatalf("legitimate Size change was lost: %q", resp.Volume.Size)
+	}
+}
+
+// The update request carries no owner; a runeset-owned volume must keep its
+// stamp, or the owning release sees it as replaced on its next cast.
+func TestVolumeService_UpdateKeepsTheOwner(t *testing.T) {
+	ctx := context.Background()
+	svc := newVolumeTestService(t)
+	owner := &types.OwnedBy{Release: "app", Namespace: "ns", Manager: types.ManagerRuneset}
+	seedRawVolume(t, svc, &types.Volume{
+		ID: "v1", Name: "data", Namespace: "ns", StorageClassName: "local", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusAvailable, OwnedBy: owner,
+	})
+	_, err := svc.UpdateVolume(ctx, &generated.UpdateVolumeRequest{Volume: &generated.Volume{
+		Name: "data", Namespace: "ns", StorageClassName: "local", Size: "2Gi", AccessMode: "ReadWriteOnce",
+	}})
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	got, err := svc.repo.Get(ctx, "ns", "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.OwnedBy, owner) {
+		t.Fatalf("update dropped the owner: got %+v", got.OwnedBy)
 	}
 }

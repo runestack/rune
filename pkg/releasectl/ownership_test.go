@@ -118,3 +118,33 @@ func TestApply_ServiceThatChangedHandsAfterThePlanIsRefused(t *testing.T) {
 	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt}),
 		"an adopt is allowed to take it")
 }
+
+// An --atomic rollback cannot bring back storage that a delete-policy prune
+// destroyed, so it reports the volume rather than recreating an empty record.
+// A retain-policy volume's storage survives, so its record is restored.
+func TestRevert_DoesNotRecreateADeletePolicyVolume(t *testing.T) {
+	for _, policy := range []types.ReclaimPolicy{types.ReclaimPolicyDelete, types.ReclaimPolicyRetain} {
+		t.Run(string(policy), func(t *testing.T) {
+			c, _ := newTestController(t)
+			ctx := context.Background()
+			stamp := appStamp
+			require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: "data", Namespace: "default",
+				StorageClassName: "local", Size: "1Gi", ReclaimPolicy: policy, OwnedBy: &stamp}))
+
+			ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+			a := &applier{c: c, stamp: appStamp}
+			require.NoError(t, a.Prune(ctx, ref))
+			err := a.Revert(ctx, ref)
+			_, getErr := c.volumes.Get(ctx, "default", "data")
+
+			if policy == types.ReclaimPolicyDelete {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "storage is gone")
+				assert.Error(t, getErr, "no empty record is recreated")
+			} else {
+				require.NoError(t, err)
+				assert.NoError(t, getErr, "a retained volume's record is restored")
+			}
+		})
+	}
+}

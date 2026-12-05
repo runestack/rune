@@ -670,7 +670,9 @@ func (s *AdminService) bootstrapRegistrySecret(ctx context.Context, secRepo *rep
 	if manage == "ignore" {
 		return nil
 	}
-	sec := &types.Secret{Name: name, Namespace: ns, Data: data, Type: existing.Type}
+	// Keep the owner: a runeset may own this secret, and dropping the stamp
+	// would make its next cast see it as replaced.
+	sec := &types.Secret{Name: name, Namespace: ns, Data: data, Type: existing.Type, OwnedBy: existing.OwnedBy}
 	return secRepo.Update(ctx, ns, name, sec)
 }
 
