@@ -159,8 +159,11 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 				continue
 			}
 			stored, err := c.volumes.Get(ctx, v.Namespace, v.Name)
-			if err != nil {
+			if store.IsNotFoundError(err) {
 				continue // absent: the cast creates it
+			}
+			if err != nil {
+				return err
 			}
 			if err := c.volumes.CheckStorageClassChange(ctx, stored, v); err != nil {
 				return err
@@ -180,7 +183,11 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// Precompute the revision so the OwnedBy stamp matches the record Reconcile
 	// will write (Reconcile derives the same value independently).
 	revision := 1
-	if cur, err := c.releases.GetByName(ctx, spec.Namespace, spec.Name); err == nil && cur != nil {
+	cur, found, err := (&records{repo: c.releases}).Get(ctx, spec.Namespace, spec.Name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if found {
 		revision = cur.Revision + 1
 	}
 
@@ -239,16 +246,24 @@ type records struct{ repo *repos.ReleaseRepo }
 
 func (r *records) Get(ctx context.Context, namespace, name string) (*types.Release, bool, error) {
 	rel, err := r.repo.GetByName(ctx, namespace, name)
-	if err != nil {
-		// TODO: distinguish not-found from transient store errors via a
-		// store.IsNotFound sentinel rather than treating all errors as absent.
+	switch {
+	case err == nil:
+		return rel, true, nil
+	case store.IsNotFoundError(err):
 		return nil, false, nil
+	default:
+		// Any other failure, a closing store included, is not "no release":
+		// planning it as a first install would cast over the existing one.
+		return nil, false, err
 	}
-	return rel, true, nil
 }
 
 func (r *records) Save(ctx context.Context, rel *types.Release) error {
-	if _, found, _ := r.Get(ctx, rel.Namespace, rel.Name); found {
+	_, found, err := r.Get(ctx, rel.Namespace, rel.Name)
+	if err != nil {
+		return err
+	}
+	if found {
 		return r.repo.Update(ctx, rel)
 	}
 	return r.repo.Create(ctx, rel)
