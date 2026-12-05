@@ -382,10 +382,6 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 			return c.reconcile(ctx, vol)
 		}
 	}
-	// The final write compares the class as stored then against this one, so a
-	// class change that lands while the driver runs fails the volume instead of
-	// recording one driver's handle under another driver's class.
-	vol.StorageClassName = class.Name
 
 	// Restore-from-snapshot path: when a Volume carries the
 	// well-known parameter "rune.io/restoreFromSnapshot=<ns>/<name>",

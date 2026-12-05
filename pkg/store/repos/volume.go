@@ -125,6 +125,12 @@ func (r *VolumeRepo) Update(ctx context.Context, v *types.Volume, opts ...store.
 	if v.ID != cur.ID {
 		return fmt.Errorf("volume %s/%s: id is immutable (have %q, got %q)", v.Namespace, v.Name, cur.ID, v.ID)
 	}
+	if err := types.CheckStorageClassChange(cur, v); err != nil {
+		return err
+	}
+	if v.StorageClassName == "" {
+		v.StorageClassName = cur.StorageClassName
+	}
 	v.CreatedAt = cur.CreatedAt
 	v.UpdatedAt = time.Now()
 	return r.base.Update(ctx, v.Namespace, v.Name, v, opts...)
@@ -147,7 +153,13 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 		if err := check(&cur); err != nil {
 			return err
 		}
+		if err := types.CheckStorageClassChange(&stored, v); err != nil {
+			return err
+		}
 		next := *v
+		if next.StorageClassName == "" {
+			next.StorageClassName = stored.StorageClassName
+		}
 		owner := next.OwnedBy
 		types.CarryServerOwnedVolumeFields(&stored, &next)
 		next.OwnedBy = owner

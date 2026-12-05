@@ -4,6 +4,7 @@
 package types
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -578,4 +579,41 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 	v.Message = stored.Message
 	v.InitializedFor = stored.InitializedFor
 	v.OwnedBy = stored.OwnedBy
+}
+
+// ErrStorageClassImmutable is what a write gets for changing the storage class
+// of a volume whose provisioning has started. Its storage belongs to that
+// class's driver, so delete, reclaim and mount must keep reaching it.
+var ErrStorageClassImmutable = errors.New("storage class cannot change once a volume is provisioned")
+
+// StorageClassChangeError names the volume and both classes. It matches
+// ErrStorageClassImmutable with errors.Is.
+type StorageClassChangeError struct {
+	Namespace, Name   string
+	Stored, Requested string
+}
+
+func (e *StorageClassChangeError) Error() string {
+	return fmt.Sprintf("volume %s/%s has storage class %q; requested %q: a volume's class cannot change once it is provisioned; create a new volume",
+		e.Namespace, e.Name, e.Stored, e.Requested)
+}
+
+func (e *StorageClassChangeError) Is(target error) bool { return target == ErrStorageClassImmutable }
+
+// CheckStorageClassChange refuses a write that would change a volume's class
+// once provisioning has started, which is once it is Provisioning or has
+// storage. An unchanged or empty incoming class is not a change, so re-applying
+// the same spec, or a write that leaves the class out, always passes. A volume
+// that failed before any storage was made stays editable, so a wrong class can
+// still be fixed.
+func CheckStorageClassChange(stored, incoming *Volume) error {
+	if stored == nil || incoming == nil || incoming.StorageClassName == "" ||
+		incoming.StorageClassName == stored.StorageClassName {
+		return nil
+	}
+	if stored.Handle == "" && stored.Status != VolumeStatusProvisioning {
+		return nil
+	}
+	return &StorageClassChangeError{Namespace: stored.Namespace, Name: stored.Name,
+		Stored: stored.StorageClassName, Requested: incoming.StorageClassName}
 }

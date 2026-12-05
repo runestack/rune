@@ -327,3 +327,38 @@ func TestRevert_LeavesWhatThisCastCreatedButAnotherReleaseAdopted(t *testing.T) 
 		assert.True(t, state.Exists, "%s is not deleted", ref.Key())
 	}
 }
+
+// A cast that would change the class of a volume whose provisioning has
+// started is refused before anything is recorded or written. Re-casting the
+// same spec still works.
+func TestCast_RefusesAClassChangeOnAProvisionedVolume(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default", Resources: []release.DesiredResource{{Ref: vol}}}
+	payload := func(class string) Payloads {
+		return Payloads{Volumes: map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: class, Size: "1Gi"}}}
+	}
+	_, _, err := c.Cast(ctx, spec, payload("local"))
+	require.NoError(t, err)
+
+	provisioned, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	provisioned.Handle, provisioned.Status = "/h", types.VolumeStatusAvailable
+	require.NoError(t, c.volumes.Update(ctx, provisioned))
+	before, err := c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err)
+
+	_, _, err = c.Cast(ctx, spec, payload("fast"))
+	require.ErrorIs(t, err, types.ErrStorageClassImmutable)
+	assert.Contains(t, err.Error(), "create a new volume")
+	got, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	assert.Equal(t, "local", got.StorageClassName, "nothing was written")
+	after, err := c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err)
+	assert.Equal(t, before.Revision, after.Revision, "no revision was recorded")
+
+	_, _, err = c.Cast(ctx, spec, payload("local"))
+	require.NoError(t, err, "re-casting the same class is not a change")
+}

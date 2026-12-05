@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"time"
@@ -161,6 +162,9 @@ func (s *VolumeService) UpdateVolume(ctx context.Context, req *generated.UpdateV
 	}
 	types.CarryServerOwnedVolumeFields(stored, v)
 	if err := s.repo.Update(ctx, v, store.WithSource(store.EventSourceAPI)); err != nil {
+		if errors.Is(err, types.ErrStorageClassImmutable) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		if store.IsNotFoundError(err) {
 			return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", v.Namespace, v.Name)
 		}
@@ -335,14 +339,20 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 			"retry-provision: volume %s/%s is in %q (only Failed or Stalled may be retried)",
 			v.Namespace, v.Name, v.Status)
 	}
-	// A volume that already has storage (one failed with StorageClassChanged,
-	// recorded under the class that made it) is not provisioned again: that
-	// would replace its handle and leak the storage. It goes back to
-	// Available, as detach does.
-	if v.Handle != "" {
-		v.Status = types.VolumeStatusAvailable
-	} else {
+	// A volume that already has storage is never provisioned again: that
+	// would replace its handle and leak the storage. The one Failed-with-storage
+	// case that retry can settle is StorageClassChanged, where the record names
+	// the class that made the storage; it goes back to Available, as detach
+	// does. Any other cause is refused until someone looks at it.
+	switch {
+	case v.Handle == "":
 		v.Status = types.VolumeStatusPending
+	case v.StatusReason == "StorageClassChanged":
+		v.Status = types.VolumeStatusAvailable
+	default:
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"retry-provision: volume %s/%s already has storage (handle %q) and failed with %s; it cannot be provisioned again; create a new volume",
+			v.Namespace, v.Name, v.Handle, v.StatusReason)
 	}
 	v.StatusReason = ""
 	v.Message = ""

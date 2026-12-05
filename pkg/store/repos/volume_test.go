@@ -33,3 +33,27 @@ func TestVolumeRepo_IDValidatedAndImmutable(t *testing.T) {
 	require.NoError(t, r.Update(ctx, &upd))
 	assert.Equal(t, id, upd.ID)
 }
+
+func TestVolumeRepo_ClassFrozenOnceProvisioned(t *testing.T) {
+	ctx := context.Background()
+	r := NewVolumeRepo(store.NewTestStore())
+	require.NoError(t, r.Create(ctx, &types.Volume{Name: "data", Namespace: "default", StorageClassName: "a"}))
+	cur, err := r.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	cur.Handle, cur.Status = "/h", types.VolumeStatusAvailable
+	require.NoError(t, r.Update(ctx, cur))
+
+	changed := *cur
+	changed.StorageClassName = "b"
+	assert.ErrorIs(t, r.Update(ctx, &changed), types.ErrStorageClassImmutable)
+	assert.ErrorIs(t, r.UpdateIf(ctx, &changed, func(*types.Volume) error { return nil }), types.ErrStorageClassImmutable)
+
+	omitted := *cur
+	omitted.StorageClassName = ""
+	omitted.Size = "2Gi"
+	require.NoError(t, r.Update(ctx, &omitted), "leaving the class out is not a change")
+	got, err := r.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	assert.Equal(t, "a", got.StorageClassName)
+	assert.Equal(t, "2Gi", got.Size)
+}
