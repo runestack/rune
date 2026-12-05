@@ -53,7 +53,16 @@ func (o *storeOrchestrator) CreateService(ctx context.Context, svc *types.Servic
 
 func (o *storeOrchestrator) UpdateServiceFunc(ctx context.Context, ns, name string, mutate func(*types.Service) error) error {
 	var fresh types.Service
-	err := o.st.UpdateFunc(ctx, types.ResourceTypeService, ns, name, &fresh, func() error { return mutate(&fresh) })
+	var rejected error
+	err := o.st.UpdateFunc(ctx, types.ResourceTypeService, ns, name, &fresh, func() error {
+		// As the real orchestrator does: a mutate's own error is never
+		// mistaken for absence, however it is worded.
+		rejected = mutate(&fresh)
+		return rejected
+	})
+	if rejected != nil {
+		return rejected
+	}
 	if err != nil && store.IsNotFoundError(err) {
 		return orchestrator.ErrServiceNotFound
 	}
@@ -106,6 +115,8 @@ func TestApply_ServiceRetriesOnTheFreshRecordAfterAConflict(t *testing.T) {
 	require.NotNil(t, a.pre[ref.Key()].Service)
 	assert.Equal(t, int64(9), a.pre[ref.Key()].Service.Metadata.Generation,
 		"the pre-image is the record the committed attempt replaced")
+	payload := a.p.Services[ref.Key()]
+	assert.Empty(t, payload.ID, "each attempt starts from a copy of the payload, so nothing carries into it")
 }
 
 // An API edit lands between the cast's read and its write. The cast's write

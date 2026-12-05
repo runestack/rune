@@ -180,7 +180,11 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// Precompute the revision so the OwnedBy stamp matches the record Reconcile
 	// will write (Reconcile derives the same value independently).
 	revision := 1
-	if cur, err := c.releases.GetByName(ctx, spec.Namespace, spec.Name); err == nil && cur != nil {
+	cur, found, err := (&records{repo: c.releases}).Get(ctx, spec.Namespace, spec.Name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if found {
 		revision = cur.Revision + 1
 	}
 
