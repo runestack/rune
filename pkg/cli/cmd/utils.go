@@ -3,7 +3,9 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -203,12 +205,12 @@ func matchInstanceByIDPrefix(insts []*types.Instance, target, namespace string) 
 func buildClientOptions(addressOverride string) *client.ClientOptions {
 	opts := client.DefaultClientOptions()
 	// Address precedence: explicit override > context server (normalized) > default
-	if addressOverride != "" {
-		opts.Address = ensureDefaultGRPCPort(addressOverride)
-	} else {
-		if s := viper.GetString("contexts.default.server"); s != "" {
-			opts.Address = ensureDefaultGRPCPort(s)
-		}
+	rawTarget := addressOverride
+	if rawTarget == "" {
+		rawTarget = viper.GetString("contexts.default.server")
+	}
+	if rawTarget != "" {
+		opts.Address = ensureDefaultGRPCPort(rawTarget)
 	}
 	// Token from context/env
 	if t := viper.GetString("contexts.default.token"); t != "" {
@@ -228,7 +230,109 @@ func buildClientOptions(addressOverride string) *client.ClientOptions {
 			return persistRefreshedTokens(accessToken, refreshToken)
 		}
 	}
+	applyTLSOptions(opts, rawTarget)
 	return opts
+}
+
+// applyTLSOptions threads the current context's TLS transport settings onto
+// opts for the given raw target (an --api-server override, else the context's
+// server). A grpcs:// scheme on the target turns TLS on. The context's pin and
+// CA file are applied only when the target IS the context's own server: a pin
+// is bound to one server, so a --server override to a different host must not
+// reuse it (and context.tls is likewise that server's). The plaintext warning
+// is deferred to warnIfPlaintextCredential, run after any --token override.
+func applyTLSOptions(opts *client.ClientOptions, rawTarget string) {
+	opts.UseTLS, opts.TLSPinSHA256, opts.TLSCertFile = tlsDecision(rawTarget,
+		viper.GetString("contexts.default.server"),
+		viper.GetBool("contexts.default.tls"),
+		viper.GetString("contexts.default.caFingerprint"),
+		viper.GetString("contexts.default.caFile"))
+}
+
+// tlsDecision resolves the transport TLS settings for dialing rawTarget given
+// a context's stored server/tls/pin/caFile. A grpcs:// scheme on the target
+// turns TLS on. The context's tls/pin/CA apply only when the target IS that
+// context's own server — a pin is bound to one host, so a different target is
+// never dialed with it. Shared by the ambient-context path (applyTLSOptions)
+// and login's per-target-context dials.
+func tlsDecision(rawTarget, ctxServer string, ctxTLS bool, ctxPin, ctxCAFile string) (useTLS bool, pin, caFile string) {
+	same := sameServerAddr(rawTarget, ctxServer)
+	useTLS = same && ctxTLS
+	if strings.HasPrefix(rawTarget, "grpcs://") {
+		useTLS = true
+	}
+	if same {
+		pin, caFile = ctxPin, ctxCAFile
+	}
+	return useTLS, pin, caFile
+}
+
+// sameServerAddr reports whether two server addresses denote the same gRPC
+// endpoint, comparing normalized host:port case-insensitively (so a scheme,
+// a missing default port or letter case don't cause a false mismatch).
+func sameServerAddr(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.EqualFold(ensureDefaultGRPCPort(a), ensureDefaultGRPCPort(b))
+}
+
+// clearPinOnServerChange wipes a context's pinned certificate (SPKI
+// fingerprint and CA file) when newServer denotes a different host than the
+// context's stored server: the pin was bound to the old host, so carrying it
+// over would pin the wrong server or refuse the new one on handshake. tls is
+// left on — a TLS context implies the new server is TLS too; the operator
+// re-pins with `rune context trust`. Shared by `login` and `context set`.
+func clearPinOnServerChange(ctx Context, newServer, contextName string) Context {
+	if ctx.Server != "" && !sameServerAddr(newServer, ctx.Server) && (ctx.CAFingerprint != "" || ctx.CAFile != "") {
+		ctx.CAFingerprint = ""
+		ctx.CAFile = ""
+		fmt.Fprintf(os.Stderr,
+			"note: server changed; cleared the pinned certificate — run `rune context trust %s` to pin the new server\n",
+			contextName)
+	}
+	return ctx
+}
+
+// warnPlaintextCredential warns when a credential would cross a non-loopback
+// link in clear with TLS off, unless insecurePlaintext is set. It names the
+// context the caller is acting on (not necessarily the ambient one — login may
+// target a different context). Warn-only for now; a later release refuses.
+func warnPlaintextCredential(opts *client.ClientOptions, insecurePlaintext bool, contextName string) {
+	if opts.UseTLS || insecurePlaintext {
+		return
+	}
+	if hasCredential(opts) && !isLoopbackAddress(opts.Address) {
+		if contextName == "" {
+			contextName = "default"
+		}
+		fmt.Fprintf(os.Stderr,
+			"warning: sending credentials over plaintext gRPC to %s; enable TLS with `rune context trust %s`, "+
+				"or set insecurePlaintext on the context to silence this.\n",
+			opts.Address, contextName)
+	}
+}
+
+// warnIfPlaintextCredential is the ambient-context wrapper: the credential and
+// posture both come from the current context mirrored into viper.
+func warnIfPlaintextCredential(opts *client.ClientOptions) {
+	warnPlaintextCredential(opts, viper.GetBool("contexts.default.insecurePlaintext"), viper.GetString("current-context"))
+}
+
+func hasCredential(o *client.ClientOptions) bool { return o.Token != "" || o.RefreshToken != "" }
+
+// isLoopbackAddress reports whether addr (host:port) targets loopback.
+func isLoopbackAddress(addr string) bool {
+	host := addr
+	if h, _, err := netSplitHostPortSafe(addr); err == nil {
+		host = h
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[") // bare "[::1]"
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // newAPIClient creates a new client using buildClientOptions with optional address and token overrides.
@@ -237,6 +341,7 @@ func newAPIClient(addressOverride string, tokenOverride string) (*client.Client,
 	if tokenOverride != "" {
 		opts.Token = tokenOverride
 	}
+	warnIfPlaintextCredential(opts)
 	return client.NewClient(opts)
 }
 
@@ -246,6 +351,7 @@ func createAPIClient(opts *cmdOptions) (*client.Client, error) {
 	if opts.tokenOverride != "" {
 		clientOpts.Token = opts.tokenOverride
 	}
+	warnIfPlaintextCredential(clientOpts)
 	return client.NewClient(clientOpts)
 }
 
@@ -275,6 +381,10 @@ func ensureDefaultGRPCPort(server string) string {
 	}
 	if _, _, err := netSplitHostPortSafe(host); err == nil {
 		return host
+	}
+	// A bracketed IPv6 literal with no port, e.g. "[::1]".
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return fmt.Sprintf("%s:%d", host, config.DefaultGRPCPort)
 	}
 	if !strings.Contains(host, ":") {
 		return fmt.Sprintf("%s:%d", host, config.DefaultGRPCPort)

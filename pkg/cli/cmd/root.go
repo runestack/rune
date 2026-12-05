@@ -187,18 +187,18 @@ func loadCurrentContextIntoViper() error {
 	if !ok {
 		return nil
 	}
-	if ctx.Server != "" {
-		viper.Set("contexts.default.server", ctx.Server)
-	}
-	if ctx.Token != "" {
-		viper.Set("contexts.default.token", ctx.Token)
-	}
-	if ctx.RefreshToken != "" {
-		viper.Set("contexts.default.refreshToken", ctx.RefreshToken)
-	}
-	if ctx.DefaultNamespace != "" {
-		viper.Set("contexts.default.defaultNamespace", ctx.DefaultNamespace)
-	}
+	// Set every field unconditionally, empty included. viper.ReadInConfig
+	// already loaded the file's literal "default" context into this same slot,
+	// so a non-empty guard would leave that context's value in place — e.g. a
+	// current context with no token would then send "default"'s token.
+	viper.Set("contexts.default.server", ctx.Server)
+	viper.Set("contexts.default.token", ctx.Token)
+	viper.Set("contexts.default.refreshToken", ctx.RefreshToken)
+	viper.Set("contexts.default.defaultNamespace", ctx.DefaultNamespace)
+	viper.Set("contexts.default.tls", ctx.TLS)
+	viper.Set("contexts.default.caFingerprint", ctx.CAFingerprint)
+	viper.Set("contexts.default.caFile", ctx.CAFile)
+	viper.Set("contexts.default.insecurePlaintext", ctx.InsecurePlaintext)
 	return nil
 }
 
