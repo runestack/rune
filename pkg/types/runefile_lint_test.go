@@ -28,9 +28,7 @@ log:
   level: info
   format: json
 auth:
-  api_keys: ""
   allow_remote_admin: false
-namespace: default
 networking:
   cluster_cidr: 10.96.0.0/16
   dev_mode: false
@@ -126,7 +124,6 @@ func TestParseRuneFile_ProductionYAML(t *testing.T) {
 // install-server.sh and the terraform module actually write to disk.
 const productionRunefileTOML = `
 data_dir = "/var/lib/rune"
-namespace = "default"
 
 [server]
 grpc_address = ":7863"
@@ -137,7 +134,6 @@ level = "info"
 format = "json"
 
 [auth]
-api_keys = ""
 allow_remote_admin = false
 
 [networking]
@@ -242,5 +238,17 @@ func TestIsRuneConfigFile_YAMLUnchanged(t *testing.T) {
 	}
 	if !ok {
 		t.Fatalf("IsRuneConfigFile returned false for a valid YAML runefile")
+	}
+}
+
+// Top-level keys runed never read are no longer in the schema, so lint
+// reports them.
+func TestParseRuneFile_RemovedKeysAreReported(t *testing.T) {
+	for _, key := range []string{"client", "namespace", "resources", "plugins"} {
+		body := "server:\n  grpc_address: \":7863\"\n" + key + ": x\n"
+		_, err := types.ParseRuneFile(writeTemp(t, "runefile.yaml", body))
+		if err == nil || !strings.Contains(err.Error(), "'"+key+"'") {
+			t.Errorf("%s: want an unknown top-level key error, got %v", key, err)
+		}
 	}
 }

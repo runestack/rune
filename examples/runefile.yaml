@@ -63,25 +63,6 @@ secret:
       source: "file"        # file, generated, or env
       file: "kek.b64"       # Path to encryption key (relative to data_dir)
 
-# Resource limits
-resources:
-  cpu:
-    default_request: "100m"
-    default_limit: "1"
-  memory:
-    default_request: "128Mi"
-    default_limit: "512Mi"
-
-# Authentication configuration
-auth:
-  provider: "token"         # token, api_key, oauth
-  api_keys: ""              # Comma-separated API keys
-
-# Plugin configuration
-plugins:
-  dir: "/var/lib/rune/plugins"
-  enabled: ["docker", "process"]
-
 # Native observability (RuneSight). Off by default; when enabled, the agent
 # forwards workload logs into the selected store and the dashboard's Log
 # Explorer queries it.

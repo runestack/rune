@@ -58,20 +58,11 @@ type RuneFile struct {
 	// Data directory for persistent storage
 	DataDir string `yaml:"data_dir,omitempty"`
 
-	// Client configuration
-	Client *ClientConfig `yaml:"client,omitempty"`
-
 	// Docker runner configuration (including private registries)
 	Docker *DockerConfig `yaml:"docker,omitempty"`
 
-	// Default namespace
-	Namespace string `yaml:"namespace,omitempty"`
-
 	// Authentication configuration
 	Auth *AuthConfig `yaml:"auth,omitempty"`
-
-	// Resource limits and requests
-	Resources *ResourceConfig `yaml:"resources,omitempty"`
 
 	// Logging configuration
 	Log *LogConfig `yaml:"log,omitempty"`
@@ -81,9 +72,6 @@ type RuneFile struct {
 
 	// Top-level config-resource limits (RUNE-016)
 	Config *ConfigResourceConfig `yaml:"config,omitempty"`
-
-	// Plugin configuration
-	Plugins *PluginConfig `yaml:"plugins,omitempty"`
 
 	// Networking layer (RUNE-040..067)
 	Networking *NetworkingConfig `yaml:"networking,omitempty"`
@@ -178,12 +166,6 @@ type TLSConfig struct {
 	Hosts    []string `yaml:"hosts,omitempty"`
 }
 
-// ClientConfig represents client configuration
-type ClientConfig struct {
-	Timeout time.Duration `yaml:"timeout,omitempty"`
-	Retries int           `yaml:"retries,omitempty"`
-}
-
 // DockerConfig represents Docker runner configuration
 type DockerConfig struct {
 	APIVersion                string                 `yaml:"api_version,omitempty"`
@@ -220,28 +202,7 @@ type DockerRegistryAuth struct {
 
 // AuthConfig represents authentication configuration
 type AuthConfig struct {
-	APIKeys          string `yaml:"api_keys,omitempty"`
-	Provider         string `yaml:"provider,omitempty"`
-	Token            string `yaml:"token,omitempty"`
-	AllowRemoteAdmin bool   `yaml:"allow_remote_admin,omitempty"`
-}
-
-// ResourceConfig represents resource limits and requests
-type ResourceConfig struct {
-	CPU    *CPUConfig    `yaml:"cpu,omitempty"`
-	Memory *MemoryConfig `yaml:"memory,omitempty"`
-}
-
-// CPUConfig represents CPU resource configuration
-type CPUConfig struct {
-	DefaultRequest string `yaml:"default_request,omitempty"`
-	DefaultLimit   string `yaml:"default_limit,omitempty"`
-}
-
-// MemoryConfig represents memory resource configuration
-type MemoryConfig struct {
-	DefaultRequest string `yaml:"default_request,omitempty"`
-	DefaultLimit   string `yaml:"default_limit,omitempty"`
+	AllowRemoteAdmin bool `yaml:"allow_remote_admin,omitempty"`
 }
 
 // LogConfig represents logging configuration
@@ -290,12 +251,6 @@ type KEKConfig struct {
 type PassphraseConfig struct {
 	Enabled bool   `yaml:"enabled"`
 	Env     string `yaml:"env,omitempty"`
-}
-
-// PluginConfig represents plugin configuration
-type PluginConfig struct {
-	Dir     string   `yaml:"dir,omitempty"`
-	Enabled []string `yaml:"enabled,omitempty"`
 }
 
 // NetworkingConfig holds the networking-layer settings (RUNE-040..067).
@@ -488,15 +443,11 @@ func validateRuneFileTopLevelKeys(node *yaml.Node) error {
 	knownKeys := map[string]bool{
 		"server":                    true,
 		"data_dir":                  true,
-		"client":                    true,
 		"docker":                    true,
-		"namespace":                 true,
 		"auth":                      true,
-		"resources":                 true,
 		"log":                       true,
 		"secret":                    true,
 		"config":                    true,
-		"plugins":                   true,
 		"networking":                true,
 		"telemetry":                 true,
 		"node":                      true,
@@ -560,31 +511,10 @@ func (rf *RuneFile) Validate() error {
 		}
 	}
 
-	// Validate client configuration
-	if rf.Client != nil {
-		if err := rf.validateClient(); err != nil {
-			errors = append(errors, fmt.Sprintf("client: %v", err))
-		}
-	}
-
 	// Validate docker configuration
 	if rf.Docker != nil {
 		if err := rf.validateDocker(); err != nil {
 			errors = append(errors, fmt.Sprintf("docker: %v", err))
-		}
-	}
-
-	// Validate auth configuration
-	if rf.Auth != nil {
-		if err := rf.validateAuth(); err != nil {
-			errors = append(errors, fmt.Sprintf("auth: %v", err))
-		}
-	}
-
-	// Validate resources configuration
-	if rf.Resources != nil {
-		if err := rf.validateResources(); err != nil {
-			errors = append(errors, fmt.Sprintf("resources: %v", err))
 		}
 	}
 
@@ -599,13 +529,6 @@ func (rf *RuneFile) Validate() error {
 	if rf.Secret != nil {
 		if err := rf.validateSecret(); err != nil {
 			errors = append(errors, fmt.Sprintf("secret: %v", err))
-		}
-	}
-
-	// Validate plugins configuration
-	if rf.Plugins != nil {
-		if err := rf.validatePlugins(); err != nil {
-			errors = append(errors, fmt.Sprintf("plugins: %v", err))
 		}
 	}
 
@@ -706,15 +629,12 @@ func isKnownField(fieldName string, node *yaml.Node) bool {
 		// Top-level sections
 		"server":     true,
 		"data_dir":   true,
-		"client":     true,
 		"docker":     true,
-		"namespace":  true,
+		"namespace":  true, // fromSecret.namespace, not a top-level key
 		"auth":       true,
-		"resources":  true,
 		"log":        true,
 		"secret":     true,
 		"config":     true,
-		"plugins":    true,
 		"networking": true,
 		"telemetry":  true,
 		"node":       true,
@@ -763,7 +683,7 @@ func isKnownField(fieldName string, node *yaml.Node) bool {
 		"allowcreatemissing":  true,
 		"drivers":             true,
 
-		// server / client
+		// server
 		"grpc_address": true,
 		"http_address": true,
 		"tls":          true,
@@ -771,8 +691,6 @@ func isKnownField(fieldName string, node *yaml.Node) bool {
 		"cert_file":    true,
 		"key_file":     true,
 		"hosts":        true,
-		"timeout":      true,
-		"retries":      true,
 
 		// docker (+ registries)
 		"api_version":                 true,
@@ -792,16 +710,8 @@ func isKnownField(fieldName string, node *yaml.Node) bool {
 		"type":                        true,
 
 		// auth
-		"api_keys":           true,
-		"provider":           true,
-		"token":              true,
 		"allow_remote_admin": true,
-
-		// resources
-		"cpu":             true,
-		"memory":          true,
-		"default_request": true,
-		"default_limit":   true,
+		"token":              true, // registries[].auth.token
 
 		// log
 		"level":  true,
@@ -817,9 +727,6 @@ func isKnownField(fieldName string, node *yaml.Node) bool {
 		"limits":              true,
 		"max_object_bytes":    true,
 		"max_key_name_length": true,
-
-		// plugins
-		"dir": true,
 
 		// networking
 		"cluster_cidr": true,
@@ -851,32 +758,10 @@ func (rf *RuneFile) validateServer() error {
 	return nil
 }
 
-func (rf *RuneFile) validateClient() error {
-	if rf.Client.Timeout < 0 {
-		return fmt.Errorf("timeout cannot be negative")
-	}
-	if rf.Client.Retries < 0 {
-		return fmt.Errorf("retries cannot be negative")
-	}
-	return nil
-}
-
 func (rf *RuneFile) validateDocker() error {
 	if rf.Docker.NegotiationTimeoutSeconds < 0 {
 		return fmt.Errorf("negotiation_timeout_seconds cannot be negative")
 	}
-	return nil
-}
-
-func (rf *RuneFile) validateAuth() error {
-	if rf.Auth.Provider != "" && rf.Auth.Provider != "token" && rf.Auth.Provider != "oidc" && rf.Auth.Provider != "none" {
-		return fmt.Errorf("provider must be one of: token, oidc, none")
-	}
-	return nil
-}
-
-func (rf *RuneFile) validateResources() error {
-	// Add resource validation logic here
 	return nil
 }
 
@@ -905,11 +790,6 @@ func (rf *RuneFile) validateSecret() error {
 			return fmt.Errorf("kek file path is required when source is 'file'")
 		}
 	}
-	return nil
-}
-
-func (rf *RuneFile) validatePlugins() error {
-	// Add plugin validation logic here
 	return nil
 }
 
@@ -943,6 +823,8 @@ func IsRuneConfigFile(filePath string) (bool, error) {
 		return false, nil
 	}
 
+	// Detection only, not the schema: keys runed no longer reads stay here,
+	// so an older runefile is still recognised and its dead keys get linted.
 	runeKeys := map[string]bool{
 		"server":    true,
 		"client":    true,
