@@ -718,3 +718,51 @@ func TestDeletedVolume(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, typed, got)
 }
+
+// An instance in another namespace that claims this volume (claim
+// "default/<name>") still holds it.
+func TestVolumeController_DefersReclaimForCrossNamespaceClaim(t *testing.T) {
+	ctx, bs := newBadgerVolumeController(t, 50*time.Millisecond)
+	vol := provisionDeletePolicyVolume(t, ctx, bs, "shared")
+	inst := &types.Instance{
+		ID: "i-x", Name: "web-0", Namespace: "web", ServiceID: "svc", ServiceName: "web",
+		Status: types.InstanceStatusRunning,
+		Metadata: &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{
+			{Name: "data", MountPath: "/data", VolumeName: vol.Name, VolumeNamespace: "default"},
+		}},
+	}
+	require.NoError(t, bs.Create(ctx, types.ResourceTypeInstance, inst.Namespace, inst.Name, inst))
+	require.NoError(t, bs.Delete(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name))
+	time.Sleep(300 * time.Millisecond)
+	_, err := os.Stat(vol.Handle)
+	require.NoError(t, err, "a cross-namespace claim still holds the volume")
+}
+
+// A volume of the same name in another namespace is a different volume:
+// its users must not hold this one's reclaim.
+func TestVolumeController_SameNameOtherNamespaceDoesNotDefer(t *testing.T) {
+	ctx, bs := newBadgerVolumeController(t, 50*time.Millisecond)
+	vol := provisionDeletePolicyVolume(t, ctx, bs, "data")
+	inst := &types.Instance{
+		ID: "i-o", Name: "api-0", Namespace: "other", ServiceID: "svc", ServiceName: "api",
+		Status: types.InstanceStatusRunning,
+		Metadata: &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{
+			{Name: "data", MountPath: "/data", VolumeName: vol.Name},
+		}},
+	}
+	require.NoError(t, bs.Create(ctx, types.ResourceTypeInstance, inst.Namespace, inst.Name, inst))
+	require.NoError(t, bs.Delete(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name))
+	waitFor(t, 3*time.Second, gone(vol.Handle))
+}
+
+// A deferral that never clears is reported again, but not on every tick.
+func TestWarnStillWaitingCadence(t *testing.T) {
+	c := &volumeController{logger: log.NewLogger()}
+	p := &pendingReclaim{vol: &types.Volume{Name: "v", Namespace: "default"}, since: time.Now(), lastWarn: time.Now()}
+	first := p.lastWarn
+	c.warnStillWaiting(p, []string{"default/api-0"})
+	assert.Equal(t, first, p.lastWarn, "not due yet: no warning")
+	p.lastWarn = time.Now().Add(-reclaimWaitWarnEvery - time.Second)
+	c.warnStillWaiting(p, []string{"default/api-0"})
+	assert.WithinDuration(t, time.Now(), p.lastWarn, time.Second, "due: warned and re-armed")
+}
