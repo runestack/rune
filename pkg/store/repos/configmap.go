@@ -137,6 +137,26 @@ func (r *ConfigmapRepo) GetVersionN(ctx context.Context, namespace, name string,
 
 // Rollback rewrites the configmap to the data of a prior version, producing a
 // NEW version (head+1). History is retained.
+// UpdateIf is Update with a precondition on the stored owner, checked inside
+// the write's transaction.
+func (r *ConfigmapRepo) UpdateIf(ctx context.Context, namespace, name string, c *types.Configmap, ownerOK func(*types.OwnedBy) error, opts ...store.UpdateOption) error {
+	if err := r.validateConfigData(c.Data); err != nil {
+		return err
+	}
+	var stored types.Configmap
+	return r.base.core.UpdateFunc(ctx, types.ResourceTypeConfigmap, namespace, name, &stored, func() error {
+		if err := ownerOK(stored.OwnedBy); err != nil {
+			return err
+		}
+		next := *c
+		next.CreatedAt = stored.CreatedAt
+		next.UpdatedAt = time.Now()
+		next.Version = stored.Version + 1
+		stored = next
+		return nil
+	}, opts...)
+}
+
 func (r *ConfigmapRepo) Rollback(ctx context.Context, namespace, name string, toVersion int, opts ...store.UpdateOption) (*types.Configmap, error) {
 	prior, err := r.GetVersionN(ctx, namespace, name, toVersion)
 	if err != nil {

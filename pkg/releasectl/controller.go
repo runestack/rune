@@ -394,7 +394,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		s.OwnedBy = &stamp
 		if existing, err := a.c.secrets.Get(ctx, ref.Namespace, ref.Name); err == nil {
 			a.capture(ref, preImage{Existed: true, Secret: copySecret(existing)})
-			return a.c.secrets.Update(ctx, ref.Namespace, ref.Name, s)
+			return a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, s, a.ownerCheck(change))
 		}
 		a.capture(ref, preImage{})
 		return a.c.secrets.Create(ctx, s)
@@ -407,7 +407,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		cm.OwnedBy = &stamp
 		if existing, err := a.c.configs.Get(ctx, ref.Namespace, ref.Name); err == nil {
 			a.capture(ref, preImage{Existed: true, Configmap: deepCopy(existing)})
-			return a.c.configs.Update(ctx, ref.Namespace, ref.Name, cm)
+			return a.c.configs.UpdateIf(ctx, ref.Namespace, ref.Name, cm, a.ownerCheck(change))
 		}
 		a.capture(ref, preImage{})
 		return a.c.configs.Create(ctx, cmRef(ref), cm)
@@ -419,13 +419,12 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		stamp := a.stamp
 		if existing, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name); err == nil {
 			a.capture(ref, preImage{Existed: true, Volume: deepCopy(existing)})
-			// Control-plane fields (ID, Handle, Status, bindings) are the
-			// server's; a cast must not set them (a client-chosen Handle on
-			// an Available volume is bind-mounted verbatim). Stamp ownership
-			// after, so the carry doesn't drop this revision's stamp.
-			types.CarryServerOwnedVolumeFields(existing, v)
+			// UpdateIf takes the control-plane fields (ID, Handle, Status,
+			// bindings) from the stored volume in its transaction: a cast
+			// must not set them, since a client-chosen Handle on an
+			// Available volume is bind-mounted verbatim.
 			v.OwnedBy = &stamp
-			return a.c.volumes.Update(ctx, v)
+			return a.c.volumes.UpdateIf(ctx, v, a.ownerCheck(change))
 		}
 		a.capture(ref, preImage{})
 		types.ZeroServerOwnedVolumeFields(v)
@@ -457,10 +456,19 @@ func (a *applier) mayWriteOver(stored *types.Service, change release.PlannedChan
 	if stored.Metadata != nil {
 		owner = stored.Metadata.OwnedBy
 	}
-	if change.Action != release.ActionAdopt && !owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
-		return fmt.Errorf("%s is no longer owned by this release; cast again to see who owns it", ref.Key())
+	return a.ownerCheck(change)(owner)
+}
+
+// ownerCheck refuses to write over a resource that changed hands since the
+// plan, unless the change adopts it. Writers run it inside their transaction,
+// so nothing can change between the check and the write.
+func (a *applier) ownerCheck(change release.PlannedChange) func(*types.OwnedBy) error {
+	return func(owner *types.OwnedBy) error {
+		if change.Action == release.ActionAdopt || owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+			return nil
+		}
+		return fmt.Errorf("%s is no longer owned by this release; cast again to see who owns it", change.Ref.Key())
 	}
-	return nil
 }
 
 // applyService writes the rendered service over the stored one, carrying

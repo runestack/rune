@@ -148,3 +148,71 @@ func TestRevert_DoesNotRecreateADeletePolicyVolume(t *testing.T) {
 		})
 	}
 }
+
+// A secret, configmap or volume that changed hands after the plan is not
+// overwritten: the write re-checks the owner in its transaction. An adopt may
+// still take it.
+func TestApply_NonServiceThatChangedHandsAfterThePlanIsRefused(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	other := &types.OwnedBy{Release: "other", Namespace: "default"}
+	sec := secretRef("default", "creds")
+	cm := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "cfg"}
+	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+	require.NoError(t, c.secrets.Create(ctx, &types.Secret{Name: "creds", Namespace: "default", Type: "static",
+		Data: map[string]string{"k": "theirs"}, OwnedBy: other}))
+	require.NoError(t, c.configs.Create(ctx, cmRef(cm), &types.Configmap{Name: "cfg", Namespace: "default", OwnedBy: other}))
+	require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: "data", Namespace: "default",
+		StorageClassName: "local", Size: "1Gi", OwnedBy: other}))
+
+	a := &applier{c: c, stamp: appStamp, p: Payloads{
+		Secrets:    map[string]*types.Secret{sec.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "ours"}}},
+		Configmaps: map[string]*types.Configmap{cm.Key(): {Name: "cfg", Namespace: "default"}},
+		Volumes:    map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "2Gi"}},
+	}}
+	for _, ref := range []types.OwnerRef{sec, cm, vol} {
+		err := a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionUpdate})
+		require.Error(t, err, ref.Key())
+		assert.Contains(t, err.Error(), "no longer owned by this release")
+		state, err := (&liveLookup{c: c}).Lookup(ref)
+		require.NoError(t, err)
+		assert.Equal(t, other, state.OwnedBy, "%s must be untouched", ref.Key())
+
+		require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt}), ref.Key())
+		state, err = (&liveLookup{c: c}).Lookup(ref)
+		require.NoError(t, err)
+		assert.True(t, state.OwnedBy.IsRelease("app", "default"), "%s adopted", ref.Key())
+	}
+}
+
+// The applier reads a volume before it writes. A status and handle the volume
+// controller wrote in between must survive the cast's write.
+func TestApply_VolumeKeepsServerFieldsWrittenAfterItsRead(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	stamp := appStamp
+	require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: "data", Namespace: "default",
+		StorageClassName: "local", Size: "1Gi", OwnedBy: &stamp}))
+	ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+
+	// The controller provisions while the cast holds its earlier read.
+	read, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	provisioned := *read
+	provisioned.Handle = "/var/lib/rune/v/default/data"
+	provisioned.Status = types.VolumeStatusAvailable
+	require.NoError(t, c.volumes.Update(ctx, &provisioned))
+
+	stale := *read
+	stale.Size = "2Gi"
+	stale.OwnedBy = &stamp
+	require.NoError(t, c.volumes.UpdateIf(ctx, &stale, (&applier{c: c, stamp: appStamp}).ownerCheck(
+		release.PlannedChange{Ref: ref, Action: release.ActionUpdate})))
+
+	got, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	assert.Equal(t, "2Gi", got.Size, "the cast's change lands")
+	assert.Equal(t, provisioned.Handle, got.Handle, "the controller's handle survives")
+	assert.Equal(t, types.VolumeStatusAvailable, got.Status)
+	assert.True(t, got.OwnedBy.IsRelease("app", "default"))
+}
