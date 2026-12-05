@@ -212,6 +212,7 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 				released := false
 				var stored types.Volume
 				err := r.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+					released = false // UpdateFunc re-runs this on a conflict
 					_, stillClaimed := instanceNames[stored.BoundClaim]
 					if !stillClaimed && stored.OwnerService != owner {
 						return store.ErrSkipUpdate
