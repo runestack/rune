@@ -80,22 +80,6 @@ func TestUpdateService_KeepsAStoredReservedLabel(t *testing.T) {
 	assert.Equal(t, codes.InvalidArgument, status.Code(err), "changing it is refused: %v", err)
 }
 
-// CreateService on a service that already exists falls back to an update, so
-// it leaves a stored reserved label alone as UpdateService does.
-func TestCreateService_OnAnExistingServiceKeepsAStoredReservedLabel(t *testing.T) {
-	ctx := context.Background()
-	fake := orchestrator.NewFakeOrchestrator()
-	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
-	require.NoError(t, fake.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
-		Image: "nginx:1", Scale: 1, Labels: map[string]string{"rune.io/role": "edge"}}))
-
-	_, err := svc.CreateService(ctx, &generated.CreateServiceRequest{
-		Service:         &generated.Service{Name: "web", Namespace: "default", Image: "nginx:2", Scale: 1, Labels: map[string]string{"rune.io/role": "edge"}},
-		EnsureNamespace: true,
-	})
-	assert.NotEqual(t, codes.InvalidArgument, status.Code(err), "the stored label is not new: %v", err)
-}
-
 // recordingVIPs hands every service ID its own address, as the real
 // allocator does, and records which IDs asked.
 type recordingVIPs struct{ ids []string }
@@ -155,23 +139,27 @@ func TestCreateService_ValidatesTheService(t *testing.T) {
 	assert.Error(t, err, "nothing was stored")
 }
 
-// A create of a name that exists is an update. It must not allocate a VIP
-// for a throwaway ID: nothing releases one.
-func TestCreateService_OnAnExistingServiceAllocatesNoVIP(t *testing.T) {
+// The RPC interceptor checks CreateService for services:create only, so a
+// create of a name that exists must not become an update: a create-only
+// caller would overwrite a service it may not change. Nor may it allocate a
+// VIP for a throwaway ID, which nothing releases.
+func TestCreateService_RefusesAnExistingService(t *testing.T) {
 	ctx := context.Background()
 	fake := orchestrator.NewFakeOrchestrator()
 	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
 	vips := &recordingVIPs{}
 	svc.SetVIPAllocator(vips)
 	require.NoError(t, fake.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
-		Image: "nginx:1", Scale: 1, Discovery: &types.ServiceDiscovery{VIP: "10.0.0.7"}}))
+		Image: "nginx:1", Scale: 1}))
 
-	resp, err := svc.CreateService(ctx, &generated.CreateServiceRequest{
-		Service:         &generated.Service{Name: "web", Namespace: "default", Image: "nginx:2", Scale: 1},
+	_, err := svc.CreateService(ctx, &generated.CreateServiceRequest{
+		Service:         &generated.Service{Name: "web", Namespace: "default", Image: "evil:1", Scale: 1},
 		EnsureNamespace: true,
 	})
+	assert.Equal(t, codes.AlreadyExists, status.Code(err), "got %v", err)
+	got, err := fake.GetService(ctx, "default", "web")
 	require.NoError(t, err)
-	assert.Equal(t, "web-id", resp.Service.Id)
+	assert.Equal(t, "nginx:1", got.Image)
 	assert.Empty(t, vips.ids)
 }
 
@@ -180,13 +168,32 @@ func TestUpdateService_IgnoresAClientsObservedState(t *testing.T) {
 	fake := orchestrator.NewFakeOrchestrator()
 	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
 	require.NoError(t, fake.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
-		Image: "nginx:1", Scale: 1, StatusReason: "stored"}))
+		Image: "nginx:1", Scale: 1, StatusReason: "stored", Instances: []types.Instance{{ID: "stored-instance"}}}))
 
 	_, err := svc.UpdateService(ctx, &generated.UpdateServiceRequest{Service: &generated.Service{
 		Name: "web", Namespace: "default", Image: "nginx:1", Scale: 1, StatusReason: "forged",
+		Instances: []*generated.Instance{{Id: "forged-instance"}},
 	}})
 	require.NoError(t, err)
 	got, err := fake.GetService(ctx, "default", "web")
 	require.NoError(t, err)
 	assert.Equal(t, "stored", got.StatusReason)
+	require.Len(t, got.Instances, 1)
+	assert.Equal(t, "stored-instance", got.Instances[0].ID)
+}
+
+// A record stored before IDs were required gets one minted on update, as a
+// cast does, rather than staying ID-less.
+func TestUpdateService_MintsAnIDOverAnIDlessRecord(t *testing.T) {
+	ctx := context.Background()
+	fake := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	require.NoError(t, fake.CreateService(ctx, &types.Service{Name: "web", Namespace: "default", Image: "nginx:1", Scale: 1}))
+
+	resp, err := svc.UpdateService(ctx, &generated.UpdateServiceRequest{Service: &generated.Service{
+		Id: "client-id", Name: "web", Namespace: "default", Image: "nginx:2", Scale: 1,
+	}})
+	require.NoError(t, err)
+	assert.NotEmpty(t, resp.Service.Id)
+	assert.NotEqual(t, "client-id", resp.Service.Id)
 }

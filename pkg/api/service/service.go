@@ -64,6 +64,11 @@ func (s *ServiceService) SetVIPAllocator(a VIPAllocator) {
 	s.vipAllocator = a
 }
 
+func alreadyExists(svc *types.Service) error {
+	return status.Errorf(codes.AlreadyExists, "service %s/%s already exists; use UpdateService to change it",
+		types.NS(svc.Namespace), svc.Name)
+}
+
 // CreateService creates a new service.
 func (s *ServiceService) CreateService(ctx context.Context, req *generated.CreateServiceRequest) (*generated.ServiceResponse, error) {
 	s.logger.Debug("CreateService called")
@@ -77,30 +82,19 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
 	}
-	// Compare with the stored service if there is one: an existing service
-	// falls back to UpdateService below, which leaves a stored reserved label
-	// alone.
-	var storedLabels map[string]string
-	existing, getErr := s.orchestrator.GetService(ctx, types.NS(service.Namespace), service.Name)
-	if getErr == nil {
-		storedLabels = existing.Labels
+	// Create never writes over an existing service. The caller was checked
+	// for services:create only, and an update needs services:update. This
+	// also comes before minting an ID, so it allocates no VIP.
+	if _, err := s.orchestrator.GetService(ctx, types.NS(service.Namespace), service.Name); err == nil {
+		return nil, alreadyExists(service)
 	}
-	if err := types.CheckReservedLabels(storedLabels, service.Labels); err != nil {
+	if err := types.CheckReservedLabels(nil, service.Labels); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	// The proto has no process field today; this keeps the API refusing it,
 	// as a cast does, if one is added. See types.ErrProcessNotAdmitted.
 	if err := types.CheckClientProcess(service); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-
-	// An existing service is an update. Going there before minting an ID
-	// keeps this create from allocating a VIP that nothing releases.
-	if getErr == nil {
-		return s.UpdateService(ctx, &generated.UpdateServiceRequest{
-			Service:       req.Service,
-			DeploymentTag: req.DeploymentTag,
-		})
 	}
 
 	// Identity and observed state are the server's, as on a cast. Another
@@ -176,18 +170,8 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 		if authz.IsDenied(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
-		// If the service already exists, fall back to the ServiceService.UpdateService
 		if store.IsAlreadyExistsError(err) {
-			s.logger.Info("Service already exists, updating instead",
-				log.Str("name", service.Name),
-				log.Str("namespace", service.Namespace))
-			// Reuse the original request's proto for update so we go through the
-			// full UpdateService pipeline (hash/generation logic, etc.)
-			return s.UpdateService(ctx, &generated.UpdateServiceRequest{
-				Service:       req.Service,
-				DeploymentTag: req.DeploymentTag,
-				Force:         false,
-			})
+			return nil, alreadyExists(service)
 		}
 		s.logger.Error("Failed to create service", log.Err(err))
 		return nil, status.Errorf(codes.Internal, "failed to create service: %v", err)
@@ -411,8 +395,13 @@ func (s *ServiceService) UpdateService(ctx context.Context, req *generated.Updat
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	// Preserve the ID, creation time, and other fields that shouldn't change
+	// Preserve the ID, creation time, and other fields that shouldn't change.
+	// A record stored before IDs were required gets one minted, never the
+	// client's.
 	updatedService.ID = existingService.ID
+	if updatedService.ID == "" {
+		updatedService.ID = uuid.New().String()
+	}
 	if existingService.Metadata == nil {
 		existingService.Metadata = &types.ServiceMetadata{}
 	}
