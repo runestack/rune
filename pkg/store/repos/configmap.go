@@ -142,7 +142,9 @@ func (r *ConfigmapRepo) UpdateIf(ctx context.Context, namespace, name string, c 
 		return err
 	}
 	var stored types.Configmap
-	return r.base.core.UpdateFunc(ctx, types.ResourceTypeConfigmap, namespace, name, &stored, func() error {
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeConfigmap, namespace, name, &stored, func() error {
+		entered = true
 		cur := stored
 		if err := check(&cur); err != nil {
 			return err
@@ -154,6 +156,10 @@ func (r *ConfigmapRepo) UpdateIf(ctx context.Context, namespace, name string, c 
 		stored = next
 		return nil
 	}, opts...)
+	if err != nil && !entered && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
 }
 
 // Rollback rewrites the configmap to the data of a prior version, producing a

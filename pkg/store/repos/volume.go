@@ -140,7 +140,9 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 		return fmt.Errorf("volume: namespace and name are required")
 	}
 	var stored types.Volume
-	return r.base.core.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+		entered = true
 		cur := stored
 		if err := check(&cur); err != nil {
 			return err
@@ -154,6 +156,10 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 		stored = next
 		return nil
 	}, opts...)
+	if err != nil && !entered && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
 }
 
 // Delete removes a Volume row. The orchestrator's VolumeController watches

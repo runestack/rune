@@ -155,7 +155,9 @@ func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *ty
 		return err
 	}
 	var stored types.StoredSecret
-	return r.base.core.UpdateFunc(ctx, types.ResourceTypeSecret, namespace, name, &stored, func() error {
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeSecret, namespace, name, &stored, func() error {
+		entered = true
 		cur, err := r.decryptSecret(stored)
 		if err != nil {
 			return err
@@ -173,6 +175,10 @@ func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *ty
 		stored = rec
 		return nil
 	}, opts...)
+	if err != nil && !entered && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
 }
 
 func (r *SecretRepo) Delete(ctx context.Context, namespace, name string) error {

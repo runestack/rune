@@ -407,7 +407,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		case err == nil:
 			a.capture(ref, preImage{Existed: true, Secret: before})
 			return nil
-		case !store.IsNotFoundError(err):
+		case !errors.Is(err, repos.ErrNotFound):
 			return err
 		}
 		a.capture(ref, preImage{})
@@ -431,7 +431,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		case err == nil:
 			a.capture(ref, preImage{Existed: true, Configmap: before})
 			return nil
-		case !store.IsNotFoundError(err):
+		case !errors.Is(err, repos.ErrNotFound):
 			return err
 		}
 		a.capture(ref, preImage{})
@@ -460,7 +460,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		case err == nil:
 			a.capture(ref, preImage{Existed: true, Volume: before})
 			return nil
-		case !store.IsNotFoundError(err):
+		case !errors.Is(err, repos.ErrNotFound):
 			return err
 		}
 		a.capture(ref, preImage{})
@@ -508,13 +508,13 @@ func (a *applier) ownerCheck(change release.PlannedChange) func(*types.OwnedBy) 
 	}
 }
 
-// stillOurs refuses a revert over a resource that changed hands after this
-// cast wrote it: putting the pre-image back would overwrite the new owner.
+// stillOurs refuses a revert over a resource this release does not own now:
+// restoring or deleting it would undo its current owner's write.
 func (a *applier) stillOurs(ref types.OwnerRef, owner *types.OwnedBy) error {
 	if owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
 		return nil
 	}
-	return fmt.Errorf("%s changed hands after this cast wrote it; not reverting it", ref.Key())
+	return fmt.Errorf("%s is not this release's any more; leaving it as it is", ref.Key())
 }
 
 // applyService writes the rendered service over the stored one, carrying
@@ -572,15 +572,7 @@ func (a *applier) applyService(ctx context.Context, change release.PlannedChange
 	}
 	sanitizeServerFields(created)
 	created.Metadata.OwnedBy = &stamp
-	if err := a.c.orch.CreateService(ctx, created); err != nil {
-		if store.IsAlreadyExistsError(err) {
-			// Someone else's service took the name: this create never
-			// landed, and a revert must not delete theirs.
-			delete(a.pre, ref.Key())
-		}
-		return err
-	}
-	return nil
+	return a.c.orch.CreateService(ctx, created)
 }
 
 func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
@@ -744,31 +736,32 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 	}
 
 	if !pi.Existed {
-		// Created (or attempted) by this cast: remove it if it landed.
+		// Created (or attempted) by this cast: remove it if it landed and is
+		// still ours. What is there may be someone else's: a create that lost
+		// the name to another writer, or one another release adopted since.
+		state, err := (&liveLookup{c: a.c}).Lookup(ref)
+		if err != nil {
+			return err
+		}
+		if !state.Exists {
+			return nil // never landed
+		}
+		if !state.OwnedBy.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+			a.c.log.Info("Not removing a resource another owner now holds", log.Str("resource", ref.Key()))
+			return nil
+		}
 		switch ref.ResourceType {
 		case types.ResourceTypeService:
-			if _, err := a.c.orch.GetService(ctx, ref.Namespace, ref.Name); err != nil {
-				return nil // never landed
-			}
 			_, err := a.c.orch.DeleteService(ctx, &types.DeletionRequest{
 				Namespace: ref.Namespace,
 				Name:      ref.Name,
 			})
 			return err
 		case types.ResourceTypeSecret:
-			if _, err := a.c.secrets.Get(ctx, ref.Namespace, ref.Name); err != nil {
-				return nil
-			}
 			return a.c.secrets.Delete(ctx, ref.Namespace, ref.Name)
 		case types.ResourceTypeConfigmap:
-			if _, err := a.c.configs.Get(ctx, ref.Namespace, ref.Name); err != nil {
-				return nil
-			}
 			return a.c.configs.Delete(ctx, ref.Namespace, ref.Name)
 		case types.ResourceTypeVolume:
-			if _, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name); err != nil {
-				return nil
-			}
 			return a.c.volumes.Delete(ctx, ref.Namespace, ref.Name)
 		default:
 			return nil
@@ -862,7 +855,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		err := a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, pi.Secret, func(cur *types.Secret) error {
 			return a.stillOurs(ref, cur.OwnedBy)
 		})
-		if err == nil || !store.IsNotFoundError(err) {
+		if err == nil || !errors.Is(err, repos.ErrNotFound) {
 			return err
 		}
 		return a.c.secrets.Create(ctx, pi.Secret)
@@ -873,7 +866,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		err := a.c.configs.UpdateIf(ctx, ref.Namespace, ref.Name, pi.Configmap, func(cur *types.Configmap) error {
 			return a.stillOurs(ref, cur.OwnedBy)
 		})
-		if err == nil || !store.IsNotFoundError(err) {
+		if err == nil || !errors.Is(err, repos.ErrNotFound) {
 			return err
 		}
 		return a.c.configs.Create(ctx, cmRef(ref), pi.Configmap)
@@ -888,7 +881,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		err := a.c.volumes.UpdateIf(ctx, pi.Volume, func(cur *types.Volume) error {
 			return a.stillOurs(ref, cur.OwnedBy)
 		})
-		if err == nil || !store.IsNotFoundError(err) {
+		if err == nil || !errors.Is(err, repos.ErrNotFound) {
 			return err
 		}
 		// A delete-policy volume's storage went with its record, so a
