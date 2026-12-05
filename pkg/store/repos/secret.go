@@ -140,10 +140,11 @@ func (r *SecretRepo) Update(ctx context.Context, namespace, name string, s *type
 	return r.base.core.Update(ctx, types.ResourceTypeSecret, namespace, name, rec, opts...)
 }
 
-// UpdateIf is Update with a precondition on the stored owner, checked inside
-// the write's transaction: if the stored secret changes between the check and
-// the write, the transaction retries on the fresh record.
-func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *types.Secret, ownerOK func(*types.OwnedBy) error, opts ...store.UpdateOption) error {
+// UpdateIf is Update with a precondition on the current secret, checked
+// inside the write's transaction: if the secret changes between the check and
+// the write, the transaction retries on the fresh record. check sees it
+// decrypted, and a check error aborts the write.
+func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *types.Secret, check func(current *types.Secret) error, opts ...store.UpdateOption) error {
 	if err := utils.ValidateDNS1123Name(s.Name); err != nil {
 		return fmt.Errorf("secret name validation failed: %w", err)
 	}
@@ -155,7 +156,11 @@ func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *ty
 	}
 	var stored types.StoredSecret
 	return r.base.core.UpdateFunc(ctx, types.ResourceTypeSecret, namespace, name, &stored, func() error {
-		if err := ownerOK(stored.OwnedBy); err != nil {
+		cur, err := r.decryptSecret(stored)
+		if err != nil {
+			return err
+		}
+		if err := check(cur); err != nil {
 			return err
 		}
 		next := *s

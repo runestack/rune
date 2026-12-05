@@ -183,11 +183,71 @@ func TestApply_NonServiceThatChangedHandsAfterThePlanIsRefused(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, state.OwnedBy.IsRelease("app", "default"), "%s adopted", ref.Key())
 	}
+	got, err := c.secrets.Get(ctx, "default", "creds")
+	require.NoError(t, err)
+	assert.Equal(t, "ours", got.Data["k"], "the adopt's data landed")
+	vgot, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	assert.Equal(t, "2Gi", vgot.Size)
 }
 
-// The applier reads a volume before it writes. A status and handle the volume
-// controller wrote in between must survive the cast's write.
-func TestApply_VolumeKeepsServerFieldsWrittenAfterItsRead(t *testing.T) {
+// A refused write leaves nothing to revert: an --atomic rollback must not put
+// an earlier copy back over the other owner's resource.
+func TestRevert_LeavesAResourceWhoseWriteWasRefused(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	other := &types.OwnedBy{Release: "other", Namespace: "default"}
+	sec := secretRef("default", "creds")
+	require.NoError(t, c.secrets.Create(ctx, &types.Secret{Name: "creds", Namespace: "default", Type: "static",
+		Data: map[string]string{"k": "theirs"}, OwnedBy: other}))
+
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Secrets: map[string]*types.Secret{
+		sec.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "ours"}},
+	}}}
+	require.Error(t, a.Apply(ctx, release.PlannedChange{Ref: sec, Action: release.ActionUpdate}))
+
+	require.NoError(t, c.secrets.Update(ctx, "default", "creds", &types.Secret{Name: "creds", Namespace: "default",
+		Type: "static", Data: map[string]string{"k": "theirs-v2"}, OwnedBy: other}))
+	require.NoError(t, a.Revert(ctx, sec))
+
+	got, err := c.secrets.Get(ctx, "default", "creds")
+	require.NoError(t, err)
+	assert.Equal(t, "theirs-v2", got.Data["k"])
+	assert.Equal(t, other, got.OwnedBy)
+}
+
+// A revert does not put the pre-image back over a resource that changed hands
+// after this cast wrote it.
+func TestRevert_RefusesAResourceThatChangedHandsAfterTheWrite(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	stamp := appStamp
+	cm := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "cfg"}
+	require.NoError(t, c.configs.Create(ctx, cmRef(cm), &types.Configmap{Name: "cfg", Namespace: "default", OwnedBy: &stamp}))
+
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Configmaps: map[string]*types.Configmap{
+		cm.Key(): {Name: "cfg", Namespace: "default"},
+	}}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: cm, Action: release.ActionUpdate}))
+
+	other := &types.OwnedBy{Release: "other", Namespace: "default"}
+	cur, err := c.configs.Get(ctx, "default", "cfg")
+	require.NoError(t, err)
+	cur.OwnedBy = other
+	require.NoError(t, c.configs.Update(ctx, "default", "cfg", cur))
+
+	err = a.Revert(ctx, cm)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "changed hands")
+	got, err := c.configs.Get(ctx, "default", "cfg")
+	require.NoError(t, err)
+	assert.Equal(t, other, got.OwnedBy)
+}
+
+// An --atomic rollback of a volume update restores the cast's own change but
+// keeps what the volume controller did since: putting back the old Handle and
+// Pending status would provision the volume again.
+func TestRevert_VolumeKeepsServerFieldsWrittenAfterTheCast(t *testing.T) {
 	c, _ := newTestController(t)
 	ctx := context.Background()
 	stamp := appStamp
@@ -195,24 +255,22 @@ func TestApply_VolumeKeepsServerFieldsWrittenAfterItsRead(t *testing.T) {
 		StorageClassName: "local", Size: "1Gi", OwnedBy: &stamp}))
 	ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
 
-	// The controller provisions while the cast holds its earlier read.
-	read, err := c.volumes.Get(ctx, "default", "data")
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Volumes: map[string]*types.Volume{
+		ref.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "2Gi"},
+	}}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionUpdate}))
+
+	provisioned, err := c.volumes.Get(ctx, "default", "data")
 	require.NoError(t, err)
-	provisioned := *read
+	assert.Equal(t, "2Gi", provisioned.Size)
 	provisioned.Handle = "/var/lib/rune/v/default/data"
 	provisioned.Status = types.VolumeStatusAvailable
-	require.NoError(t, c.volumes.Update(ctx, &provisioned))
+	require.NoError(t, c.volumes.Update(ctx, provisioned))
 
-	stale := *read
-	stale.Size = "2Gi"
-	stale.OwnedBy = &stamp
-	require.NoError(t, c.volumes.UpdateIf(ctx, &stale, (&applier{c: c, stamp: appStamp}).ownerCheck(
-		release.PlannedChange{Ref: ref, Action: release.ActionUpdate})))
-
+	require.NoError(t, a.Revert(ctx, ref))
 	got, err := c.volumes.Get(ctx, "default", "data")
 	require.NoError(t, err)
-	assert.Equal(t, "2Gi", got.Size, "the cast's change lands")
+	assert.Equal(t, "1Gi", got.Size, "the cast's change is reverted")
 	assert.Equal(t, provisioned.Handle, got.Handle, "the controller's handle survives")
 	assert.Equal(t, types.VolumeStatusAvailable, got.Status)
-	assert.True(t, got.OwnedBy.IsRelease("app", "default"))
 }

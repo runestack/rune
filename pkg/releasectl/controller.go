@@ -392,9 +392,23 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		}
 		stamp := a.stamp
 		s.OwnedBy = &stamp
-		if existing, err := a.c.secrets.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			a.capture(ref, preImage{Existed: true, Secret: copySecret(existing)})
-			return a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, s, a.ownerCheck(change))
+		// The owner check and the pre-image both come from inside the write,
+		// so a refused write leaves nothing for a revert to put back, and the
+		// pre-image is what the write actually replaced.
+		var before *types.Secret
+		err := a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, s, func(cur *types.Secret) error {
+			if err := a.ownerCheck(change)(cur.OwnedBy); err != nil {
+				return err
+			}
+			before = copySecret(cur)
+			return nil
+		})
+		switch {
+		case err == nil:
+			a.capture(ref, preImage{Existed: true, Secret: before})
+			return nil
+		case !store.IsNotFoundError(err):
+			return err
 		}
 		a.capture(ref, preImage{})
 		return a.c.secrets.Create(ctx, s)
@@ -405,9 +419,20 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		}
 		stamp := a.stamp
 		cm.OwnedBy = &stamp
-		if existing, err := a.c.configs.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			a.capture(ref, preImage{Existed: true, Configmap: deepCopy(existing)})
-			return a.c.configs.UpdateIf(ctx, ref.Namespace, ref.Name, cm, a.ownerCheck(change))
+		var before *types.Configmap
+		err := a.c.configs.UpdateIf(ctx, ref.Namespace, ref.Name, cm, func(cur *types.Configmap) error {
+			if err := a.ownerCheck(change)(cur.OwnedBy); err != nil {
+				return err
+			}
+			before = deepCopy(cur)
+			return nil
+		})
+		switch {
+		case err == nil:
+			a.capture(ref, preImage{Existed: true, Configmap: before})
+			return nil
+		case !store.IsNotFoundError(err):
+			return err
 		}
 		a.capture(ref, preImage{})
 		return a.c.configs.Create(ctx, cmRef(ref), cm)
@@ -417,14 +442,26 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 			return fmt.Errorf("no rendered payload for volume %s", ref.Key())
 		}
 		stamp := a.stamp
-		if existing, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			a.capture(ref, preImage{Existed: true, Volume: deepCopy(existing)})
-			// UpdateIf takes the control-plane fields (ID, Handle, Status,
-			// bindings) from the stored volume in its transaction: a cast
-			// must not set them, since a client-chosen Handle on an
-			// Available volume is bind-mounted verbatim.
-			v.OwnedBy = &stamp
-			return a.c.volumes.UpdateIf(ctx, v, a.ownerCheck(change))
+		// UpdateIf takes the control-plane fields (ID, Handle, Status,
+		// bindings) from the stored volume in its transaction: a cast must not
+		// set them, since a client-chosen Handle on an Available volume is
+		// bind-mounted verbatim.
+		update := *v
+		update.OwnedBy = &stamp
+		var before *types.Volume
+		err := a.c.volumes.UpdateIf(ctx, &update, func(cur *types.Volume) error {
+			if err := a.ownerCheck(change)(cur.OwnedBy); err != nil {
+				return err
+			}
+			before = deepCopy(cur)
+			return nil
+		})
+		switch {
+		case err == nil:
+			a.capture(ref, preImage{Existed: true, Volume: before})
+			return nil
+		case !store.IsNotFoundError(err):
+			return err
 		}
 		a.capture(ref, preImage{})
 		types.ZeroServerOwnedVolumeFields(v)
@@ -469,6 +506,15 @@ func (a *applier) ownerCheck(change release.PlannedChange) func(*types.OwnedBy) 
 		}
 		return fmt.Errorf("%s is no longer owned by this release; cast again to see who owns it", change.Ref.Key())
 	}
+}
+
+// stillOurs refuses a revert over a resource that changed hands after this
+// cast wrote it: putting the pre-image back would overwrite the new owner.
+func (a *applier) stillOurs(ref types.OwnerRef, owner *types.OwnedBy) error {
+	if owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+		return nil
+	}
+	return fmt.Errorf("%s changed hands after this cast wrote it; not reverting it", ref.Key())
 }
 
 // applyService writes the rendered service over the stored one, carrying
@@ -813,24 +859,37 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		if pi.Secret == nil {
 			return fmt.Errorf("pre-image for %s lost", ref.Key())
 		}
-		if _, err := a.c.secrets.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			return a.c.secrets.Update(ctx, ref.Namespace, ref.Name, pi.Secret)
+		err := a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, pi.Secret, func(cur *types.Secret) error {
+			return a.stillOurs(ref, cur.OwnedBy)
+		})
+		if err == nil || !store.IsNotFoundError(err) {
+			return err
 		}
 		return a.c.secrets.Create(ctx, pi.Secret)
 	case types.ResourceTypeConfigmap:
 		if pi.Configmap == nil {
 			return fmt.Errorf("pre-image for %s lost", ref.Key())
 		}
-		if _, err := a.c.configs.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			return a.c.configs.Update(ctx, ref.Namespace, ref.Name, pi.Configmap)
+		err := a.c.configs.UpdateIf(ctx, ref.Namespace, ref.Name, pi.Configmap, func(cur *types.Configmap) error {
+			return a.stillOurs(ref, cur.OwnedBy)
+		})
+		if err == nil || !store.IsNotFoundError(err) {
+			return err
 		}
 		return a.c.configs.Create(ctx, cmRef(ref), pi.Configmap)
 	case types.ResourceTypeVolume:
 		if pi.Volume == nil {
 			return fmt.Errorf("pre-image for %s lost", ref.Key())
 		}
-		if _, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			return a.c.volumes.Update(ctx, pi.Volume)
+		// UpdateIf keeps the server-owned fields as they are now: putting
+		// back the pre-image's Handle or Status would undo provisioning that
+		// happened since, and a volume set back to Pending is provisioned
+		// again.
+		err := a.c.volumes.UpdateIf(ctx, pi.Volume, func(cur *types.Volume) error {
+			return a.stillOurs(ref, cur.OwnedBy)
+		})
+		if err == nil || !store.IsNotFoundError(err) {
+			return err
 		}
 		// A delete-policy volume's storage went with its record, so a
 		// recreated record would point at nothing. Report it instead.
