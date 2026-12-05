@@ -149,7 +149,10 @@ func bootstrapRegistrySecret(fromSecretNS, fromSecretName string, auth config.Do
 		// update if different and manage != ignore
 		if auth.Manage != "ignore" {
 			// naive diff by JSON stringification via types; here just overwrite
-			s := &types.Secret{Name: fromSecretName, Namespace: fromSecretNS, Data: data, Type: existing.Type}
+			// Keep the owner: a runeset may own this secret, and dropping the
+			// stamp would make its next cast see it as replaced.
+			s := &types.Secret{Name: fromSecretName, Namespace: fromSecretNS, Data: data, Type: existing.Type,
+				OwnedBy: existing.OwnedBy}
 			if uerr := secRepo.Update(context.Background(), fromSecretNS, fromSecretName, s); uerr != nil {
 				logger.Error("Failed to update registry secret", log.Str("ref", fromSecretName), log.Err(uerr))
 				return uerr
