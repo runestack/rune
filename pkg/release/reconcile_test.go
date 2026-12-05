@@ -475,8 +475,9 @@ func TestExecute_RefusesToOverwriteANewerRevision(t *testing.T) {
 	}
 }
 
-// ctxApplier fails every call once its context has ended, as a real
-// orchestrator call may.
+// ctxApplier fails Apply, Prune and Verify once its context has ended, as a
+// real orchestrator call may. Revert ignores it, as the real one's store
+// writes do, so a test sees whether revertChanges itself stops.
 type ctxApplier struct{ reverted []types.OwnerRef }
 
 func (a *ctxApplier) Apply(ctx context.Context, _ PlannedChange) error  { return ctx.Err() }
@@ -484,10 +485,7 @@ func (a *ctxApplier) Prune(ctx context.Context, _ types.OwnerRef) error { return
 func (a *ctxApplier) Verify(ctx context.Context, _ []types.OwnerRef) error {
 	return ctx.Err()
 }
-func (a *ctxApplier) Revert(ctx context.Context, ref types.OwnerRef) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (a *ctxApplier) Revert(_ context.Context, ref types.OwnerRef) error {
 	a.reverted = append(a.reverted, ref)
 	return nil
 }

@@ -25,6 +25,8 @@ type conflictStore struct {
 	// after injectSkip of them.
 	injectFor  types.ResourceType
 	injectSkip int
+	// onDelete, when set, runs once before the next Delete.
+	onDelete func()
 	// volumeGetErr, when set, fails volume reads after the first
 	// volumeGetsOK of them.
 	volumeGetErr error
@@ -39,6 +41,14 @@ func (s *conflictStore) Get(ctx context.Context, rt types.ResourceType, ns, name
 		s.volumeGetsOK--
 	}
 	return s.BadgerStore.Get(ctx, rt, ns, name, target)
+}
+
+func (s *conflictStore) Delete(ctx context.Context, rt types.ResourceType, ns, name string) error {
+	if f := s.onDelete; f != nil {
+		s.onDelete = nil
+		f()
+	}
+	return s.BadgerStore.Delete(ctx, rt, ns, name)
 }
 
 func (s *conflictStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {

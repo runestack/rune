@@ -2,6 +2,7 @@ package releasectl
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -332,4 +333,111 @@ func TestUninstall_KeepsAConcurrentFieldChange(t *testing.T) {
 	assert.Equal(t, types.ReleaseStatusUninstalled, got.Status)
 	assert.Empty(t, got.Owns)
 	assert.Equal(t, "edited", got.RenderedDigest, "the write-back sets its own fields only")
+}
+
+// createOnce models the real orchestrator's create, which refuses an existing
+// service. The first call blocks until release, ignoring its context.
+type createOnce struct{ *blockingOrch }
+
+func (o *createOnce) CreateService(ctx context.Context, svc *types.Service) error {
+	if o.blocked.CompareAndSwap(false, true) {
+		close(o.entered)
+		<-o.release
+	}
+	if _, err := o.FakeOrchestrator.GetService(ctx, svc.Namespace, svc.Name); err == nil {
+		return fmt.Errorf("service %s already exists", svc.Name)
+	}
+	return o.FakeOrchestrator.CreateService(ctx, svc)
+}
+
+// A stuck atomic cast loses its lock; a new cast creates web. When the stuck
+// create returns "already exists", the stale cast rolls back, and its
+// rollback must not delete the new cast's service.
+func TestCast_AStaleRollbackLeavesTheNewCastsService(t *testing.T) {
+	c, bo := newBlockingController(t, false)
+	o := &createOnce{bo}
+	c.orch = o
+	c.castTimeout = 200 * time.Millisecond
+	c.castGrace = 100 * time.Millisecond
+	ctx := context.Background()
+	spec, p := webRelease(true)
+	spec.Atomic = true
+
+	_, _, err := c.Cast(ctx, spec, p)
+	require.NoError(t, err)
+	<-o.entered
+
+	time.Sleep(350 * time.Millisecond)
+	c.castTimeout = 10 * time.Second
+	syncSpec, _ := webRelease(false)
+	rel, _, err := c.Cast(ctx, syncSpec, p)
+	require.NoError(t, err)
+	require.Equal(t, 2, rel.Revision)
+
+	close(o.release)
+	assert.Never(t, func() bool {
+		_, err := o.GetService(ctx, "default", "web")
+		return err != nil
+	}, 500*time.Millisecond, 20*time.Millisecond, "the stale rollback deleted the new cast's service")
+}
+
+// A later revision's stamp means a cast that took the release over wrote
+// it. A holder of an earlier revision neither prunes nor reverts it.
+func TestApplier_LeavesALaterRevisionsResourcesAlone(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	ref := svcRef("default", "web")
+	newer := appStamp
+	newer.Revision = 2
+	require.NoError(t, c.orch.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
+		Image: "nginx:2", Scale: 1, Metadata: &types.ServiceMetadata{OwnedBy: &newer}}))
+
+	older := appStamp
+	older.Revision = 1
+	a := &applier{c: c, stamp: older, pre: map[string]preImage{ref.Key(): {Existed: false}}}
+	require.NoError(t, a.Revert(ctx, ref))
+	_, err := c.orch.GetService(ctx, "default", "web")
+	require.NoError(t, err, "revert of a create left the later revision's service")
+
+	a = &applier{c: c, stamp: older}
+	require.NoError(t, a.Prune(ctx, ref))
+	svc, err := c.orch.GetService(ctx, "default", "web")
+	require.NoError(t, err)
+	assert.Nil(t, svc.Metadata.DeletionTimestamp, "prune left the later revision's service")
+
+	old := &types.Service{ID: "web-id", Name: "web", Namespace: "default", Image: "nginx:1", Scale: 1,
+		Metadata: &types.ServiceMetadata{OwnedBy: &older}}
+	a = &applier{c: c, stamp: older, pre: map[string]preImage{ref.Key(): {Existed: true, Service: old}}}
+	require.Error(t, a.Revert(ctx, ref))
+	svc, err = c.orch.GetService(ctx, "default", "web")
+	require.NoError(t, err)
+	assert.Equal(t, "nginx:2", svc.Image, "revert restored over the later revision's service")
+}
+
+// An uninstall taken over mid-prune must stop: the record no longer carries
+// its Operation, and a purge would delete the new holder's record.
+func TestUninstall_PurgeStopsIfTheRecordWasTakenOver(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	castConfigRelease(t, c)
+
+	cs.onDelete = overwriteRelease(t, cs, func(r *types.Release) { r.Operation = "a-later-cast" })
+	err := c.Uninstall(ctx, "default", "app", UninstallOptions{Purge: true})
+	require.ErrorIs(t, err, release.ErrReleaseConflict)
+	_, err = c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err, "the record stands")
+}
+
+func TestApplier_StopsOnceTheRecordIsTakenOver(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	ref := castConfigRelease(t, c)
+	overwriteRelease(t, cs, func(r *types.Release) { r.Operation = "a-later-cast" })()
+
+	stamp := appStamp
+	stamp.Revision = 1
+	a := &applier{c: c, stamp: stamp, op: "this-cast"}
+	require.ErrorIs(t, a.Prune(ctx, ref), release.ErrReleaseConflict)
+	_, err := c.configs.Get(ctx, "default", "cfg")
+	require.NoError(t, err, "nothing was pruned")
 }

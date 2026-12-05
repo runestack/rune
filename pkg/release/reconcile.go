@@ -29,8 +29,12 @@ var ErrReleaseConflict = errors.New("release record changed concurrently")
 // implementation, keyed by ref; this spec holds identity, provenance, and the
 // desired ref set.
 type ReleaseSpec struct {
-	Name           string
-	Namespace      string
+	Name      string
+	Namespace string
+	// Operation identifies this cast on the release record. Prepare mints one
+	// when it is empty; a caller sets it to check later that it still holds
+	// the record.
+	Operation      string
 	Source         types.ReleaseSource
 	Manifest       types.RunesetManifest
 	Values         map[string]interface{}
@@ -139,6 +143,10 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		revision, expect = prev.Revision+1, prev.Revision
 	}
 	owns, refs := partitionOwnership(plan)
+	operation := spec.Operation
+	if operation == "" {
+		operation = uuid.New().String()
+	}
 
 	// Record intent up front so a crash — or the async detach handoff — is
 	// recoverable.
@@ -147,7 +155,7 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		Namespace:      spec.Namespace,
 		Status:         types.ReleaseStatusPending,
 		Revision:       revision,
-		Operation:      uuid.New().String(),
+		Operation:      operation,
 		Source:         spec.Source,
 		Manifest:       spec.Manifest,
 		Values:         spec.Values,
@@ -285,6 +293,12 @@ func revertChanges(ctx context.Context, applier Applier, done []PlannedChange) e
 	var errs []error
 	for i := len(done) - 1; i >= 0; i-- {
 		if done[i].Action == ActionReference {
+			continue
+		}
+		// Past the cleanup window the release may belong to whoever took the
+		// lock over; leave the rest for them.
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("revert %s: %w", done[i].Ref.Key(), err))
 			continue
 		}
 		if err := applier.Revert(ctx, done[i].Ref); err != nil {

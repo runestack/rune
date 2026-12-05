@@ -271,6 +271,8 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 			Manager:   types.ManagerRuneset,
 		},
 	}
+	spec.Operation = uuid.New().String()
+	a.op = spec.Operation
 	recs := &records{repo: c.releases}
 	live := &liveLookup{c: c}
 
@@ -419,6 +421,9 @@ type applier struct {
 	c     *Controller
 	p     Payloads
 	stamp types.OwnedBy
+	// op is the Operation this cast or uninstall stamped on the release
+	// record. Empty skips the holder check.
+	op string
 	// started is when the cast began. A teardown that started later is an
 	// operator's delete racing the cast, which the cast must not undo.
 	started time.Time
@@ -648,12 +653,36 @@ func (a *applier) ownerCheck(change release.PlannedChange) func(*types.OwnedBy) 
 }
 
 // stillOurs refuses a revert over a resource this release does not own now:
-// restoring or deleting it would undo its current owner's write.
+// restoring or deleting it would undo its current owner's write. A later
+// revision's stamp counts as another owner: it was written by a cast that
+// took the release over from this one.
 func (a *applier) stillOurs(ref types.OwnerRef, owner *types.OwnedBy) error {
-	if owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+	if a.ours(owner) {
 		return nil
 	}
 	return fmt.Errorf("%s is not this release's any more; leaving it as it is", ref.Key())
+}
+
+func (a *applier) ours(owner *types.OwnedBy) bool {
+	return owner.IsRelease(a.stamp.Release, a.stamp.Namespace) && owner.Revision <= a.stamp.Revision
+}
+
+// stillHolds fails once another cast or uninstall has taken the release
+// record from this one. Its prunes and reverts would undo that one's work,
+// including recreating what it deleted, which no resource stamp can show.
+func (a *applier) stillHolds(ctx context.Context) error {
+	if a.op == "" {
+		return nil
+	}
+	rel, err := a.c.releases.GetByName(ctx, a.stamp.Namespace, a.stamp.Release)
+	if err != nil {
+		return fmt.Errorf("check %s/%s is still held: %w", a.stamp.Namespace, a.stamp.Release, err)
+	}
+	if rel.Operation != a.op {
+		return fmt.Errorf("%w: %s/%s was taken over by another cast or uninstall",
+			release.ErrReleaseConflict, a.stamp.Namespace, a.stamp.Release)
+	}
+	return nil
 }
 
 // applyService writes the rendered service over the stored one, carrying
@@ -718,11 +747,14 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 	// The plan checked ownership, but a cast verifies before it prunes, which
 	// can take minutes. Something recreated under the name since is not ours
 	// to delete.
+	if err := a.stillHolds(ctx); err != nil {
+		return err
+	}
 	state, err := (&liveLookup{c: a.c}).Lookup(ref)
 	if err != nil {
 		return err
 	}
-	if state.Exists && !state.OwnedBy.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+	if state.Exists && !a.ours(state.OwnedBy) {
 		a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
 		return nil
 	}
@@ -873,6 +905,9 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		// revert.
 		return nil
 	}
+	if err := a.stillHolds(ctx); err != nil {
+		return err
+	}
 
 	if !pi.Existed {
 		// Created (or attempted) by this cast: remove it if it landed and is
@@ -885,7 +920,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		if !state.Exists {
 			return nil // never landed
 		}
-		if !state.OwnedBy.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+		if !a.ours(state.OwnedBy) {
 			a.c.log.Info("Not removing a resource another owner now holds", log.Str("resource", ref.Key()))
 			return nil
 		}
@@ -921,6 +956,13 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		// never reconciled back to the reverted spec.
 		restored := pi.Service.Discovery
 		err := a.c.orch.UpdateServiceFunc(ctx, ref.Namespace, ref.Name, func(cur *types.Service) error {
+			var owner *types.OwnedBy
+			if cur.Metadata != nil {
+				owner = cur.Metadata.OwnedBy
+			}
+			if err := a.stillOurs(ref, owner); err != nil {
+				return err
+			}
 			vip := ""
 			if cur.Discovery != nil {
 				vip = cur.Discovery.VIP
