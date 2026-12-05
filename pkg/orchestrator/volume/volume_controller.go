@@ -116,10 +116,6 @@ type volumeController struct {
 	driverMu sync.RWMutex
 	drivers  map[string]driver.Driver
 
-	// Bookkeeping for self-triggered updates so the watch loop doesn't
-	// reconcile its own status writes into oblivion.
-	internalUpdates sync.Map
-
 	// Same idea for StorageClass writes from the uniqueness enforcer.
 	internalSCUpdates sync.Map
 
@@ -303,10 +299,18 @@ func (c *volumeController) handle(ctx context.Context, ev store.WatchEvent) erro
 		if !ok {
 			return fmt.Errorf("expected *types.Volume, got %T", ev.Resource)
 		}
-		// Reconcile a copy: the event carries the writer's own object, which
-		// reconcile updates in place.
-		own := *vol
-		return c.reconcile(ctx, &own)
+		// Reconcile the volume as stored now, not as the event saw it. Events
+		// queue while a reconcile runs a Provision, so an event written
+		// during it still carries Status=Provisioning, and acting on that
+		// snapshot would provision the volume a second time.
+		var live types.Volume
+		if err := c.store.Get(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &live); err != nil {
+			if store.IsNotFoundError(err) {
+				return nil // deleted since; its delete event follows
+			}
+			return fmt.Errorf("re-read volume %s/%s: %w", vol.Namespace, vol.Name, err)
+		}
+		return c.reconcile(ctx, &live)
 	case store.WatchEventDeleted:
 		vol, err := deletedVolume(ev.Resource)
 		if err != nil {
@@ -1085,7 +1089,6 @@ func withDriverParameters(stored, vol *types.Volume) {
 // vol. On success vol is refreshed to what was stored.
 func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, status types.VolumeStatus, reason, message string, also ...provisioned) error {
 	prev := vol.Status
-	c.markSelfUpdate(vol)
 	var stored types.Volume
 	err := c.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
 		status, reason, message := status, reason, message
@@ -1110,13 +1113,8 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 			set(&stored, vol)
 		}
 		return nil
-	})
+	}, store.WithSource(store.EventSourceVolumeController))
 	if err != nil {
-		// The marker is not removed: it may be the one that swallows this
-		// reconcile's own earlier Provisioning event, still queued behind it,
-		// and replaying that event would provision again. After a not-found
-		// the next event is the delete, which markers ignore; after any other
-		// failure a leftover marker can swallow the next real update.
 		if store.IsNotFoundError(err) && vol.Handle != "" {
 			// Deleted while provisioning: the row stays gone, but the driver
 			// already made storage that nothing now tracks.
@@ -1182,19 +1180,12 @@ func (c *volumeController) markFailed(ctx context.Context, vol *types.Volume, re
 	return c.updateStatus(ctx, vol, types.VolumeStatusFailed, reason, message)
 }
 
-func (c *volumeController) markSelfUpdate(vol *types.Volume) {
-	c.internalUpdates.Store(volumeKey(vol.Namespace, vol.Name), time.Now())
-}
-
+// isSelfUpdate reports the controller's own status writes, which carry
+// their source on the event itself. Unlike a per-key marker this cannot
+// swallow someone else's write to the same volume, and nothing is left
+// behind when a write fails.
 func (c *volumeController) isSelfUpdate(ev store.WatchEvent) bool {
-	if ev.Type != store.WatchEventUpdated {
-		return false
-	}
-	key := volumeKey(ev.Namespace, ev.Name)
-	if _, ok := c.internalUpdates.LoadAndDelete(key); ok {
-		return true
-	}
-	return false
+	return ev.Type == store.WatchEventUpdated && ev.Source == store.EventSourceVolumeController
 }
 
 func volumeKey(ns, name string) string { return ns + "/" + name }
