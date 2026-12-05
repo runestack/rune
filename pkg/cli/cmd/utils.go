@@ -259,6 +259,15 @@ func applyTLSOptions(opts *client.ClientOptions, rawTarget string) {
 func tlsDecision(rawTarget, ctxServer string, ctxTLS bool, ctxPin, ctxCAFile string) (useTLS bool, pin, caFile string) {
 	same := sameServerAddr(rawTarget, ctxServer)
 	useTLS = same && ctxTLS
+	// A pin or CA on the context's own server implies TLS: it is meaningless
+	// over plaintext, and the client reads it only under TLS, so without this a
+	// caFingerprint set by hand (the obvious way to pin from the runed log)
+	// would be silently ignored and credentials sent in clear. There is no
+	// legitimate pinned-but-plaintext dial. Scoped to the same server, since a
+	// pin is bound to one host and never travels to an override target.
+	if same && (ctxPin != "" || ctxCAFile != "") {
+		useTLS = true
+	}
 	if strings.HasPrefix(rawTarget, "grpcs://") {
 		useTLS = true
 	}
@@ -293,6 +302,16 @@ func clearPinOnServerChange(ctx Context, newServer, contextName string) Context 
 			contextName)
 	}
 	return ctx
+}
+
+// serverAndTLSFromFlag interprets a --server value for storage: a grpcs://
+// scheme means TLS and is stripped to the bare host:port, so the stored
+// context carries an explicit tls: true rather than a scheme buried in the
+// server field (which only the read path's prefix check would honour). grpc://
+// and a bare host leave the TLS decision to the caller. Used by both `login`
+// and `context set` so they store a server the same way.
+func serverAndTLSFromFlag(server string) (addr string, tlsFromScheme bool) {
+	return ensureDefaultGRPCPort(server), strings.HasPrefix(server, "grpcs://")
 }
 
 // warnPlaintextCredential warns when a credential would cross a non-loopback
