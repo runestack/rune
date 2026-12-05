@@ -536,3 +536,34 @@ func TestContextSetUpperCaseGrpcsSetsTLS(t *testing.T) {
 		t.Fatalf("GRPCS:// stored server=%q tls=%v, want h:7863 + tls true", ctx.Server, ctx.TLS)
 	}
 }
+
+// A legacy grpcs:// context with no tls field must not drop to plaintext when
+// its server is moved to a different host — the scheme's TLS signal carries
+// over on save, just as an explicit tls: true would.
+func TestContextSetLegacyGrpcsServerChangeKeepsTLS(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: grpcs://h:7863
+    token: t
+`)
+	cmd := newContextSetCmd()
+	cmd.SetArgs([]string{"prod", "--server", "h2:7863", "--token", "t2"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context set: %v", err)
+	}
+	cfg, _ := loadContextConfig()
+	ctx := cfg.Contexts["prod"]
+	if !ctx.TLS || ctx.Server != "h2:7863" {
+		t.Fatalf("legacy grpcs:// host change saved server=%q tls=%v, want h2:7863 + tls true", ctx.Server, ctx.TLS)
+	}
+}
+
+// A legacy grpcs:// context whose server changes must still dial the new host
+// over TLS for the verify RPC, not send the token in clear.
+func TestLoginDialOptionsForcesTLSOnLegacyGrpcsServerChange(t *testing.T) {
+	o := loginDialOptions("h2:7863", Context{Server: "grpcs://h:7863"}, "t")
+	if !o.UseTLS {
+		t.Error("legacy grpcs:// context dialed a changed server in plaintext")
+	}
+}

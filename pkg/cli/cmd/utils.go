@@ -284,17 +284,18 @@ func tlsDecision(rawTarget, ctxServer string, ctxTLS bool, ctxPin, ctxCAFile str
 // target context's TLS (not the ambient one). tlsDecision handles the
 // same-server case (including a stored grpcs:// and a pin/CA implying TLS).
 // When the target host differs from the stored server the pin no longer
-// applies, but any TLS signal on the old context — explicit tls, or a pin/CA
-// that implied it — means the new server is almost certainly TLS too, so TLS
-// is forced on (unpinned) rather than sending the verify RPC in clear. tok is
-// the bearer ("" for the no-auth enroll/refresh dials).
+// applies, but any TLS signal on the old context — explicit tls, a pin/CA that
+// implied it, or a grpcs:// stored server — means the new server is almost
+// certainly TLS too, so TLS is forced on (unpinned) rather than sending the
+// verify RPC in clear. tok is the bearer ("" for the no-auth enroll/refresh
+// dials).
 func loginDialOptions(server string, tctx Context, tok string) *client.ClientOptions {
 	o := client.DefaultClientOptions()
 	o.Address = ensureDefaultGRPCPort(server)
 	o.Token = tok
 	o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile)
 	serverChanged := tctx.Server != "" && !sameServerAddr(server, tctx.Server)
-	if serverChanged && (tctx.TLS || tctx.CAFingerprint != "" || tctx.CAFile != "") {
+	if serverChanged && (tctx.TLS || tctx.CAFingerprint != "" || tctx.CAFile != "" || schemeIsTLS(tctx.Server)) {
 		o.UseTLS = true
 	}
 	return o
@@ -346,18 +347,17 @@ func clearPinOnServerChange(ctx Context, newServer, contextName string) Context 
 // resolveSavedServer computes the host:port and tls to store for a --server
 // value. A TLS scheme (grpcs://, https://) is stripped to the bare host:port
 // and recorded as an explicit tls: true, so the stored context carries the
-// intent in a field rather than a scheme buried in the server value. It also
-// preserves TLS when the previously stored server was a TLS scheme for the
-// same host, so re-running login/context set with a bare host does not drop a
-// legacy grpcs:// context to plaintext. Shared by `login` and `context set`.
+// intent in a field rather than a scheme buried in the server value. A stored
+// TLS scheme carries TLS over even when the host changes: a scheme-only TLS
+// signal must survive a server change just as an explicit tls: true does, or a
+// legacy grpcs:// context would drop to plaintext on the first `context set` /
+// `login` that moves it. Shared by `login` and `context set`.
 func resolveSavedServer(oldServer, newServer string) (addr string, tls bool) {
 	addr = ensureDefaultGRPCPort(newServer)
-	// Store tls: true when the new value carries a TLS scheme, or when the
-	// previously stored server did for the same host — otherwise stripping the
-	// scheme on save would silently drop a legacy grpcs:// context to plaintext.
-	// Never returns false for an explicit tls (callers only ever set, never
-	// clear, from this).
-	tls = schemeIsTLS(newServer) || (schemeIsTLS(oldServer) && sameServerAddr(newServer, oldServer))
+	// Store tls: true when either the new value or the previously stored server
+	// carries a TLS scheme. Never returns false for an explicit tls (callers
+	// only ever set, never clear, from this).
+	tls = schemeIsTLS(newServer) || schemeIsTLS(oldServer)
 	return addr, tls
 }
 
