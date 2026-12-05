@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/cli/utils"
 	"github.com/runestack/rune/pkg/types"
@@ -171,22 +172,15 @@ func lintFile(filePath string, data []byte) (*format.ErrorFormatter, int) {
 
 	// Initial detection and linting
 	runDetectionAndLint := func() {
-		// Check if the file is a rune config file
-		isRuneConfig, detectErr := types.IsRuneConfigFile(filePath)
-		if detectErr != nil {
-			formatter.PrintError(fmt.Sprintf("failed to inspect file: %v", detectErr), formatter.ExtractLineNumber(detectErr.Error()))
-			return
-		}
-		if isRuneConfig {
-			if rf, err := types.ParseRuneFile(filePath); err != nil {
-				formatter.PrintError(err.Error(), formatter.ExtractLineNumber(err.Error()))
-			} else {
-				if errs := rf.Lint(); len(errs) > 0 {
-					for _, e := range errs {
-						ln := formatter.ExtractLineNumber(e.Error())
-						formatter.PrintError(e.Error(), ln)
-					}
+		if config.IsRunefile(filePath, formatter.FileData) {
+			// Judged by this CLI's copy of runed's config schema, so a CLI on
+			// another release than the server can disagree about known keys.
+			for _, f := range config.LintFile(filePath, formatter.FileData) {
+				ln := f.Line
+				if ln == 0 {
+					ln = formatter.ExtractLineNumber(f.Message)
 				}
+				formatter.PrintError(f.Message, ln)
 			}
 			return
 		}
