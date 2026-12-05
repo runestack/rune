@@ -1533,3 +1533,31 @@ func TestSubsystem_LoadsParkedFileFromEarlierVersion(t *testing.T) {
 		Target: "/var/lib/rune/mounts/prod/data-db-0",
 	}, p.rec)
 }
+
+// A flush that never returns must not hold up shutdown, even for a caller
+// with no deadline (the start-failure rollback): the mounts are still
+// recorded for the next start.
+func TestSubsystem_StopDoesNotWaitForeverOnFlush(t *testing.T) {
+	orig := flushVolume
+	block := make(chan struct{})
+	flushVolume = func(string) error { <-block; return nil }
+	t.Cleanup(func() { close(block); flushVolume = orig })
+
+	ts := store.NewTestStore()
+	drv := &fakeDriver{name: "fake"}
+	root := t.TempDir()
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	sub := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, sub.Start(ctx))
+
+	done := make(chan struct{})
+	go func() { _ = sub.Stop(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(keepFlushTimeout + 2*time.Second):
+		t.Fatal("Stop waited on a flush that never returns")
+	}
+	assert.Len(t, parkedRecords(t, root), 1, "the mount is recorded regardless")
+}

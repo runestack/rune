@@ -161,17 +161,20 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		// path verbatim). The resolver-first path is what makes
 		// future block-device drivers (do-volume, ...) usable.
 		var driverConfigs map[string]map[string]any
+		releaseOnStop := false
 		if appCfg != nil {
 			driverConfigs = appCfg.Storage.Drivers
+			releaseOnStop = appCfg.Storage.ReleaseVolumesOnStop
 		}
 		nodeHostname, _ := os.Hostname()
 		volSub, vsErr := volsub.New(volsub.Config{
-			Store:        stateStore,
-			NodeID:       a.Identity().NodeID,
-			NodeHostname: nodeHostname,
-			Lookup:       makeAgentDriverLookup(stateStore, driverConfigs),
-			SecretLookup: newStoreSecretLookup(stateStore),
-			Logger:       logger.WithComponent("agent.volumes"),
+			Store:         stateStore,
+			NodeID:        a.Identity().NodeID,
+			NodeHostname:  nodeHostname,
+			Lookup:        makeAgentDriverLookup(stateStore, driverConfigs),
+			SecretLookup:  newStoreSecretLookup(stateStore),
+			ReleaseOnStop: releaseOnStop,
+			Logger:        logger.WithComponent("agent.volumes"),
 		})
 		if vsErr != nil {
 			return fmt.Errorf("agent volumes: %w", vsErr)

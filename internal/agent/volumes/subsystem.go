@@ -172,11 +172,12 @@ type Subsystem struct {
 	// Cleared when the volume comes up. Guarded by stateMu.
 	lastErr map[string]mountFailure
 
-	// parked holds disks whose teardown left them attached (still
-	// mounted somewhere, or the detach failed), keyed by handle. Once
-	// untracked, nothing else would ever retry them, so the retry tick
-	// does. Mirrored to parkedFile so a restart does not forget them.
-	// Guarded by stateMu.
+	// parked holds disks attached to this node that nothing tracks,
+	// keyed by handle: ones whose teardown left them attached (still
+	// mounted somewhere, or the detach failed), and ones Stop kept
+	// mounted for the next start. A bring-up unparks a disk; the retry
+	// tick releases the rest once no longer wanted. Mirrored to
+	// parkedFile so a restart does not forget them. Guarded by stateMu.
 	parked map[driver.VolumeHandle]*parkedDisk
 
 	// saveMu serialises writes of parkedFile: drainMounts parks from
@@ -313,8 +314,9 @@ func (s *Subsystem) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop tears down the watch and unmounts every tracked volume. Safe
-// to call after a failed Start.
+// Stop tears down the watch and leaves every tracked volume mounted for
+// the next start (see keepMounts), or with ReleaseOnStop unmounts and
+// detaches them. Safe to call after a failed Start.
 func (s *Subsystem) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started || s.stopped {
@@ -374,25 +376,30 @@ func (s *Subsystem) keepMounts(ctx context.Context, tracked map[string]trackedMo
 	if len(tracked) == 0 {
 		return
 	}
+	flush := flushVolume
 	var wg sync.WaitGroup
 	for id, m := range tracked {
 		wg.Add(1)
 		go func(id string, m trackedMount) {
 			defer wg.Done()
-			if err := mountsync.Sync(string(m.Target)); err != nil {
+			if err := flush(string(m.Target)); err != nil {
 				s.log.Warn("Could not flush volume before shutdown",
 					log.Str("volume_id", id), log.Str("target", string(m.Target)), log.Err(err))
 			}
 		}(id, m)
 	}
-	// The flush is unbounded, as it is on unmount; the budget only
-	// decides whether shutdown waits for it.
+	// The volumes stay mounted, so the kernel keeps writing back after
+	// runed exits; the flush only narrows what a power-off right after
+	// would lose. It is capped on its own so it cannot spend the shutdown
+	// budget the subsystems stopping after this one share.
+	flushCtx, cancel := context.WithTimeout(ctx, keepFlushTimeout)
+	defer cancel()
 	flushed := make(chan struct{})
 	go func() { wg.Wait(); close(flushed) }()
 	select {
 	case <-flushed:
-	case <-ctx.Done():
-		s.log.Warn("Shutdown budget spent while flushing volumes; they stay mounted regardless",
+	case <-flushCtx.Done():
+		s.log.Warn("Stopped waiting for volumes to flush; they stay mounted and the kernel keeps writing back",
 			log.Int("volumes", len(tracked)))
 	}
 
@@ -405,6 +412,12 @@ func (s *Subsystem) keepMounts(ctx context.Context, tracked map[string]trackedMo
 	s.saveParked()
 	s.log.Info("Volumes left mounted across shutdown", log.Int("volumes", len(tracked)))
 }
+
+// keepFlushTimeout caps how long Stop waits for kept volumes to flush.
+const keepFlushTimeout = 3 * time.Second
+
+// flushVolume flushes a mounted filesystem; replaced in tests.
+var flushVolume = mountsync.Sync
 
 // drainMounts tears down every tracked mount concurrently.
 //

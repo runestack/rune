@@ -279,7 +279,7 @@ func (s *Subsystem) loadParked() {
 	}
 	s.stateMu.Unlock()
 	if len(recs) > 0 {
-		s.log.Warn("Volume disks left attached by a previous run; will retry teardown unless in use",
+		s.log.Info("Volume disks recorded by the previous run; adopting those still bound here, releasing the rest",
 			log.Int("disks", len(recs)))
 	}
 }

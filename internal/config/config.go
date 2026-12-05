@@ -199,6 +199,12 @@ type Storage struct {
 	// driver layer; per-driver enforcement is a separate slice.
 	AllowCreateMissing bool `yaml:"allowCreateMissing,omitempty"`
 
+	// ReleaseVolumesOnStop, when true, makes runed unmount and detach
+	// every volume when it stops, for a node being decommissioned. By
+	// default volumes stay mounted for the containers that outlive runed,
+	// and the next start adopts them.
+	ReleaseVolumesOnStop bool `yaml:"releaseVolumesOnStop,omitempty"`
+
 	Drivers map[string]map[string]any `yaml:"drivers,omitempty"`
 }
 

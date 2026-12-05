@@ -74,6 +74,7 @@ storage:
   defaultStorageClass: do-block-ssd
   preserveOnDelete: true
   allowCreateMissing: true
+  releaseVolumesOnStop: true
 `), 0o600))
 
 	cfg, err := Load(path)
@@ -82,6 +83,7 @@ storage:
 	assert.Equal(t, "do-block-ssd", *cfg.Storage.DefaultStorageClass)
 	assert.True(t, cfg.Storage.PreserveOnDelete)
 	assert.True(t, cfg.Storage.AllowCreateMissing)
+	assert.True(t, cfg.Storage.ReleaseVolumesOnStop)
 }
 
 // TestLoad_StorageDefaultStorageClassEmpty verifies the explicit
