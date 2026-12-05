@@ -2,6 +2,7 @@ package releasectl
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/runestack/rune/pkg/log"
@@ -20,6 +21,20 @@ import (
 type conflictStore struct {
 	*store.BadgerStore
 	inject func()
+	// volumeGetErr, when set, fails volume reads after the first
+	// volumeGetsOK of them.
+	volumeGetErr error
+	volumeGetsOK int
+}
+
+func (s *conflictStore) Get(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}) error {
+	if rt == types.ResourceTypeVolume && s.volumeGetErr != nil {
+		if s.volumeGetsOK == 0 {
+			return s.volumeGetErr
+		}
+		s.volumeGetsOK--
+	}
+	return s.BadgerStore.Get(ctx, rt, ns, name, target)
 }
 
 func (s *conflictStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
@@ -171,4 +186,24 @@ func TestRecords_OnlyNotFoundIsAbsent(t *testing.T) {
 	assert.Error(t, err, "a closed store is not an absent release")
 	assert.False(t, found)
 	assert.Error(t, recs.Save(ctx, &types.Release{Name: "app", Namespace: "default"}))
+}
+
+// The cast's class check takes only a missing volume as "the cast creates
+// it". A store that fails after planning read the volume fails the cast
+// before anything is recorded.
+func TestCast_ClassCheckFailsOnAVolumeLookupError(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	cs.volumeGetErr = errors.New("store unavailable")
+	cs.volumeGetsOK = 1 // planning's lookup succeeds; the class check's fails
+
+	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+	_, _, err := c.Cast(ctx, release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: vol}}},
+		Payloads{Volumes: map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "1Gi"}}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "store unavailable")
+	_, found, gerr := (&records{repo: c.releases}).Get(ctx, "default", "app")
+	require.NoError(t, gerr)
+	assert.False(t, found, "nothing was recorded")
 }

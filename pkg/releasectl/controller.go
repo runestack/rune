@@ -159,8 +159,11 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 				continue
 			}
 			stored, err := c.volumes.Get(ctx, v.Namespace, v.Name)
-			if err != nil {
+			if store.IsNotFoundError(err) {
 				continue // absent: the cast creates it
+			}
+			if err != nil {
+				return err
 			}
 			if err := c.volumes.CheckStorageClassChange(ctx, stored, v); err != nil {
 				return err
