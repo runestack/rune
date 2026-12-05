@@ -7,9 +7,38 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"strings"
+	"time"
 
 	"google.golang.org/grpc/credentials"
 )
+
+// IsCertUntrusted reports whether err is a TLS certificate verification
+// failure — an untrusted or self-signed cert, a name mismatch, or an expired
+// cert — as opposed to a transport, auth, or wrong-pin error. A pinned dial
+// reports a mismatch with its own clear message, which this does not match.
+// gRPC often flattens the handshake error to a string, so after unwrapping to
+// the x509/tls types this falls back to the stable core of that message.
+func IsCertUntrusted(err error) bool {
+	if err == nil {
+		return false
+	}
+	var (
+		cve     *tls.CertificateVerificationError
+		ua      x509.UnknownAuthorityError
+		host    x509.HostnameError
+		invalid x509.CertificateInvalidError
+	)
+	if errors.As(err, &cve) || errors.As(err, &ua) || errors.As(err, &host) || errors.As(err, &invalid) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "x509:") ||
+		strings.Contains(msg, "tls: failed to verify certificate") ||
+		strings.Contains(msg, "certificate signed by unknown authority")
+}
 
 // pinnedTransportCreds verifies the server by the SPKI fingerprint pin alone,
 // skipping hostname and chain verification. The server certificate is
@@ -38,6 +67,35 @@ func pinnedTransportCreds(pin string) (credentials.TransportCredentials, error) 
 			return nil
 		},
 	}), nil
+}
+
+// PreflightServerCert completes a TLS handshake to address with a short
+// deadline, returning the certificate verification error (if any) at once.
+// gRPC retries a failed handshake as if it were temporary and only gives up at
+// its dial deadline, reporting a bare "context deadline exceeded"; running this
+// first lets an interactive command surface an untrusted self-signed cert in a
+// second with the real cause. caFile, when set, is the trust root; otherwise
+// the system roots apply. It is only meaningful for the no-pin path — a pinned
+// dial verifies by SPKI, not chain — so callers skip it when a pin is set.
+func PreflightServerCert(address, caFile string, timeout time.Duration) error {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return fmt.Errorf("read CA file %s: %w", caFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return fmt.Errorf("no certificates found in CA file %s", caFile)
+		}
+		cfg.RootCAs = pool
+	}
+	host := strings.TrimPrefix(strings.TrimPrefix(address, "grpcs://"), "grpc://")
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", host, cfg)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
 }
 
 // parsePin decodes a "sha256:<hex>" pin into its 32 raw bytes.

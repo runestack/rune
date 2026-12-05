@@ -1,10 +1,17 @@
 package cmd
 
 import (
+	"bytes"
+	"crypto/x509"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/runestack/rune/pkg/api/client"
 	"github.com/spf13/viper"
 )
 
@@ -320,5 +327,116 @@ contexts:
 	}
 	if !ctx.TLS || ctx.CAFingerprint != "sha256:abcd" {
 		t.Fatalf("login erased TLS fields: %+v", ctx)
+	}
+}
+
+// loginDialOptions uses the target context's TLS, forces TLS on (no pin) when
+// the server changed but the context was TLS, and keeps plaintext otherwise.
+func TestLoginDialOptions(t *testing.T) {
+	tlsCtx := Context{Server: "prodhost:7863", TLS: true, CAFingerprint: "sha256:abcd", CAFile: "/ca.pem"}
+	cases := []struct {
+		name    string
+		server  string
+		tctx    Context
+		wantTLS bool
+		wantPin string
+	}{
+		{"same server keeps tls+pin", "prodhost:7863", tlsCtx, true, "sha256:abcd"},
+		{"server change forces tls, drops pin", "newhost:7863", tlsCtx, true, ""},
+		{"server change on a plaintext context stays plaintext", "newhost:7863", Context{Server: "prodhost:7863"}, false, ""},
+		{"new context (no stored server) does not force tls", "newhost:7863", Context{}, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := loginDialOptions(tc.server, tc.tctx, "tok")
+			if o.UseTLS != tc.wantTLS || o.TLSPinSHA256 != tc.wantPin {
+				t.Errorf("loginDialOptions(%q) tls=%v pin=%q, want tls=%v pin=%q",
+					tc.server, o.UseTLS, o.TLSPinSHA256, tc.wantTLS, tc.wantPin)
+			}
+			if o.Token != "tok" {
+				t.Errorf("token = %q", o.Token)
+			}
+		})
+	}
+}
+
+// shouldWarnPlaintextSecret warns only for a plaintext, non-loopback dial that
+// the target context hasn't opted out of with insecurePlaintext.
+func TestShouldWarnPlaintextSecret(t *testing.T) {
+	plain := &client.ClientOptions{Address: "remote:7863"}
+	if !shouldWarnPlaintextSecret(plain, false) {
+		t.Error("want a warning for a plaintext non-loopback secret dial")
+	}
+	if shouldWarnPlaintextSecret(plain, true) {
+		t.Error("insecurePlaintext should suppress the secret warning")
+	}
+	if shouldWarnPlaintextSecret(&client.ClientOptions{Address: "remote:7863", UseTLS: true}, false) {
+		t.Error("no warning when TLS is on")
+	}
+	if shouldWarnPlaintextSecret(&client.ClientOptions{Address: "127.0.0.1:7863"}, false) {
+		t.Error("no warning for a loopback dial")
+	}
+}
+
+// loginConnectError points at the trust flow for an untrusted certificate and
+// stays generic for any other dial failure.
+func TestLoginConnectError(t *testing.T) {
+	certErr := fmt.Errorf("dial: %w", x509.UnknownAuthorityError{})
+	msg := loginConnectError("newhost:7863", "prod", certErr).Error()
+	if !strings.Contains(msg, "context trust prod") || !strings.Contains(msg, "--no-verify") {
+		t.Errorf("untrusted-cert error lacks the trust hint: %s", msg)
+	}
+	generic := loginConnectError("newhost:7863", "prod", errors.New("connection refused")).Error()
+	if strings.Contains(generic, "context trust") {
+		t.Errorf("a non-cert error should not get the trust hint: %s", generic)
+	}
+}
+
+// The plaintext-credential warning in the verify path follows the LOGIN TARGET
+// context, not the ambient current one: current "staging" opts into
+// insecurePlaintext, target "prod" does not, so the warning must still appear.
+func TestLoginVerifyWarnFollowsTargetContext(t *testing.T) {
+	loginDialTimeout = 2 * time.Second
+	t.Cleanup(func() { loginDialTimeout = 30 * time.Second })
+	writeCLIConfig(t, `current-context: staging
+contexts:
+  staging:
+    server: 127.0.0.1:7863
+    insecurePlaintext: true
+  prod:
+    server: nonexistent.invalid:7863
+    token: existing
+`)
+	cmd := newLoginCmd()
+	var errBuf bytes.Buffer
+	cmd.SetErr(&errBuf)
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetArgs([]string{"prod", "--token", "new"}) // verify path; dial then fails
+	_ = cmd.Execute()
+	if !strings.Contains(errBuf.String(), "plaintext gRPC to nonexistent.invalid:7863") {
+		t.Fatalf("expected a plaintext-credential warning for target context prod, got: %q", errBuf.String())
+	}
+}
+
+// The enroll/refresh secret warning likewise follows the target context.
+func TestLoginEnrollWarnFollowsTargetContext(t *testing.T) {
+	loginDialTimeout = 2 * time.Second
+	t.Cleanup(func() { loginDialTimeout = 30 * time.Second })
+	writeCLIConfig(t, `current-context: staging
+contexts:
+  staging:
+    server: 127.0.0.1:7863
+    insecurePlaintext: true
+  prod:
+    server: nonexistent.invalid:7863
+`)
+	cmd := newLoginCmd()
+	var errBuf bytes.Buffer
+	cmd.SetErr(&errBuf)
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetArgs([]string{"prod", "--enroll", "code123"})
+	_ = cmd.Execute()
+	if !strings.Contains(errBuf.String(), "enrollment/refresh secret over plaintext gRPC to nonexistent.invalid:7863") {
+		t.Fatalf("expected an enroll secret warning for target context prod, got: %q", errBuf.String())
 	}
 }

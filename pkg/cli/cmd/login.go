@@ -102,31 +102,19 @@ If --set-current is provided, the new context will become the current context.`,
 					server = fmt.Sprintf("localhost:%d", internalConfig.DefaultGRPCPort)
 				}
 			}
-			// A different target host means the stored pin no longer applies,
-			// but a TLS context implies the new server is TLS too: dial TLS
-			// without a pin (warn-only posture; the user re-pins with `rune
-			// context trust`) rather than dropping to plaintext and failing the
-			// handshake against a TLS server.
-			serverChanged := tctx.Server != "" && !sameServerAddr(server, tctx.Server)
+			errOut := cmd.ErrOrStderr()
 			dialOpts := func(tok string) *client.ClientOptions {
-				o := client.DefaultClientOptions()
-				o.Address = ensureDefaultGRPCPort(server)
-				o.Token = tok
-				o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile)
-				if serverChanged && tctx.TLS {
-					o.UseTLS = true
-				}
-				return o
+				return loginDialOptions(server, tctx, tok)
 			}
 			dialNoAuth := func() (*client.Client, error) {
 				o := dialOpts("")
 				// No bearer, but the enrollment code / refresh grant in the RPC
 				// body are secrets, so warn on a plaintext non-loopback dial —
 				// honouring the target context's insecurePlaintext opt-out.
-				if !o.UseTLS && !tctx.InsecurePlaintext && !isLoopbackAddress(o.Address) {
-					fmt.Fprintf(os.Stderr, "warning: sending the enrollment/refresh secret over plaintext gRPC to %s\n", o.Address)
+				if shouldWarnPlaintextSecret(o, tctx.InsecurePlaintext) {
+					fmt.Fprintf(errOut, "warning: sending the enrollment/refresh secret over plaintext gRPC to %s\n", o.Address)
 				}
-				return client.NewClient(o)
+				return loginDial(o)
 			}
 
 			// RUNE-201 refresh-grant login: exchange the grant for an initial
@@ -139,7 +127,7 @@ If --set-current is provided, the new context will become the current context.`,
 				// the code never handled it.
 				api, err := dialNoAuth()
 				if err != nil {
-					return fmt.Errorf("failed to connect to server %s: %w", server, err)
+					return loginConnectError(server, contextName, err)
 				}
 				defer api.Close()
 
@@ -163,7 +151,7 @@ If --set-current is provided, the new context will become the current context.`,
 			} else if asRefresh {
 				api, err := dialNoAuth()
 				if err != nil {
-					return fmt.Errorf("failed to connect to server %s: %w", server, err)
+					return loginConnectError(server, contextName, err)
 				}
 				defer api.Close()
 
@@ -181,10 +169,10 @@ If --set-current is provided, the new context will become the current context.`,
 				// the target context's TLS settings and warning if the token
 				// would cross a plaintext non-loopback link.
 				o := dialOpts(token)
-				warnPlaintextCredential(o, tctx.InsecurePlaintext, contextName)
-				api, err := client.NewClient(o)
+				warnPlaintextCredential(errOut, o, tctx.InsecurePlaintext, contextName)
+				api, err := loginDial(o)
 				if err != nil {
-					return fmt.Errorf("failed to connect to server %s: %w", server, err)
+					return loginConnectError(server, contextName, err)
 				}
 				defer api.Close()
 

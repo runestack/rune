@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -297,8 +298,9 @@ func clearPinOnServerChange(ctx Context, newServer, contextName string) Context 
 // warnPlaintextCredential warns when a credential would cross a non-loopback
 // link in clear with TLS off, unless insecurePlaintext is set. It names the
 // context the caller is acting on (not necessarily the ambient one — login may
-// target a different context). Warn-only for now; a later release refuses.
-func warnPlaintextCredential(opts *client.ClientOptions, insecurePlaintext bool, contextName string) {
+// target a different context) and writes to w. Warn-only for now; a later
+// release refuses.
+func warnPlaintextCredential(w io.Writer, opts *client.ClientOptions, insecurePlaintext bool, contextName string) {
 	if opts.UseTLS || insecurePlaintext {
 		return
 	}
@@ -306,7 +308,7 @@ func warnPlaintextCredential(opts *client.ClientOptions, insecurePlaintext bool,
 		if contextName == "" {
 			contextName = "default"
 		}
-		fmt.Fprintf(os.Stderr,
+		fmt.Fprintf(w,
 			"warning: sending credentials over plaintext gRPC to %s; enable TLS with `rune context trust %s`, "+
 				"or set insecurePlaintext on the context to silence this.\n",
 			opts.Address, contextName)
@@ -316,10 +318,67 @@ func warnPlaintextCredential(opts *client.ClientOptions, insecurePlaintext bool,
 // warnIfPlaintextCredential is the ambient-context wrapper: the credential and
 // posture both come from the current context mirrored into viper.
 func warnIfPlaintextCredential(opts *client.ClientOptions) {
-	warnPlaintextCredential(opts, viper.GetBool("contexts.default.insecurePlaintext"), viper.GetString("current-context"))
+	warnPlaintextCredential(os.Stderr, opts, viper.GetBool("contexts.default.insecurePlaintext"), viper.GetString("current-context"))
 }
 
 func hasCredential(o *client.ClientOptions) bool { return o.Token != "" || o.RefreshToken != "" }
+
+// loginDialOptions builds the dial options for a login target, using the
+// target context's TLS (not the ambient one). When the target host differs
+// from the context's stored server the stored pin no longer applies, but a TLS
+// context implies the new server is TLS too, so TLS is forced on without a pin
+// (warn-only posture; the user re-pins with `rune context trust`) rather than
+// dropping to plaintext and failing the handshake against a TLS server. tok is
+// the bearer ("" for the no-auth enroll/refresh dials). The dial is opened via
+// loginDial, which preflights the cert so a bad one reports fast.
+func loginDialOptions(server string, tctx Context, tok string) *client.ClientOptions {
+	o := client.DefaultClientOptions()
+	o.Address = ensureDefaultGRPCPort(server)
+	o.Token = tok
+	o.DialTimeout = loginDialTimeout
+	o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile)
+	if tctx.Server != "" && !sameServerAddr(server, tctx.Server) && tctx.TLS {
+		o.UseTLS = true
+	}
+	return o
+}
+
+// shouldWarnPlaintextSecret reports whether a no-bearer enroll/refresh dial
+// would send the code/grant (secrets in the RPC body) in clear over a
+// non-loopback link, honouring the target context's insecurePlaintext opt-out.
+func shouldWarnPlaintextSecret(o *client.ClientOptions, insecurePlaintext bool) bool {
+	return !o.UseTLS && !insecurePlaintext && !isLoopbackAddress(o.Address)
+}
+
+// loginDialTimeout bounds a login dial. It is a var only so command tests can
+// shorten it and not block on an unreachable address.
+var loginDialTimeout = 30 * time.Second
+
+// loginDial preflights a no-pin TLS handshake so an untrusted server
+// certificate reports in a second (gRPC would otherwise retry the handshake
+// until its 30s dial deadline), then opens the gRPC client. The pin path
+// verifies by SPKI rather than chain, so it skips the preflight.
+func loginDial(o *client.ClientOptions) (*client.Client, error) {
+	if o.UseTLS && o.TLSPinSHA256 == "" {
+		if err := client.PreflightServerCert(o.Address, o.TLSCertFile, 5*time.Second); err != nil {
+			return nil, err
+		}
+	}
+	return client.NewClient(o)
+}
+
+// loginConnectError turns a login dial failure into an actionable message. An
+// untrusted server certificate (self-signed, name mismatch, expired) is the
+// common case for Rune's self-signed servers, so point the operator at the
+// trust flow rather than surfacing a raw handshake error.
+func loginConnectError(server, contextName string, err error) error {
+	if client.IsCertUntrusted(err) {
+		return fmt.Errorf("server certificate for %s isn't trusted: run `rune login %s --server %s --no-verify`, "+
+			"then `rune context trust %s` to pin it (or re-run with a CA you trust): %w",
+			server, contextName, server, contextName, err)
+	}
+	return fmt.Errorf("failed to connect to server %s: %w", server, err)
+}
 
 // isLoopbackAddress reports whether addr (host:port) targets loopback.
 func isLoopbackAddress(addr string) bool {
