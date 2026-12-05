@@ -487,3 +487,26 @@ func TestCast_AStaleRollbackDoesNotRecreateWhatAnUninstallPruned(t *testing.T) {
 		return err == nil
 	}, 500*time.Millisecond, 20*time.Millisecond, "the stale rollback recreated what the uninstall pruned")
 }
+
+// An uninstall taken over between two prunes leaves the second resource to
+// the new holder.
+func TestUninstall_StopsPruningOnceTheRecordIsTakenOver(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	a := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "a"}
+	b := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "b"}
+	data := map[string]string{"k": "v"}
+	_, _, err := c.Cast(ctx, release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: a}, {Ref: b}}}, Payloads{Configmaps: map[string]*types.Configmap{
+		a.Key(): {Name: "a", Namespace: "default", Data: data},
+		b.Key(): {Name: "b", Namespace: "default", Data: data},
+	}})
+	require.NoError(t, err)
+
+	cs.onDelete = overwriteRelease(t, cs, func(r *types.Release) { r.Operation = "a-later-cast" })
+	err = c.Uninstall(ctx, "default", "app", UninstallOptions{})
+	require.ErrorIs(t, err, release.ErrReleaseConflict)
+	_, errA := c.configs.Get(ctx, "default", "a")
+	_, errB := c.configs.Get(ctx, "default", "b")
+	assert.True(t, (errA == nil) != (errB == nil), "exactly one was pruned before the takeover: a=%v b=%v", errA, errB)
+}
