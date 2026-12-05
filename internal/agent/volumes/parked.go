@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/store"
@@ -186,11 +187,27 @@ func (s *Subsystem) rebuildParked(ctx context.Context, rec parkedRecord) (tracke
 	if err != nil {
 		return trackedMount{}, err
 	}
+	// The record may predate a reboot. A stable by-id or by-uuid path
+	// still names the same disk; a kernel name like /dev/sdb may now be
+	// another, live volume. Without a stable path, teardown goes by the
+	// mount path alone and does not touch other mounts of a device.
+	dev := rec.Device
+	if dev != "" && !stableDevicePath(dev) {
+		s.log.Warn("Recorded device path is not stable across reboots; not using it for teardown",
+			log.Str("volume_id", rec.Key), log.Str("device", dev))
+		dev = ""
+	}
 	return trackedMount{
-		Driver: drv, Handle: driver.VolumeHandle(rec.Handle), Device: driver.DevicePath(rec.Device),
+		Driver: drv, Handle: driver.VolumeHandle(rec.Handle), Device: driver.DevicePath(dev),
 		Target: driver.MountTarget(rec.Target), OpCtx: opctx, RawParameters: rawParams,
 		VolumeNS: rec.Namespace, VolumeName: rec.Name, VolumeID: rec.VolumeID, StorageClass: rec.StorageClass,
 	}, nil
+}
+
+// stableDevicePath reports whether dev names the same disk across reboots.
+// Every cloud driver returns a /dev/disk/by-id path.
+func stableDevicePath(dev string) bool {
+	return strings.HasPrefix(dev, "/dev/disk/by-id/") || strings.HasPrefix(dev, "/dev/disk/by-uuid/")
 }
 
 func (s *Subsystem) parkedPath() string { return filepath.Join(s.cfg.MountRoot, parkedFile) }

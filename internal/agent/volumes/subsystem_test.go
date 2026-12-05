@@ -1554,10 +1554,43 @@ func TestSubsystem_StopDoesNotWaitForeverOnFlush(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() { _ = sub.Stop(context.Background()); close(done) }()
+	// Recorded before the flush: a stop killed mid-flush keeps track.
+	require.Eventually(t, func() bool { return len(parkedRecords(t, root)) == 1 },
+		keepFlushTimeout/2, 20*time.Millisecond, "the mount is recorded before the flush finishes")
 	select {
 	case <-done:
 	case <-time.After(keepFlushTimeout + 2*time.Second):
 		t.Fatal("Stop waited on a flush that never returns")
 	}
-	assert.Len(t, parkedRecords(t, root), 1, "the mount is recorded regardless")
+}
+
+func TestStableDevicePath(t *testing.T) {
+	for dev, want := range map[string]bool{
+		"/dev/disk/by-id/scsi-0DO_Volume_data":    true,
+		"/dev/disk/by-uuid/0b7c1e9e-3f2a":         true,
+		"/dev/sdb":                                false,
+		"/dev/nvme1n1":                            false,
+		"/dev/disk/by-path/pci-0000:00:04.0-scsi": false,
+	} {
+		assert.Equal(t, want, stableDevicePath(dev), dev)
+	}
+}
+
+// A record loaded after a reboot must not tear down by a kernel device
+// name, which may now be another, live volume. A by-id path is kept.
+func TestRebuildParkedDropsUnstableDevicePath(t *testing.T) {
+	sub, _, _ := newSubsystem(t, "node-a")
+	ctx := context.Background()
+	rec := parkedRecord{Key: "prod/data-db-0", Namespace: "prod", Name: "data-db-0", VolumeID: "data-db-0",
+		StorageClass: "fake", Handle: "h-data-db-0", Target: "/var/lib/rune/mounts/prod/data-db-0"}
+
+	rec.Device = "/dev/sdb"
+	m, err := sub.rebuildParked(ctx, rec)
+	require.NoError(t, err)
+	assert.Empty(t, m.Device, "a kernel name is not trusted after a reboot")
+
+	rec.Device = "/dev/disk/by-id/scsi-0DO_Volume_data"
+	m, err = sub.rebuildParked(ctx, rec)
+	require.NoError(t, err)
+	assert.Equal(t, driver.DevicePath(rec.Device), m.Device)
 }

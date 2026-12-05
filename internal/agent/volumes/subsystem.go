@@ -310,7 +310,8 @@ func (s *Subsystem) Start(ctx context.Context) error {
 	s.wg.Add(1)
 	go s.run(runCtx, watchCh)
 	s.log.Info("Volume subsystem started",
-		log.Str("mount_root", s.cfg.MountRoot))
+		log.Str("mount_root", s.cfg.MountRoot),
+		log.Bool("release_on_stop", s.cfg.ReleaseOnStop))
 	return nil
 }
 
@@ -376,6 +377,16 @@ func (s *Subsystem) keepMounts(ctx context.Context, tracked map[string]trackedMo
 	if len(tracked) == 0 {
 		return
 	}
+	// Recorded first: a stop that is killed during the flush below must
+	// not lose track of what it left mounted.
+	s.stateMu.Lock()
+	for id, m := range tracked {
+		m := m
+		s.parked[m.Handle] = &parkedDisk{rec: recordFor(id, m), m: &m, lastWarn: time.Now()}
+	}
+	s.stateMu.Unlock()
+	s.saveParked()
+
 	flush := flushVolume
 	var wg sync.WaitGroup
 	for id, m := range tracked {
@@ -402,14 +413,6 @@ func (s *Subsystem) keepMounts(ctx context.Context, tracked map[string]trackedMo
 		s.log.Warn("Stopped waiting for volumes to flush; they stay mounted and the kernel keeps writing back",
 			log.Int("volumes", len(tracked)))
 	}
-
-	s.stateMu.Lock()
-	for id, m := range tracked {
-		m := m
-		s.parked[m.Handle] = &parkedDisk{rec: recordFor(id, m), m: &m, lastWarn: time.Now()}
-	}
-	s.stateMu.Unlock()
-	s.saveParked()
 	s.log.Info("Volumes left mounted across shutdown", log.Int("volumes", len(tracked)))
 }
 
