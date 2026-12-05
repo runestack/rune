@@ -101,3 +101,14 @@ storage:
 	require.NotNil(t, cfg.Storage.DefaultStorageClass, "empty string should be preserved as *string, not nil")
 	assert.Equal(t, "", *cfg.Storage.DefaultStorageClass)
 }
+
+// releaseVolumesOnStop is read through its struct tag, so the unknown-key
+// check must not flag it.
+func TestLoadWithUnknownKeys_ReleaseVolumesOnStop(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runefile.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("storage:\n  releaseVolumesOnStop: true\n"), 0o600))
+	cfg, unknown, err := LoadWithUnknownKeys(path)
+	require.NoError(t, err)
+	assert.Empty(t, unknown)
+	assert.True(t, cfg.Storage.ReleaseVolumesOnStop)
+}
