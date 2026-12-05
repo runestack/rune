@@ -94,6 +94,9 @@ func (s *Subsystem) unpark(h driver.VolumeHandle) {
 // release tears a volume down and parks its disk if it stays attached.
 // Callers drop id from the mount table first.
 func (s *Subsystem) release(ctx context.Context, id string, m trackedMount) error {
+	// Checked before the teardown without holding the lock: safe only
+	// because the run goroutine is the one writer to s.mounts while
+	// running (Stop empties it before draining).
 	if s.diskStillTracked(m.Handle) {
 		return s.unmountOnly(ctx, id, m)
 	}

@@ -1815,3 +1815,45 @@ func TestSubsystem_ReleasingOldIDSparesSharedDisk(t *testing.T) {
 		})
 	}
 }
+
+// flakyGetStore fails every volume Get with an error other than not-found.
+type flakyGetStore struct{ *store.TestStore }
+
+func (s flakyGetStore) Get(ctx context.Context, rt types.ResourceType, ns, name string, out interface{}) error {
+	if rt == types.ResourceTypeVolume {
+		return errors.New("store unavailable")
+	}
+	return s.TestStore.Get(ctx, rt, ns, name, out)
+}
+
+// A store error is not "the row is gone": neither the delete event nor
+// the tick's orphan sweep may release on one.
+func TestSubsystem_StoreErrorDoesNotRelease(t *testing.T) {
+	for _, via := range []string{"delete event", "tick"} {
+		t.Run(via, func(t *testing.T) {
+			sub, ts, drv := newSubsystem(t, "node-a")
+			ctx := context.Background()
+			vol := boundVolume("v-1", "prod", "data", "node-a")
+			require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+			require.NoError(t, sub.initialReconcile(ctx))
+
+			sub.cfg.Store = flakyGetStore{ts}
+			if via == "tick" {
+				sub.cfg.Store = flakyEmptyStore{flakyGetStore{ts}}
+				require.Error(t, sub.initialReconcile(ctx))
+			} else {
+				require.Error(t, sub.handle(ctx, deleteEvent(vol, nil)))
+			}
+			_, d, _, u := drv.snapshot()
+			assert.Zero(t, u)
+			assert.Zero(t, d)
+			_, ok := sub.MountTargetFor(vol.MountKey())
+			assert.True(t, ok)
+		})
+	}
+}
+
+// flakyEmptyStore lists no volumes and fails every volume Get.
+type flakyEmptyStore struct{ flakyGetStore }
+
+func (flakyEmptyStore) ListAll(context.Context, types.ResourceType, interface{}) error { return nil }
