@@ -386,7 +386,7 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 		}
 		vol.Handle = string(handle)
 		c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-		return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "")
+		return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle)
 	}
 
 	sizeBytes, err := volumeSizeBytes(vol)
@@ -421,7 +421,7 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	// Stores a copy so subsequent mutations to `merged` don't leak.
 	vol.DriverParameters = copyStringMap(merged)
 	c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-	return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "")
+	return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters)
 }
 
 // handleProvisionFail records a Provision attempt failure, schedules a
@@ -1058,16 +1058,51 @@ func (c *volumeController) driverFor(name string) (driver.Driver, error) {
 	return d, nil
 }
 
-func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, status types.VolumeStatus, reason, message string) error {
+// provisioned names a field a reconcile produced, for updateStatus to write
+// along with the status. Only the call sites that just set one pass it.
+type provisioned func(stored, vol *types.Volume)
+
+func withHandle(stored, vol *types.Volume) { stored.Handle = vol.Handle }
+
+func withDriverParameters(stored, vol *types.Volume) {
+	stored.DriverParameters = vol.DriverParameters
+}
+
+// updateStatus writes the controller's status onto the volume as stored now,
+// not onto vol: vol was read before a Provision that can take minutes, and
+// writing it whole would undo whatever was written meanwhile, such as a
+// release adopting the volume or a cast resizing it. Only the lifecycle
+// fields, a defaulted StorageClassName and the fields named in also come from
+// vol. On success vol is refreshed to what was stored.
+func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, status types.VolumeStatus, reason, message string, also ...provisioned) error {
 	prev := vol.Status
-	vol.Status = status
-	vol.StatusReason = reason
-	vol.Message = message
-	vol.UpdatedAt = time.Now().UTC()
 	c.markSelfUpdate(vol)
-	if err := c.store.Update(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol); err != nil {
+	var stored types.Volume
+	err := c.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
+		stored.Status = status
+		stored.StatusReason = reason
+		stored.Message = message
+		stored.UpdatedAt = time.Now().UTC()
+		if stored.StorageClassName == "" {
+			stored.StorageClassName = vol.StorageClassName
+		}
+		for _, set := range also {
+			set(&stored, vol)
+		}
+		return nil
+	})
+	if err != nil {
+		c.internalUpdates.Delete(volumeKey(vol.Namespace, vol.Name))
+		if store.IsNotFoundError(err) && vol.Handle != "" {
+			// Deleted while provisioning: the row stays gone, but the driver
+			// already made storage that nothing now tracks.
+			c.logger.Warn("Volume deleted during provisioning; its storage is left behind",
+				log.Str("namespace", vol.Namespace), log.Str("name", vol.Name),
+				log.Str("handle", vol.Handle))
+		}
 		return fmt.Errorf("update volume %s/%s: %w", vol.Namespace, vol.Name, err)
 	}
+	*vol = stored
 	// Emit an event when the lifecycle phase actually changes —
 	// no-op transitions (re-asserting the same status) shouldn't
 	// flood the event log, and the recorder's fold would collapse
