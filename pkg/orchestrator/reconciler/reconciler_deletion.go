@@ -206,15 +206,31 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		// operator-managed `claim:` volumes, so no stale BoundClaim lingers.
 		if _, claimed := instanceNames[v.BoundClaim]; claimed || v.OwnerService == owner {
 			if v.BoundNode != "" || v.BoundClaim != "" {
-				v.BoundNode = ""
-				v.BoundClaim = ""
-				if v.Handle != "" {
-					v.Status = types.VolumeStatusAvailable
-				}
-				if err := r.store.Update(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, v); err != nil {
+				// On the record as stored, and only if it is still ours to
+				// release: it may have been rebound since it was listed, and
+				// other fields may have changed.
+				released := false
+				var stored types.Volume
+				err := r.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+					_, stillClaimed := instanceNames[stored.BoundClaim]
+					if !stillClaimed && stored.OwnerService != owner {
+						return store.ErrSkipUpdate
+					}
+					if stored.BoundNode == "" && stored.BoundClaim == "" {
+						return store.ErrSkipUpdate
+					}
+					stored.BoundNode = ""
+					stored.BoundClaim = ""
+					if stored.Handle != "" {
+						stored.Status = types.VolumeStatusAvailable
+					}
+					released = true
+					return nil
+				})
+				if err != nil {
 					r.logger.Warn("Failed to release volume bind state during teardown",
 						log.Str("volume", v.Name), log.Err(err))
-				} else {
+				} else if released {
 					unbound++
 				}
 			}

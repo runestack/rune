@@ -144,19 +144,16 @@ func (c *Controller) markVolumesInitialized(
 		if ns == "" {
 			ns = instance.Namespace
 		}
+		// Only InitializedFor, on the record as stored, so a concurrent
+		// write to the volume is not undone.
 		var vol types.Volume
-		if err := c.store.Get(ctx, types.ResourceTypeVolume, ns, m.VolumeName, &vol); err != nil {
-			c.logger.Warn("Init step succeeded but failed to load parent volume for InitializedFor",
-				log.Str("volume", ns+"/"+m.VolumeName),
-				log.Str("step", step.Name),
-				log.Err(err))
-			continue
-		}
-		if vol.InitializedFor == nil {
-			vol.InitializedFor = make(map[string]time.Time, 1)
-		}
-		vol.InitializedFor[serviceKey] = now
-		if err := c.store.Update(ctx, types.ResourceTypeVolume, ns, vol.Name, &vol); err != nil {
+		if err := c.store.UpdateFunc(ctx, types.ResourceTypeVolume, ns, m.VolumeName, &vol, func() error {
+			if vol.InitializedFor == nil {
+				vol.InitializedFor = make(map[string]time.Time, 1)
+			}
+			vol.InitializedFor[serviceKey] = now
+			return nil
+		}); err != nil {
 			c.logger.Warn("Failed to persist Volume.InitializedFor",
 				log.Str("volume", ns+"/"+m.VolumeName),
 				log.Str("step", step.Name),
