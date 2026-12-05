@@ -225,3 +225,22 @@ func TestVolumeController_DeletedMidProvisionIsProvisionedOnce(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // room for a replayed event to provision again
 	assert.Equal(t, 1, d.callCount(), "provisioned once")
 }
+
+// A class change that lands while the volume provisions under the old class
+// leaves storage from the old class's driver. The write records it under that
+// class, so delete reaches the right driver, and fails the volume.
+func TestUpdateStatus_ClassChangedDuringProvisionFailsTheVolume(t *testing.T) {
+	ctx, ts, c, held := staleWriteSetup(t)
+
+	changed := loadVolume(t, ts, "default", "data")
+	changed.StorageClassName = "fast"
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", changed))
+
+	held.Handle = "/made/by/local"
+	require.NoError(t, c.updateStatus(ctx, held, types.VolumeStatusAvailable, "", "", withHandle))
+	got := loadVolume(t, ts, "default", "data")
+	assert.Equal(t, types.VolumeStatusFailed, got.Status)
+	assert.Equal(t, "StorageClassChanged", got.StatusReason)
+	assert.Equal(t, "local", got.StorageClassName, "recorded under the class whose driver made it")
+	assert.Equal(t, "/made/by/local", got.Handle, "the storage stays tracked")
+}

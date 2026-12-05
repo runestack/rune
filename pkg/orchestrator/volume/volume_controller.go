@@ -1082,13 +1082,24 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 	c.markSelfUpdate(vol)
 	var stored types.Volume
 	err := c.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
+		status, reason, message := status, reason, message
+		switch {
+		case stored.StorageClassName == "":
+			stored.StorageClassName = vol.StorageClassName
+		case len(also) > 0 && vol.StorageClassName != "" && stored.StorageClassName != vol.StorageClassName:
+			// The class changed while this reconcile provisioned under the
+			// old one. Record the storage under the class whose driver made
+			// it, so delete and reclaim reach that driver, and fail the
+			// volume so the change is not silently half-applied.
+			message = fmt.Sprintf("storage was provisioned under storage class %q, but the volume was changed to %q meanwhile; "+
+				"a volume's class cannot change once it is provisioned", vol.StorageClassName, stored.StorageClassName)
+			status, reason = types.VolumeStatusFailed, "StorageClassChanged"
+			stored.StorageClassName = vol.StorageClassName
+		}
 		stored.Status = status
 		stored.StatusReason = reason
 		stored.Message = message
 		stored.UpdatedAt = time.Now().UTC()
-		if stored.StorageClassName == "" {
-			stored.StorageClassName = vol.StorageClassName
-		}
 		for _, set := range also {
 			set(&stored, vol)
 		}
@@ -1113,8 +1124,8 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 	// no-op transitions (re-asserting the same status) shouldn't
 	// flood the event log, and the recorder's fold would collapse
 	// them anyway. RUNE-126 Phase 2.
-	if prev != status {
-		c.emit(eventLevelForVolumeStatus(status), vol, reason, message)
+	if prev != vol.Status {
+		c.emit(eventLevelForVolumeStatus(vol.Status), vol, vol.StatusReason, vol.Message)
 	}
 	return nil
 }
