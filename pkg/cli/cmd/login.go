@@ -106,6 +106,23 @@ If --set-current is provided, the new context will become the current context.`,
 			dialOpts := func(tok string) *client.ClientOptions {
 				return loginDialOptions(server, tctx, tok)
 			}
+			// For a trust-hint on an untrusted cert: whether a CA was chosen
+			// (changes the advice), how the user authenticated (enroll/refresh
+			// can't re-run with --no-verify), and the credential flag to echo
+			// back so the suggested verify command is runnable.
+			caFileSet := dialOpts("").TLSCertFile != ""
+			enrollOrRefresh := enrollCode != "" || asRefresh
+			// These are CLI flag names echoed into a hint, not secrets.
+			credFlags := "--token <token>" //nolint:gosec // G101: flag name, not a credential
+			switch {
+			case tokenStdin:
+				credFlags = "--token-stdin" //nolint:gosec // G101: flag name, not a credential
+			case tokenFile != "":
+				credFlags = fmt.Sprintf("--token-file %s", tokenFile)
+			}
+			connectErr := func(err error) error {
+				return loginConnectError(server, contextName, credFlags, enrollOrRefresh, caFileSet, err)
+			}
 			dialNoAuth := func() (*client.Client, error) {
 				o := dialOpts("")
 				// No bearer, but the enrollment code / refresh grant in the RPC
@@ -127,7 +144,7 @@ If --set-current is provided, the new context will become the current context.`,
 				// the code never handled it.
 				api, err := dialNoAuth()
 				if err != nil {
-					return loginConnectError(server, contextName, err)
+					return connectErr(err)
 				}
 				defer api.Close()
 
@@ -151,7 +168,7 @@ If --set-current is provided, the new context will become the current context.`,
 			} else if asRefresh {
 				api, err := dialNoAuth()
 				if err != nil {
-					return loginConnectError(server, contextName, err)
+					return connectErr(err)
 				}
 				defer api.Close()
 
@@ -172,7 +189,7 @@ If --set-current is provided, the new context will become the current context.`,
 				warnPlaintextCredential(errOut, o, tctx.InsecurePlaintext, contextName)
 				api, err := loginDial(o)
 				if err != nil {
-					return loginConnectError(server, contextName, err)
+					return connectErr(err)
 				}
 				defer api.Close()
 

@@ -378,15 +378,42 @@ func TestShouldWarnPlaintextSecret(t *testing.T) {
 	}
 }
 
-// loginConnectError points at the trust flow for an untrusted certificate and
-// stays generic for any other dial failure.
+// loginConnectError tailors the hint to why the cert was rejected and how the
+// user authenticated, so every suggested command is runnable.
 func TestLoginConnectError(t *testing.T) {
-	certErr := fmt.Errorf("dial: %w", x509.UnknownAuthorityError{})
-	msg := loginConnectError("newhost:7863", "prod", certErr).Error()
-	if !strings.Contains(msg, "context trust prod") || !strings.Contains(msg, "--no-verify") {
-		t.Errorf("untrusted-cert error lacks the trust hint: %s", msg)
+	untrusted := fmt.Errorf("dial: %w", x509.UnknownAuthorityError{})
+	mismatch := fmt.Errorf("dial: %w", x509.HostnameError{Certificate: &x509.Certificate{}, Host: "wrong"})
+
+	// Verify path, TOFU: a runnable login + trust, carrying the credential flag.
+	verify := loginConnectError("newhost:7863", "prod", "--token-stdin", false, false, untrusted).Error()
+	if !strings.Contains(verify, "rune login prod --server newhost:7863 --token-stdin --no-verify") ||
+		!strings.Contains(verify, "context trust prod") {
+		t.Errorf("verify-path hint not runnable: %s", verify)
 	}
-	generic := loginConnectError("newhost:7863", "prod", errors.New("connection refused")).Error()
+
+	// Enroll/refresh can't re-run with --no-verify: must set + trust first.
+	enroll := loginConnectError("newhost:7863", "prod", "", true, false, untrusted).Error()
+	if !strings.Contains(enroll, "rune context set prod") || !strings.Contains(enroll, "context trust prod") {
+		t.Errorf("enroll hint lacks the set+trust flow: %s", enroll)
+	}
+	if strings.Contains(enroll, "--no-verify") {
+		t.Errorf("enroll hint wrongly suggests --no-verify: %s", enroll)
+	}
+
+	// A caFile was chosen: don't suggest pinning past the operator's CA.
+	withCA := loginConnectError("newhost:7863", "prod", "--token <token>", false, true, untrusted).Error()
+	if strings.Contains(withCA, "context trust") {
+		t.Errorf("caFile case should not suggest trust: %s", withCA)
+	}
+
+	// A hostname mismatch is not a trust problem.
+	hm := loginConnectError("newhost:7863", "prod", "--token-stdin", false, false, mismatch).Error()
+	if strings.Contains(hm, "context trust") || !strings.Contains(hm, "different name") {
+		t.Errorf("hostname mismatch got trust advice: %s", hm)
+	}
+
+	// Any non-cert failure stays generic.
+	generic := loginConnectError("newhost:7863", "prod", "--token-stdin", false, false, errors.New("connection refused")).Error()
 	if strings.Contains(generic, "context trust") {
 		t.Errorf("a non-cert error should not get the trust hint: %s", generic)
 	}

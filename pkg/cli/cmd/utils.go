@@ -360,24 +360,51 @@ var loginDialTimeout = 30 * time.Second
 // verifies by SPKI rather than chain, so it skips the preflight.
 func loginDial(o *client.ClientOptions) (*client.Client, error) {
 	if o.UseTLS && o.TLSPinSHA256 == "" {
+		// Only a definitive certificate problem is fatal here — surface it fast
+		// with a trust/mismatch hint. Any other preflight failure (an
+		// HTTPS_PROXY-only reachable server, a dns:/// target tls.Dial can't
+		// parse, a handshake slower than the preflight budget) is not
+		// conclusive: fall through to the real, proxy-aware gRPC dial, which is
+		// the single source of truth for reachability.
 		if err := client.PreflightServerCert(o.Address, o.TLSCertFile, 5*time.Second); err != nil {
-			return nil, err
+			if client.IsCertUntrusted(err) || client.IsCertHostnameMismatch(err) {
+				return nil, err
+			}
 		}
 	}
 	return client.NewClient(o)
 }
 
-// loginConnectError turns a login dial failure into an actionable message. An
-// untrusted server certificate (self-signed, name mismatch, expired) is the
-// common case for Rune's self-signed servers, so point the operator at the
-// trust flow rather than surfacing a raw handshake error.
-func loginConnectError(server, contextName string, err error) error {
-	if client.IsCertUntrusted(err) {
-		return fmt.Errorf("server certificate for %s isn't trusted: run `rune login %s --server %s --no-verify`, "+
-			"then `rune context trust %s` to pin it (or re-run with a CA you trust): %w",
+// loginConnectError turns a login dial failure into an actionable message.
+// The advice depends on why the certificate was rejected and how the user
+// authenticated, so that every command it prints actually runs:
+//   - a hostname mismatch is not a trust problem (don't suggest pinning);
+//   - with a caFile, the operator chose a CA, so point at the CA/host, not TOFU;
+//   - otherwise it is TOFU: the verify path can re-run with --no-verify and
+//     then pin, but an enroll/refresh dial can't be skipped (it mints the
+//     token), so those must create and pin the context first.
+//
+// credFlags reproduces the credential flag the user passed (a secret token
+// shown as a placeholder) so the suggested verify command is runnable.
+func loginConnectError(server, contextName, credFlags string, enrollOrRefresh, caFileSet bool, err error) error {
+	switch {
+	case client.IsCertHostnameMismatch(err):
+		return fmt.Errorf("server certificate for %s is valid for a different name; you are likely reaching the wrong host (check DNS) — this is not a trust problem, so do not pin it: %w",
+			server, err)
+	case client.IsCertUntrusted(err) && caFileSet:
+		return fmt.Errorf("server certificate for %s is not signed by the CA in the context's caFile; check the CA and that you are reaching the right host: %w",
+			server, err)
+	case client.IsCertUntrusted(err) && enrollOrRefresh:
+		return fmt.Errorf("server certificate for %s isn't trusted; the enrollment/refresh exchange can't be skipped, so create and pin the context first: "+
+			"`rune context set %s --server %s --token <token>` then `rune context trust %s`, then re-run: %w",
 			server, contextName, server, contextName, err)
+	case client.IsCertUntrusted(err):
+		return fmt.Errorf("server certificate for %s isn't trusted: run `rune login %s --server %s %s --no-verify`, "+
+			"then `rune context trust %s` to pin it (or pass a CA you trust): %w",
+			server, contextName, server, credFlags, contextName, err)
+	default:
+		return fmt.Errorf("failed to connect to server %s: %w", server, err)
 	}
-	return fmt.Errorf("failed to connect to server %s: %w", server, err)
 }
 
 // isLoopbackAddress reports whether addr (host:port) targets loopback.

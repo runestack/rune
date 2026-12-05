@@ -15,23 +15,41 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
-// IsCertUntrusted reports whether err is a TLS certificate verification
-// failure — an untrusted or self-signed cert, a name mismatch, or an expired
-// cert — as opposed to a transport, auth, or wrong-pin error. A pinned dial
-// reports a mismatch with its own clear message, which this does not match.
-// gRPC often flattens the handshake error to a string, so after unwrapping to
-// the x509/tls types this falls back to the stable core of that message.
-func IsCertUntrusted(err error) bool {
+// IsCertHostnameMismatch reports whether err is specifically a certificate
+// name mismatch — the cert is otherwise valid (often signed by a CA the
+// operator chose) but was issued for a different name than the host dialed,
+// e.g. DNS points at the wrong server. This is NOT a trust problem, so it is
+// kept separate from IsCertUntrusted: pinning past it (SPKI in place of chain
+// and hostname checks) would hide a real misconnection.
+func IsCertHostnameMismatch(err error) bool {
 	if err == nil {
+		return false
+	}
+	var host x509.HostnameError
+	if errors.As(err, &host) {
+		return true
+	}
+	return strings.Contains(err.Error(), "x509: certificate is valid for")
+}
+
+// IsCertUntrusted reports whether err is a TLS certificate verification
+// failure that trust-on-first-use can resolve — an untrusted or self-signed
+// cert, an unknown authority, or an expired cert — as opposed to a transport,
+// auth, or wrong-pin error, or a pure hostname mismatch (see
+// IsCertHostnameMismatch). A pinned dial reports a mismatch with its own clear
+// message, which this does not match. gRPC often flattens the handshake error
+// to a string, so after unwrapping to the x509/tls types this falls back to
+// the stable core of that message.
+func IsCertUntrusted(err error) bool {
+	if err == nil || IsCertHostnameMismatch(err) {
 		return false
 	}
 	var (
 		cve     *tls.CertificateVerificationError
 		ua      x509.UnknownAuthorityError
-		host    x509.HostnameError
 		invalid x509.CertificateInvalidError
 	)
-	if errors.As(err, &cve) || errors.As(err, &ua) || errors.As(err, &host) || errors.As(err, &invalid) {
+	if errors.As(err, &cve) || errors.As(err, &ua) || errors.As(err, &invalid) {
 		return true
 	}
 	msg := err.Error()

@@ -140,6 +140,51 @@ func TestPreflightServerCert_Untrusted(t *testing.T) {
 	}
 }
 
+func TestIsCertHostnameMismatch(t *testing.T) {
+	hm := fmt.Errorf("dial: %w", x509.HostnameError{Certificate: &x509.Certificate{}, Host: "wrong.example"})
+	if !IsCertHostnameMismatch(hm) {
+		t.Error("HostnameError not recognised as a mismatch")
+	}
+	if IsCertUntrusted(hm) {
+		t.Error("a hostname mismatch must not be classified as untrusted (would wrongly advise pinning)")
+	}
+	flat := errors.New("x509: certificate is valid for a.com, not b.com")
+	if !IsCertHostnameMismatch(flat) || IsCertUntrusted(flat) {
+		t.Error("flattened hostname-mismatch string misclassified")
+	}
+	ua := fmt.Errorf("dial: %w", x509.UnknownAuthorityError{})
+	if IsCertHostnameMismatch(ua) || !IsCertUntrusted(ua) {
+		t.Error("unknown authority misclassified")
+	}
+}
+
+// A non-certificate handshake failure (here, a plain TCP server that speaks no
+// TLS) must not be classified as a cert problem — loginDial relies on that to
+// fall through to the real proxy-aware gRPC dial instead of failing fast.
+func TestPreflightNonCertErrorNotFatal(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	err = PreflightServerCert(ln.Addr().String(), "", 2*time.Second)
+	if err == nil {
+		t.Fatal("expected a handshake error against a plain TCP listener")
+	}
+	if IsCertUntrusted(err) || IsCertHostnameMismatch(err) {
+		t.Fatalf("a non-cert handshake error was classified as a cert problem (would be fatal): %v", err)
+	}
+}
+
 // A trusted handshake (pin added to the preflight's roots) returns nil.
 func TestPreflightServerCert_Trusted(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
