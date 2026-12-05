@@ -144,7 +144,7 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 		// Verify's own bound plus time for the applies before it and the
 		// prunes after.
 		castTimeout: 20 * time.Minute,
-		castGrace:   2 * time.Minute,
+		castGrace:   release.CleanupTimeout,
 	}
 }
 
@@ -299,6 +299,8 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// subject. The deadline counts from the cast's start, as the lock's does.
 	execCtx, cancel := context.WithDeadline(authz.WithSystem(context.Background()), hold.Started.Add(c.castTimeout))
 	unlockOnReturn = false
+	// The caller gets a copy: Execute keeps writing the record it holds.
+	pending := deepCopy(prep.Release)
 	go func() {
 		defer unlock()
 		defer cancel()
@@ -309,7 +311,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 				log.Err(e))
 		}
 	}()
-	return prep.Release, prep.Plan, nil
+	return pending, prep.Plan, nil
 }
 
 // --- ReleaseRecords adapter over ReleaseRepo ---
@@ -346,7 +348,11 @@ func (r *records) Save(ctx context.Context, rel *types.Release, expect int) erro
 			return fmt.Errorf("%w: %s/%s is at revision %d, expected %d",
 				release.ErrReleaseConflict, rel.Namespace, rel.Name, cur.Revision, expect)
 		}
-		rel.CreatedAt = cur.CreatedAt
+		if expect == rel.Revision && cur.Operation != rel.Operation {
+			return fmt.Errorf("%w: %s/%s was taken over by another cast or uninstall",
+				release.ErrReleaseConflict, rel.Namespace, rel.Name)
+		}
+		rel.CreatedAt, rel.UpdatedAt = cur.CreatedAt, cur.UpdatedAt
 		*cur = *rel
 		return nil
 	})

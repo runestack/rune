@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/store"
@@ -91,9 +92,24 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		return err
 	}
 
-	// Mark uninstalling so a crash mid-prune is diagnosable.
-	if err := c.releases.SetStatus(ctx, namespace, name, types.ReleaseStatusUninstalling); err != nil {
-		c.log.Warn("failed to set uninstalling status", log.Str("release", name), log.Err(err))
+	// Take the record for this uninstall, and mark it so a crash mid-prune is
+	// diagnosable. A cast that lost its lock to this uninstall then fails its
+	// next write instead of reviving what this one pruned.
+	op := uuid.New().String()
+	err = c.releases.UpdateFunc(ctx, namespace, name, func(cur *types.Release) error {
+		if cur.Revision != rel.Revision {
+			return fmt.Errorf("%w: %s/%s moved to revision %d before uninstall of revision %d",
+				release.ErrReleaseConflict, namespace, name, cur.Revision, rel.Revision)
+		}
+		cur.Operation = op
+		cur.Status = types.ReleaseStatusUninstalling
+		return nil
+	})
+	if errors.Is(err, repos.ErrNotFound) {
+		return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
+	}
+	if err != nil {
+		return fmt.Errorf("mark %s/%s uninstalling: %w", namespace, name, err)
 	}
 
 	// Prune in reverse dependency order: services first, volumes last. We reuse
@@ -112,6 +128,14 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	}
 
 	if opts.Purge {
+		// Still check-then-delete: the store has no conditional delete.
+		cur, err := c.releases.GetByName(ctx, namespace, name)
+		if err != nil {
+			return fmt.Errorf("look up release %s/%s before purge: %w", namespace, name, err)
+		}
+		if cur.Operation != op {
+			return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
+		}
 		return c.releases.Delete(ctx, namespace, name)
 	}
 
@@ -120,9 +144,8 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	// Only if no cast landed meanwhile: its resources were not pruned, and
 	// clearing Owns would orphan them.
 	err = c.releases.UpdateFunc(ctx, namespace, name, func(cur *types.Release) error {
-		if cur.Revision != rel.Revision {
-			return fmt.Errorf("%w: %s/%s moved to revision %d during uninstall of revision %d",
-				release.ErrReleaseConflict, namespace, name, cur.Revision, rel.Revision)
+		if cur.Operation != op {
+			return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
 		}
 		cur.Owns = nil
 		cur.Status = types.ReleaseStatusUninstalled

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -71,8 +73,10 @@ type Applier interface {
 type ReleaseRecords interface {
 	Get(ctx context.Context, namespace, name string) (rel *types.Release, found bool, err error)
 	// Save writes rel only if the stored record is at revision expect, and
-	// expect 0 means no record may exist. Otherwise it returns
-	// ErrReleaseConflict and writes nothing.
+	// expect 0 means no record may exist. When expect is rel.Revision the
+	// write continues rel's own operation, so the stored Operation must
+	// match rel.Operation too. Otherwise it returns ErrReleaseConflict and
+	// writes nothing.
 	Save(ctx context.Context, rel *types.Release, expect int) error
 }
 
@@ -143,6 +147,7 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		Namespace:      spec.Namespace,
 		Status:         types.ReleaseStatusPending,
 		Revision:       revision,
+		Operation:      uuid.New().String(),
 		Source:         spec.Source,
 		Manifest:       spec.Manifest,
 		Values:         spec.Values,
@@ -209,7 +214,14 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 	return e.rel, nil
 }
 
+// CleanupTimeout bounds a failed cast's cleanup: the rollback and the failed
+// record. It runs past the cast's own deadline, since a cast that timed out
+// is exactly the one that needs it.
+const CleanupTimeout = 2 * time.Minute
+
 func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedChange, cause error) (*types.Release, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), CleanupTimeout)
+	defer cancel()
 	if e.spec.Atomic {
 		if rerr := revertChanges(ctx, applier, done); rerr != nil {
 			cause = errors.Join(cause,

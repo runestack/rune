@@ -72,21 +72,18 @@ func (r *ReleaseRepo) Update(ctx context.Context, rel *types.Release, opts ...st
 
 // UpdateFunc reads the stored release, runs mutate on it and writes it back
 // in one transaction, retrying on a conflicting write, so mutate always sees
-// the current record. mutate may run more than once. An error from mutate
-// aborts the write and is returned. Returns ErrNotFound if the release is
-// absent.
+// the current record, with UpdatedAt already stamped. mutate may run more
+// than once. An error from mutate aborts the write and is returned. Returns
+// ErrNotFound if the release is absent.
 func (r *ReleaseRepo) UpdateFunc(ctx context.Context, namespace, name string, mutate func(cur *types.Release) error) error {
 	var stored types.Release
-	entered := false
+	var mutateErr error
 	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeRelease, namespace, name, &stored, func() error {
-		entered = true
-		if err := mutate(&stored); err != nil {
-			return err
-		}
 		stored.UpdatedAt = time.Now()
-		return nil
+		mutateErr = mutate(&stored)
+		return mutateErr
 	})
-	if err != nil && !entered && store.IsNotFoundError(err) {
+	if err != nil && mutateErr == nil && store.IsNotFoundError(err) {
 		return fmt.Errorf("%w: %v", ErrNotFound, err)
 	}
 	return err

@@ -31,6 +31,9 @@ func (f *fakeRecords) Save(_ context.Context, rel *types.Release, expect int) er
 	if (ok && cur.Revision != expect) || (!ok && expect != 0) {
 		return ErrReleaseConflict
 	}
+	if ok && expect == rel.Revision && cur.Operation != rel.Operation {
+		return ErrReleaseConflict
+	}
 	cp := *rel
 	f.rels[rel.Namespace+"/"+rel.Name] = &cp
 	return nil
@@ -468,5 +471,47 @@ func TestExecute_RefusesToOverwriteANewerRevision(t *testing.T) {
 	}
 	if got := recs.rels["default/rel"]; got.Revision != 2 || got.Status != types.ReleaseStatusPending {
 		t.Errorf("revision 2's record must stand, got %+v", got)
+	}
+}
+
+// ctxApplier fails every call once its context has ended, as a real
+// orchestrator call may.
+type ctxApplier struct{ reverted []types.OwnerRef }
+
+func (a *ctxApplier) Apply(ctx context.Context, _ PlannedChange) error  { return ctx.Err() }
+func (a *ctxApplier) Prune(ctx context.Context, _ types.OwnerRef) error { return ctx.Err() }
+func (a *ctxApplier) Verify(ctx context.Context, _ []types.OwnerRef) error {
+	return ctx.Err()
+}
+func (a *ctxApplier) Revert(ctx context.Context, ref types.OwnerRef) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.reverted = append(a.reverted, ref)
+	return nil
+}
+
+// A cast that fails because its deadline passed is the one that most needs
+// its rollback, so the rollback must not run on that dead context.
+func TestExecute_AtomicRollbackOutlivesTheCastDeadline(t *testing.T) {
+	a := svcRef("default", "web")
+	recs := newFakeRecords()
+	prep, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a), Atomic: true,
+	}, recs, fakeLive{}, nil)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	applier := &ctxApplier{}
+	if _, err := prep.Execute(ctx, applier); err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("want a rolled-back failure, got %v", err)
+	}
+	if len(applier.reverted) != 1 {
+		t.Errorf("want the change reverted, got %v", applier.reverted)
+	}
+	if got := recs.rels["default/rel"]; got.Status != types.ReleaseStatusFailed {
+		t.Errorf("want the record failed, got %q", got.Status)
 	}
 }

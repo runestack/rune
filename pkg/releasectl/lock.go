@@ -20,13 +20,16 @@ type BusyError struct {
 }
 
 func (e *BusyError) Error() string {
-	ago := time.Since(e.Started).Round(time.Second)
+	what := "another cast"
 	if e.Op == opUninstall {
-		return fmt.Sprintf("an uninstall of %s/%s is in progress (revision %d, started %s ago); retry when it finishes",
-			e.Namespace, e.Name, e.Revision, ago)
+		what = "an uninstall"
 	}
-	return fmt.Sprintf("another cast of %s/%s is in progress (revision %d, started %s ago); retry when it finishes",
-		e.Namespace, e.Name, e.Revision, ago)
+	// Revision is 0 only for the moment before the holder has read the record.
+	detail := fmt.Sprintf("started %s ago", time.Since(e.Started).Round(time.Second))
+	if e.Revision > 0 {
+		detail = fmt.Sprintf("revision %d, %s", e.Revision, detail)
+	}
+	return fmt.Sprintf("%s of %s/%s is in progress (%s); retry when it finishes", what, e.Namespace, e.Name, detail)
 }
 
 func (e *BusyError) Is(target error) bool { return target == ErrReleaseBusy }

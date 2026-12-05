@@ -94,6 +94,7 @@ func TestCast_ASecondCastOfTheReleaseIsBusy(t *testing.T) {
 	rel, _, err := c.Cast(ctx, spec, p)
 	require.NoError(t, err, "the lock is free once the cast returns")
 	assert.Equal(t, 2, rel.Revision)
+	assert.False(t, rel.UpdatedAt.IsZero(), "the returned release carries the stored timestamps")
 }
 
 func TestCast_DetachHoldsTheLockUntilExecuteEnds(t *testing.T) {
@@ -178,6 +179,31 @@ func TestCast_TakesOverALockPastItsExpiry(t *testing.T) {
 		got, err := c.releases.GetByName(ctx, "default", "app")
 		return err != nil || got.Revision != 2 || got.Status != types.ReleaseStatusDeployed
 	}, 500*time.Millisecond, 20*time.Millisecond, "the stale cast's failure write must not land")
+}
+
+// An uninstall that takes over a stuck cast writes at the same revision the
+// cast holds. When the cast wakes, its write must still fail: otherwise it
+// records Owns for what the uninstall pruned.
+func TestUninstall_AStaleCastCannotReviveTheRecord(t *testing.T) {
+	c, o := newBlockingController(t, false)
+	c.castTimeout = 200 * time.Millisecond
+	c.castGrace = 100 * time.Millisecond
+	ctx := context.Background()
+	spec, p := webRelease(true)
+
+	_, _, err := c.Cast(ctx, spec, p)
+	require.NoError(t, err)
+	<-o.entered
+
+	time.Sleep(350 * time.Millisecond)
+	c.castTimeout = 10 * time.Second
+	require.NoError(t, c.Uninstall(ctx, "default", "app", UninstallOptions{}))
+
+	close(o.release)
+	assert.Never(t, func() bool {
+		got, err := c.releases.GetByName(ctx, "default", "app")
+		return err != nil || got.Status != types.ReleaseStatusUninstalled || len(got.Owns) != 0
+	}, 500*time.Millisecond, 20*time.Millisecond, "the stale cast's write must not land")
 }
 
 func TestReleaseLocks_AStaleUnlockKeepsTheNewHold(t *testing.T) {
@@ -271,7 +297,7 @@ func TestRecords_CreateRefusesAnExistingRecord(t *testing.T) {
 
 // A cast that lands while an uninstall prunes owns resources the uninstall
 // never saw. Clearing Owns then would orphan them.
-func TestUninstall_RefusesToClearOwnsAfterARevisionMoved(t *testing.T) {
+func TestUninstall_RefusesToClearOwnsAfterACastTookOver(t *testing.T) {
 	c, cs := newConflictController(t)
 	ctx := context.Background()
 	ref := castConfigRelease(t, c)
@@ -280,6 +306,7 @@ func TestUninstall_RefusesToClearOwnsAfterARevisionMoved(t *testing.T) {
 	cs.injectFor, cs.injectSkip = types.ResourceTypeRelease, 1 // after the status write
 	cs.inject = overwriteRelease(t, cs, func(r *types.Release) {
 		r.Revision = 2
+		r.Operation = "a-later-cast"
 		r.Owns = []types.OwnerRef{ref, other}
 	})
 	err := c.Uninstall(ctx, "default", "app", UninstallOptions{})
