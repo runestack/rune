@@ -45,7 +45,6 @@ type DockerExecStream struct {
 	exitCodeMutex sync.Mutex
 	exitCode      int
 	exitKnown     bool // exitCode came from a finished exec
-	exitErr       error
 }
 
 // errStreamClosed wraps io.ErrClosedPipe so callers can recognise a
@@ -234,11 +233,10 @@ func (s *DockerExecStream) ExitCode() (int, error) {
 	s.exitCodeMutex.Lock()
 	defer s.exitCodeMutex.Unlock()
 
+	// Only a finished exec's code is cached. Errors are not: a transient
+	// inspect failure must not answer every later call.
 	if s.exitKnown {
 		return s.exitCode, nil
-	}
-	if s.exitErr != nil {
-		return s.exitCode, s.exitErr
 	}
 
 	// After Close s.ctx is cancelled, but the exec may well have
@@ -253,8 +251,7 @@ func (s *DockerExecStream) ExitCode() (int, error) {
 	for {
 		resp, err := s.cli.ContainerExecInspect(ctx, s.execID)
 		if err != nil {
-			s.exitErr = fmt.Errorf("failed to inspect exec: %w", err)
-			return 0, s.exitErr
+			return 0, fmt.Errorf("failed to inspect exec: %w", err)
 		}
 
 		if !resp.Running {
@@ -266,8 +263,7 @@ func (s *DockerExecStream) ExitCode() (int, error) {
 		// context (probe timeout / Close) has fired.
 		select {
 		case <-ctx.Done():
-			s.exitErr = fmt.Errorf("exec did not complete: %w", ctx.Err())
-			return 0, s.exitErr
+			return 0, fmt.Errorf("exec did not complete: %w", ctx.Err())
 		case <-time.After(execInspectPollInterval):
 		}
 	}
@@ -340,7 +336,7 @@ func (s *DockerExecStream) startIOCopy() {
 		defer cancel()
 		resp, err := s.cli.ContainerExecInspect(ctx, s.execID)
 		if err != nil {
-			// Not cached as exitErr: ExitCode can still ask again.
+			// Not fatal: ExitCode asks again.
 			s.logger.Debug("Inspect after exec output ended failed", log.Err(err))
 			return
 		}

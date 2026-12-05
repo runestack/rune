@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -409,4 +410,23 @@ func TestDockerExecStream_ExitCodeAfterClose(t *testing.T) {
 	code, err := stream.ExitCode()
 	require.NoError(t, err)
 	assert.Equal(t, 3, code)
+}
+
+// One failed inspect must not answer every later call.
+func TestDockerExecStream_ExitCodeRecoversFromTransientInspectError(t *testing.T) {
+	mockClient := new(MockDockerClient)
+	mockClient.On("ContainerExecInspect", mock.Anything, "exec123").Return(0, false, errors.New("daemon busy")).Once()
+	mockClient.On("ContainerExecInspect", mock.Anything, "exec123").Return(5, false, nil)
+	r, w := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &DockerExecStream{
+		cli: mockClient, execID: "exec123", ctx: ctx, cancel: cancel, logger: log.NewLogger(),
+		stdout: &readWritePipe{reader: r, writer: w}, stderr: &readWritePipe{reader: r, writer: w},
+	}
+	_, err := stream.ExitCode()
+	require.Error(t, err)
+	code, err := stream.ExitCode()
+	require.NoError(t, err)
+	assert.Equal(t, 5, code)
 }
