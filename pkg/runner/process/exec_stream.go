@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,7 +21,7 @@ import (
 // stream rather than by exec.Cmd, so — unlike a cmd.StdoutPipe stream —
 // the stdout and stderr read ends are not released implicitly when the
 // process exits. The stdin write end is: the wait goroutine closes it on
-// exit, so a writer parked on a full pipe cannot wedge Close.
+// exit, releasing a writer parked on a full pipe.
 type ProcessExecStream struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -37,6 +38,9 @@ type ProcessExecStream struct {
 	exitErr       error
 	wg            sync.WaitGroup
 	doneCh        chan struct{}
+	// tty records that the client asked for a terminal. The process
+	// runner has no PTY, so Ctrl-D must be turned into end-of-input here.
+	tty bool
 }
 
 // NewProcessExecStream creates a new ProcessExecStream.
@@ -112,6 +116,7 @@ func NewProcessExecStream(
 		stdout:     stdoutR,
 		stderr:     stderrR,
 		doneCh:     make(chan struct{}),
+		tty:        options.TTY,
 	}
 
 	// Start the command
@@ -144,11 +149,9 @@ func NewProcessExecStream(
 		err := cmd.Wait()
 
 		// Mirror what exec.Cmd does with its own pipes: release the
-		// parent's stdin write end as soon as the child is gone.
-		// Without this, a Write parked on a full stdin pipe would stay
-		// parked forever holding s.mutex, and Close — which needs that
-		// mutex before it can cancel and clean up — would wedge behind
-		// it for the life of the process.
+		// parent's stdin write end as soon as the child is gone, so a
+		// Write parked on a full stdin pipe (a grandchild holding it,
+		// not reading) returns then rather than at Close.
 		closeFiles(stream.stdin)
 
 		stream.exitCodeMutex.Lock()
@@ -178,14 +181,22 @@ func NewProcessExecStream(
 }
 
 // Write sends data to the standard input of the process.
+// It does not hold the mutex while writing: a process that is not
+// reading stdin blocks the write, and Close, which unblocks it by
+// closing stdin, must still be able to run.
 func (s *ProcessExecStream) Write(p []byte) (n int, err error) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
 	if s.closed.Load() {
 		return 0, fmt.Errorf("exec stream is closed")
 	}
-
+	// A terminal turns Ctrl-D into end-of-input; a plain pipe would pass
+	// it through as a byte the shell ignores. Only a lone Ctrl-D, which
+	// is what a keypress sends, is translated.
+	if s.tty && len(p) == 1 && p[0] == 0x04 {
+		if err := s.stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			return 0, err
+		}
+		return 1, nil
+	}
 	return s.stdin.Write(p)
 }
 

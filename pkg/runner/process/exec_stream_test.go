@@ -147,30 +147,31 @@ func TestChildExitReleasesParkedStdinWrite(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = syscall.Kill(grandchild, syscall.SIGKILL) })
 
-	// Park a write larger than the pipe buffer, so it blocks holding the
-	// stream mutex.
-	writeDone := make(chan struct{})
+	// Park a write larger than the pipe buffer, so it blocks.
+	writeDone, started := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(writeDone)
+		close(started)
 		_, _ = stream.Write(make([]byte, 1<<20))
 	}()
 
-	// Wait until the write genuinely holds the mutex. Without this the
-	// assertions below could pass merely because the writer had not
-	// started yet — which they do, even with the fix reverted.
-	require.Eventually(t, func() bool {
-		if stream.mutex.TryLock() {
-			stream.mutex.Unlock()
-			return false
-		}
-		return true
-	}, 5*time.Second, time.Millisecond, "write never parked holding the stream mutex")
+	// Make sure the write has really parked, so the assertions below
+	// cannot pass merely because the writer had not started yet. Nobody
+	// reads stdin and the child lives 1s, so 200ms in it is still blocked.
+	<-started
+	select {
+	case <-writeDone:
+		t.Fatal("the write finished without anyone reading stdin; it never parked")
+	case <-time.After(200 * time.Millisecond):
+	}
 
 	// The child's exit must release the parked write. This is the
 	// assertion that actually pins the fix.
+	// Bounded well inside the grandchild's 10s: its own exit would also
+	// release the write, and must not be what passes this test.
 	select {
 	case <-writeDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("parked stdin write was never released after the child exited")
 	}
 
@@ -340,4 +341,50 @@ func TestProcessExecStreamSignalledExitCode(t *testing.T) {
 	code, err := stream.ExitCode()
 	require.NoError(t, err)
 	assert.Equal(t, 137, code)
+}
+
+// Without a PTY, Ctrl-D in a --tty session has to end the input, or an
+// interactive shell never sees end-of-file.
+func TestProcessExecStreamCtrlDEndsInputInTTY(t *testing.T) {
+	stream, err := NewProcessExecStream(context.Background(), "test-instance",
+		runner.ExecOptions{Command: []string{"cat"}, TTY: true}, log.NewLogger())
+	require.NoError(t, err)
+	defer stream.Close()
+	_, err = stream.Write([]byte{0x04})
+	require.NoError(t, err)
+	done := make(chan struct{})
+	go func() { _, _ = stream.ExitCode(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cat did not see end-of-input after Ctrl-D")
+	}
+}
+
+// Outside a terminal, 0x04 is just data.
+func TestProcessExecStreamCtrlDIsDataWithoutTTY(t *testing.T) {
+	stream, err := NewProcessExecStream(context.Background(), "test-instance",
+		runner.ExecOptions{Command: []string{"sh", "-c", "head -c 1 | od -An -tx1"}}, log.NewLogger())
+	require.NoError(t, err)
+	defer stream.Close()
+	_, err = stream.Write([]byte{0x04})
+	require.NoError(t, err)
+	out, _ := io.ReadAll(stream)
+	assert.Contains(t, string(out), "04")
+}
+
+// A process that never reads stdin blocks Write. Close must still run.
+func TestProcessExecStreamBlockedWriteDoesNotWedgeClose(t *testing.T) {
+	stream, err := NewProcessExecStream(context.Background(), "test-instance",
+		runner.ExecOptions{Command: []string{"sleep", "30"}}, log.NewLogger())
+	require.NoError(t, err)
+	go func() { _, _ = stream.Write(make([]byte, 1<<20)) }() // larger than the pipe buffer
+	time.Sleep(100 * time.Millisecond)
+	closed := make(chan struct{})
+	go func() { _ = stream.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close is stuck behind a blocked Write")
+	}
 }
