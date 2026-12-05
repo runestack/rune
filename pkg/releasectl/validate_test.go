@@ -143,8 +143,13 @@ func TestServerOwnedFieldsDoNotPersistFromAPayload(t *testing.T) {
 		stored.Metadata = &types.ServiceMetadata{Generation: 1, TemplateGeneration: 1}
 		updated := deepCopy(forged)
 		require.NoError(t, carryServerState(stored, updated))
+		// A record stored before IDs were required has none to carry.
+		legacy := deepCopy(stored)
+		legacy.ID = ""
+		overLegacy := deepCopy(forged)
+		require.NoError(t, carryServerState(legacy, overLegacy))
 
-		for path, svc := range map[string]*types.Service{"create": created, "update": updated} {
+		for path, svc := range map[string]*types.Service{"create": created, "update": updated, "update of an ID-less record": overLegacy} {
 			got := reflect.ValueOf(svc).Elem().Field(i).Interface()
 			if class == serverOwned {
 				assert.False(t, reflect.DeepEqual(got, value), "%s: Service.%s persists from the payload", path, f.Name)

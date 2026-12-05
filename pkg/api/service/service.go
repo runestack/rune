@@ -93,13 +93,23 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	// Generate service ID if not provided
-	if service.ID == "" {
-		service.ID = uuid.New().String()
+	// Identity and observed state are the server's, as on a cast. Another
+	// service's ID would share its VIP allocation and collide with it in the
+	// dataplane's per-ID map; a chosen VIP would intercept its traffic.
+	service.ID = uuid.New().String()
+	if service.Discovery != nil {
+		service.Discovery.VIP = ""
 	}
+	service.Instances = nil
+	service.Update = nil
+	service.StatusReason, service.StatusMessage = "", ""
 
 	// Set namespace to default if not provided and validate that it exists
 	service.Namespace = types.NS(service.Namespace)
+	// Before the VIP allocation, so a refused service holds no address.
+	if err := service.Validate(); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
+	}
 	if err := ensureNamespaceExists(ctx, s.namespaceRepo, service.Namespace, req.EnsureNamespace); err != nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "failed to ensure namespace exists: %v", err)
 	}

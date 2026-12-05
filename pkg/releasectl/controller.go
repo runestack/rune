@@ -1040,8 +1040,10 @@ func carryServerState(stored, rendered *types.Service) error {
 		// reach a container. Refuse rather than report success.
 		return fmt.Errorf("service %s/%s has an exhausted generation counter", stored.Namespace, stored.Name)
 	}
-	if stored.ID != "" {
-		rendered.ID = stored.ID
+	// A legacy record has no ID; mint one rather than keep the payload's.
+	rendered.ID = stored.ID
+	if rendered.ID == "" {
+		rendered.ID = uuid.New().String()
 	}
 
 	resetObservedState(rendered)

@@ -131,7 +131,7 @@ func TestCreateService_DependencyCycleValidation(t *testing.T) {
 	require.NoError(t, fake.CreateService(ctx, b))
 
 	// Attempt to create c that depends on a (ok)
-	cProto := &generated.Service{Name: "c", Namespace: "default", Dependencies: []*generated.DependencyRef{{Service: "a", Namespace: "default"}}}
+	cProto := &generated.Service{Name: "c", Namespace: "default", Image: "nginx:1", Dependencies: []*generated.DependencyRef{{Service: "a", Namespace: "default"}}}
 	_, err := svc.CreateService(ctx, &generated.CreateServiceRequest{Service: cProto})
 	require.NoError(t, err)
 
@@ -159,12 +159,12 @@ func TestCreateService_DependencyCycleValidation_CreatePath(t *testing.T) {
 	require.NoError(t, fake.CreateService(ctx, b))
 
 	// Try to create c that depends on a (ok)
-	cProto := &generated.Service{Name: "c", Namespace: "default", Dependencies: []*generated.DependencyRef{{Service: "a", Namespace: "default"}}}
+	cProto := &generated.Service{Name: "c", Namespace: "default", Image: "nginx:1", Dependencies: []*generated.DependencyRef{{Service: "a", Namespace: "default"}}}
 	_, err := svc.CreateService(ctx, &generated.CreateServiceRequest{Service: cProto})
 	require.NoError(t, err)
 
 	// Now try to create d that depends on c (ok), then update a to depend on d (cycle)
-	dProto := &generated.Service{Name: "d", Namespace: "default", Dependencies: []*generated.DependencyRef{{Service: "c", Namespace: "default"}}}
+	dProto := &generated.Service{Name: "d", Namespace: "default", Image: "nginx:1", Dependencies: []*generated.DependencyRef{{Service: "c", Namespace: "default"}}}
 	_, err = svc.CreateService(ctx, &generated.CreateServiceRequest{Service: dProto})
 	require.NoError(t, err)
 

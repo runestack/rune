@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -93,4 +94,63 @@ func TestCreateService_OnAnExistingServiceKeepsAStoredReservedLabel(t *testing.T
 		EnsureNamespace: true,
 	})
 	assert.NotEqual(t, codes.InvalidArgument, status.Code(err), "the stored label is not new: %v", err)
+}
+
+// recordingVIPs hands every service ID its own address, as the real
+// allocator does, and records which IDs asked.
+type recordingVIPs struct{ ids []string }
+
+func (r *recordingVIPs) Allocate(_ context.Context, serviceID string) (net.IP, error) {
+	r.ids = append(r.ids, serviceID)
+	return net.IPv4(10, 0, 0, byte(len(r.ids))), nil
+}
+
+// An API create naming another service's ID must not get that service's
+// identity: the allocator is idempotent per ID, so it would hand back the
+// victim's VIP.
+func TestCreateService_MintsTheIDServerSide(t *testing.T) {
+	ctx := context.Background()
+	fake := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	vips := &recordingVIPs{}
+	svc.SetVIPAllocator(vips)
+	require.NoError(t, fake.CreateService(ctx, &types.Service{ID: "victim-id", Name: "victim", Namespace: "other", Image: "nginx:1"}))
+
+	resp, err := svc.CreateService(ctx, &generated.CreateServiceRequest{
+		Service: &generated.Service{Id: "victim-id", Name: "web", Namespace: "default", Image: "nginx:1",
+			Discovery: &generated.ServiceDiscovery{Vip: "10.9.9.9"}},
+		EnsureNamespace: true,
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, "victim-id", resp.Service.Id)
+	assert.Equal(t, []string{resp.Service.Id}, vips.ids, "the VIP is allocated for the minted ID only")
+	assert.NotEqual(t, "10.9.9.9", resp.Service.Discovery.GetVip())
+
+	// Without an allocator nothing overwrites the VIP, so the create must
+	// drop the client's.
+	bare := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	resp, err = bare.CreateService(ctx, &generated.CreateServiceRequest{
+		Service: &generated.Service{Name: "api", Namespace: "default", Image: "nginx:1",
+			Discovery: &generated.ServiceDiscovery{Vip: "10.9.9.9", Mode: "load-balanced"}},
+		EnsureNamespace: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, resp.Service.Discovery.GetVip())
+}
+
+func TestCreateService_ValidatesTheService(t *testing.T) {
+	ctx := context.Background()
+	fake := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	vips := &recordingVIPs{}
+	svc.SetVIPAllocator(vips)
+
+	_, err := svc.CreateService(ctx, &generated.CreateServiceRequest{
+		Service:         &generated.Service{Name: "web", Namespace: "default"},
+		EnsureNamespace: true,
+	})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err), "no image: %v", err)
+	assert.Empty(t, vips.ids, "a refused service holds no VIP")
+	_, err = fake.GetService(ctx, "default", "web")
+	assert.Error(t, err, "nothing was stored")
 }
