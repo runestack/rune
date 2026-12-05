@@ -22,6 +22,7 @@ import (
 // VolumeService implements generated.VolumeServiceServer.
 type VolumeService struct {
 	generated.UnimplementedVolumeServiceServer
+	store         store.Store
 	repo          *repos.VolumeRepo
 	nsRepo        *repos.NamespaceRepo
 	scRepo        *repos.StorageClassRepo
@@ -76,6 +77,7 @@ func (s *VolumeService) ValidateVolume(ctx context.Context, v *types.Volume) err
 // NewVolumeService constructs a VolumeService.
 func NewVolumeService(st store.Store, logger log.Logger, opts ...VolumeServiceOption) *VolumeService {
 	s := &VolumeService{
+		store:  st,
 		repo:   repos.NewVolumeRepo(st),
 		nsRepo: repos.NewNamespaceRepo(st),
 		scRepo: repos.NewStorageClassRepo(st),
@@ -372,12 +374,16 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 	}, nil
 }
 
+// errDetachRaced aborts a plain detach whose volume's binding changed after
+// its users were checked.
+var errDetachRaced = errors.New("volume binding changed during detach")
+
 // DetachVolume clears bind state on a volume so a replacement instance can
-// attach it. Without force=true the volume must already be Released or
-// have no BoundClaim (i.e. it's safe to clear). With force=true the
-// caller assumes responsibility for any data-loss risk if the previous
-// holder is still alive; bind state is cleared regardless of status and
-// the volume is moved to Available.
+// attach it. Without force=true it refuses while an instance that may be
+// running uses the volume: clearing the binding unmounts it under that
+// instance, and lets another node bind it. With force=true the caller
+// assumes that risk (the usual reason is a holder stuck on a lost node);
+// bind state is cleared regardless and the volume is moved to Available.
 func (s *VolumeService) DetachVolume(ctx context.Context, req *generated.DetachVolumeRequest) (*generated.VolumeResponse, error) {
 	if req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
@@ -390,30 +396,49 @@ func (s *VolumeService) DetachVolume(ctx context.Context, req *generated.DetachV
 		return nil, status.Errorf(codes.Internal, "get: %v", err)
 	}
 	if !req.Force {
-		// Soft path: refuse to disturb a live binding.
-		if v.BoundClaim != "" && v.Status == types.VolumeStatusBound {
+		var instances []types.Instance
+		if err := s.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
+			return nil, status.Errorf(codes.Internal, "detach: check which instances use the volume: %v", err)
+		}
+		if users := types.VolumeUsers(*v, instances, ""); len(users) > 0 {
+			u := users[0]
 			return nil, status.Errorf(codes.FailedPrecondition,
-				"detach: volume %s/%s is Bound to %q; pass --force to override (data-loss risk)",
-				v.Namespace, v.Name, v.BoundClaim)
+				"detach: volume %s/%s is in use by instance %s/%s (%s); pass --force to override (data-loss risk)",
+				v.Namespace, v.Name, u.Namespace, u.Name, u.Status)
 		}
 	}
-	v.BoundClaim = ""
-	v.BoundNode = ""
-	// Drop OwnerService too so reclaim no longer fires when its parent
-	// service is later deleted; an operator who force-detaches has
-	// taken explicit ownership.
-	v.OwnerService = ""
-	if v.Handle != "" {
-		v.Status = types.VolumeStatusAvailable
-	} else {
-		v.Status = types.VolumeStatusPending
+	// Only the detach fields, on the record as stored. A plain detach also
+	// requires the binding it checked: a bind that landed since may have a
+	// user it has not seen.
+	var stored types.Volume
+	err = s.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+		if !req.Force && (stored.BoundNode != v.BoundNode || stored.BoundClaim != v.BoundClaim) {
+			return errDetachRaced
+		}
+		stored.BoundClaim = ""
+		stored.BoundNode = ""
+		// Drop OwnerService too so reclaim no longer fires when its parent
+		// service is later deleted; an operator who detaches has taken
+		// explicit ownership.
+		stored.OwnerService = ""
+		if stored.Handle != "" {
+			stored.Status = types.VolumeStatusAvailable
+		} else {
+			stored.Status = types.VolumeStatusPending
+		}
+		stored.StatusReason = ""
+		stored.Message = ""
+		stored.UpdatedAt = time.Now()
+		return nil
+	}, store.WithSource(store.EventSourceAPI))
+	if errors.Is(err, errDetachRaced) {
+		return nil, status.Errorf(codes.Aborted, "detach: volume %s/%s: its binding changed while detaching; retry", v.Namespace, v.Name)
 	}
-	v.StatusReason = ""
-	v.Message = ""
-	if err := s.repo.Update(ctx, v, store.WithSource(store.EventSourceAPI)); err != nil {
+	if err != nil {
 		s.logger.Error("detach update failed", log.Err(err), log.Str("ns", v.Namespace), log.Str("name", v.Name))
 		return nil, status.Errorf(codes.Internal, "update: %v", err)
 	}
+	v = &stored
 	return &generated.VolumeResponse{
 		Volume: volumeToProto(v),
 		Status: &generated.Status{Code: int32(codes.OK)},

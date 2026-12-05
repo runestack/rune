@@ -116,6 +116,27 @@ func TestScaleService(t *testing.T) {
 	}
 }
 
+// A `claim:` volume cannot be shared by several replicas: cast refuses it,
+// and so must a later scale.
+func TestScaleService_RefusesAClaimPastOneReplica(t *testing.T) {
+	ctx := context.Background()
+	fakeOrchestrator := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fakeOrchestrator, nil, log.NewTestLogger())
+	require.NoError(t, fakeOrchestrator.CreateService(ctx, &types.Service{
+		ID: "svc-id", Name: "api", Namespace: "default", Scale: 1, Metadata: &types.ServiceMetadata{},
+		Volumes: []types.VolumeMount{{Name: "data", MountPath: "/data", Claim: &types.VolumeClaim{Name: "data"}}},
+	}))
+
+	_, err := svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "api", Namespace: "default", Scale: 2})
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.InvalidArgument, st.Code())
+	assert.Contains(t, st.Message(), "claim references a single volume but scale=2")
+
+	_, err = svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "api", Namespace: "default", Scale: 0})
+	require.NoError(t, err, "scaling down is fine")
+}
+
 func TestCreateService_DependencyCycleValidation(t *testing.T) {
 	ctx := context.Background()
 	logger := log.NewTestLogger()

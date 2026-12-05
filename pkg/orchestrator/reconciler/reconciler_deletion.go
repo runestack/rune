@@ -196,6 +196,18 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		}
 	}
 
+	// Every other service's instances, in every namespace: one may share
+	// one of these volumes, and unbinding it would unmount it under them.
+	var all, others []types.Instance
+	if err := r.store.ListAll(ctx, types.ResourceTypeInstance, &all); err != nil {
+		return fmt.Errorf("failed to list instances to check volume users: %w", err)
+	}
+	for _, in := range all {
+		if in.ServiceName != service.Name || types.NS(in.Namespace) != types.NS(service.Namespace) {
+			others = append(others, in)
+		}
+	}
+
 	var deleteErrs []error
 	unbound, deleted := 0, 0
 	for i := range vols {
@@ -205,7 +217,10 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		// (now-removed) instances or owned by this service — including
 		// operator-managed `claim:` volumes, so no stale BoundClaim lingers.
 		if _, claimed := instanceNames[v.BoundClaim]; claimed || v.OwnerService == owner {
-			if v.BoundNode != "" || v.BoundClaim != "" {
+			if users := types.VolumeUsers(*v, others, ""); len(users) > 0 {
+				r.logger.Info("Leaving volume bound: another instance still uses it",
+					log.Str("volume", v.Name), log.Str("instance", users[0].Namespace+"/"+users[0].Name))
+			} else if v.BoundNode != "" || v.BoundClaim != "" {
 				// On the record as stored, and only if it is still ours to
 				// release: it may have been rebound since it was listed, and
 				// other fields may have changed.
