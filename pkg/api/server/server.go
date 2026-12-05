@@ -309,7 +309,6 @@ func (s *APIServer) Start() error {
 	return nil
 }
 
-// startGRPCServer starts the gRPC server.
 // newReleaseService wires the release controller's hooks. A dropped hook
 // fails no cast, it just stops checking, so the wiring lives here, where a
 // test reaches it.
@@ -323,6 +322,7 @@ func newReleaseService(orch orchestrator.Orchestrator, st store.Store, volumes *
 	return service.NewReleaseService(c, st, logger)
 }
 
+// startGRPCServer starts the gRPC server.
 func (s *APIServer) startGRPCServer() error {
 	// Create listener
 	addr := s.grpcBindAddr()

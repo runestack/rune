@@ -154,3 +154,39 @@ func TestCreateService_ValidatesTheService(t *testing.T) {
 	_, err = fake.GetService(ctx, "default", "web")
 	assert.Error(t, err, "nothing was stored")
 }
+
+// A create of a name that exists is an update. It must not allocate a VIP
+// for a throwaway ID: nothing releases one.
+func TestCreateService_OnAnExistingServiceAllocatesNoVIP(t *testing.T) {
+	ctx := context.Background()
+	fake := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	vips := &recordingVIPs{}
+	svc.SetVIPAllocator(vips)
+	require.NoError(t, fake.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
+		Image: "nginx:1", Scale: 1, Discovery: &types.ServiceDiscovery{VIP: "10.0.0.7"}}))
+
+	resp, err := svc.CreateService(ctx, &generated.CreateServiceRequest{
+		Service:         &generated.Service{Name: "web", Namespace: "default", Image: "nginx:2", Scale: 1},
+		EnsureNamespace: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "web-id", resp.Service.Id)
+	assert.Empty(t, vips.ids)
+}
+
+func TestUpdateService_IgnoresAClientsObservedState(t *testing.T) {
+	ctx := context.Background()
+	fake := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	require.NoError(t, fake.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
+		Image: "nginx:1", Scale: 1, StatusReason: "stored"}))
+
+	_, err := svc.UpdateService(ctx, &generated.UpdateServiceRequest{Service: &generated.Service{
+		Name: "web", Namespace: "default", Image: "nginx:1", Scale: 1, StatusReason: "forged",
+	}})
+	require.NoError(t, err)
+	got, err := fake.GetService(ctx, "default", "web")
+	require.NoError(t, err)
+	assert.Equal(t, "stored", got.StatusReason)
+}

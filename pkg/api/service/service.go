@@ -81,7 +81,8 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 	// falls back to UpdateService below, which leaves a stored reserved label
 	// alone.
 	var storedLabels map[string]string
-	if existing, err := s.orchestrator.GetService(ctx, types.NS(service.Namespace), service.Name); err == nil {
+	existing, getErr := s.orchestrator.GetService(ctx, types.NS(service.Namespace), service.Name)
+	if getErr == nil {
 		storedLabels = existing.Labels
 	}
 	if err := types.CheckReservedLabels(storedLabels, service.Labels); err != nil {
@@ -91,6 +92,15 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 	// as a cast does, if one is added. See types.ErrProcessNotAdmitted.
 	if err := types.CheckClientProcess(service); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	// An existing service is an update. Going there before minting an ID
+	// keeps this create from allocating a VIP that nothing releases.
+	if getErr == nil {
+		return s.UpdateService(ctx, &generated.UpdateServiceRequest{
+			Service:       req.Service,
+			DeploymentTag: req.DeploymentTag,
+		})
 	}
 
 	// Identity and observed state are the server's, as on a cast. Another
@@ -408,6 +418,10 @@ func (s *ServiceService) UpdateService(ctx context.Context, req *generated.Updat
 	}
 	updatedService.Metadata = existingService.Metadata
 	updatedService.Metadata.UpdatedAt = time.Now()
+	// Observed state is the server's too; a client's copy of it is ignored.
+	updatedService.Instances = existingService.Instances
+	updatedService.Update = existingService.Update
+	updatedService.StatusReason, updatedService.StatusMessage = existingService.StatusReason, existingService.StatusMessage
 
 	// Cast/update payloads never carry VIP; merge operator discovery
 	// fields with the persisted control-plane VIP.
