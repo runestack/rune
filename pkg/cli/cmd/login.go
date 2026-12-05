@@ -102,21 +102,8 @@ If --set-current is provided, the new context will become the current context.`,
 					server = fmt.Sprintf("localhost:%d", internalConfig.DefaultGRPCPort)
 				}
 			}
-			// A different target host means the stored pin no longer applies,
-			// but a TLS context implies the new server is TLS too: dial TLS
-			// without a pin (warn-only posture; the user re-pins with `rune
-			// context trust`) rather than dropping to plaintext and failing the
-			// handshake against a TLS server.
-			serverChanged := tctx.Server != "" && !sameServerAddr(server, tctx.Server)
 			dialOpts := func(tok string) *client.ClientOptions {
-				o := client.DefaultClientOptions()
-				o.Address = ensureDefaultGRPCPort(server)
-				o.Token = tok
-				o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile)
-				if serverChanged && tctx.TLS {
-					o.UseTLS = true
-				}
-				return o
+				return loginDialOptions(server, tctx, tok)
 			}
 			dialNoAuth := func() (*client.Client, error) {
 				o := dialOpts("")
@@ -199,9 +186,15 @@ If --set-current is provided, the new context will become the current context.`,
 			// Merge onto any existing context so logging in again keeps TLS
 			// settings rather than silently dropping to plaintext. A changed
 			// server invalidates the old pin, so clear it (shared with
-			// `context set`).
+			// `context set`). Store a grpcs:// scheme as a stripped host:port
+			// plus an explicit tls: true (the dials above used the raw value,
+			// scheme and all), so the saved form matches `context set`.
 			ctx := clearPinOnServerChange(tctx, server, contextName)
-			ctx.Server = server
+			storedServer, schemeTLS := resolveSavedServer(tctx.Server, server)
+			ctx.Server = storedServer
+			if schemeTLS {
+				ctx.TLS = true
+			}
 			ctx.Token = token
 			ctx.RefreshToken = refreshTokenVal
 			if defaultNamespace != "" {

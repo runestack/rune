@@ -161,8 +161,11 @@ You must provide --server and --token (or --token-file) to configure the context
 				}
 			}
 
-			// Normalize server address for gRPC default port
-			normalizedServer := ensureDefaultGRPCPort(server)
+			// Normalize the server for storage. A grpcs://scheme is stripped to
+			// host:port and turned into an explicit tls: true (matching `rune
+			// login`), and a legacy grpcs:// stored for the same host is carried
+			// over — otherwise the scheme would be dropped and the TLS lost.
+			normalizedServer, schemeTLS := resolveSavedServer(config.Contexts[contextName].Server, server)
 
 			// Merge onto the existing context so re-running `context set`
 			// keeps fields it doesn't manage — TLS, pin, CA file. A changed
@@ -170,6 +173,9 @@ You must provide --server and --token (or --token-file) to configure the context
 			// it. An empty --default-namespace leaves the stored one untouched.
 			ctx := clearPinOnServerChange(config.Contexts[contextName], normalizedServer, contextName)
 			ctx.Server = normalizedServer
+			if schemeTLS {
+				ctx.TLS = true
+			}
 			ctx.Token = token
 			if namespace != "" {
 				ctx.DefaultNamespace = namespace
