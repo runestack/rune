@@ -518,6 +518,10 @@ const (
 	ServiceReasonUpdating      = "Updating"      // a rolling update is in progress
 	ServiceReasonUpdateStalled = "UpdateStalled" // no progress within the stall deadline
 
+	// ServiceReasonVolumeInUse holds a deleted service's teardown: a volume
+	// it owns is still used by another service's instance.
+	ServiceReasonVolumeInUse = "VolumeInUse"
+
 	// GPU admission. Rune-shaped like the rest of this block, not
 	// borrowed from Kubernetes Pod conditions. NoGpuCapacity rather than
 	// plain Unplaceable because the remedy differs enough to be worth
