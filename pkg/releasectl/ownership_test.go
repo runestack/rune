@@ -148,3 +148,182 @@ func TestRevert_DoesNotRecreateADeletePolicyVolume(t *testing.T) {
 		})
 	}
 }
+
+// A secret, configmap or volume that changed hands after the plan is not
+// overwritten: the write re-checks the owner in its transaction. An adopt may
+// still take it.
+func TestApply_NonServiceThatChangedHandsAfterThePlanIsRefused(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	other := &types.OwnedBy{Release: "other", Namespace: "default"}
+	sec := secretRef("default", "creds")
+	cm := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "cfg"}
+	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+	require.NoError(t, c.secrets.Create(ctx, &types.Secret{Name: "creds", Namespace: "default", Type: "static",
+		Data: map[string]string{"k": "theirs"}, OwnedBy: other}))
+	require.NoError(t, c.configs.Create(ctx, cmRef(cm), &types.Configmap{Name: "cfg", Namespace: "default", OwnedBy: other}))
+	require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: "data", Namespace: "default",
+		StorageClassName: "local", Size: "1Gi", OwnedBy: other}))
+
+	a := &applier{c: c, stamp: appStamp, p: Payloads{
+		Secrets:    map[string]*types.Secret{sec.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "ours"}}},
+		Configmaps: map[string]*types.Configmap{cm.Key(): {Name: "cfg", Namespace: "default"}},
+		Volumes:    map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "2Gi"}},
+	}}
+	for _, ref := range []types.OwnerRef{sec, cm, vol} {
+		err := a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionUpdate})
+		require.Error(t, err, ref.Key())
+		assert.Contains(t, err.Error(), "no longer owned by this release")
+		state, err := (&liveLookup{c: c}).Lookup(ref)
+		require.NoError(t, err)
+		assert.Equal(t, other, state.OwnedBy, "%s must be untouched", ref.Key())
+
+		require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt}), ref.Key())
+		state, err = (&liveLookup{c: c}).Lookup(ref)
+		require.NoError(t, err)
+		assert.True(t, state.OwnedBy.IsRelease("app", "default"), "%s adopted", ref.Key())
+	}
+	got, err := c.secrets.Get(ctx, "default", "creds")
+	require.NoError(t, err)
+	assert.Equal(t, "ours", got.Data["k"], "the adopt's data landed")
+	vgot, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	assert.Equal(t, "2Gi", vgot.Size)
+}
+
+// A refused write leaves nothing to revert: an --atomic rollback must not put
+// an earlier copy back over the other owner's resource.
+func TestRevert_LeavesAResourceWhoseWriteWasRefused(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	other := &types.OwnedBy{Release: "other", Namespace: "default"}
+	sec := secretRef("default", "creds")
+	require.NoError(t, c.secrets.Create(ctx, &types.Secret{Name: "creds", Namespace: "default", Type: "static",
+		Data: map[string]string{"k": "theirs"}, OwnedBy: other}))
+
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Secrets: map[string]*types.Secret{
+		sec.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "ours"}},
+	}}}
+	require.Error(t, a.Apply(ctx, release.PlannedChange{Ref: sec, Action: release.ActionUpdate}))
+
+	require.NoError(t, c.secrets.Update(ctx, "default", "creds", &types.Secret{Name: "creds", Namespace: "default",
+		Type: "static", Data: map[string]string{"k": "theirs-v2"}, OwnedBy: other}))
+	require.NoError(t, a.Revert(ctx, sec))
+
+	got, err := c.secrets.Get(ctx, "default", "creds")
+	require.NoError(t, err)
+	assert.Equal(t, "theirs-v2", got.Data["k"])
+	assert.Equal(t, other, got.OwnedBy)
+}
+
+// A revert does not put the pre-image back over a resource that changed hands
+// after this cast wrote it.
+func TestRevert_RefusesAResourceThatChangedHandsAfterTheWrite(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	stamp := appStamp
+	cm := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "cfg"}
+	require.NoError(t, c.configs.Create(ctx, cmRef(cm), &types.Configmap{Name: "cfg", Namespace: "default", OwnedBy: &stamp}))
+
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Configmaps: map[string]*types.Configmap{
+		cm.Key(): {Name: "cfg", Namespace: "default"},
+	}}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: cm, Action: release.ActionUpdate}))
+
+	other := &types.OwnedBy{Release: "other", Namespace: "default"}
+	cur, err := c.configs.Get(ctx, "default", "cfg")
+	require.NoError(t, err)
+	cur.OwnedBy = other
+	require.NoError(t, c.configs.Update(ctx, "default", "cfg", cur))
+
+	err = a.Revert(ctx, cm)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not this release's any more")
+	got, err := c.configs.Get(ctx, "default", "cfg")
+	require.NoError(t, err)
+	assert.Equal(t, other, got.OwnedBy)
+}
+
+// An --atomic rollback of a volume update restores the cast's own change but
+// keeps what the volume controller did since: putting back the old Handle and
+// Pending status would provision the volume again.
+func TestRevert_VolumeKeepsServerFieldsWrittenAfterTheCast(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	stamp := appStamp
+	require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: "data", Namespace: "default",
+		StorageClassName: "local", Size: "1Gi", OwnedBy: &stamp}))
+	ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Volumes: map[string]*types.Volume{
+		ref.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "2Gi"},
+	}}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionUpdate}))
+
+	provisioned, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	assert.Equal(t, "2Gi", provisioned.Size)
+	provisioned.Handle = "/var/lib/rune/v/default/data"
+	provisioned.Status = types.VolumeStatusAvailable
+	require.NoError(t, c.volumes.Update(ctx, provisioned))
+
+	require.NoError(t, a.Revert(ctx, ref))
+	got, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	assert.Equal(t, "1Gi", got.Size, "the cast's change is reverted")
+	assert.Equal(t, provisioned.Handle, got.Handle, "the controller's handle survives")
+	assert.Equal(t, types.VolumeStatusAvailable, got.Status)
+}
+
+// A create this cast attempted can find the name taken by another writer
+// between its lookup and its write. The rollback must not delete theirs.
+func TestRevert_LeavesWhatAnotherWriterCreatedUnderTheName(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	other := &types.OwnedBy{Release: "other", Namespace: "default"}
+	sec := secretRef("default", "creds")
+	require.NoError(t, c.secrets.Create(ctx, &types.Secret{Name: "creds", Namespace: "default", Type: "static",
+		Data: map[string]string{"k": "theirs"}, OwnedBy: other}))
+
+	// What Apply records before a create that then fails with "already exists".
+	a := &applier{c: c, stamp: appStamp}
+	a.capture(sec, preImage{})
+
+	require.NoError(t, a.Revert(ctx, sec), "nothing of this cast's is there to remove")
+	got, err := c.secrets.Get(ctx, "default", "creds")
+	require.NoError(t, err, "the other writer's secret is not deleted")
+	assert.Equal(t, other, got.OwnedBy)
+}
+
+// A resource this cast created and another release then adopted is not
+// deleted by this cast's rollback. For a volume that delete would reclaim
+// its storage.
+func TestRevert_LeavesWhatThisCastCreatedButAnotherReleaseAdopted(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	other := &types.OwnedBy{Release: "other", Namespace: "default"}
+	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+	svc := svcRef("default", "web")
+	a := &applier{c: c, stamp: appStamp, p: Payloads{
+		Volumes:  map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "1Gi"}},
+		Services: map[string]*types.Service{svc.Key(): stateService("", "nginx:1", 1)},
+	}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: vol, Action: release.ActionCreate}))
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: svc, Action: release.ActionCreate}))
+
+	v, err := c.volumes.Get(ctx, "default", "data")
+	require.NoError(t, err)
+	v.OwnedBy = other
+	require.NoError(t, c.volumes.Update(ctx, v))
+	s, err := c.orch.GetService(ctx, "default", "web")
+	require.NoError(t, err)
+	s.Metadata.OwnedBy = other
+	require.NoError(t, c.orch.UpdateService(ctx, s))
+
+	for _, ref := range []types.OwnerRef{vol, svc} {
+		require.NoError(t, a.Revert(ctx, ref), ref.Key())
+		state, err := (&liveLookup{c: c}).Lookup(ref)
+		require.NoError(t, err)
+		assert.True(t, state.Exists, "%s is not deleted", ref.Key())
+	}
+}

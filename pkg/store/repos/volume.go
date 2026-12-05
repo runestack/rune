@@ -130,6 +130,38 @@ func (r *VolumeRepo) Update(ctx context.Context, v *types.Volume, opts ...store.
 	return r.base.Update(ctx, v.Namespace, v.Name, v, opts...)
 }
 
+// UpdateIf is Update with a precondition on the current volume, checked
+// inside the write's transaction; a check error aborts the write. The
+// server-owned fields come from the stored record in that same transaction, so
+// a status or handle the controller wrote since the caller read the volume is
+// not rolled back; the caller's OwnedBy is kept.
+func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(current *types.Volume) error, opts ...store.UpdateOption) error {
+	if v == nil || v.Namespace == "" || v.Name == "" {
+		return fmt.Errorf("volume: namespace and name are required")
+	}
+	var stored types.Volume
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+		entered = true
+		cur := stored
+		if err := check(&cur); err != nil {
+			return err
+		}
+		next := *v
+		owner := next.OwnedBy
+		types.CarryServerOwnedVolumeFields(&stored, &next)
+		next.OwnedBy = owner
+		next.CreatedAt = stored.CreatedAt
+		next.UpdatedAt = time.Now()
+		stored = next
+		return nil
+	}, opts...)
+	if err != nil && !entered && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}
+
 // Delete removes a Volume row. The orchestrator's VolumeController watches
 // for the resulting DELETED event and runs the per-driver reclaim path.
 func (r *VolumeRepo) Delete(ctx context.Context, namespace, name string) error {
