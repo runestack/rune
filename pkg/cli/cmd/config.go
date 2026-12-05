@@ -165,9 +165,10 @@ You must provide --server and --token (or --token-file) to configure the context
 			normalizedServer := ensureDefaultGRPCPort(server)
 
 			// Merge onto the existing context so re-running `context set`
-			// keeps fields it doesn't manage — TLS, pin, CA file. An empty
-			// --default-namespace leaves the stored one untouched.
-			ctx := config.Contexts[contextName]
+			// keeps fields it doesn't manage — TLS, pin, CA file. A changed
+			// server invalidates the old pin (bound to the old host), so clear
+			// it. An empty --default-namespace leaves the stored one untouched.
+			ctx := clearPinOnServerChange(config.Contexts[contextName], normalizedServer, contextName)
 			ctx.Server = normalizedServer
 			ctx.Token = token
 			if namespace != "" {

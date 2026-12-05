@@ -277,23 +277,46 @@ func sameServerAddr(a, b string) bool {
 	return strings.EqualFold(ensureDefaultGRPCPort(a), ensureDefaultGRPCPort(b))
 }
 
-// warnIfPlaintextCredential warns when a credential would cross a non-loopback
-// link in clear with TLS off, unless the context set insecurePlaintext.
-// Warn-only for now; a later release refuses.
-func warnIfPlaintextCredential(opts *client.ClientOptions) {
-	if opts.UseTLS || viper.GetBool("contexts.default.insecurePlaintext") {
+// clearPinOnServerChange wipes a context's pinned certificate (SPKI
+// fingerprint and CA file) when newServer denotes a different host than the
+// context's stored server: the pin was bound to the old host, so carrying it
+// over would pin the wrong server or refuse the new one on handshake. tls is
+// left on — a TLS context implies the new server is TLS too; the operator
+// re-pins with `rune context trust`. Shared by `login` and `context set`.
+func clearPinOnServerChange(ctx Context, newServer, contextName string) Context {
+	if ctx.Server != "" && !sameServerAddr(newServer, ctx.Server) && (ctx.CAFingerprint != "" || ctx.CAFile != "") {
+		ctx.CAFingerprint = ""
+		ctx.CAFile = ""
+		fmt.Fprintf(os.Stderr,
+			"note: server changed; cleared the pinned certificate — run `rune context trust %s` to pin the new server\n",
+			contextName)
+	}
+	return ctx
+}
+
+// warnPlaintextCredential warns when a credential would cross a non-loopback
+// link in clear with TLS off, unless insecurePlaintext is set. It names the
+// context the caller is acting on (not necessarily the ambient one — login may
+// target a different context). Warn-only for now; a later release refuses.
+func warnPlaintextCredential(opts *client.ClientOptions, insecurePlaintext bool, contextName string) {
+	if opts.UseTLS || insecurePlaintext {
 		return
 	}
 	if hasCredential(opts) && !isLoopbackAddress(opts.Address) {
-		ctx := viper.GetString("current-context")
-		if ctx == "" {
-			ctx = "default"
+		if contextName == "" {
+			contextName = "default"
 		}
 		fmt.Fprintf(os.Stderr,
 			"warning: sending credentials over plaintext gRPC to %s; enable TLS with `rune context trust %s`, "+
 				"or set insecurePlaintext on the context to silence this.\n",
-			opts.Address, ctx)
+			opts.Address, contextName)
 	}
+}
+
+// warnIfPlaintextCredential is the ambient-context wrapper: the credential and
+// posture both come from the current context mirrored into viper.
+func warnIfPlaintextCredential(opts *client.ClientOptions) {
+	warnPlaintextCredential(opts, viper.GetBool("contexts.default.insecurePlaintext"), viper.GetString("current-context"))
 }
 
 func hasCredential(o *client.ClientOptions) bool { return o.Token != "" || o.RefreshToken != "" }

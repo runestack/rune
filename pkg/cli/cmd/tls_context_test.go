@@ -197,6 +197,70 @@ contexts:
 	}
 }
 
+// Logging in without --server must keep the context's existing server (and so
+// its pin), not force localhost. A localhost flag default would wipe the pin
+// and rewrite the server on every pinned context — and pass every other test.
+func TestLoginNoServerFlagKeepsServerAndPin(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: prodhost:7863
+    token: old
+    tls: true
+    caFingerprint: "sha256:abcd"
+    caFile: /etc/rune/ca.pem
+`)
+	cmd := newLoginCmd()
+	cmd.SetArgs([]string{"prod", "--token", "new", "--no-verify"}) // no --server
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	cfg, err := loadContextConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfg.Contexts["prod"]
+	if ctx.Server != "prodhost:7863" {
+		t.Errorf("server not preserved without --server: %q", ctx.Server)
+	}
+	if !ctx.TLS || ctx.CAFingerprint != "sha256:abcd" || ctx.CAFile != "/etc/rune/ca.pem" {
+		t.Fatalf("TLS/pin dropped when --server omitted: %+v", ctx)
+	}
+	if ctx.Token != "new" {
+		t.Errorf("token not updated: %q", ctx.Token)
+	}
+}
+
+// `context set` must clear a stale pin on a server change too, sharing login's
+// helper rather than carrying the old host's pin onto the new server.
+func TestContextSetClearsPinOnServerChange(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: oldhost:7863
+    token: old
+    tls: true
+    caFingerprint: "sha256:abcd"
+    caFile: /etc/rune/ca.pem
+`)
+	cmd := newContextSetCmd()
+	cmd.SetArgs([]string{"prod", "--server", "newhost:7863", "--token", "new"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context set: %v", err)
+	}
+	cfg, err := loadContextConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfg.Contexts["prod"]
+	if ctx.Server != "newhost:7863" {
+		t.Errorf("server not updated: %q", ctx.Server)
+	}
+	if ctx.CAFingerprint != "" || ctx.CAFile != "" {
+		t.Fatalf("stale pin survived a context-set server change: fp=%q caFile=%q", ctx.CAFingerprint, ctx.CAFile)
+	}
+}
+
 // tlsDecision applies the context's tls/pin only to the context's own server,
 // honours a grpcs:// scheme on any target, and never reuses the pin for a
 // different host.
