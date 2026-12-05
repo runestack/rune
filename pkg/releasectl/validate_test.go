@@ -34,7 +34,8 @@ func TestValidatePayloads(t *testing.T) {
 	withProcess.Process = &types.ProcessSpec{Command: "/bin/sh", SecurityContext: &types.ProcessSecurityContext{User: "root"}}
 	err := check(withProcess)
 	assert.ErrorIs(t, err, ErrInvalidPayload)
-	assert.Contains(t, err.Error(), "process")
+	assert.ErrorIs(t, err, ErrInvalidPayload)
+	assert.Contains(t, err.Error(), "not admission-checked", "the refusal says why, so it is not removed without adding the gate")
 
 	// Server-owned values are dropped on write, so they do not fail
 	// validation; the copy validated is the one that would be written.

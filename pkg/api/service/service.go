@@ -80,6 +80,11 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 	if err := types.CheckReservedLabels(nil, service.Labels); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	// The proto has no process field today; this keeps the API refusing it,
+	// as a cast does, if one is added. See types.ErrProcessNotAdmitted.
+	if err := types.CheckClientProcess(service); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
 	// Generate service ID if not provided
 	if service.ID == "" {
@@ -373,6 +378,9 @@ func (s *ServiceService) UpdateService(ctx context.Context, req *generated.Updat
 		return nil, status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
 	}
 	if err := types.CheckReservedLabels(existingService.Labels, updatedService.Labels); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := types.CheckClientProcess(updatedService); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 

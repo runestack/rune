@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/runestack/rune/pkg/types"
 )
 
 // ErrInvalidPayload marks a cast payload that fails validation.
@@ -24,10 +26,9 @@ func ValidatePayloads(p Payloads) error {
 		if svc == nil {
 			continue
 		}
-		// No castfile key sets it, admission does not check it, and it
-		// carries a user, capabilities and syscalls.
-		if svc.Process != nil {
-			return fmt.Errorf("%w %s: process cannot be set through a cast", ErrInvalidPayload, key)
+		// See types.ErrProcessNotAdmitted before relaxing this.
+		if err := types.CheckClientProcess(svc); err != nil {
+			return fmt.Errorf("%w %s: %v", ErrInvalidPayload, key, err)
 		}
 		written := deepCopy(svc)
 		if written == nil {
