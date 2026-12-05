@@ -198,7 +198,6 @@ func resolveRuntimeConfig(f *Flags) {
 	v.SetDefault("data_dir", defaultDataDir)
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.format", "text")
-	v.SetDefault("auth.api_keys", "")
 
 	// Docker related defaults
 	v.SetDefault("docker.fallback_api_version", "1.43")
@@ -252,7 +251,6 @@ func resolveRuntimeConfig(f *Flags) {
 		"RUNE_LOG_FORMAT": "log.format",
 
 		// Auth config
-		"RUNE_AUTH_API_KEYS":           "auth.api_keys",
 		"RUNE_AUTH_ALLOW_REMOTE_ADMIN": "auth.allow_remote_admin",
 
 		// Networking layer (RUNE-040..067)

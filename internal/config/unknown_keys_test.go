@@ -93,3 +93,29 @@ func TestLoad_SyntaxErrorIsAnError(t *testing.T) {
 		})
 	}
 }
+
+// These keys were in the schema but nothing read them; they are reported now.
+func TestLoadWithUnknownKeys_ReportsRemovedKeys(t *testing.T) {
+	p := writeRunefile(t, "runefile.toml", `
+namespace = "default"
+
+[client]
+timeout = "30s"
+
+[auth]
+api_keys = ""
+allow_remote_admin = true
+
+[resources.cpu]
+default_request = "100m"
+
+[plugins]
+dir = "/var/lib/rune/plugins"
+`)
+	cfg, unknown, err := LoadWithUnknownKeys(p)
+	require.NoError(t, err)
+	assert.True(t, cfg.Auth.AllowRemoteAdmin)
+	assert.Equal(t, []string{
+		"auth.api_keys", "client", "namespace", "plugins", "resources",
+	}, unknown)
+}
