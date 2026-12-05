@@ -134,7 +134,7 @@ type volumeController struct {
 	// is the only record; it does not survive a restart (Stop logs what
 	// is left). Guarded by pendingMu.
 	pendingMu            sync.Mutex
-	pendingReclaims      map[string]*types.Volume
+	pendingReclaims      map[string]*pendingReclaim
 	reclaimRetryInterval time.Duration
 	retries              map[string]int
 	retryTimers          map[string]*time.Timer
@@ -187,7 +187,7 @@ func NewController(opts Options) (Controller, error) {
 		maxAttempts:          maxAttempts,
 		baseBackoff:          base,
 		maxBackoff:           max,
-		pendingReclaims:      make(map[string]*types.Volume),
+		pendingReclaims:      make(map[string]*pendingReclaim),
 		reclaimRetryInterval: reclaimEvery,
 	}, nil
 }
@@ -241,9 +241,9 @@ func (c *volumeController) Stop() error {
 	c.retryMu.Unlock()
 	c.wg.Wait()
 	c.pendingMu.Lock()
-	for key, vol := range c.pendingReclaims {
+	for key, p := range c.pendingReclaims {
 		c.logger.Warn("Deferred volume reclaim not done before stop; backing storage is left in place",
-			log.Str("volume", key), log.Str("handle", vol.Handle))
+			log.Str("volume", key), log.Str("handle", p.vol.Handle))
 	}
 	c.pendingMu.Unlock()
 	c.logger.Info("Volume controller stopped")
@@ -659,6 +659,13 @@ func (c *volumeController) reclaim(ctx context.Context, vol *types.Volume) error
 // volumeUsers lists the instances, in any namespace and any state but
 // Deleted, that still mount vol. If instances cannot be listed it
 // reports the error as a user, so the reclaim waits rather than guesses.
+//
+// Known limitation: an instance records its mounts only once its
+// volumes are ready, bound and mounted, which can take up to about 100s.
+// An instance created against this volume just before the row was
+// deleted is not yet visible here, so a reclaim can run in that window.
+// The row is already gone by then, so that instance's own mount
+// resolution fails rather than binding the reclaimed storage.
 func (c *volumeController) volumeUsers(ctx context.Context, vol *types.Volume) []string {
 	var insts []types.Instance
 	if err := c.store.ListAll(ctx, types.ResourceTypeInstance, &insts); err != nil {
@@ -684,9 +691,21 @@ func (c *volumeController) volumeUsers(ctx context.Context, vol *types.Volume) [
 	return users
 }
 
+// pendingReclaim is a deferred reclaim and when it was last reported.
+type pendingReclaim struct {
+	vol      *types.Volume
+	since    time.Time
+	lastWarn time.Time
+}
+
+// reclaimWaitWarnEvery is how often a deferral that has not cleared is
+// reported again, so storage held by a stuck instance stays visible.
+const reclaimWaitWarnEvery = 10 * time.Minute
+
 func (c *volumeController) deferReclaim(vol *types.Volume, users []string) {
+	now := time.Now()
 	c.pendingMu.Lock()
-	c.pendingReclaims[vol.Namespace+"/"+vol.Name] = vol
+	c.pendingReclaims[vol.Namespace+"/"+vol.Name] = &pendingReclaim{vol: vol, since: now, lastWarn: now}
 	c.pendingMu.Unlock()
 	c.logger.Info("Deferring volume reclaim: still in use",
 		log.Str("namespace", vol.Namespace),
@@ -699,18 +718,20 @@ func (c *volumeController) deferReclaim(vol *types.Volume, users []string) {
 // dropped: its storage is live again.
 func (c *volumeController) retryPendingReclaims(ctx context.Context) {
 	c.pendingMu.Lock()
-	pending := make(map[string]*types.Volume, len(c.pendingReclaims))
+	pending := make(map[string]*pendingReclaim, len(c.pendingReclaims))
 	for k, v := range c.pendingReclaims {
 		pending[k] = v
 	}
 	c.pendingMu.Unlock()
-	for key, vol := range pending {
+	for key, p := range pending {
+		vol := p.vol
 		var live types.Volume
 		if err := c.store.Get(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &live); err == nil && live.Handle == vol.Handle {
 			c.dropPending(key)
 			continue
 		}
-		if len(c.volumeUsers(ctx, vol)) > 0 {
+		if users := c.volumeUsers(ctx, vol); len(users) > 0 {
+			c.warnStillWaiting(p, users)
 			continue
 		}
 		if err := c.reclaim(ctx, vol); err != nil {
@@ -721,6 +742,22 @@ func (c *volumeController) retryPendingReclaims(ctx context.Context) {
 			continue
 		}
 		c.dropPending(key)
+	}
+}
+
+func (c *volumeController) warnStillWaiting(p *pendingReclaim, users []string) {
+	c.pendingMu.Lock()
+	due := time.Since(p.lastWarn) >= reclaimWaitWarnEvery
+	if due {
+		p.lastWarn = time.Now()
+	}
+	c.pendingMu.Unlock()
+	if due {
+		c.logger.Warn("Still waiting to reclaim a deleted volume; its storage is held",
+			log.Str("namespace", p.vol.Namespace),
+			log.Str("name", p.vol.Name),
+			log.Str("used_by", strings.Join(users, ", ")),
+			log.Str("waiting", time.Since(p.since).Round(time.Second).String()))
 	}
 }
 
