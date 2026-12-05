@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/types"
 )
@@ -513,5 +514,28 @@ func TestExecute_AtomicRollbackOutlivesTheCastDeadline(t *testing.T) {
 	}
 	if got := recs.rels["default/rel"]; got.Status != types.ReleaseStatusFailed {
 		t.Errorf("want the record failed, got %q", got.Status)
+	}
+}
+
+// Cleanup ends a fixed time after the cast's deadline, not after the cast
+// noticed it. A cast stuck past that has lost its release lock, and its
+// rollback would undo whatever took the lock over.
+func TestExecute_CleanupEndsAfterTheCastsDeadline(t *testing.T) {
+	a := svcRef("default", "web")
+	recs := newFakeRecords()
+	prep, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a), Atomic: true,
+	}, recs, fakeLive{}, nil)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-CleanupTimeout-time.Second))
+	defer cancel()
+	applier := &ctxApplier{}
+	if _, err := prep.Execute(ctx, applier); err == nil || !strings.Contains(err.Error(), "rollback incomplete") {
+		t.Fatalf("want an incomplete rollback, got %v", err)
+	}
+	if len(applier.reverted) != 0 {
+		t.Errorf("nothing may be reverted past the cleanup window, got %v", applier.reverted)
 	}
 }

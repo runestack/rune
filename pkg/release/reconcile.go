@@ -216,11 +216,16 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 
 // CleanupTimeout bounds a failed cast's cleanup: the rollback and the failed
 // record. It runs past the cast's own deadline, since a cast that timed out
-// is exactly the one that needs it.
+// is exactly the one that needs it, but no further: a holder whose release
+// lock has since been taken over must not roll back over the newer cast.
 const CleanupTimeout = 2 * time.Minute
 
 func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedChange, cause error) (*types.Release, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), CleanupTimeout)
+	end := time.Now().Add(CleanupTimeout)
+	if d, ok := ctx.Deadline(); ok {
+		end = d.Add(CleanupTimeout)
+	}
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
 	defer cancel()
 	if e.spec.Atomic {
 		if rerr := revertChanges(ctx, applier, done); rerr != nil {
