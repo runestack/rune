@@ -36,7 +36,8 @@ certificate it presents, and on confirmation enable TLS for the context and
 pin that fingerprint (trust on first use).
 
 Non-interactively, pass --yes to pin without the prompt, or set the
-fingerprint yourself via the context's caFingerprint.`,
+fingerprint yourself via the context's caFingerprint (which also turns TLS
+on for that server).`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			arg := ""

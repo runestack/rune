@@ -322,3 +322,109 @@ contexts:
 		t.Fatalf("login erased TLS fields: %+v", ctx)
 	}
 }
+
+// A pin or CA file set on the context's own server implies TLS, even with
+// tls unset — otherwise the client would dial plaintext and ignore the pin.
+func TestPinImpliesTLS(t *testing.T) {
+	if useTLS, pin, _ := tlsDecision("h:7863", "h:7863", false, "sha256:abcd", ""); !useTLS || pin != "sha256:abcd" {
+		t.Errorf("caFingerprint without tls: useTLS=%v pin=%q, want true + pin carried", useTLS, pin)
+	}
+	if useTLS, _, caFile := tlsDecision("h:7863", "h:7863", false, "", "/ca.pem"); !useTLS || caFile != "/ca.pem" {
+		t.Errorf("caFile without tls: useTLS=%v caFile=%q, want true + caFile carried", useTLS, caFile)
+	}
+	// The implication is scoped to the context's own server: an override to a
+	// different host neither inherits the pin nor turns on TLS.
+	if useTLS, pin, _ := tlsDecision("other:7863", "h:7863", false, "sha256:abcd", ""); useTLS || pin != "" {
+		t.Errorf("pin leaked to a different host: useTLS=%v pin=%q", useTLS, pin)
+	}
+}
+
+// Setting caFingerprint by hand (no tls) must make the real dial use TLS with
+// the pin, not send credentials in clear.
+func TestContextPinWithoutTLSDialsTLS(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: 10.0.0.9:7863
+    token: t
+    caFingerprint: "sha256:abcd"
+`)
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	if err := loadCurrentContextIntoViper(); err != nil {
+		t.Fatal(err)
+	}
+	opts := buildClientOptions("")
+	if !opts.UseTLS {
+		t.Error("a pinned context with tls unset dialed plaintext")
+	}
+	if opts.TLSPinSHA256 != "sha256:abcd" {
+		t.Errorf("pin = %q, want it carried onto the dial", opts.TLSPinSHA256)
+	}
+}
+
+// `context set --server grpcs://h` stores a stripped host:port plus an explicit
+// tls: true, rather than dropping the scheme and the TLS intent with it.
+func TestContextSetGrpcsSchemeSetsTLS(t *testing.T) {
+	writeCLIConfig(t, "contexts: {}\n")
+	cmd := newContextSetCmd()
+	cmd.SetArgs([]string{"prod", "--server", "grpcs://h:7863", "--token", "t"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context set: %v", err)
+	}
+	cfg, err := loadContextConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfg.Contexts["prod"]
+	if ctx.Server != "h:7863" {
+		t.Errorf("server = %q, want the scheme stripped to h:7863", ctx.Server)
+	}
+	if !ctx.TLS {
+		t.Error("grpcs:// scheme did not set tls: true")
+	}
+}
+
+// `rune login --server grpcs://h` stores the same stripped host:port + tls:true
+// as `context set`, not the raw scheme.
+func TestLoginGrpcsSchemeStoresStrippedTLS(t *testing.T) {
+	writeCLIConfig(t, "contexts: {}\n")
+	cmd := newLoginCmd()
+	cmd.SetArgs([]string{"prod", "--server", "grpcs://h:7863", "--token", "t", "--no-verify"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	cfg, err := loadContextConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfg.Contexts["prod"]
+	if ctx.Server != "h:7863" || !ctx.TLS {
+		t.Fatalf("login stored server=%q tls=%v, want h:7863 + tls true", ctx.Server, ctx.TLS)
+	}
+}
+
+// Config files written by the old `login` still hold a raw "grpcs://h" server
+// with no tls field. The read path must keep dialing TLS with the pin — we do
+// not rewrite the file on read.
+func TestLegacyGrpcsConfigDialsTLS(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: grpcs://h:7863
+    token: t
+    caFingerprint: "sha256:abcd"
+`)
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	if err := loadCurrentContextIntoViper(); err != nil {
+		t.Fatal(err)
+	}
+	opts := buildClientOptions("")
+	if !opts.UseTLS || opts.TLSPinSHA256 != "sha256:abcd" {
+		t.Errorf("legacy grpcs:// context: useTLS=%v pin=%q, want TLS on with the pin", opts.UseTLS, opts.TLSPinSHA256)
+	}
+	if opts.Address != "h:7863" {
+		t.Errorf("dial address = %q, want the scheme stripped", opts.Address)
+	}
+}

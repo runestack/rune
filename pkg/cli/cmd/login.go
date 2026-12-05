@@ -199,9 +199,15 @@ If --set-current is provided, the new context will become the current context.`,
 			// Merge onto any existing context so logging in again keeps TLS
 			// settings rather than silently dropping to plaintext. A changed
 			// server invalidates the old pin, so clear it (shared with
-			// `context set`).
+			// `context set`). Store a grpcs:// scheme as a stripped host:port
+			// plus an explicit tls: true (the dials above used the raw value,
+			// scheme and all), so the saved form matches `context set`.
 			ctx := clearPinOnServerChange(tctx, server, contextName)
-			ctx.Server = server
+			storedServer, schemeTLS := serverAndTLSFromFlag(server)
+			ctx.Server = storedServer
+			if schemeTLS {
+				ctx.TLS = true
+			}
 			ctx.Token = token
 			ctx.RefreshToken = refreshTokenVal
 			if defaultNamespace != "" {
