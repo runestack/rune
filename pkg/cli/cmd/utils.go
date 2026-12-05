@@ -242,17 +242,39 @@ func buildClientOptions(addressOverride string) *client.ClientOptions {
 // reuse it (and context.tls is likewise that server's). The plaintext warning
 // is deferred to warnIfPlaintextCredential, run after any --token override.
 func applyTLSOptions(opts *client.ClientOptions, rawTarget string) {
-	ctxServer := viper.GetString("contexts.default.server")
-	sameServer := ctxServer != "" && ensureDefaultGRPCPort(rawTarget) == ensureDefaultGRPCPort(ctxServer)
+	opts.UseTLS, opts.TLSPinSHA256, opts.TLSCertFile = tlsDecision(rawTarget,
+		viper.GetString("contexts.default.server"),
+		viper.GetBool("contexts.default.tls"),
+		viper.GetString("contexts.default.caFingerprint"),
+		viper.GetString("contexts.default.caFile"))
+}
 
-	opts.UseTLS = sameServer && viper.GetBool("contexts.default.tls")
+// tlsDecision resolves the transport TLS settings for dialing rawTarget given
+// a context's stored server/tls/pin/caFile. A grpcs:// scheme on the target
+// turns TLS on. The context's tls/pin/CA apply only when the target IS that
+// context's own server — a pin is bound to one host, so a different target is
+// never dialed with it. Shared by the ambient-context path (applyTLSOptions)
+// and login's per-target-context dials.
+func tlsDecision(rawTarget, ctxServer string, ctxTLS bool, ctxPin, ctxCAFile string) (useTLS bool, pin, caFile string) {
+	same := sameServerAddr(rawTarget, ctxServer)
+	useTLS = same && ctxTLS
 	if strings.HasPrefix(rawTarget, "grpcs://") {
-		opts.UseTLS = true
+		useTLS = true
 	}
-	if sameServer {
-		opts.TLSPinSHA256 = viper.GetString("contexts.default.caFingerprint")
-		opts.TLSCertFile = viper.GetString("contexts.default.caFile")
+	if same {
+		pin, caFile = ctxPin, ctxCAFile
 	}
+	return useTLS, pin, caFile
+}
+
+// sameServerAddr reports whether two server addresses denote the same gRPC
+// endpoint, comparing normalized host:port case-insensitively (so a scheme,
+// a missing default port or letter case don't cause a false mismatch).
+func sameServerAddr(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.EqualFold(ensureDefaultGRPCPort(a), ensureDefaultGRPCPort(b))
 }
 
 // warnIfPlaintextCredential warns when a credential would cross a non-loopback
@@ -300,18 +322,6 @@ func newAPIClient(addressOverride string, tokenOverride string) (*client.Client,
 	return client.NewClient(opts)
 }
 
-// newAPIClientNoAuth dials addressOverride with no ambient credential. Used by
-// the enrollment-code and refresh-grant login flows, which authenticate with
-// the code/grant in the RPC body and must not attach the current context's
-// bearer (which may belong to a different server) to the new connection.
-func newAPIClientNoAuth(addressOverride string) (*client.Client, error) {
-	opts := buildClientOptions(addressOverride)
-	opts.Token = ""
-	opts.RefreshToken = ""
-	opts.OnRefresh = nil
-	return client.NewClient(opts)
-}
-
 // newDefaultClient creates a new client using buildClientOptions with optional address and token overrides.
 func createAPIClient(opts *cmdOptions) (*client.Client, error) {
 	clientOpts := buildClientOptions(opts.addressOverride)
@@ -348,6 +358,10 @@ func ensureDefaultGRPCPort(server string) string {
 	}
 	if _, _, err := netSplitHostPortSafe(host); err == nil {
 		return host
+	}
+	// A bracketed IPv6 literal with no port, e.g. "[::1]".
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return fmt.Sprintf("%s:%d", host, config.DefaultGRPCPort)
 	}
 	if !strings.Contains(host, ":") {
 		return fmt.Sprintf("%s:%d", host, config.DefaultGRPCPort)

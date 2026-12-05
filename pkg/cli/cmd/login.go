@@ -9,6 +9,7 @@ import (
 	"time"
 
 	internalConfig "github.com/runestack/rune/internal/config"
+	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/spf13/cobra"
 )
@@ -88,6 +89,36 @@ If --set-current is provided, the new context will become the current context.`,
 				}
 			}
 
+			// Resolve the target server before dialing. An unset --server keeps
+			// the target context's existing server; a brand-new context defaults
+			// to localhost. Dials below use the target context's own TLS
+			// settings (not the ambient current context's), so logging into
+			// prod while "staging" is current uses prod's pin, not staging's.
+			tctx := config.Contexts[contextName]
+			if server == "" {
+				if tctx.Server != "" {
+					server = tctx.Server
+				} else {
+					server = fmt.Sprintf("localhost:%d", internalConfig.DefaultGRPCPort)
+				}
+			}
+			dialOpts := func(tok string) *client.ClientOptions {
+				o := client.DefaultClientOptions()
+				o.Address = ensureDefaultGRPCPort(server)
+				o.Token = tok
+				o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile)
+				return o
+			}
+			dialNoAuth := func() (*client.Client, error) {
+				o := dialOpts("")
+				// No bearer, but the enrollment code / refresh grant in the RPC
+				// body are secrets, so warn on a plaintext non-loopback dial.
+				if !o.UseTLS && !isLoopbackAddress(o.Address) {
+					fmt.Fprintf(os.Stderr, "warning: sending the enrollment/refresh secret over plaintext gRPC to %s\n", o.Address)
+				}
+				return client.NewClient(o)
+			}
+
 			// RUNE-201 refresh-grant login: exchange the grant for an initial
 			// access token (this also verifies it), and store the rotated grant
 			// so the client can transparently renew the session later.
@@ -96,7 +127,7 @@ If --set-current is provided, the new context will become the current context.`,
 				// Redeem a one-time enrollment code: the refresh secret is minted
 				// server-side and returned directly to us — the admin who issued
 				// the code never handled it.
-				api, err := newAPIClientNoAuth(server)
+				api, err := dialNoAuth()
 				if err != nil {
 					return fmt.Errorf("failed to connect to server %s: %w", server, err)
 				}
@@ -120,7 +151,7 @@ If --set-current is provided, the new context will become the current context.`,
 					return fmt.Errorf("server returned no session credentials")
 				}
 			} else if asRefresh {
-				api, err := newAPIClientNoAuth(server)
+				api, err := dialNoAuth()
 				if err != nil {
 					return fmt.Errorf("failed to connect to server %s: %w", server, err)
 				}
@@ -136,8 +167,12 @@ If --set-current is provided, the new context will become the current context.`,
 				refreshTokenVal = resp.GetRefreshToken()
 				token = resp.GetAccessToken() // store the minted access token as the bearer
 			} else if !noVerify {
-				// Verify credentials with server before saving context.
-				api, err := newAPIClient(server, token)
+				// Verify credentials with server before saving context, using
+				// the target context's TLS settings and warning if the token
+				// would cross a plaintext non-loopback link.
+				o := dialOpts(token)
+				warnIfPlaintextCredential(o)
+				api, err := client.NewClient(o)
 				if err != nil {
 					return fmt.Errorf("failed to connect to server %s: %w", server, err)
 				}
@@ -151,25 +186,21 @@ If --set-current is provided, the new context will become the current context.`,
 				}
 			}
 
-			// Merge onto any existing context so logging in again (e.g. after a
-			// token expires) keeps its TLS settings — tls, caFingerprint,
-			// caFile, insecurePlaintext — rather than silently dropping to
-			// plaintext on the next command.
-			ctx := config.Contexts[contextName]
+			// Merge onto any existing context so logging in again keeps TLS
+			// settings rather than silently dropping to plaintext. A changed
+			// server invalidates the old pin (it was bound to the old host),
+			// so clear it and point the operator at `rune context trust`.
+			ctx := tctx
+			if ctx.Server != "" && !sameServerAddr(server, ctx.Server) && (ctx.CAFingerprint != "" || ctx.CAFile != "") {
+				ctx.CAFingerprint = ""
+				ctx.CAFile = ""
+				fmt.Fprintf(os.Stderr, "note: server changed; cleared the pinned certificate — run `rune context trust %s` to pin the new server\n", contextName)
+			}
 			ctx.Server = server
 			ctx.Token = token
 			ctx.RefreshToken = refreshTokenVal
 			if defaultNamespace != "" {
 				ctx.DefaultNamespace = defaultNamespace
-			}
-
-			// If server not specified, try to get from current context, else default to gRPC host:port
-			if server == "" {
-				if currentCtx, exists := config.Contexts[config.CurrentContext]; exists {
-					ctx.Server = currentCtx.Server
-				} else {
-					ctx.Server = fmt.Sprintf("localhost:%d", internalConfig.DefaultGRPCPort)
-				}
 			}
 
 			config.Contexts[contextName] = ctx

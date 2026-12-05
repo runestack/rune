@@ -37,6 +37,13 @@ contexts:
 `)
 	viper.Reset()
 	t.Cleanup(viper.Reset)
+	// Seed the slot with a different context's values, as viper.ReadInConfig
+	// does from the file's "default" context, so a dropped copy line in
+	// loadCurrentContextIntoViper is caught (the stale value would survive).
+	viper.Set("contexts.default.tls", false)
+	viper.Set("contexts.default.caFingerprint", "sha256:stale")
+	viper.Set("contexts.default.caFile", "/stale")
+	viper.Set("contexts.default.insecurePlaintext", true)
 	if err := loadCurrentContextIntoViper(); err != nil {
 		t.Fatalf("load current context: %v", err)
 	}
@@ -155,6 +162,71 @@ contexts:
 	}
 	if !ctx.TLS || ctx.CAFingerprint != "sha256:abcd" || ctx.CAFile != "/etc/rune/ca.pem" || !ctx.InsecurePlaintext {
 		t.Fatalf("context set erased TLS fields: %+v", ctx)
+	}
+}
+
+// Changing the server on an existing context must clear the pinned
+// certificate — it was bound to the old host, so carrying it over would
+// either pin the wrong server or refuse the new one. The server itself must
+// still update.
+func TestLoginClearsPinOnServerChange(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: oldhost:7863
+    token: old
+    tls: true
+    caFingerprint: "sha256:abcd"
+    caFile: /etc/rune/ca.pem
+`)
+	cmd := newLoginCmd()
+	cmd.SetArgs([]string{"prod", "--server", "newhost:7863", "--token", "new", "--no-verify"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	cfg, err := loadContextConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfg.Contexts["prod"]
+	if ctx.Server != "newhost:7863" {
+		t.Errorf("server not updated: %q", ctx.Server)
+	}
+	if ctx.CAFingerprint != "" || ctx.CAFile != "" {
+		t.Fatalf("stale pin survived a server change: fp=%q caFile=%q", ctx.CAFingerprint, ctx.CAFile)
+	}
+}
+
+// tlsDecision applies the context's tls/pin only to the context's own server,
+// honours a grpcs:// scheme on any target, and never reuses the pin for a
+// different host.
+func TestTLSDecision(t *testing.T) {
+	const (
+		ctxServer = "prodhost:7863"
+		pin       = "sha256:abcd"
+		caFile    = "/etc/rune/ca.pem"
+	)
+	cases := []struct {
+		name       string
+		target     string
+		wantTLS    bool
+		wantPin    string
+		wantCAFile string
+	}{
+		{"same server inherits tls+pin", "prodhost:7863", true, pin, caFile},
+		{"same server, case/port normalized", "PRODHOST", true, pin, caFile},
+		{"different host drops tls+pin", "otherhost:7863", false, "", ""},
+		{"grpcs on different host: tls, no pin", "grpcs://otherhost:7863", true, "", ""},
+		{"grpcs on same host keeps pin", "grpcs://prodhost:7863", true, pin, caFile},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTLS, gotPin, gotCA := tlsDecision(tc.target, ctxServer, true, pin, caFile)
+			if gotTLS != tc.wantTLS || gotPin != tc.wantPin || gotCA != tc.wantCAFile {
+				t.Errorf("tlsDecision(%q) = (%v,%q,%q), want (%v,%q,%q)",
+					tc.target, gotTLS, gotPin, gotCA, tc.wantTLS, tc.wantPin, tc.wantCAFile)
+			}
+		})
 	}
 }
 
