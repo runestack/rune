@@ -161,11 +161,11 @@ You must provide --server and --token (or --token-file) to configure the context
 				}
 			}
 
-			// Normalize the server for storage. A grpcs:// scheme is stripped
-			// to host:port and turned into an explicit tls: true, matching what
-			// `rune login` stores — otherwise the scheme would be dropped and
-			// the TLS intent lost.
-			normalizedServer, schemeTLS := serverAndTLSFromFlag(server)
+			// Normalize the server for storage. A grpcs://scheme is stripped to
+			// host:port and turned into an explicit tls: true (matching `rune
+			// login`), and a legacy grpcs:// stored for the same host is carried
+			// over — otherwise the scheme would be dropped and the TLS lost.
+			normalizedServer, schemeTLS := resolveSavedServer(config.Contexts[contextName].Server, server)
 
 			// Merge onto the existing context so re-running `context set`
 			// keeps fields it doesn't manage — TLS, pin, CA file. A changed
