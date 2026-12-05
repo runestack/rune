@@ -244,3 +244,39 @@ func TestUpdateStatus_ClassChangedDuringProvisionFailsTheVolume(t *testing.T) {
 	assert.Equal(t, "local", got.StorageClassName, "recorded under the class whose driver made it")
 	assert.Equal(t, "/made/by/local", got.Handle, "the storage stays tracked")
 }
+
+// A class change that lands before reconcile's Provisioning write is picked
+// up before anything is provisioned: the volume is made by the new class's
+// driver, and the old one is never called.
+func TestReconcile_ClassChangedBeforeProvisioningUsesTheNewClass(t *testing.T) {
+	nameA := uniqueRetryDriverName("classA")
+	dA := &retryTestDriver{name: nameA, successHandle: "/made/by/A"}
+	driver.Register(nameA, func(map[string]any) (driver.Driver, error) { return dA, nil })
+	nameB := uniqueRetryDriverName("classB")
+	dB := &retryTestDriver{name: nameB, successHandle: "/made/by/B"}
+	driver.Register(nameB, func(map[string]any) (driver.Driver, error) { return dB, nil })
+
+	ctx := context.Background()
+	ts := store.NewTestStore()
+	putStorageClass(t, ts, "sc-a", nameA)
+	putStorageClass(t, ts, "sc-b", nameB)
+	ctrl, err := NewController(Options{Store: ts, Logger: log.NewLogger()})
+	require.NoError(t, err)
+	c := ctrl.(*volumeController)
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", &types.Volume{
+		ID: "v1", Name: "data", Namespace: "default", StorageClassName: "sc-a", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
+	}))
+	held := loadVolume(t, ts, "default", "data")
+	changed := loadVolume(t, ts, "default", "data")
+	changed.StorageClassName = "sc-b"
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", changed))
+
+	require.NoError(t, c.reconcile(ctx, held))
+	got := loadVolume(t, ts, "default", "data")
+	assert.Equal(t, types.VolumeStatusAvailable, got.Status)
+	assert.Equal(t, "sc-b", got.StorageClassName)
+	assert.Equal(t, "/made/by/B", got.Handle)
+	assert.Equal(t, 0, dA.callCount(), "the old class's driver is never called")
+	assert.Equal(t, 1, dB.callCount())
+}

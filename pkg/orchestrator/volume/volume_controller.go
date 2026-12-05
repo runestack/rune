@@ -375,7 +375,17 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 		if err := c.updateStatus(ctx, vol, types.VolumeStatusProvisioning, "", ""); err != nil {
 			return err
 		}
+		// That write refreshed vol. If its class changed since this reconcile
+		// resolved one, nothing is provisioned yet: start over under the
+		// class the volume names now.
+		if vol.StorageClassName != class.Name {
+			return c.reconcile(ctx, vol)
+		}
 	}
+	// The final write compares the class as stored then against this one, so a
+	// class change that lands while the driver runs fails the volume instead of
+	// recording one driver's handle under another driver's class.
+	vol.StorageClassName = class.Name
 
 	// Restore-from-snapshot path: when a Volume carries the
 	// well-known parameter "rune.io/restoreFromSnapshot=<ns>/<name>",
@@ -1106,10 +1116,11 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 		return nil
 	})
 	if err != nil {
-		// The marker stays: it may be the one that swallows this reconcile's
-		// own earlier Provisioning event, still queued behind it. Replaying
-		// that event would provision again. A leftover marker is harmless,
-		// since the next event for a deleted volume is the delete.
+		// The marker is not removed: it may be the one that swallows this
+		// reconcile's own earlier Provisioning event, still queued behind it,
+		// and replaying that event would provision again. After a not-found
+		// the next event is the delete, which markers ignore; after any other
+		// failure a leftover marker can swallow the next real update.
 		if store.IsNotFoundError(err) && vol.Handle != "" {
 			// Deleted while provisioning: the row stays gone, but the driver
 			// already made storage that nothing now tracks.
