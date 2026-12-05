@@ -2,6 +2,7 @@ package volume
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,7 +91,8 @@ func TestUpdateStatus_FillsAnEmptyStorageClassOnly(t *testing.T) {
 }
 
 // A volume deleted while it provisions stays deleted: the write fails as
-// not-found instead of bringing the row back.
+// not-found instead of bringing the row back. (The old whole-object write
+// failed the same way; this guards it.)
 func TestUpdateStatus_DoesNotResurrectADeletedVolume(t *testing.T) {
 	ctx, ts, c, held := staleWriteSetup(t)
 	require.NoError(t, ts.Delete(ctx, types.ResourceTypeVolume, "default", "data"))
@@ -101,8 +103,6 @@ func TestUpdateStatus_DoesNotResurrectADeletedVolume(t *testing.T) {
 	assert.True(t, store.IsNotFoundError(err))
 	var got types.Volume
 	assert.Error(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got), "the row stays gone")
-	_, marked := c.internalUpdates.Load(volumeKey("default", "data"))
-	assert.False(t, marked, "a failed write leaves no self-update marker to swallow the next real event")
 }
 
 // restoreDriver restores from a snapshot to a fixed handle.
@@ -133,4 +133,95 @@ func TestVolumeController_RestoreWritesItsHandle(t *testing.T) {
 		return loadVolume(t, ts, "default", "restored").Status == types.VolumeStatusAvailable
 	}, 3*time.Second, 10*time.Millisecond)
 	assert.Equal(t, "/restored/"+name, loadVolume(t, ts, "default", "restored").Handle)
+}
+
+// The #336 path end to end: reconcile reads the volume, Provision runs for a
+// while, and a release adopts and resizes the volume meanwhile. The reconcile
+// runs without the watch loop, so no second reconcile can paper over its
+// write.
+func TestReconcile_ProvisionKeepsWritesMadeWhileItRan(t *testing.T) {
+	name := uniqueRetryDriverName("gated")
+	started, release := make(chan struct{}), make(chan struct{})
+	d := &gatedDriver{
+		retryTestDriver: &retryTestDriver{name: name, successHandle: "/tmp/" + name},
+		started:         started,
+		release:         release,
+	}
+	driver.Register(name, func(map[string]any) (driver.Driver, error) { return d, nil })
+
+	ctx := context.Background()
+	ts := store.NewTestStore()
+	putStorageClass(t, ts, "sc-gated", name)
+	ctrl, err := NewController(Options{Store: ts, Logger: log.NewLogger()})
+	require.NoError(t, err)
+	c := ctrl.(*volumeController)
+
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", &types.Volume{
+		ID: "v1", Name: "data", Namespace: "default", StorageClassName: "sc-gated", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
+	}))
+	done := make(chan error, 1)
+	go func() { done <- c.reconcile(ctx, loadVolume(t, ts, "default", "data")) }()
+	<-started
+
+	owner := &types.OwnedBy{Release: "app", Namespace: "default", Manager: types.ManagerRuneset}
+	adopted := loadVolume(t, ts, "default", "data")
+	adopted.OwnedBy = owner
+	adopted.Size = "2Gi"
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", adopted))
+	close(release)
+	require.NoError(t, <-done)
+
+	got := loadVolume(t, ts, "default", "data")
+	assert.Equal(t, types.VolumeStatusAvailable, got.Status)
+	assert.Equal(t, "/tmp/"+name, got.Handle)
+	assert.Equal(t, owner, got.OwnedBy, "the adopt survives")
+	assert.Equal(t, "2Gi", got.Size, "the resize survives")
+}
+
+// gatedDriver holds Provision until release is closed, standing in for a
+// cloud driver whose provision takes minutes.
+type gatedDriver struct {
+	*retryTestDriver
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (d *gatedDriver) Provision(ctx context.Context, op driver.OpContext, req driver.ProvisionRequest) (driver.VolumeHandle, error) {
+	d.once.Do(func() { close(d.started) })
+	<-d.release
+	return d.retryTestDriver.Provision(ctx, op, req)
+}
+
+// deletingDriver deletes its volume's row while provisioning, as an operator
+// deleting a volume mid-provision would.
+type deletingDriver struct {
+	*retryTestDriver
+	del func()
+}
+
+func (d *deletingDriver) Provision(ctx context.Context, op driver.OpContext, req driver.ProvisionRequest) (driver.VolumeHandle, error) {
+	d.del()
+	return d.retryTestDriver.Provision(ctx, op, req)
+}
+
+// A volume deleted mid-provision is provisioned once. The failed final write
+// must leave in place the marker that swallows this reconcile's own earlier
+// Provisioning event, or that event provisions the deleted volume again.
+func TestVolumeController_DeletedMidProvisionIsProvisionedOnce(t *testing.T) {
+	name := uniqueRetryDriverName("deleting")
+	ctx, _, ts, _ := setupVolumeControllerWithOptions(t, Options{})
+	d := &deletingDriver{retryTestDriver: &retryTestDriver{name: name, successHandle: "/tmp/" + name}}
+	d.del = func() { _ = ts.Delete(ctx, types.ResourceTypeVolume, "default", "gone") }
+	driver.Register(name, func(map[string]any) (driver.Driver, error) { return d, nil })
+	putStorageClass(t, ts, "sc-deleting", name)
+
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "gone", &types.Volume{
+		ID: "v-gone", Name: "gone", Namespace: "default", StorageClassName: "sc-deleting", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
+	}))
+	require.Eventually(t, func() bool { return d.callCount() >= 1 }, 3*time.Second, 10*time.Millisecond)
+	time.Sleep(300 * time.Millisecond) // room for a replayed event to provision again
+	assert.Equal(t, 1, d.callCount(), "provisioned once")
 }

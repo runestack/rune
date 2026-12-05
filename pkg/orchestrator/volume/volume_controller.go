@@ -303,7 +303,10 @@ func (c *volumeController) handle(ctx context.Context, ev store.WatchEvent) erro
 		if !ok {
 			return fmt.Errorf("expected *types.Volume, got %T", ev.Resource)
 		}
-		return c.reconcile(ctx, vol)
+		// Reconcile a copy: the event carries the writer's own object, which
+		// reconcile updates in place.
+		own := *vol
+		return c.reconcile(ctx, &own)
 	case store.WatchEventDeleted:
 		vol, err := deletedVolume(ev.Resource)
 		if err != nil {
@@ -1092,7 +1095,10 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 		return nil
 	})
 	if err != nil {
-		c.internalUpdates.Delete(volumeKey(vol.Namespace, vol.Name))
+		// The marker stays: it may be the one that swallows this reconcile's
+		// own earlier Provisioning event, still queued behind it. Replaying
+		// that event would provision again. A leftover marker is harmless,
+		// since the next event for a deleted volume is the delete.
 		if store.IsNotFoundError(err) && vol.Handle != "" {
 			// Deleted while provisioning: the row stays gone, but the driver
 			// already made storage that nothing now tracks.
