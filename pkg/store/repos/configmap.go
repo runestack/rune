@@ -142,7 +142,12 @@ func (r *ConfigmapRepo) Rollback(ctx context.Context, namespace, name string, to
 	if err != nil {
 		return nil, err
 	}
-	desired := &types.Configmap{Name: name, Namespace: namespace, Data: prior.Data}
+	cur, err := r.base.Get(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	// A rollback restores data, not ownership.
+	desired := &types.Configmap{Name: name, Namespace: namespace, Data: prior.Data, OwnedBy: cur.OwnedBy}
 	if err := r.Update(ctx, namespace, name, desired, opts...); err != nil {
 		return nil, err
 	}

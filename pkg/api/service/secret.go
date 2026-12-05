@@ -126,7 +126,10 @@ func (s *SecretService) UpdateSecret(ctx context.Context, req *generated.UpdateS
 	}
 
 	// Build desired secret (without version fields; repo sets it)
-	desired := &types.Secret{Name: req.Secret.Name, Namespace: namespace, Type: req.Secret.Type, Data: req.Secret.Data}
+	// Keep the release ownership stamp: an update that dropped it would make
+	// the owning release see the secret as replaced.
+	desired := &types.Secret{Name: req.Secret.Name, Namespace: namespace, Type: req.Secret.Type, Data: req.Secret.Data,
+		OwnedBy: current.OwnedBy}
 
 	// Compare by type and data content. If unchanged, return current without update
 	if current.Type == desired.Type && reflect.DeepEqual(current.Data, desired.Data) {
@@ -214,7 +217,7 @@ func (s *SecretService) PatchSecret(ctx context.Context, req *generated.PatchSec
 		}
 	}
 
-	desired := &types.Secret{Name: req.Name, Namespace: namespace, Type: current.Type, Data: merged}
+	desired := &types.Secret{Name: req.Name, Namespace: namespace, Type: current.Type, Data: merged, OwnedBy: current.OwnedBy}
 
 	// Short-circuit no-op patches (matches UpdateSecret's unchanged path).
 	if reflect.DeepEqual(current.Data, desired.Data) {
