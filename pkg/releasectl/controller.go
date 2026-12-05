@@ -668,8 +668,10 @@ func (a *applier) ours(owner *types.OwnedBy) bool {
 }
 
 // stillHolds fails once another cast or uninstall has taken the release
-// record from this one. Its prunes and reverts would undo that one's work,
-// including recreating what it deleted, which no resource stamp can show.
+// record from this one. Its prunes and reverts would undo that one's work.
+// It is the only guard where stamps cannot tell the two apart: an uninstall
+// stamps the same revision as the cast it took over, and a recreate has no
+// stamp left to read.
 func (a *applier) stillHolds(ctx context.Context) error {
 	if a.op == "" {
 		return nil
