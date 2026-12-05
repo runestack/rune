@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -47,14 +46,6 @@ func TestCast_RefusesInvalidPayloadsWithInvalidArgument(t *testing.T) {
 	}))
 	assert.Equal(t, codes.InvalidArgument, status.Code(err), "invalid spec: %v", err)
 
-	s.SetVolumeValidator(func(context.Context, *types.Volume) error { return errors.New("hostPath outside the allowlist") })
-	vol, err := json.Marshal(&types.Volume{Name: "data", Namespace: "default", StorageClassName: "local-host"})
-	require.NoError(t, err)
-	_, err = s.Cast(ctx, castRequest(t, &generated.RenderedPayloads{
-		Volumes: map[string]string{"volume/default/data": string(vol)},
-	}))
-	assert.Equal(t, codes.InvalidArgument, status.Code(err))
-	assert.Contains(t, err.Error(), "hostPath outside the allowlist")
 }
 
 func TestCreateService_RefusesReservedLabels(t *testing.T) {
@@ -86,4 +77,20 @@ func TestUpdateService_KeepsAStoredReservedLabel(t *testing.T) {
 		Name: "web", Namespace: "default", Image: "nginx:2", Scale: 1, Labels: map[string]string{"rune.io/role": "core"},
 	}})
 	assert.Equal(t, codes.InvalidArgument, status.Code(err), "changing it is refused: %v", err)
+}
+
+// CreateService on a service that already exists falls back to an update, so
+// it leaves a stored reserved label alone as UpdateService does.
+func TestCreateService_OnAnExistingServiceKeepsAStoredReservedLabel(t *testing.T) {
+	ctx := context.Background()
+	fake := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	require.NoError(t, fake.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
+		Image: "nginx:1", Scale: 1, Labels: map[string]string{"rune.io/role": "edge"}}))
+
+	_, err := svc.CreateService(ctx, &generated.CreateServiceRequest{
+		Service:         &generated.Service{Name: "web", Namespace: "default", Image: "nginx:2", Scale: 1, Labels: map[string]string{"rune.io/role": "edge"}},
+		EnsureNamespace: true,
+	})
+	assert.NotEqual(t, codes.InvalidArgument, status.Code(err), "the stored label is not new: %v", err)
 }

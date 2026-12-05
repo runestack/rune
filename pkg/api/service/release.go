@@ -33,16 +33,6 @@ type ReleaseService struct {
 	ctl    *releasectl.Controller
 	repo   *repos.ReleaseRepo
 	logger log.Logger
-	// validateVolume applies the checks CreateVolume does, such as the
-	// local-host hostPath allowlist, to a cast's volume payloads. Nil skips
-	// them.
-	validateVolume func(context.Context, *types.Volume) error
-}
-
-// SetVolumeValidator installs the volume checks a cast's volume payloads
-// must pass, the same ones CreateVolume applies.
-func (s *ReleaseService) SetVolumeValidator(validate func(context.Context, *types.Volume) error) {
-	s.validateVolume = validate
 }
 
 // NewReleaseService builds the service from a constructed controller and store.
@@ -70,20 +60,13 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 	if err := releasectl.ValidatePayloads(payloads); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if s.validateVolume != nil {
-		for key, v := range payloads.Volumes {
-			if err := s.validateVolume(ctx, v); err != nil {
-				return nil, status.Errorf(codes.InvalidArgument, "invalid cast payload %s: %v", key, err)
-			}
-		}
-	}
 
 	rel, plan, err := s.ctl.Cast(ctx, spec, payloads)
 	if err != nil {
 		if authz.IsDenied(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
-		if errors.Is(err, types.ErrReservedLabel) {
+		if errors.Is(err, types.ErrReservedLabel) || errors.Is(err, releasectl.ErrInvalidPayload) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		// A conflict plan is an actionable client error, not an internal fault.

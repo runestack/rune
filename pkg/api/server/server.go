@@ -255,8 +255,9 @@ func (s *APIServer) Start() error {
 	// orchestrator gate alone would deny mid-apply, and on --detach it
 	// would deny inside a background goroutine.
 	releaseController.SetAdmission(admissionGate)
+	releaseController.SetVolumeValidator(s.volumeService.ValidateVolume)
 	s.releaseService = service.NewReleaseService(releaseController, s.store, s.logger)
-	s.releaseService.SetVolumeValidator(s.volumeService.ValidateVolume)
+
 	// Native observability (RuneSight). A nil ObserveStore means the
 	// runefile [observability] block was absent or disabled; the service
 	// still registers but reports enabled=false so clients fall back to the

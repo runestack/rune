@@ -61,11 +61,22 @@ type Controller struct {
 	// mid-apply and has to be rolled back, and on the --detach path it
 	// lands in a background goroutine nobody is watching. Nil disables.
 	admission *authz.Gate
+
+	// validateVolume runs in the admit hook, after the verb checks: its
+	// errors describe storage classes and the hostPath allowlist, which a
+	// denied caller must not learn.
+	validateVolume func(context.Context, *types.Volume) error
 }
 
 // SetAdmission installs the payload-admission gate. Wired by the API
 // server when authentication is on; nil leaves admission off.
 func (c *Controller) SetAdmission(gate *authz.Gate) { c.admission = gate }
+
+// SetVolumeValidator installs the checks CreateVolume applies, such as the
+// local-host hostPath allowlist, for a cast's volume payloads. Nil skips them.
+func (c *Controller) SetVolumeValidator(validate func(context.Context, *types.Volume) error) {
+	c.validateVolume = validate
+}
 
 // admit checks every service payload in the release against the
 // admission gate, using the caller's context — the only place in the
@@ -166,6 +177,11 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 			v := p.Volumes[ch.Ref.Key()]
 			if v == nil {
 				continue
+			}
+			if c.validateVolume != nil {
+				if err := c.validateVolume(ctx, v); err != nil {
+					return fmt.Errorf("%w %s: %v", ErrInvalidPayload, ch.Ref.Key(), err)
+				}
 			}
 			stored, err := c.volumes.Get(ctx, v.Namespace, v.Name)
 			if err != nil {

@@ -77,7 +77,14 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
 	}
-	if err := types.CheckReservedLabels(nil, service.Labels); err != nil {
+	// Compare with the stored service if there is one: an existing service
+	// falls back to UpdateService below, which leaves a stored reserved label
+	// alone.
+	var storedLabels map[string]string
+	if existing, err := s.orchestrator.GetService(ctx, types.NS(service.Namespace), service.Name); err == nil {
+		storedLabels = existing.Labels
+	}
+	if err := types.CheckReservedLabels(storedLabels, service.Labels); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	// The proto has no process field today; this keeps the API refusing it,
