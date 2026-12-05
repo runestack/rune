@@ -39,8 +39,7 @@ func LintFile(path string, data []byte) []Finding {
 	return out
 }
 
-// ValidationError is a runefile value runed rejects, or replaces with a
-// default, at startup.
+// ValidationError is a runefile value runed mishandles at startup.
 type ValidationError struct {
 	Key     string
 	Message string
@@ -48,8 +47,9 @@ type ValidationError struct {
 
 func (e ValidationError) Error() string { return e.Key + ": " + e.Message }
 
-// Validate reports the values runed would reject, or quietly replace with a
-// default, at startup.
+// Validate reports values runed does not do what the operator meant with:
+// it fails on them later, falls back to a default, or listens on a random
+// port.
 func (c *Config) Validate() []ValidationError {
 	var errs []ValidationError
 	if c.Server.GRPCAddr == "" && c.Server.HTTPAddr == "" {
@@ -58,9 +58,14 @@ func (c *Config) Validate() []ValidationError {
 	if c.Docker.NegotiationTimeoutSeconds < 0 {
 		errs = append(errs, ValidationError{"docker.negotiation_timeout_seconds", "cannot be negative"})
 	}
-	// runed logs the bad level and falls back to info.
+	// runed prints a warning and falls back to info / text.
 	if _, err := log.ParseLevel(c.Log.Level); err != nil {
 		errs = append(errs, ValidationError{"log.level", "must be one of debug, info, warn, error, fatal"})
+	}
+	switch strings.ToLower(c.Log.Format) {
+	case "json", "text", "pretty":
+	default:
+		errs = append(errs, ValidationError{"log.format", "must be one of json, text, pretty"})
 	}
 	if c.Secret.Encryption.Enabled {
 		switch c.Secret.Encryption.KEK.Source {
@@ -84,22 +89,32 @@ var castfileKeys = map[string]bool{
 }
 
 // IsRunefile reports whether a file is a runefile rather than a castfile: it
-// is named runefile.{toml,yaml,yml}, or it has a top-level runefile section
-// that a castfile cannot have.
-func IsRunefile(path string, data []byte) bool {
+// is named runefile.{toml,yaml,yml}, or it has no key only a castfile has and
+// its runefile-only sections are either all of its keys or at least two. The
+// last rule keeps another tool's config (say a Spring application.yaml with
+// `server:`) out, while a runefile with one misspelled section is still
+// linted. The error is a syntax error, so lint can report it with its line.
+func IsRunefile(path string, data []byte) (bool, error) {
 	base := strings.ToLower(filepath.Base(path))
 	switch base {
 	case "runefile.toml", "runefile.yaml", "runefile.yml":
-		return true
+		return true, nil
+	}
+	keys, err := topLevelKeys(path, data)
+	if err != nil {
+		return false, err
 	}
 	sections := runefileSections()
-	keys := topLevelKeys(path, data)
+	matched := 0
 	for _, k := range keys {
-		if sections[k] && !castfileKeys[k] {
-			return true
+		switch {
+		case castfileKeys[k] && !sections[k]:
+			return false, nil
+		case sections[k] && !castfileKeys[k]:
+			matched++
 		}
 	}
-	return false
+	return matched > 0 && (matched == len(keys) || matched >= 2), nil
 }
 
 // runefileSections is every top-level runefile key: Config's own sections
@@ -122,31 +137,32 @@ func runefileSections() map[string]bool {
 
 func isTOML(path string) bool { return strings.EqualFold(filepath.Ext(path), ".toml") }
 
-// topLevelKeys returns nil for content that does not parse: the castfile
-// parser then reports the error. YAML goes through the node tree because
-// castfiles repeat top-level keys and carry template syntax, which a map
-// decode rejects.
-func topLevelKeys(path string, data []byte) []string {
+// topLevelKeys reads YAML through the node tree because castfiles repeat
+// top-level keys and carry template syntax, which a map decode rejects.
+func topLevelKeys(path string, data []byte) ([]string, error) {
 	var keys []string
 	if isTOML(path) {
 		var m map[string]any
-		if tomlv2.Unmarshal(data, &m) != nil {
-			return nil
+		if err := tomlv2.Unmarshal(data, &m); err != nil {
+			return nil, err
 		}
 		for k := range m {
 			keys = append(keys, k)
 		}
-		return keys
+		return keys, nil
 	}
 	var doc yaml.Node
-	if yaml.Unmarshal(data, &doc) != nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return nil
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, nil
 	}
 	root := doc.Content[0]
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		keys = append(keys, root.Content[i].Value)
 	}
-	return keys
+	return keys, nil
 }
 
 var pathSegment = regexp.MustCompile(`([^.\[\]]+)|\[(\d+)\]`)

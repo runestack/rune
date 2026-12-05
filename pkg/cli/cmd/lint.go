@@ -172,7 +172,12 @@ func lintFile(filePath string, data []byte) (*format.ErrorFormatter, int) {
 
 	// Initial detection and linting
 	runDetectionAndLint := func() {
-		if config.IsRunefile(filePath, formatter.FileData) {
+		isRunefile, detectErr := config.IsRunefile(filePath, formatter.FileData)
+		if detectErr != nil {
+			formatter.PrintError(fmt.Sprintf("failed to inspect file: %v", detectErr), formatter.ExtractLineNumber(detectErr.Error()))
+			return
+		}
+		if isRunefile {
 			// Judged by this CLI's copy of runed's config schema, so a CLI on
 			// another release than the server can disagree about known keys.
 			for _, f := range config.LintFile(filePath, formatter.FileData) {

@@ -186,6 +186,7 @@ func TestLintFile_TOMLUnknownKeyHasNoLine(t *testing.T) {
 func TestLintFile_ValuesRunedRejects(t *testing.T) {
 	fs := lint(t, "runefile.yaml", `log:
   level: verbose
+  format: xml
 docker:
   negotiation_timeout_seconds: -1
 secret:
@@ -196,9 +197,10 @@ secret:
 `)
 	got := messages(fs)
 	assert.Contains(t, got, "log.level: must be one of")
+	assert.Contains(t, got, "log.format: must be one of json, text, pretty")
 	assert.Contains(t, got, "docker.negotiation_timeout_seconds: cannot be negative")
 	assert.Contains(t, got, "secret.encryption.kek.source: must be one of file, env, generated")
-	assert.Len(t, fs, 3, got)
+	assert.Len(t, fs, 4, got)
 	for _, f := range fs {
 		assert.NotZero(t, f.Line, f.Message)
 	}
@@ -215,6 +217,13 @@ func TestLintFile_DecodeErrorIsAFinding(t *testing.T) {
 	assert.Contains(t, fs[0].Message, "runefile")
 }
 
+// A syntax error comes back with its line, for lint to report and --fix.
+func TestIsRunefile_SyntaxError(t *testing.T) {
+	_, err := IsRunefile("web.yaml", []byte("service:\n  name: web\n  image nginx\n    port: 80\n"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "line")
+}
+
 func TestIsRunefile(t *testing.T) {
 	for _, tc := range []struct {
 		name, file, body string
@@ -227,10 +236,14 @@ func TestIsRunefile(t *testing.T) {
 		{"castfile with only secret", "secret.yaml", "secret:\n  name: db\n  data:\n    pw: x\n", false},
 		{"castfile service", "web.yaml", "service:\n  name: web\n  image: nginx\n", false},
 		{"castfile with repeated keys", "app.yaml", "secrets:\n  - name: a\nsecrets:\n  - name: b\nservice:\n  name: web\n", false},
-		{"not YAML", "x.yaml", "service: [\n", false},
+		{"invalid castfile using a runefile key", "web.yaml", "service:\n  name: web\nnode:\n  role: edge\n", false},
+		{"another tool's config", "application.yaml", "server:\n  port: 8080\nspring:\n  application:\n    name: api\n", false},
+		{"runefile with a misspelled section", "node.yaml", "server: {}\nnetworking: {}\nobservabilty: {}\n", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, IsRunefile(tc.file, []byte(tc.body)))
+			got, err := IsRunefile(tc.file, []byte(tc.body))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }
