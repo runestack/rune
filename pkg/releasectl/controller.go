@@ -148,10 +148,19 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		if err := c.admitPlan(ctx, plan); err != nil {
 			return err
 		}
-		// Only the plan's own volume changes, each already admitted: a payload
-		// the plan does not name must not make this read another namespace.
+		// Only the plan's own changes, each already admitted: a payload the
+		// plan does not name must not make this read another namespace.
 		for _, ch := range plan.Changes {
-			if ch.Ref.ResourceType != types.ResourceTypeVolume || ch.Action == release.ActionPrune {
+			if ch.Action == release.ActionPrune {
+				continue
+			}
+			if ch.Ref.ResourceType == types.ResourceTypeService {
+				if err := c.checkReservedLabels(ctx, p.Services[ch.Ref.Key()]); err != nil {
+					return err
+				}
+				continue
+			}
+			if ch.Ref.ResourceType != types.ResourceTypeVolume {
 				continue
 			}
 			v := p.Volumes[ch.Ref.Key()]
@@ -168,6 +177,23 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		}
 		return nil
 	}
+}
+
+// checkReservedLabels refuses reserved labels the payload adds or changes
+// against the stored service.
+func (c *Controller) checkReservedLabels(ctx context.Context, svc *types.Service) error {
+	if svc == nil {
+		return nil
+	}
+	var stored map[string]string
+	cur, err := c.orch.GetService(ctx, svc.Namespace, svc.Name)
+	switch {
+	case err == nil:
+		stored = cur.Labels
+	case !errors.Is(err, orchestrator.ErrServiceNotFound) && !store.IsNotFoundError(err):
+		return err
+	}
+	return types.CheckReservedLabels(stored, svc.Labels)
 }
 
 func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {

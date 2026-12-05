@@ -77,6 +77,9 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
 	}
+	if err := types.CheckReservedLabels(nil, service.Labels); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
 	// Generate service ID if not provided
 	if service.ID == "" {
@@ -368,6 +371,9 @@ func (s *ServiceService) UpdateService(ctx context.Context, req *generated.Updat
 	updatedService, err := client.ProtoToService(req.Service)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
+	}
+	if err := types.CheckReservedLabels(existingService.Labels, updatedService.Labels); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	// Preserve the ID, creation time, and other fields that shouldn't change
