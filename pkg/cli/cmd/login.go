@@ -211,7 +211,7 @@ If --set-current is provided, the new context will become the current context.`,
 			// plus an explicit tls: true (the dials above used the raw value,
 			// scheme and all), so the saved form matches `context set`.
 			ctx := clearPinOnServerChange(tctx, server, contextName)
-			storedServer, schemeTLS := serverAndTLSFromFlag(server)
+			storedServer, schemeTLS := resolveSavedServer(tctx.Server, server)
 			ctx.Server = storedServer
 			if schemeTLS {
 				ctx.TLS = true
