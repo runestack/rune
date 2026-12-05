@@ -17,6 +17,10 @@ var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --ado
 // would delete resources (Decision C3: detach is create/update-only).
 var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that prunes resources")
 
+// ErrReleaseConflict is returned when the stored release record is not at the
+// revision a write expected: another writer changed it since it was read.
+var ErrReleaseConflict = errors.New("release record changed concurrently")
+
 // ReleaseSpec is the rendered, ready-to-apply description of a release. It is
 // produced client-side (resolve → render → lint) and executed by the
 // server-side reconciler. Resource payloads are carried by the Applier
@@ -66,7 +70,10 @@ type Applier interface {
 // ReleaseRepo). Get returns found=false when no record exists yet.
 type ReleaseRecords interface {
 	Get(ctx context.Context, namespace, name string) (rel *types.Release, found bool, err error)
-	Save(ctx context.Context, rel *types.Release) error
+	// Save writes rel only if the stored record is at revision expect, and
+	// expect 0 means no record may exist. Otherwise it returns
+	// ErrReleaseConflict and writes nothing.
+	Save(ctx context.Context, rel *types.Release, expect int) error
 }
 
 // PreparedCast is the outcome of planning a cast and recording its pending
@@ -123,9 +130,9 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		return &PreparedCast{Plan: plan}, ErrDetachWouldPrune
 	}
 
-	revision := 1
+	revision, expect := 1, 0
 	if prev != nil {
-		revision = prev.Revision + 1
+		revision, expect = prev.Revision+1, prev.Revision
 	}
 	owns, refs := partitionOwnership(plan)
 
@@ -146,7 +153,7 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	if found && current.ID != "" {
 		rel.ID = current.ID
 	}
-	if err := recs.Save(ctx, rel); err != nil {
+	if err := recs.Save(ctx, rel, expect); err != nil {
 		return &PreparedCast{Plan: plan}, err
 	}
 
@@ -196,7 +203,7 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 		}
 	}
 	e.rel.Status = types.ReleaseStatusDeployed
-	if err := e.recs.Save(ctx, e.rel); err != nil {
+	if err := e.recs.Save(ctx, e.rel, e.rel.Revision); err != nil {
 		return e.rel, err
 	}
 	return e.rel, nil
@@ -249,7 +256,7 @@ func Reconcile(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live 
 // record plus the original cause.
 func failRelease(ctx context.Context, recs ReleaseRecords, rel *types.Release, cause error) (*types.Release, error) {
 	rel.Status = types.ReleaseStatusFailed
-	_ = recs.Save(ctx, rel)
+	_ = recs.Save(ctx, rel, rel.Revision)
 	return rel, cause
 }
 

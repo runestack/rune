@@ -26,7 +26,11 @@ func (f *fakeRecords) Get(_ context.Context, ns, name string) (*types.Release, b
 	return r, true, nil
 }
 
-func (f *fakeRecords) Save(_ context.Context, rel *types.Release) error {
+func (f *fakeRecords) Save(_ context.Context, rel *types.Release, expect int) error {
+	cur, ok := f.rels[rel.Namespace+"/"+rel.Name]
+	if (ok && cur.Revision != expect) || (!ok && expect != 0) {
+		return ErrReleaseConflict
+	}
 	cp := *rel
 	f.rels[rel.Namespace+"/"+rel.Name] = &cp
 	return nil
@@ -415,5 +419,54 @@ func TestReconcile_NonAtomic_DoesNotRevert(t *testing.T) {
 	}
 	if len(applier.reverted) != 0 {
 		t.Errorf("non-atomic failure must not revert, got %v", applier.reverted)
+	}
+}
+
+// movingRecords is a store where another writer lands between each read and
+// the next write.
+type movingRecords struct{ *fakeRecords }
+
+func (m movingRecords) Get(ctx context.Context, ns, name string) (*types.Release, bool, error) {
+	rel, found, err := m.fakeRecords.Get(ctx, ns, name)
+	if found {
+		cp := *rel
+		rel = &cp
+		m.rels[ns+"/"+name].Revision++
+	}
+	return rel, found, err
+}
+
+func TestPrepare_RefusesARecordThatMovedSincePlanning(t *testing.T) {
+	a := svcRef("default", "web")
+	recs := newFakeRecords()
+	recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 3}
+
+	_, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a),
+	}, movingRecords{recs}, fakeLive{}, nil)
+	if !errors.Is(err, ErrReleaseConflict) {
+		t.Fatalf("want ErrReleaseConflict, got %v", err)
+	}
+	if got := recs.rels["default/rel"].Revision; got != 4 {
+		t.Errorf("the other writer's revision 4 stands, got %d", got)
+	}
+}
+
+func TestExecute_RefusesToOverwriteANewerRevision(t *testing.T) {
+	a := svcRef("default", "web")
+	recs := newFakeRecords()
+	prep, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a),
+	}, recs, fakeLive{}, nil)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 2, Status: types.ReleaseStatusPending}
+
+	if _, err := prep.Execute(context.Background(), &fakeApplier{}); !errors.Is(err, ErrReleaseConflict) {
+		t.Fatalf("want ErrReleaseConflict, got %v", err)
+	}
+	if got := recs.rels["default/rel"]; got.Revision != 2 || got.Status != types.ReleaseStatusPending {
+		t.Errorf("revision 2's record must stand, got %+v", got)
 	}
 }

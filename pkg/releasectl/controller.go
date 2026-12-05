@@ -55,6 +55,14 @@ type Controller struct {
 	teardownWait time.Duration
 	teardownPoll time.Duration
 
+	// castTimeout bounds a whole cast or uninstall, so a hung one cannot
+	// hold its release's lock forever. The holder keeps the lock castGrace
+	// longer: a timed-out cast still records itself failed, and an atomic
+	// one still rolls back.
+	castTimeout time.Duration
+	castGrace   time.Duration
+	locks       releaseLocks
+
 	// admission gates payload-shaped authorization (services.privileged).
 	// The orchestrator enforces the same gate, but a release must be
 	// admitted BEFORE anything is applied — otherwise a denial lands
@@ -133,6 +141,10 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 		// lands here routinely; instance cleanup takes seconds.
 		teardownWait: 60 * time.Second,
 		teardownPoll: time.Second,
+		// Verify's own bound plus time for the applies before it and the
+		// prunes after.
+		castTimeout: 20 * time.Minute,
+		castGrace:   2 * time.Minute,
 	}
 }
 
@@ -222,6 +234,17 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		return nil, nil, err
 	}
 
+	hold, unlock, err := c.locks.acquire(spec.Namespace, spec.Name, opCast, c.castTimeout+c.castGrace)
+	if err != nil {
+		return nil, nil, err
+	}
+	unlockOnReturn := true
+	defer func() {
+		if unlockOnReturn {
+			unlock()
+		}
+	}()
+
 	// Precompute the revision so the OwnedBy stamp matches the record Reconcile
 	// will write (Reconcile derives the same value independently).
 	revision := 1
@@ -232,6 +255,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	if found {
 		revision = cur.Revision + 1
 	}
+	c.locks.setRevision(hold, revision)
 
 	a := &applier{
 		c:       c,
@@ -251,6 +275,8 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	live := &liveLookup{c: c}
 
 	if !spec.Detach {
+		ctx, cancel := context.WithDeadline(ctx, hold.Started.Add(c.castTimeout))
+		defer cancel()
 		return release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 	}
 
@@ -266,13 +292,17 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		}
 		return nil, nil, err
 	}
+	// The request context dies with Cast, taking the authenticated subject
+	// with it. admit() already ran synchronously above, over this exact
+	// payload set, so mark the detached apply as an already-admitted system
+	// write rather than letting the orchestrator gate deny it for having no
+	// subject. The deadline counts from the cast's start, as the lock's does.
+	execCtx, cancel := context.WithDeadline(authz.WithSystem(context.Background()), hold.Started.Add(c.castTimeout))
+	unlockOnReturn = false
 	go func() {
-		// The request context dies with Cast, taking the authenticated
-		// subject with it. admit() already ran synchronously above, over
-		// this exact payload set, so mark the detached apply as an
-		// already-admitted system write rather than letting the
-		// orchestrator gate deny it for having no subject.
-		if _, e := prep.Execute(authz.WithSystem(context.Background()), a); e != nil {
+		defer unlock()
+		defer cancel()
+		if _, e := prep.Execute(execCtx, a); e != nil {
 			c.log.Warn("detached release reconcile failed",
 				log.Str("release", spec.Name),
 				log.Str("namespace", spec.Namespace),
@@ -300,15 +330,30 @@ func (r *records) Get(ctx context.Context, namespace, name string) (*types.Relea
 	}
 }
 
-func (r *records) Save(ctx context.Context, rel *types.Release) error {
-	_, found, err := r.Get(ctx, rel.Namespace, rel.Name)
-	if err != nil {
+func (r *records) Save(ctx context.Context, rel *types.Release, expect int) error {
+	if expect == 0 {
+		err := r.repo.Create(ctx, rel)
+		if err == nil {
+			return nil
+		}
+		if _, found, gerr := r.Get(ctx, rel.Namespace, rel.Name); gerr == nil && found {
+			return fmt.Errorf("%w: %s/%s was created by another writer", release.ErrReleaseConflict, rel.Namespace, rel.Name)
+		}
 		return err
 	}
-	if found {
-		return r.repo.Update(ctx, rel)
+	err := r.repo.UpdateFunc(ctx, rel.Namespace, rel.Name, func(cur *types.Release) error {
+		if cur.Revision != expect {
+			return fmt.Errorf("%w: %s/%s is at revision %d, expected %d",
+				release.ErrReleaseConflict, rel.Namespace, rel.Name, cur.Revision, expect)
+		}
+		rel.CreatedAt = cur.CreatedAt
+		*cur = *rel
+		return nil
+	})
+	if errors.Is(err, repos.ErrNotFound) {
+		return fmt.Errorf("%w: %s/%s was deleted", release.ErrReleaseConflict, rel.Namespace, rel.Name)
 	}
-	return r.repo.Create(ctx, rel)
+	return err
 }
 
 // --- LiveLookup over the cluster, reading the OwnedBy stamp ---

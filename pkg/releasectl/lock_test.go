@@ -1,0 +1,308 @@
+package releasectl
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/release"
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// blockingOrch blocks the first CreateService until release is closed, so a
+// test can hold a cast mid-apply. With honorCtx it also gives up when the
+// cast's context ends; without, it models a call that ignores its context.
+type blockingOrch struct {
+	*orchestrator.FakeOrchestrator
+	entered  chan struct{}
+	release  chan struct{}
+	honorCtx bool
+	blocked  atomic.Bool
+}
+
+func (o *blockingOrch) CreateService(ctx context.Context, svc *types.Service) error {
+	if o.blocked.CompareAndSwap(false, true) {
+		close(o.entered)
+		if o.honorCtx {
+			select {
+			case <-o.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		} else {
+			<-o.release
+		}
+	}
+	return o.FakeOrchestrator.CreateService(ctx, svc)
+}
+
+func newBlockingController(t *testing.T, honorCtx bool) (*Controller, *blockingOrch) {
+	t.Helper()
+	o := &blockingOrch{
+		FakeOrchestrator: orchestrator.NewFakeOrchestrator(),
+		entered:          make(chan struct{}),
+		release:          make(chan struct{}),
+		honorCtx:         honorCtx,
+	}
+	c := NewController(o, store.NewTestStore(), log.NewTestLogger())
+	c.verifyTimeout = 2 * time.Second
+	c.teardownWait = 500 * time.Millisecond
+	c.teardownPoll = 50 * time.Millisecond
+	return c, o
+}
+
+func webRelease(detach bool) (release.ReleaseSpec, Payloads) {
+	ref := svcRef("default", "web")
+	return release.ReleaseSpec{
+			Name: "app", Namespace: "default", Detach: detach,
+			Resources: []release.DesiredResource{{Ref: ref}},
+		}, Payloads{Services: map[string]*types.Service{
+			ref.Key(): {Name: "web", Namespace: "default", Image: "nginx", Scale: 1},
+		}}
+}
+
+const busyPattern = `^another cast of default/app is in progress \(revision 1, started \d+s ago\); retry when it finishes$`
+
+func TestCast_ASecondCastOfTheReleaseIsBusy(t *testing.T) {
+	c, o := newBlockingController(t, true)
+	ctx := context.Background()
+	spec, p := webRelease(false)
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.Cast(ctx, spec, p)
+		done <- err
+	}()
+	<-o.entered
+
+	_, _, err := c.Cast(ctx, spec, p)
+	require.ErrorIs(t, err, ErrReleaseBusy)
+	assert.Regexp(t, busyPattern, err.Error())
+
+	err = c.Uninstall(ctx, "default", "app", UninstallOptions{})
+	require.ErrorIs(t, err, ErrReleaseBusy, "an uninstall waits for the cast too")
+
+	close(o.release)
+	require.NoError(t, <-done)
+
+	rel, _, err := c.Cast(ctx, spec, p)
+	require.NoError(t, err, "the lock is free once the cast returns")
+	assert.Equal(t, 2, rel.Revision)
+}
+
+func TestCast_DetachHoldsTheLockUntilExecuteEnds(t *testing.T) {
+	c, o := newBlockingController(t, true)
+	ctx := context.Background()
+	spec, p := webRelease(true)
+
+	rel, _, err := c.Cast(ctx, spec, p)
+	require.NoError(t, err)
+	assert.Equal(t, types.ReleaseStatusPending, rel.Status)
+	<-o.entered
+
+	syncSpec, _ := webRelease(false)
+	_, _, err = c.Cast(ctx, syncSpec, p)
+	require.ErrorIs(t, err, ErrReleaseBusy, "the request returned, but its apply is still running")
+	assert.Regexp(t, busyPattern, err.Error())
+
+	close(o.release)
+	require.Eventually(t, func() bool {
+		_, _, err := c.Cast(ctx, syncSpec, p)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+// A detached apply that hangs on a call honouring its context ends at
+// castTimeout: the release is recorded failed and the lock is free, long
+// before the grace runs out.
+func TestCast_TimeoutReleasesTheLock(t *testing.T) {
+	c, o := newBlockingController(t, true)
+	c.castTimeout = 300 * time.Millisecond
+	c.castGrace = time.Hour
+	ctx := context.Background()
+	spec, p := webRelease(true)
+
+	_, _, err := c.Cast(ctx, spec, p)
+	require.NoError(t, err)
+	<-o.entered
+
+	require.Eventually(t, func() bool {
+		rel, err := c.releases.GetByName(ctx, "default", "app")
+		return err == nil && rel.Status == types.ReleaseStatusFailed
+	}, 5*time.Second, 20*time.Millisecond)
+
+	c.castTimeout = 10 * time.Second
+	syncSpec, _ := webRelease(false)
+	require.Eventually(t, func() bool {
+		_, _, err := c.Cast(ctx, syncSpec, p)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	rel, err := c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err)
+	assert.Equal(t, 2, rel.Revision)
+	assert.Equal(t, types.ReleaseStatusDeployed, rel.Status)
+}
+
+// A holder stuck in a call that ignores its context loses the lock once
+// castTimeout+castGrace has passed. When it wakes, the revision check stops
+// its record write from replacing the newer cast's.
+func TestCast_TakesOverALockPastItsExpiry(t *testing.T) {
+	c, o := newBlockingController(t, false)
+	c.castTimeout = 200 * time.Millisecond
+	c.castGrace = 100 * time.Millisecond
+	ctx := context.Background()
+	spec, p := webRelease(true)
+
+	_, _, err := c.Cast(ctx, spec, p)
+	require.NoError(t, err)
+	<-o.entered
+
+	syncSpec, _ := webRelease(false)
+	_, _, err = c.Cast(ctx, syncSpec, p)
+	require.ErrorIs(t, err, ErrReleaseBusy)
+
+	time.Sleep(350 * time.Millisecond)
+	c.castTimeout = 10 * time.Second
+	rel, _, err := c.Cast(ctx, syncSpec, p)
+	require.NoError(t, err)
+	assert.Equal(t, 2, rel.Revision)
+
+	close(o.release)
+	assert.Never(t, func() bool {
+		got, err := c.releases.GetByName(ctx, "default", "app")
+		return err != nil || got.Revision != 2 || got.Status != types.ReleaseStatusDeployed
+	}, 500*time.Millisecond, 20*time.Millisecond, "the stale cast's failure write must not land")
+}
+
+func TestReleaseLocks_AStaleUnlockKeepsTheNewHold(t *testing.T) {
+	var l releaseLocks
+	_, unlockOld, err := l.acquire("default", "app", opCast, 0)
+	require.NoError(t, err)
+
+	_, unlockNew, err := l.acquire("default", "app", opUninstall, time.Hour)
+	require.NoError(t, err, "an expired hold is taken over")
+
+	unlockOld()
+	_, _, err = l.acquire("default", "app", opCast, time.Hour)
+	var busy *BusyError
+	require.ErrorAs(t, err, &busy, "the old holder's unlock must not free the new hold")
+	assert.Equal(t, opUninstall, busy.Op)
+	assert.Contains(t, err.Error(), "an uninstall of default/app is in progress")
+
+	unlockNew()
+	_, _, err = l.acquire("default", "app", opCast, time.Hour)
+	require.NoError(t, err)
+}
+
+// --- the revision check, on a real Badger store ---
+
+func castConfigRelease(t *testing.T, c *Controller) types.OwnerRef {
+	t.Helper()
+	ref := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "cfg"}
+	_, _, err := c.Cast(context.Background(), release.ReleaseSpec{
+		Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: ref}},
+	}, Payloads{Configmaps: map[string]*types.Configmap{
+		ref.Key(): {Name: "cfg", Namespace: "default", Data: map[string]string{"k": "v"}},
+	}})
+	require.NoError(t, err)
+	return ref
+}
+
+// overwriteRelease is a competing writer: it replaces the stored record.
+func overwriteRelease(t *testing.T, cs *conflictStore, mutate func(*types.Release)) func() {
+	return func() {
+		var cur types.Release
+		require.NoError(t, cs.BadgerStore.Get(context.Background(), types.ResourceTypeRelease, "default", "app", &cur))
+		mutate(&cur)
+		require.NoError(t, cs.BadgerStore.Update(context.Background(), types.ResourceTypeRelease, "default", "app", &cur))
+	}
+}
+
+func TestRecords_SaveRefusesARecordThatMoved(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	castConfigRelease(t, c)
+	recs := &records{repo: c.releases}
+
+	cs.injectFor = types.ResourceTypeRelease
+	cs.inject = overwriteRelease(t, cs, func(r *types.Release) {
+		r.Revision = 2
+		r.RenderedDigest = "other-cast"
+	})
+	err := recs.Save(ctx, &types.Release{Name: "app", Namespace: "default", Revision: 2, RenderedDigest: "this-cast"}, 1)
+	require.ErrorIs(t, err, release.ErrReleaseConflict)
+
+	got, err := c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err)
+	assert.Equal(t, "other-cast", got.RenderedDigest, "the other writer's record stands")
+}
+
+func TestRecords_SaveRetriesWhenTheRevisionDidNotMove(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	castConfigRelease(t, c)
+	recs := &records{repo: c.releases}
+
+	cs.injectFor = types.ResourceTypeRelease
+	cs.inject = overwriteRelease(t, cs, func(r *types.Release) { r.Status = types.ReleaseStatusFailed })
+	require.NoError(t, recs.Save(ctx, &types.Release{
+		Name: "app", Namespace: "default", Revision: 2, Status: types.ReleaseStatusPending,
+	}, 1))
+
+	got, err := c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err)
+	assert.Equal(t, 2, got.Revision)
+	assert.False(t, got.CreatedAt.IsZero(), "a save keeps the record's creation time")
+}
+
+func TestRecords_CreateRefusesAnExistingRecord(t *testing.T) {
+	c, _ := newConflictController(t)
+	castConfigRelease(t, c)
+	err := (&records{repo: c.releases}).Save(context.Background(), &types.Release{Name: "app", Namespace: "default", Revision: 1}, 0)
+	require.ErrorIs(t, err, release.ErrReleaseConflict)
+}
+
+// A cast that lands while an uninstall prunes owns resources the uninstall
+// never saw. Clearing Owns then would orphan them.
+func TestUninstall_RefusesToClearOwnsAfterARevisionMoved(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	ref := castConfigRelease(t, c)
+	other := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "other"}
+
+	cs.injectFor, cs.injectSkip = types.ResourceTypeRelease, 1 // after the status write
+	cs.inject = overwriteRelease(t, cs, func(r *types.Release) {
+		r.Revision = 2
+		r.Owns = []types.OwnerRef{ref, other}
+	})
+	err := c.Uninstall(ctx, "default", "app", UninstallOptions{})
+	require.ErrorIs(t, err, release.ErrReleaseConflict)
+
+	got, err := c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err)
+	assert.Equal(t, 2, got.Revision)
+	assert.Len(t, got.Owns, 2)
+}
+
+func TestUninstall_KeepsAConcurrentFieldChange(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	castConfigRelease(t, c)
+
+	cs.injectFor, cs.injectSkip = types.ResourceTypeRelease, 1
+	cs.inject = overwriteRelease(t, cs, func(r *types.Release) { r.RenderedDigest = "edited" })
+	require.NoError(t, c.Uninstall(ctx, "default", "app", UninstallOptions{}))
+
+	got, err := c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err)
+	assert.Equal(t, types.ReleaseStatusUninstalled, got.Status)
+	assert.Empty(t, got.Owns)
+	assert.Equal(t, "edited", got.RenderedDigest, "the write-back sets its own fields only")
+}

@@ -69,6 +69,10 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 		if errors.Is(err, types.ErrReservedLabel) || errors.Is(err, releasectl.ErrInvalidPayload) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
+		if errors.Is(err, releasectl.ErrReleaseBusy) {
+			// Unprefixed: CI logs show it as the whole failure.
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		// A conflict plan is an actionable client error, not an internal fault.
 		resp := &generated.CastResponse{Plan: toProtoPlan(plan)}
 		return resp, status.Errorf(codes.FailedPrecondition, "cast: %v", err)
@@ -224,6 +228,12 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 	if err != nil {
 		if authz.IsDenied(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		if errors.Is(err, releasectl.ErrReleaseBusy) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if errors.Is(err, release.ErrReleaseConflict) {
+			return nil, status.Errorf(codes.FailedPrecondition, "uninstall: %v", err)
 		}
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}

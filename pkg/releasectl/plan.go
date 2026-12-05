@@ -2,11 +2,13 @@ package releasectl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -56,6 +58,14 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 // (currently the applier's volume Prune deletes the record; retain → release
 // is a deeper change tracked alongside the DeletionOperation reclaim work).
 func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts UninstallOptions) error {
+	hold, unlock, err := c.locks.acquire(namespace, name, opUninstall, c.castTimeout+c.castGrace)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	ctx, cancel := context.WithDeadline(ctx, hold.Started.Add(c.castTimeout))
+	defer cancel()
+
 	rel, err := c.releases.GetByName(ctx, namespace, name)
 	if err != nil {
 		if store.IsNotFoundError(err) {
@@ -65,6 +75,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		// anything matching that text.
 		return fmt.Errorf("look up release %s/%s: %w", namespace, name, err)
 	}
+	c.locks.setRevision(hold, rel.Revision)
 
 	// Admit every prune before touching anything: uninstall deletes what the
 	// release owns, so it needs the same delete verbs a direct delete would.
@@ -106,9 +117,21 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 
 	// Soft tombstone: clear the owned set (everything was pruned) and mark
 	// uninstalled, retaining the record for history/reinstall (Decision D4).
-	rel.Owns = nil
-	rel.Status = types.ReleaseStatusUninstalled
-	return c.releases.Update(ctx, rel)
+	// Only if no cast landed meanwhile: its resources were not pruned, and
+	// clearing Owns would orphan them.
+	err = c.releases.UpdateFunc(ctx, namespace, name, func(cur *types.Release) error {
+		if cur.Revision != rel.Revision {
+			return fmt.Errorf("%w: %s/%s moved to revision %d during uninstall of revision %d",
+				release.ErrReleaseConflict, namespace, name, cur.Revision, rel.Revision)
+		}
+		cur.Owns = nil
+		cur.Status = types.ReleaseStatusUninstalled
+		return nil
+	})
+	if errors.Is(err, repos.ErrNotFound) {
+		return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
+	}
+	return err
 }
 
 // reverseDependencyOrder returns the owned refs ordered for deletion: the

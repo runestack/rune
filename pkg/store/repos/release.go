@@ -70,14 +70,34 @@ func (r *ReleaseRepo) Update(ctx context.Context, rel *types.Release, opts ...st
 	return r.base.Update(ctx, rel.Namespace, rel.Name, rel, opts...)
 }
 
+// UpdateFunc reads the stored release, runs mutate on it and writes it back
+// in one transaction, retrying on a conflicting write, so mutate always sees
+// the current record. mutate may run more than once. An error from mutate
+// aborts the write and is returned. Returns ErrNotFound if the release is
+// absent.
+func (r *ReleaseRepo) UpdateFunc(ctx context.Context, namespace, name string, mutate func(cur *types.Release) error) error {
+	var stored types.Release
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeRelease, namespace, name, &stored, func() error {
+		entered = true
+		if err := mutate(&stored); err != nil {
+			return err
+		}
+		stored.UpdatedAt = time.Now()
+		return nil
+	})
+	if err != nil && !entered && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}
+
 // SetStatus updates only the status of a release.
 func (r *ReleaseRepo) SetStatus(ctx context.Context, namespace, name string, status types.ReleaseStatus) error {
-	rel, err := r.GetByName(ctx, namespace, name)
-	if err != nil {
-		return err
-	}
-	rel.Status = status
-	return r.Update(ctx, rel)
+	return r.UpdateFunc(ctx, namespace, name, func(cur *types.Release) error {
+		cur.Status = status
+		return nil
+	})
 }
 
 // Delete hard-removes the release record (used by `--purge`; soft uninstall
