@@ -49,7 +49,11 @@ func TestVolumeController_WriteDuringProvisionProvisionsOnce(t *testing.T) {
 		ID: "v1", Name: "data", Namespace: "default", StorageClassName: "sc-once", Size: "1Gi",
 		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
 	}))
-	<-started
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Provision was never called")
+	}
 	// A release adopts the volume while the driver is provisioning.
 	adopted := loadVolume(t, ts, "default", "data")
 	adopted.OwnedBy = &types.OwnedBy{Release: "app", Namespace: "default", Manager: types.ManagerRuneset}
@@ -115,4 +119,28 @@ func TestVolumeController_FailedWriteDoesNotSwallowTheNextUpdate(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// The controller's status writes must carry its source on the event, or
+// isSelfUpdate has nothing to recognise.
+func TestUpdateStatus_TagsItsEvent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ts := store.NewTestStore()
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", &types.Volume{
+		ID: "v1", Name: "data", Namespace: "default", Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
+	}))
+	events, err := ts.Watch(ctx, types.ResourceTypeVolume, "default")
+	require.NoError(t, err)
+	c := &volumeController{store: ts, logger: log.NewLogger()}
+	vol := loadVolume(t, ts, "default", "data")
+	require.NoError(t, c.updateStatus(ctx, vol, types.VolumeStatusProvisioning, "", ""))
+
+	select {
+	case ev := <-events:
+		assert.Equal(t, store.EventSourceVolumeController, ev.Source)
+		assert.True(t, c.isSelfUpdate(ev))
+	case <-time.After(2 * time.Second):
+		t.Fatal("no event for the status write")
+	}
 }

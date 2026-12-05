@@ -295,20 +295,16 @@ func (c *volumeController) run(initial <-chan store.WatchEvent) {
 func (c *volumeController) handle(ctx context.Context, ev store.WatchEvent) error {
 	switch ev.Type {
 	case store.WatchEventCreated, store.WatchEventUpdated:
-		vol, ok := ev.Resource.(*types.Volume)
-		if !ok {
-			return fmt.Errorf("expected *types.Volume, got %T", ev.Resource)
-		}
 		// Reconcile the volume as stored now, not as the event saw it. Events
 		// queue while a reconcile runs a Provision, so an event written
 		// during it still carries Status=Provisioning, and acting on that
 		// snapshot would provision the volume a second time.
 		var live types.Volume
-		if err := c.store.Get(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &live); err != nil {
+		if err := c.store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &live); err != nil {
 			if store.IsNotFoundError(err) {
 				return nil // deleted since; its delete event follows
 			}
-			return fmt.Errorf("re-read volume %s/%s: %w", vol.Namespace, vol.Name, err)
+			return fmt.Errorf("re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
 		return c.reconcile(ctx, &live)
 	case store.WatchEventDeleted:

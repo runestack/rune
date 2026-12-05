@@ -206,9 +206,9 @@ func (d *deletingDriver) Provision(ctx context.Context, op driver.OpContext, req
 	return d.retryTestDriver.Provision(ctx, op, req)
 }
 
-// A volume deleted mid-provision is provisioned once. The failed final write
-// must leave in place the marker that swallows this reconcile's own earlier
-// Provisioning event, or that event provisions the deleted volume again.
+// A volume deleted mid-provision is provisioned once: this reconcile's own
+// earlier Provisioning event is recognised as its own, and the volume is
+// re-read before any reconcile, so the deleted row is not provisioned again.
 func TestVolumeController_DeletedMidProvisionIsProvisionedOnce(t *testing.T) {
 	name := uniqueRetryDriverName("deleting")
 	ctx, _, ts, _ := setupVolumeControllerWithOptions(t, Options{})

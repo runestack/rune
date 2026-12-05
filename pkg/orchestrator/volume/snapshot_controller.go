@@ -127,11 +127,17 @@ func (c *snapshotController) run(initial <-chan store.WatchEvent) {
 func (c *snapshotController) handle(ctx context.Context, ev store.WatchEvent) error {
 	switch ev.Type {
 	case store.WatchEventCreated, store.WatchEventUpdated:
-		snap, ok := ev.Resource.(*types.Snapshot)
-		if !ok {
-			return fmt.Errorf("expected *types.Snapshot, got %T", ev.Resource)
+		// As in the volume controller: act on the snapshot as stored now,
+		// since an event queued behind a long driver call carries a phase
+		// that may already have moved on.
+		var live types.Snapshot
+		if err := c.store.Get(ctx, types.ResourceTypeSnapshot, ev.Namespace, ev.Name, &live); err != nil {
+			if store.IsNotFoundError(err) {
+				return nil
+			}
+			return fmt.Errorf("re-read snapshot %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
-		return c.reconcile(ctx, snap)
+		return c.reconcile(ctx, &live)
 	case store.WatchEventDeleted:
 		// Two-phase delete is the controller-driven path (DeleteSnapshot
 		// flips Phase=Deleting and the controller does the driver call,
