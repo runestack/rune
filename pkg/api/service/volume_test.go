@@ -385,3 +385,25 @@ func TestVolumeService_UpdateKeepsTheOwner(t *testing.T) {
 		t.Fatalf("update dropped the owner: got %+v", got.OwnedBy)
 	}
 }
+
+// A Failed volume that already has storage is not provisioned again on
+// retry: that would replace its handle and leak the storage.
+func TestRetryProvision_KeepsAVolumeWithStorageAvailable(t *testing.T) {
+	ctx := context.Background()
+	svc := newVolumeTestService(t)
+	seedRawVolume(t, svc, &types.Volume{
+		ID: "v1", Name: "data", Namespace: "ns", StorageClassName: "local", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusFailed,
+		StatusReason: "StorageClassChanged", Handle: "/made/by/local",
+	})
+	resp, err := svc.RetryProvisionVolume(ctx, &generated.RetryProvisionVolumeRequest{Name: "data", Namespace: "ns"})
+	if err != nil {
+		t.Fatalf("retry-provision: %v", err)
+	}
+	if resp.Volume.Status != string(types.VolumeStatusAvailable) {
+		t.Fatalf("a volume with storage went to %q, want Available", resp.Volume.Status)
+	}
+	if resp.Volume.Handle != "/made/by/local" {
+		t.Fatalf("handle changed to %q", resp.Volume.Handle)
+	}
+}

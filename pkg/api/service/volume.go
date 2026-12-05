@@ -335,7 +335,15 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 			"retry-provision: volume %s/%s is in %q (only Failed or Stalled may be retried)",
 			v.Namespace, v.Name, v.Status)
 	}
-	v.Status = types.VolumeStatusPending
+	// A volume that already has storage (one failed with StorageClassChanged,
+	// recorded under the class that made it) is not provisioned again: that
+	// would replace its handle and leak the storage. It goes back to
+	// Available, as detach does.
+	if v.Handle != "" {
+		v.Status = types.VolumeStatusAvailable
+	} else {
+		v.Status = types.VolumeStatusPending
+	}
 	v.StatusReason = ""
 	v.Message = ""
 	if err := s.repo.Update(ctx, v, store.WithSource(store.EventSourceAPI)); err != nil {
