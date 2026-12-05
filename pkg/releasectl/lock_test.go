@@ -477,6 +477,9 @@ func TestCast_AStaleRollbackDoesNotRecreateWhatAnUninstallPruned(t *testing.T) {
 	require.NoError(t, c.Uninstall(ctx, "default", "app", UninstallOptions{}))
 	_, err = c.configs.Get(ctx, "default", "cfg")
 	require.Error(t, err, "the uninstall pruned the configmap")
+	// Someone else takes the name, so the stale create fails and rolls back.
+	require.NoError(t, o.FakeOrchestrator.CreateService(ctx, &types.Service{ID: "other-id", Name: "web",
+		Namespace: "default", Image: "nginx:1", Metadata: &types.ServiceMetadata{OwnedBy: &types.OwnedBy{Release: "other"}}}))
 
 	close(o.release)
 	assert.Never(t, func() bool {
