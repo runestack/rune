@@ -134,7 +134,7 @@ type volumeController struct {
 	pendingReclaims      map[string]*pendingReclaim
 	reclaimRetryInterval time.Duration
 	retries              map[string]int
-	retryTimers          map[string]*time.Timer
+	retryTimers          map[string]*retryTimer
 	// retryQueue carries due provision retries to the watch loop, so every
 	// Provision runs on that one goroutine and two can never overlap.
 	retryQueue  chan volumeRef
@@ -183,7 +183,7 @@ func NewController(opts Options) (Controller, error) {
 		preserveOnDelete:     opts.PreserveOnDelete,
 		drivers:              make(map[string]driver.Driver),
 		retries:              make(map[string]int),
-		retryTimers:          make(map[string]*time.Timer),
+		retryTimers:          make(map[string]*retryTimer),
 		retryQueue:           make(chan volumeRef, 64),
 		maxAttempts:          maxAttempts,
 		baseBackoff:          base,
@@ -263,7 +263,7 @@ func (c *volumeController) run(initial <-chan store.WatchEvent) {
 		case <-reclaimTick.C:
 			c.retryPendingReclaims(c.ctx)
 		case ref := <-c.retryQueue:
-			c.retryProvision(ref.ns, ref.name)
+			c.retryProvision(ref)
 		case ev, ok := <-watchCh:
 			if !ok {
 				// Re-establish watch on close — the badger store recreates
@@ -475,13 +475,15 @@ func (c *volumeController) handleProvisionFail(ctx context.Context, vol *types.V
 	}
 
 	delay := c.backoffFor(attempts)
-	ns, name := vol.Namespace, vol.Name
-	c.retryTimers[key] = time.AfterFunc(delay, func() {
+	rt := &retryTimer{}
+	ref := volumeRef{ns: vol.Namespace, name: vol.Name, timer: rt}
+	rt.Timer = time.AfterFunc(delay, func() {
 		select {
-		case c.retryQueue <- volumeRef{ns: ns, name: name}:
+		case c.retryQueue <- ref:
 		case <-c.ctx.Done():
 		}
 	})
+	c.retryTimers[key] = rt
 	c.retryMu.Unlock()
 
 	c.logger.Info("Volume provision failed; scheduling retry",
@@ -496,24 +498,36 @@ func (c *volumeController) handleProvisionFail(ctx context.Context, vol *types.V
 		fmt.Sprintf("attempt %d/%d failed: %v (next retry in %s)", attempts, c.maxAttempts, provErr, delay))
 }
 
-// retryProvision is invoked by the per-volume backoff timer. It re-fetches
-// the current Volume row and, if it's still in a retryable state, drives
-// a fresh Provision attempt without resetting the retry counter (the
-// timer-driven path uses VolumeStatusProvisioning so reconcile preserves
-// the count).
-// volumeRef names a volume for a due provision retry.
-type volumeRef struct{ ns, name string }
+// volumeRef names a volume for a due provision retry, and the timer that
+// fired it.
+type volumeRef struct {
+	ns, name string
+	timer    *retryTimer
+}
+
+// retryTimer is a pending retry. Its address identifies it: a fired timer's
+// ref can wait in the queue while a newer failure arms a replacement, and
+// only the current timer's ref may provision.
+type retryTimer struct{ *time.Timer }
 
 // retryProvision runs a due provision retry. It is called on the watch
 // loop, so it never overlaps another reconcile of any volume: an
 // operator's retry-provision or any other write that lands meanwhile is
 // handled after it, against the row it leaves.
-func (c *volumeController) retryProvision(ns, name string) {
+func (c *volumeController) retryProvision(ref volumeRef) {
 	if c.ctx == nil || c.ctx.Err() != nil {
 		return
 	}
+	ns, name := ref.ns, ref.name
+	key := volumeKey(ns, name)
 	c.retryMu.Lock()
-	delete(c.retryTimers, volumeKey(ns, name))
+	if c.retryTimers[key] != ref.timer {
+		// Superseded: a later failure armed a new timer, or the retry was
+		// cleared. Provisioning now would skip that timer's backoff.
+		c.retryMu.Unlock()
+		return
+	}
+	delete(c.retryTimers, key)
 	c.retryMu.Unlock()
 
 	var v types.Volume

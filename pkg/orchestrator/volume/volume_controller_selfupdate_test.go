@@ -331,3 +331,50 @@ func TestVolumeController_WriteDuringTimerRetryProvisionsOnce(t *testing.T) {
 	assert.Equal(t, 2, d.calls(), "one failed attempt and the retry, nothing alongside it")
 	assert.Equal(t, "data", loadVolume(t, ts, "default", "data").Labels["team"], "the label survives")
 }
+
+// A fired timer's ref can sit in the queue while an operator's retry runs,
+// fails and arms a new timer. That stale ref must not provision: it would
+// skip the new timer's backoff and leave the timer to fire again, counting
+// one failure twice.
+func TestVolumeController_StaleQueuedRetryIsDropped(t *testing.T) {
+	name := uniqueRetryDriverName("stale-retry")
+	d := &retryTestDriver{name: name, successHandle: "/tmp/" + name}
+	driver.Register(name, func(map[string]any) (driver.Driver, error) { return d, nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ts := store.NewTestStore()
+	putStorageClass(t, ts, "sc-stale", name)
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", &types.Volume{
+		ID: "v1", Name: "data", Namespace: "default", StorageClassName: "sc-stale", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusFailed, CreatedAt: time.Now().UTC(),
+	}))
+	ctrl, err := NewController(Options{Store: ts, Logger: log.NewLogger(),
+		ProvisionBaseBackoff: time.Hour, ProvisionMaxBackoff: time.Hour}) // the timers never fire
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Start(ctx))
+	t.Cleanup(func() { _ = ctrl.Stop() })
+	c := ctrl.(*volumeController)
+	key := volumeKey("default", "data")
+	current := func() volumeRef {
+		c.retryMu.Lock()
+		defer c.retryMu.Unlock()
+		return volumeRef{ns: "default", name: "data", timer: c.retryTimers[key]}
+	}
+
+	vol := loadVolume(t, ts, "default", "data")
+	require.NoError(t, c.handleProvisionFail(ctx, vol, errors.New("first failure")))
+	stale := current() // its timer fires; the ref waits in the queue
+	require.NoError(t, c.handleProvisionFail(ctx, vol, errors.New("operator retry failed")))
+	fresh := current()
+
+	c.retryProvision(stale)
+	assert.Zero(t, d.callCount(), "a superseded retry does not provision")
+	c.retryMu.Lock()
+	assert.Same(t, fresh.timer, c.retryTimers[key], "the new timer stays armed")
+	assert.Equal(t, 2, c.retries[key])
+	c.retryMu.Unlock()
+
+	c.retryProvision(fresh)
+	assert.Equal(t, 1, d.callCount())
+}
