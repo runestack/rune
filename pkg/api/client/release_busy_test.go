@@ -1,0 +1,43 @@
+package client
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/runestack/rune/pkg/api/generated"
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/release"
+	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type busyReleaseSvc struct {
+	generated.ReleaseServiceClient
+	err error
+}
+
+func (s busyReleaseSvc) Cast(context.Context, *generated.CastRequest, ...grpc.CallOption) (*generated.CastResponse, error) {
+	return nil, s.err
+}
+
+func (s busyReleaseSvc) DeleteRelease(context.Context, *generated.DeleteReleaseRequest, ...grpc.CallOption) (*generated.Status, error) {
+	return nil, s.err
+}
+
+// `rune cast` and `rune release delete` print the server's busy message as
+// the whole error, so a CI log shows what to wait for.
+func TestReleaseBusy_PrintedVerbatim(t *testing.T) {
+	const msg = "another cast of default/app is in progress (revision 3, started 12s ago); retry when it finishes"
+	rc := &ReleaseClient{
+		client: &Client{options: &ClientOptions{CallTimeout: time.Second}},
+		logger: log.NewTestLogger(),
+		svc:    busyReleaseSvc{err: status.Error(codes.FailedPrecondition, msg)},
+	}
+
+	_, _, err := rc.Cast(release.ReleaseSpec{Name: "app", Namespace: "default"}, CastPayloads{}, time.Second)
+	assert.EqualError(t, err, msg)
+	assert.EqualError(t, rc.DeleteRelease("default", "app", false, false), msg)
+}

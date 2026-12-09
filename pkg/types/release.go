@@ -30,6 +30,11 @@ type Release struct {
 	// Revision increments on every successful cast of this release.
 	Revision int `json:"revision" yaml:"revision"`
 
+	// Operation identifies the cast or uninstall that last took this record.
+	// Its later writes require it to be unchanged, so one that lost its lock
+	// to a newer operation fails instead of overwriting at the same revision.
+	Operation string `json:"operation,omitempty" yaml:"operation,omitempty"`
+
 	// Source records where the runeset came from (dir, tgz, github, url) plus
 	// the ref/digest, so a revision is reproducible.
 	Source ReleaseSource `json:"source" yaml:"source"`

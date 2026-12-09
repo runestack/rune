@@ -354,6 +354,9 @@ func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge
 	defer cancel()
 	resp, err := c.svc.DeleteRelease(ctx, req)
 	if err != nil {
+		if st, ok := status.FromError(err); ok && st.Code() == codes.FailedPrecondition {
+			return errors.New(st.Message())
+		}
 		return convertGRPCError("delete release", err)
 	}
 	if resp.Code != int32(codes.OK) {

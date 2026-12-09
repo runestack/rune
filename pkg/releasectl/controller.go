@@ -55,6 +55,14 @@ type Controller struct {
 	teardownWait time.Duration
 	teardownPoll time.Duration
 
+	// castTimeout bounds a whole cast or uninstall, so a hung one cannot
+	// hold its release's lock forever. The holder keeps the lock castGrace
+	// longer: a timed-out cast still records itself failed, and an atomic
+	// one still rolls back.
+	castTimeout time.Duration
+	castGrace   time.Duration
+	locks       releaseLocks
+
 	// admission gates payload-shaped authorization (services.privileged).
 	// The orchestrator enforces the same gate, but a release must be
 	// admitted BEFORE anything is applied — otherwise a denial lands
@@ -133,6 +141,10 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 		// lands here routinely; instance cleanup takes seconds.
 		teardownWait: 60 * time.Second,
 		teardownPoll: time.Second,
+		// Verify's own bound plus time for the applies before it and the
+		// prunes after.
+		castTimeout: 20 * time.Minute,
+		castGrace:   release.CleanupTimeout,
 	}
 }
 
@@ -222,6 +234,17 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		return nil, nil, err
 	}
 
+	hold, unlock, err := c.locks.acquire(spec.Namespace, spec.Name, opCast, c.castTimeout+c.castGrace)
+	if err != nil {
+		return nil, nil, err
+	}
+	unlockOnReturn := true
+	defer func() {
+		if unlockOnReturn {
+			unlock()
+		}
+	}()
+
 	// Precompute the revision so the OwnedBy stamp matches the record Reconcile
 	// will write (Reconcile derives the same value independently).
 	revision := 1
@@ -232,6 +255,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	if found {
 		revision = cur.Revision + 1
 	}
+	c.locks.setRevision(hold, revision)
 
 	a := &applier{
 		c:       c,
@@ -247,10 +271,14 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 			Manager:   types.ManagerRuneset,
 		},
 	}
+	spec.Operation = uuid.New().String()
+	a.op = spec.Operation
 	recs := &records{repo: c.releases}
 	live := &liveLookup{c: c}
 
 	if !spec.Detach {
+		ctx, cancel := context.WithDeadline(ctx, hold.Started.Add(c.castTimeout))
+		defer cancel()
 		return release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 	}
 
@@ -266,20 +294,26 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		}
 		return nil, nil, err
 	}
+	// The request context dies with Cast, taking the authenticated subject
+	// with it. admit() already ran synchronously above, over this exact
+	// payload set, so mark the detached apply as an already-admitted system
+	// write rather than letting the orchestrator gate deny it for having no
+	// subject. The deadline counts from the cast's start, as the lock's does.
+	execCtx, cancel := context.WithDeadline(authz.WithSystem(context.Background()), hold.Started.Add(c.castTimeout))
+	unlockOnReturn = false
+	// The caller gets a copy: Execute keeps writing the record it holds.
+	pending := deepCopy(prep.Release)
 	go func() {
-		// The request context dies with Cast, taking the authenticated
-		// subject with it. admit() already ran synchronously above, over
-		// this exact payload set, so mark the detached apply as an
-		// already-admitted system write rather than letting the
-		// orchestrator gate deny it for having no subject.
-		if _, e := prep.Execute(authz.WithSystem(context.Background()), a); e != nil {
+		defer unlock()
+		defer cancel()
+		if _, e := prep.Execute(execCtx, a); e != nil {
 			c.log.Warn("detached release reconcile failed",
 				log.Str("release", spec.Name),
 				log.Str("namespace", spec.Namespace),
 				log.Err(e))
 		}
 	}()
-	return prep.Release, prep.Plan, nil
+	return pending, prep.Plan, nil
 }
 
 // --- ReleaseRecords adapter over ReleaseRepo ---
@@ -300,15 +334,34 @@ func (r *records) Get(ctx context.Context, namespace, name string) (*types.Relea
 	}
 }
 
-func (r *records) Save(ctx context.Context, rel *types.Release) error {
-	_, found, err := r.Get(ctx, rel.Namespace, rel.Name)
-	if err != nil {
+func (r *records) Save(ctx context.Context, rel *types.Release, expect int) error {
+	if expect == 0 {
+		err := r.repo.Create(ctx, rel)
+		if err == nil {
+			return nil
+		}
+		if _, found, gerr := r.Get(ctx, rel.Namespace, rel.Name); gerr == nil && found {
+			return fmt.Errorf("%w: %s/%s was created by another writer", release.ErrReleaseConflict, rel.Namespace, rel.Name)
+		}
 		return err
 	}
-	if found {
-		return r.repo.Update(ctx, rel)
+	err := r.repo.UpdateFunc(ctx, rel.Namespace, rel.Name, func(cur *types.Release) error {
+		if cur.Revision != expect {
+			return fmt.Errorf("%w: %s/%s is at revision %d, expected %d",
+				release.ErrReleaseConflict, rel.Namespace, rel.Name, cur.Revision, expect)
+		}
+		if expect == rel.Revision && cur.Operation != rel.Operation {
+			return fmt.Errorf("%w: %s/%s was taken over by another cast or uninstall",
+				release.ErrReleaseConflict, rel.Namespace, rel.Name)
+		}
+		rel.CreatedAt, rel.UpdatedAt = cur.CreatedAt, cur.UpdatedAt
+		*cur = *rel
+		return nil
+	})
+	if errors.Is(err, repos.ErrNotFound) {
+		return fmt.Errorf("%w: %s/%s was deleted", release.ErrReleaseConflict, rel.Namespace, rel.Name)
 	}
-	return r.repo.Create(ctx, rel)
+	return err
 }
 
 // --- LiveLookup over the cluster, reading the OwnedBy stamp ---
@@ -368,6 +421,9 @@ type applier struct {
 	c     *Controller
 	p     Payloads
 	stamp types.OwnedBy
+	// op is the Operation this cast or uninstall stamped on the release
+	// record. Empty skips the holder check.
+	op string
 	// started is when the cast began. A teardown that started later is an
 	// operator's delete racing the cast, which the cast must not undo.
 	started time.Time
@@ -597,12 +653,38 @@ func (a *applier) ownerCheck(change release.PlannedChange) func(*types.OwnedBy) 
 }
 
 // stillOurs refuses a revert over a resource this release does not own now:
-// restoring or deleting it would undo its current owner's write.
+// restoring or deleting it would undo its current owner's write. A later
+// revision's stamp counts as another owner: it was written by a cast that
+// took the release over from this one.
 func (a *applier) stillOurs(ref types.OwnerRef, owner *types.OwnedBy) error {
-	if owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+	if a.ours(owner) {
 		return nil
 	}
 	return fmt.Errorf("%s is not this release's any more; leaving it as it is", ref.Key())
+}
+
+func (a *applier) ours(owner *types.OwnedBy) bool {
+	return owner.IsRelease(a.stamp.Release, a.stamp.Namespace) && owner.Revision <= a.stamp.Revision
+}
+
+// stillHolds fails once another cast or uninstall has taken the release
+// record from this one. Its prunes and reverts would undo that one's work.
+// It is the only guard where stamps cannot tell the two apart: an uninstall
+// stamps the same revision as the cast it took over, and a recreate has no
+// stamp left to read.
+func (a *applier) stillHolds(ctx context.Context) error {
+	if a.op == "" {
+		return nil
+	}
+	rel, err := a.c.releases.GetByName(ctx, a.stamp.Namespace, a.stamp.Release)
+	if err != nil {
+		return fmt.Errorf("check %s/%s is still held: %w", a.stamp.Namespace, a.stamp.Release, err)
+	}
+	if rel.Operation != a.op {
+		return fmt.Errorf("%w: %s/%s was taken over by another cast or uninstall",
+			release.ErrReleaseConflict, a.stamp.Namespace, a.stamp.Release)
+	}
+	return nil
 }
 
 // applyService writes the rendered service over the stored one, carrying
@@ -667,11 +749,14 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 	// The plan checked ownership, but a cast verifies before it prunes, which
 	// can take minutes. Something recreated under the name since is not ours
 	// to delete.
+	if err := a.stillHolds(ctx); err != nil {
+		return err
+	}
 	state, err := (&liveLookup{c: a.c}).Lookup(ref)
 	if err != nil {
 		return err
 	}
-	if state.Exists && !state.OwnedBy.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+	if state.Exists && !a.ours(state.OwnedBy) {
 		a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
 		return nil
 	}
@@ -822,6 +907,9 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		// revert.
 		return nil
 	}
+	if err := a.stillHolds(ctx); err != nil {
+		return err
+	}
 
 	if !pi.Existed {
 		// Created (or attempted) by this cast: remove it if it landed and is
@@ -834,7 +922,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		if !state.Exists {
 			return nil // never landed
 		}
-		if !state.OwnedBy.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+		if !a.ours(state.OwnedBy) {
 			a.c.log.Info("Not removing a resource another owner now holds", log.Str("resource", ref.Key()))
 			return nil
 		}
@@ -870,6 +958,13 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		// never reconciled back to the reverted spec.
 		restored := pi.Service.Discovery
 		err := a.c.orch.UpdateServiceFunc(ctx, ref.Namespace, ref.Name, func(cur *types.Service) error {
+			var owner *types.OwnedBy
+			if cur.Metadata != nil {
+				owner = cur.Metadata.OwnedBy
+			}
+			if err := a.stillOurs(ref, owner); err != nil {
+				return err
+			}
 			vip := ""
 			if cur.Discovery != nil {
 				vip = cur.Discovery.VIP

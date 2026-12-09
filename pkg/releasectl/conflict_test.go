@@ -21,6 +21,12 @@ import (
 type conflictStore struct {
 	*store.BadgerStore
 	inject func()
+	// injectFor, when set, holds inject for an UpdateFunc of that type,
+	// after injectSkip of them.
+	injectFor  types.ResourceType
+	injectSkip int
+	// onDelete, when set, runs once before the next Delete.
+	onDelete func()
 	// volumeGetErr, when set, fails volume reads after the first
 	// volumeGetsOK of them.
 	volumeGetErr error
@@ -37,7 +43,22 @@ func (s *conflictStore) Get(ctx context.Context, rt types.ResourceType, ns, name
 	return s.BadgerStore.Get(ctx, rt, ns, name, target)
 }
 
+func (s *conflictStore) Delete(ctx context.Context, rt types.ResourceType, ns, name string) error {
+	if f := s.onDelete; f != nil {
+		s.onDelete = nil
+		f()
+	}
+	return s.BadgerStore.Delete(ctx, rt, ns, name)
+}
+
 func (s *conflictStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	if s.injectFor != "" && rt == s.injectFor && s.injectSkip > 0 {
+		s.injectSkip--
+		return s.BadgerStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+	}
+	if s.injectFor != "" && rt != s.injectFor {
+		return s.BadgerStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+	}
 	return s.BadgerStore.UpdateFunc(ctx, rt, ns, name, target, func() error {
 		if inject := s.inject; inject != nil {
 			s.inject = nil
@@ -185,7 +206,7 @@ func TestRecords_OnlyNotFoundIsAbsent(t *testing.T) {
 	_, found, err = recs.Get(ctx, "default", "app")
 	assert.Error(t, err, "a closed store is not an absent release")
 	assert.False(t, found)
-	assert.Error(t, recs.Save(ctx, &types.Release{Name: "app", Namespace: "default"}))
+	assert.Error(t, recs.Save(ctx, &types.Release{Name: "app", Namespace: "default"}, 0))
 }
 
 // The cast's class check takes only a missing volume as "the cast creates
