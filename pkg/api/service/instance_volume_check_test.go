@@ -184,3 +184,17 @@ func TestRestartInstance_StopsAndStarts(t *testing.T) {
 		t.Fatalf("stopped %v, started %v", r.StoppedInstances, r.StartedInstances)
 	}
 }
+
+// The binder gets its node identity only after runed starts, so start asks
+// whether volumes are bound each time rather than once at wiring.
+func TestStartInstance_SeesTheBinderTurnOnAfterWiring(t *testing.T) {
+	binds := false
+	svc, r := startFixture(t, "", "", toStart(types.InstanceStatusStopped, false))
+	svc.SetBindsVolumes(func() bool { return binds })
+	if err := startID1(svc); err != nil {
+		t.Fatalf("start before the binder is on: %v", err)
+	}
+	r.StartedInstances = nil
+	binds = true
+	wantRefused(t, startID1(svc), r, "isn't bound")
+}
