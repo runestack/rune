@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -428,4 +429,60 @@ func TestBind_UserWithNoNodeCountsWhereBound(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "in use by instance default/api-old (Running) on node node-a")
 	assert.Equal(t, "node-a", storedData(t, ts).BoundNode)
+}
+
+// fencingStore marks the volume Released, binding untouched, just before
+// the binder writes: a delete that found no users and fenced it.
+type fencingStore struct {
+	*store.TestStore
+	once sync.Once
+}
+
+func (s *fencingStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	if rt == types.ResourceTypeVolume {
+		s.once.Do(func() {
+			var v types.Volume
+			_ = s.TestStore.UpdateFunc(ctx, rt, ns, name, &v, func() error {
+				v.Status = types.VolumeStatusReleased
+				return nil
+			})
+		})
+	}
+	return s.TestStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// A volume a delete has fenced is not bound, even with its binding as read.
+func TestBind_VolumeFencedForDeleteIsNotBound(t *testing.T) {
+	ts, _ := claimFixture(t, types.AccessModeRWO, "", "")
+	fs := &fencingStore{TestStore: ts}
+	ic := NewController(fs, manager.NewTestRunnerManager(nil), log.NewLogger())
+	ic.SetEndpointPublisher(nil, "node-b")
+
+	err := bindData(ic, &types.Instance{ID: "id-new", Name: "api-new"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not ready (status=Released")
+	assert.Empty(t, storedData(t, ts).BoundNode)
+}
+
+// A bind that keeps the binding as it is still writes, so a delete that
+// fenced the volume in the meantime refuses it: the claimant restarting on
+// its own node, and a reader sharing.
+func TestBind_NoChangeBindsRefuseAFencedVolume(t *testing.T) {
+	t.Run("own claim", func(t *testing.T) {
+		ts, _ := claimFixture(t, types.AccessModeRWO, "node-b", "default/api-0")
+		ic := NewController(&fencingStore{TestStore: ts}, manager.NewTestRunnerManager(nil), log.NewLogger())
+		ic.SetEndpointPublisher(nil, "node-b")
+		err := bindData(ic, &types.Instance{ID: "id-0", Name: "api-0"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not ready (status=Released")
+	})
+	t.Run("shared reader", func(t *testing.T) {
+		holder := mounting(types.Instance{ID: "id-0", Name: "api-0", NodeID: "node-b", Status: types.InstanceStatusRunning}, false)
+		ts, _ := claimFixture(t, types.AccessModeRWO, "node-b", "default/api-0", holder)
+		ic := NewController(&fencingStore{TestStore: ts}, manager.NewTestRunnerManager(nil), log.NewLogger())
+		ic.SetEndpointPublisher(nil, "node-b")
+		err := bindDataReadOnly(ic, &types.Instance{ID: "id-1", Name: "api-1"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not ready (status=Released")
+	})
 }

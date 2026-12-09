@@ -171,10 +171,11 @@ func newDeleteVolumeSubCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.namespace = effectiveCmdNS(opts.namespace)
-			return runDeleteVolume(cmd.Context(), args[0], opts)
+			return runDeleteVolume(cmd.Context(), args[0], opts, opts.force)
 		},
 	}
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "default", "Namespace of the volume")
+	cmd.Flags().BoolVar(&opts.force, "force", false, "Delete even while an instance uses the volume (data-loss risk)")
 	cmd.Flags().BoolVar(&opts.ignoreNotFound, "ignore-not-found", false, "Don't error if the volume doesn't exist")
 	return cmd
 }
@@ -214,9 +215,13 @@ func runDelete(cmd *cobra.Command, args []string, opts *deleteOptions) error {
 				if err := runDeleteConfigmap(cmd.Context(), target, opts); err == nil {
 					return nil
 				}
-				// Volume path (namespaced)
-				if err := runDeleteVolume(cmd.Context(), target, opts); err == nil {
+				// Volume path (namespaced). --force here skips a confirmation
+				// prompt; it never deletes a volume that is in use, and that
+				// refusal is reported rather than read as not-found.
+				if err := runDeleteVolume(cmd.Context(), target, opts, false); err == nil {
 					return nil
+				} else if strings.Contains(err.Error(), "is in use by instance") {
+					return err
 				}
 				// StorageClass path (cluster-scoped)
 				if err := runDeleteStorageClass(cmd.Context(), target, opts); err == nil {
@@ -986,14 +991,14 @@ func runDeleteConfigmap(ctx context.Context, name string, opts *deleteOptions) e
 // Honours the volume's reclaimPolicy (driver decides whether the
 // underlying storage is destroyed); used by the `rune delete <name>`
 // shorthand chain.
-func runDeleteVolume(ctx context.Context, name string, opts *deleteOptions) error {
+func runDeleteVolume(ctx context.Context, name string, opts *deleteOptions, force bool) error {
 	apiClient, err := createAPIClient(&opts.cmdOptions)
 	if err != nil {
 		return err
 	}
 	defer apiClient.Close()
 	vc := client.NewVolumeClient(apiClient)
-	if err := vc.DeleteVolume(opts.namespace, name); err != nil {
+	if err := vc.DeleteVolume(opts.namespace, name, force); err != nil {
 		return err
 	}
 	fmt.Printf("Volume %s/%s deleted\n", opts.namespace, name)

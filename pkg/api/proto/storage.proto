@@ -144,9 +144,13 @@ message UpdateVolumeRequest {
   Volume volume = 1;
 }
 
+// DeleteVolumeRequest deletes a volume row. Without force it is refused
+// while an instance that may be running uses the volume. With force=true
+// it is deleted anyway, and the caller assumes the data-loss risk.
 message DeleteVolumeRequest {
   string name = 1;
   string namespace = 2;
+  bool force = 3;
 }
 
 message ListVolumesRequest {
@@ -174,10 +178,9 @@ message RetryProvisionVolumeRequest {
 }
 
 // DetachVolumeRequest clears bind state on a volume so a replacement
-// instance may attach it. Without force the volume must already be
-// Released (or never bound). With force=true the bind state is cleared
-// regardless of current status — caller assumes responsibility for any
-// data-loss risk if the previous holder is still alive.
+// instance may attach it. Without force it is refused while an instance on
+// the volume's node uses it. With force=true the bind state is cleared
+// anyway, and the caller assumes the data-loss risk.
 message DetachVolumeRequest {
   string name = 1;
   string namespace = 2;

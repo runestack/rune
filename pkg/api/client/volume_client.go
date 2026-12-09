@@ -78,10 +78,12 @@ func (c *VolumeClient) UpdateVolume(v *types.Volume) error {
 	return nil
 }
 
-func (c *VolumeClient) DeleteVolume(namespace, name string) error {
+// DeleteVolume deletes a volume. Without force the server refuses while an
+// instance uses it.
+func (c *VolumeClient) DeleteVolume(namespace, name string, force bool) error {
 	ctx, cancel := c.client.Context()
 	defer cancel()
-	resp, err := c.svc.DeleteVolume(ctx, &generated.DeleteVolumeRequest{Name: name, Namespace: namespace})
+	resp, err := c.svc.DeleteVolume(ctx, &generated.DeleteVolumeRequest{Name: name, Namespace: namespace, Force: force})
 	if err != nil {
 		return convertGRPCError("delete volume", err)
 	}
