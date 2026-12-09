@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/store"
@@ -91,7 +92,14 @@ func (s *Subsystem) unpark(h driver.VolumeHandle) {
 }
 
 // release tears a volume down and parks its disk if it stays attached.
+// Callers drop id from the mount table first.
 func (s *Subsystem) release(ctx context.Context, id string, m trackedMount) error {
+	// Checked before the teardown without holding the lock: safe only
+	// because the run goroutine is the one writer to s.mounts while
+	// running (Stop empties it before draining).
+	if s.diskStillTracked(m.Handle) {
+		return s.unmountOnly(ctx, id, m)
+	}
 	detached, err := s.tearDown(ctx, id, m)
 	if !detached {
 		s.park(id, m, err)
@@ -186,11 +194,27 @@ func (s *Subsystem) rebuildParked(ctx context.Context, rec parkedRecord) (tracke
 	if err != nil {
 		return trackedMount{}, err
 	}
+	// The record may predate a reboot. A stable by-id or by-uuid path
+	// still names the same disk; a kernel name like /dev/sdb may now be
+	// another, live volume. Without a stable path, teardown goes by the
+	// mount path alone and does not touch other mounts of a device.
+	dev := rec.Device
+	if dev != "" && !stableDevicePath(dev) {
+		s.log.Warn("Recorded device path is not stable across reboots; not using it for teardown",
+			log.Str("volume_id", rec.Key), log.Str("device", dev))
+		dev = ""
+	}
 	return trackedMount{
-		Driver: drv, Handle: driver.VolumeHandle(rec.Handle), Device: driver.DevicePath(rec.Device),
+		Driver: drv, Handle: driver.VolumeHandle(rec.Handle), Device: driver.DevicePath(dev),
 		Target: driver.MountTarget(rec.Target), OpCtx: opctx, RawParameters: rawParams,
 		VolumeNS: rec.Namespace, VolumeName: rec.Name, VolumeID: rec.VolumeID, StorageClass: rec.StorageClass,
 	}, nil
+}
+
+// stableDevicePath reports whether dev names the same disk across reboots.
+// Every cloud driver returns a /dev/disk/by-id path.
+func stableDevicePath(dev string) bool {
+	return strings.HasPrefix(dev, "/dev/disk/by-id/") || strings.HasPrefix(dev, "/dev/disk/by-uuid/")
 }
 
 func (s *Subsystem) parkedPath() string { return filepath.Join(s.cfg.MountRoot, parkedFile) }
@@ -279,7 +303,42 @@ func (s *Subsystem) loadParked() {
 	}
 	s.stateMu.Unlock()
 	if len(recs) > 0 {
-		s.log.Warn("Volume disks left attached by a previous run; will retry teardown unless in use",
+		s.log.Info("Volume disks recorded by the previous run; adopting those still bound here, releasing the rest",
 			log.Int("disks", len(recs)))
 	}
+}
+
+// diskStillTracked reports whether another tracked mount uses disk h: a row
+// re-created with a new ID adopts its predecessor's disk and mounts it at
+// its own path.
+func (s *Subsystem) diskStillTracked(h driver.VolumeHandle) bool {
+	if h == "" {
+		return false
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	for _, other := range s.mounts {
+		if other.Handle == h {
+			return true
+		}
+	}
+	return false
+}
+
+// unmountOnly takes down this mount's path and nothing else. A full
+// teardown would unmount the disk at every path and detach it, under the
+// other mount that is still using it.
+func (s *Subsystem) unmountOnly(ctx context.Context, id string, m trackedMount) error {
+	if reason, _ := s.unmountBlocked(m.Device, string(m.Target)); reason != "" {
+		s.log.Warn("Not unmounting volume path",
+			log.Str("volume_id", id), log.Str("target", string(m.Target)), log.Str("reason", reason))
+		return nil
+	}
+	if err := m.Driver.Unmount(ctx, s.teardownOpContext(ctx, id, m), m.Target); err != nil {
+		return fmt.Errorf("agent.volumes: unmount %s: %w", id, err)
+	}
+	s.stateMu.Lock()
+	delete(s.lastErr, id)
+	s.stateMu.Unlock()
+	return nil
 }

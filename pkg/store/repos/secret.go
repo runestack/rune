@@ -140,6 +140,47 @@ func (r *SecretRepo) Update(ctx context.Context, namespace, name string, s *type
 	return r.base.core.Update(ctx, types.ResourceTypeSecret, namespace, name, rec, opts...)
 }
 
+// UpdateIf is Update with a precondition on the current secret, checked
+// inside the write's transaction: if the secret changes between the check and
+// the write, the transaction retries on the fresh record. check sees it
+// decrypted, and a check error aborts the write.
+func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *types.Secret, check func(current *types.Secret) error, opts ...store.UpdateOption) error {
+	if err := utils.ValidateDNS1123Name(s.Name); err != nil {
+		return fmt.Errorf("secret name validation failed: %w", err)
+	}
+	if s.ID == "" {
+		s.ID = uuid.NewString()
+	}
+	if err := r.validateSecretData(s.Data); err != nil {
+		return err
+	}
+	var stored types.StoredSecret
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeSecret, namespace, name, &stored, func() error {
+		entered = true
+		cur, err := r.decryptSecret(stored)
+		if err != nil {
+			return err
+		}
+		if err := check(cur); err != nil {
+			return err
+		}
+		next := *s
+		next.CreatedAt = stored.CreatedAt
+		next.UpdatedAt = time.Now()
+		rec, err := r.encryptSecret(next, stored.Version+1)
+		if err != nil {
+			return err
+		}
+		stored = rec
+		return nil
+	}, opts...)
+	if err != nil && !entered && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}
+
 func (r *SecretRepo) Delete(ctx context.Context, namespace, name string) error {
 	return r.base.core.Delete(ctx, types.ResourceTypeSecret, namespace, name)
 }

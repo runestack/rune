@@ -6,6 +6,7 @@ import (
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/release"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -57,7 +58,12 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts UninstallOptions) error {
 	rel, err := c.releases.GetByName(ctx, namespace, name)
 	if err != nil {
-		return fmt.Errorf("release %s/%s not found: %w", namespace, name, err)
+		if store.IsNotFoundError(err) {
+			return fmt.Errorf("release %s/%s not found: %w", namespace, name, err)
+		}
+		// Not "not found": a store error worded as one reads as absence to
+		// anything matching that text.
+		return fmt.Errorf("look up release %s/%s: %w", namespace, name, err)
 	}
 
 	// Admit every prune before touching anything: uninstall deletes what the

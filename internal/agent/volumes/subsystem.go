@@ -27,8 +27,10 @@
 //   - VolumeBound writeback: this Subsystem does not flip status to
 //     Bound or write BoundNode itself; that remains the controller's
 //     job in a later slice.
-//   - Persistence of the mount table across restarts: today every
-//     Stop/Start re-reconciles from scratch by walking the watch.
+//
+// Stop leaves volumes mounted (containers outlive runed) and records them
+// in parkedFile; Start adopts those still bound here and releases the
+// rest. Config.ReleaseOnStop restores a full teardown on Stop.
 package volumes
 
 import (
@@ -43,6 +45,7 @@ import (
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/storage/driver"
+	"github.com/runestack/rune/pkg/storage/driver/mountsync"
 	"github.com/runestack/rune/pkg/storage/driverparams"
 	"github.com/runestack/rune/pkg/storage/mountinfo"
 	"github.com/runestack/rune/pkg/store"
@@ -105,6 +108,12 @@ type Config struct {
 	// without a runed restart. Defaults to DefaultRetryInterval.
 	RetryInterval time.Duration
 
+	// ReleaseOnStop makes Stop unmount and detach every volume, for a
+	// node being decommissioned. By default Stop leaves volumes mounted:
+	// containers outlive runed, and the next start adopts what is still
+	// wanted and releases the rest.
+	ReleaseOnStop bool
+
 	// MountTable reports which devices are mounted at a path. Defaults
 	// to the host's /proc/self/mountinfo.
 	MountTable MountTable
@@ -163,11 +172,12 @@ type Subsystem struct {
 	// Cleared when the volume comes up. Guarded by stateMu.
 	lastErr map[string]mountFailure
 
-	// parked holds disks whose teardown left them attached (still
-	// mounted somewhere, or the detach failed), keyed by handle. Once
-	// untracked, nothing else would ever retry them, so the retry tick
-	// does. Mirrored to parkedFile so a restart does not forget them.
-	// Guarded by stateMu.
+	// parked holds disks attached to this node that nothing tracks,
+	// keyed by handle: ones whose teardown left them attached (still
+	// mounted somewhere, or the detach failed), and ones Stop kept
+	// mounted for the next start. A bring-up unparks a disk; the retry
+	// tick releases the rest once no longer wanted. Mirrored to
+	// parkedFile so a restart does not forget them. Guarded by stateMu.
 	parked map[driver.VolumeHandle]*parkedDisk
 
 	// saveMu serialises writes of parkedFile: drainMounts parks from
@@ -300,12 +310,14 @@ func (s *Subsystem) Start(ctx context.Context) error {
 	s.wg.Add(1)
 	go s.run(runCtx, watchCh)
 	s.log.Info("Volume subsystem started",
-		log.Str("mount_root", s.cfg.MountRoot))
+		log.Str("mount_root", s.cfg.MountRoot),
+		log.Bool("release_on_stop", s.cfg.ReleaseOnStop))
 	return nil
 }
 
-// Stop tears down the watch and unmounts every tracked volume. Safe
-// to call after a failed Start.
+// Stop tears down the watch and leaves every tracked volume mounted for
+// the next start (see keepMounts), or with ReleaseOnStop unmounts and
+// detaches them. Safe to call after a failed Start.
 func (s *Subsystem) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started || s.stopped {
@@ -322,8 +334,6 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	}
 	s.wg.Wait()
 
-	// Drain every tracked mount. Use the caller-supplied ctx so the
-	// outer agent shutdown deadline applies.
 	s.stateMu.Lock()
 	tracked := make(map[string]trackedMount, len(s.mounts))
 	for k, v := range s.mounts {
@@ -332,7 +342,13 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	s.mounts = make(map[string]trackedMount)
 	s.stateMu.Unlock()
 
-	s.drainMounts(ctx, tracked)
+	if s.cfg.ReleaseOnStop {
+		// Use the caller-supplied ctx so the outer agent shutdown
+		// deadline applies.
+		s.drainMounts(ctx, tracked)
+	} else {
+		s.keepMounts(ctx, tracked)
+	}
 
 	s.log.Info("Volume subsystem stopped")
 	return nil
@@ -349,6 +365,62 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 // legitimately outlive this and any deadline the caller sets. See
 // pkg/storage/driver/mountsync.
 const teardownFallbackTimeout = 8 * time.Second
+
+// keepMounts leaves every tracked volume mounted and attached across
+// runed's shutdown: containers are owned by the runtime and keep running,
+// and tearing a volume down would pull its disk from under them. Each
+// filesystem is flushed, so a host that powers off next loses nothing
+// already written, and each mount is recorded in parkedFile. The next
+// start adopts the volumes still bound to this node and releases the
+// ones that were deleted or rebound meanwhile.
+func (s *Subsystem) keepMounts(ctx context.Context, tracked map[string]trackedMount) {
+	if len(tracked) == 0 {
+		return
+	}
+	// Recorded first: a stop that is killed during the flush below must
+	// not lose track of what it left mounted.
+	s.stateMu.Lock()
+	for id, m := range tracked {
+		m := m
+		s.parked[m.Handle] = &parkedDisk{rec: recordFor(id, m), m: &m, lastWarn: time.Now()}
+	}
+	s.stateMu.Unlock()
+	s.saveParked()
+
+	flush := flushVolume
+	var wg sync.WaitGroup
+	for id, m := range tracked {
+		wg.Add(1)
+		go func(id string, m trackedMount) {
+			defer wg.Done()
+			if err := flush(string(m.Target)); err != nil {
+				s.log.Warn("Could not flush volume before shutdown",
+					log.Str("volume_id", id), log.Str("target", string(m.Target)), log.Err(err))
+			}
+		}(id, m)
+	}
+	// The volumes stay mounted, so the kernel keeps writing back after
+	// runed exits; the flush only narrows what a power-off right after
+	// would lose. It is capped on its own so it cannot spend the shutdown
+	// budget the subsystems stopping after this one share.
+	flushCtx, cancel := context.WithTimeout(ctx, keepFlushTimeout)
+	defer cancel()
+	flushed := make(chan struct{})
+	go func() { wg.Wait(); close(flushed) }()
+	select {
+	case <-flushed:
+	case <-flushCtx.Done():
+		s.log.Warn("Stopped waiting for volumes to flush; they stay mounted and the kernel keeps writing back",
+			log.Int("volumes", len(tracked)))
+	}
+	s.log.Info("Volumes left mounted across shutdown", log.Int("volumes", len(tracked)))
+}
+
+// keepFlushTimeout caps how long Stop waits for kept volumes to flush.
+const keepFlushTimeout = 3 * time.Second
+
+// flushVolume flushes a mounted filesystem; replaced in tests.
+var flushVolume = mountsync.Sync
 
 // drainMounts tears down every tracked mount concurrently.
 //
@@ -509,11 +581,16 @@ func (s *Subsystem) initialReconcile(ctx context.Context) error {
 		return fmt.Errorf("list volumes: %w", err)
 	}
 	var firstErr error
+	listed := make(map[string]bool, len(vols))
 	for i := range vols {
 		v := vols[i]
+		listed[v.MountKey()] = true
 		if err := s.reconcile(ctx, &v); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if err := s.releaseOrphans(ctx, listed); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	return firstErr
 }
@@ -521,27 +598,57 @@ func (s *Subsystem) initialReconcile(ctx context.Context) error {
 func (s *Subsystem) handle(ctx context.Context, ev store.WatchEvent) error {
 	switch ev.Type {
 	case store.WatchEventCreated, store.WatchEventUpdated:
-		vol, ok := ev.Resource.(*types.Volume)
-		if !ok {
-			return fmt.Errorf("agent.volumes: expected *types.Volume, got %T", ev.Resource)
+		// Act on the volume as stored now, not on the event body. Events
+		// queue while the loop is busy, and the retry tick reconciles from
+		// a fresh listing in between, so an older event (one from before
+		// the volume was bound here, say) would otherwise undo what the
+		// tick just did: a teardown under a running container. The body is
+		// also the writer's own object, shared with other watchers.
+		var vol types.Volume
+		if err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &vol); err != nil {
+			if store.IsNotFoundError(err) {
+				return nil // deleted since; its delete event follows
+			}
+			return fmt.Errorf("agent.volumes: re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
-		return s.reconcile(ctx, vol)
+		return s.reconcile(ctx, &vol)
 	case store.WatchEventDeleted:
-		// Drop any mount tracked for this volume regardless of the
-		// event body shape — the volume row is gone, the operator
-		// (or VolumeController) is responsible for the backing-store
-		// reclaim, but the node-local mount must come down.
-		id := ""
-		if vol, ok := ev.Resource.(*types.Volume); ok {
-			id = vol.MountKey()
+		// A row re-created under the same name may share the mount key and,
+		// usually, the handle (Retain adopts the same disk), so neither the
+		// key nor the old body tells the two apart. Only the store does: if
+		// the row exists, this delete is old news and the live row decides.
+		var vol types.Volume
+		err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &vol)
+		if err != nil && !store.IsNotFoundError(err) {
+			// The retry tick's orphan sweep releases it later.
+			return fmt.Errorf("agent.volumes: re-read deleted volume %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
-		if id == "" {
-			// Some backends omit the body; fall back to looking up
-			// the tracked entry by ev.Name within ev.Namespace.
-			id = s.lookupTrackedID(ev.Namespace, ev.Name)
+		if err != nil {
+			// The row is gone: the node-local mount comes down; reclaiming
+			// the backing store is the volume controller's job.
+			return s.releaseStale(ctx, ev.Namespace, ev.Name, "")
 		}
-		if id == "" {
-			return nil
+		// A re-created row with a new ID has a new mount key; the old
+		// row's mount is tracked under the old one. The live row comes up
+		// first, so an old mount of the same disk is only unmounted, not
+		// detached and attached again.
+		err = s.reconcile(ctx, &vol)
+		if rerr := s.releaseStale(ctx, ev.Namespace, ev.Name, vol.MountKey()); rerr != nil && err == nil {
+			err = rerr
+		}
+		return err
+	default:
+		return nil
+	}
+}
+
+// releaseStale releases every mount tracked for namespace/name except the
+// one under keep: those belong to rows that no longer exist.
+func (s *Subsystem) releaseStale(ctx context.Context, namespace, name, keep string) error {
+	var firstErr error
+	for _, id := range s.trackedIDs(namespace, name) {
+		if id == keep {
+			continue
 		}
 		s.stateMu.Lock()
 		m, tracked := s.mounts[id]
@@ -550,12 +657,49 @@ func (s *Subsystem) handle(ctx context.Context, ev store.WatchEvent) error {
 		}
 		s.stateMu.Unlock()
 		if !tracked {
-			return nil
+			continue
 		}
-		return s.release(ctx, id, m)
-	default:
-		return nil
+		if err := s.release(ctx, id, m); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
+}
+
+// releaseOrphans releases mounts whose row is gone, which a lost or
+// failed delete event would otherwise leave up until runed restarts. listed
+// holds the mount keys of the rows just listed; anything else is checked
+// against the store row by row before it is released, so a short or
+// failed listing cannot tear down a live mount.
+func (s *Subsystem) releaseOrphans(ctx context.Context, listed map[string]bool) error {
+	type ref struct{ ns, name string }
+	var suspects []ref
+	s.stateMu.RLock()
+	for id, m := range s.mounts {
+		if !listed[id] {
+			suspects = append(suspects, ref{m.VolumeNS, m.VolumeName})
+		}
+	}
+	s.stateMu.RUnlock()
+	var firstErr error
+	for _, r := range suspects {
+		var vol types.Volume
+		err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, r.ns, r.name, &vol)
+		keep := ""
+		switch {
+		case err == nil:
+			keep = vol.MountKey()
+		case !store.IsNotFoundError(err):
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := s.releaseStale(ctx, r.ns, r.name, keep); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // reconcile owns the per-volume decision: should this node have it
@@ -1133,17 +1277,18 @@ func mergeParameters(class, vol map[string]string) map[string]string {
 	return out
 }
 
-// lookupTrackedID finds the in-memory tracking key for a (namespace,
-// name) pair when a delete event arrives without a body. Linear scan
-// is fine: the tracked map is bounded by the per-node binding count,
+// trackedIDs returns the tracking keys of every mount for (namespace,
+// name); more than one when a row was re-created with a new ID. Linear
+// scan is fine: the tracked map is bounded by the per-node binding count,
 // which is small.
-func (s *Subsystem) lookupTrackedID(namespace, name string) string {
+func (s *Subsystem) trackedIDs(namespace, name string) []string {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
+	var ids []string
 	for id, m := range s.mounts {
-		if m.VolumeNS == namespace && m.VolumeName == name {
-			return id
+		if types.NS(m.VolumeNS) == types.NS(namespace) && m.VolumeName == name {
+			ids = append(ids, id)
 		}
 	}
-	return ""
+	return ids
 }

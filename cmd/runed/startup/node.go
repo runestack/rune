@@ -152,7 +152,8 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		// and, for each volume the orchestrator has bound to this
 		// node, calls the registered driver's Attach + Mount under
 		// /var/lib/rune/mounts/<namespace>/<volume.ID>/. Symmetrically Unmount +
-		// Detach on unbind/delete and on agent Stop. The instance
+		// Detach on unbind/delete; agent Stop leaves volumes mounted for
+		// the next start to adopt. The instance
 		// controller's resolveVolumeMount consults the subsystem's
 		// MountTargetFor() and falls back to Volume.Handle when no
 		// mount is recorded yet (correct for the in-tree local /
@@ -160,17 +161,20 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		// path verbatim). The resolver-first path is what makes
 		// future block-device drivers (do-volume, ...) usable.
 		var driverConfigs map[string]map[string]any
+		releaseOnStop := false
 		if appCfg != nil {
 			driverConfigs = appCfg.Storage.Drivers
+			releaseOnStop = appCfg.Storage.ReleaseVolumesOnStop
 		}
 		nodeHostname, _ := os.Hostname()
 		volSub, vsErr := volsub.New(volsub.Config{
-			Store:        stateStore,
-			NodeID:       a.Identity().NodeID,
-			NodeHostname: nodeHostname,
-			Lookup:       makeAgentDriverLookup(stateStore, driverConfigs),
-			SecretLookup: newStoreSecretLookup(stateStore),
-			Logger:       logger.WithComponent("agent.volumes"),
+			Store:         stateStore,
+			NodeID:        a.Identity().NodeID,
+			NodeHostname:  nodeHostname,
+			Lookup:        makeAgentDriverLookup(stateStore, driverConfigs),
+			SecretLookup:  newStoreSecretLookup(stateStore),
+			ReleaseOnStop: releaseOnStop,
+			Logger:        logger.WithComponent("agent.volumes"),
 		})
 		if vsErr != nil {
 			return fmt.Errorf("agent volumes: %w", vsErr)

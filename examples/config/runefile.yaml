@@ -25,11 +25,6 @@ server:
 # If not specified, a default OS-specific path will be used
 data_dir: "/var/lib/rune"
 
-# Client configuration
-client:
-  timeout: 30s
-  retries: 3
-
 # Docker runner configuration
 docker:
   # API version to use (if not specified, auto-negotiation is used)
@@ -51,26 +46,9 @@ docker:
   # config_dir_mode: "0755"   # directory mode for config mounts
   # config_file_mode: "0644"  # file mode for config files
 
-# Default namespace
-namespace: "default"
-
 # Authentication
 auth:
-  # Comma-separated list of API keys
-  # Leave empty to disable authentication
-  api_keys: ""
-  provider: "token"  # Options: token, oidc, none
-  token: ""  # Static token for simple auth
   allow_remote_admin: false
-
-# Resources
-resources:
-  cpu:
-    default_request: "100m"
-    default_limit: "500m"
-  memory:
-    default_request: "128Mi"
-    default_limit: "256Mi"
 
 # Logging configuration
 log:
@@ -101,14 +79,6 @@ secret:
 
 # Alternative: provide KEK via environment variable when source: env
 # export RUNE_MASTER_KEY=base64-encoded-32-byte-key
-
-# Additional plugins/extensions (future use)
-plugins:
-  dir: "/usr/local/lib/rune/plugins"
-  enabled:
-    - "dashboard"
-    - "metrics"
-    - "registry"
 
 # ---------------------------------------------------------------
 # Networking layer

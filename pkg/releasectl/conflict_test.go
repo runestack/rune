@@ -1,0 +1,209 @@
+package releasectl
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/release"
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// conflictStore is a Badger store that commits a competing write inside the
+// first attempt of the next UpdateFunc, after the attempt has read the key.
+// Badger then rejects that attempt's commit and runs it again on a fresh
+// read, which is the retry a real concurrent writer causes.
+type conflictStore struct {
+	*store.BadgerStore
+	inject func()
+	// volumeGetErr, when set, fails volume reads after the first
+	// volumeGetsOK of them.
+	volumeGetErr error
+	volumeGetsOK int
+}
+
+func (s *conflictStore) Get(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}) error {
+	if rt == types.ResourceTypeVolume && s.volumeGetErr != nil {
+		if s.volumeGetsOK == 0 {
+			return s.volumeGetErr
+		}
+		s.volumeGetsOK--
+	}
+	return s.BadgerStore.Get(ctx, rt, ns, name, target)
+}
+
+func (s *conflictStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	return s.BadgerStore.UpdateFunc(ctx, rt, ns, name, target, func() error {
+		if inject := s.inject; inject != nil {
+			s.inject = nil
+			inject()
+		}
+		return mutate()
+	}, opts...)
+}
+
+// storeOrchestrator keeps services in the store, as the real orchestrator
+// does, so service writes go through the store's UpdateFunc.
+type storeOrchestrator struct {
+	*orchestrator.FakeOrchestrator
+	st store.Store
+}
+
+func (o *storeOrchestrator) GetService(ctx context.Context, ns, name string) (*types.Service, error) {
+	var svc types.Service
+	if err := o.st.Get(ctx, types.ResourceTypeService, ns, name, &svc); err != nil {
+		return nil, err
+	}
+	return &svc, nil
+}
+
+func (o *storeOrchestrator) CreateService(ctx context.Context, svc *types.Service) error {
+	return o.st.Create(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc)
+}
+
+func (o *storeOrchestrator) UpdateServiceFunc(ctx context.Context, ns, name string, mutate func(*types.Service) error) error {
+	var fresh types.Service
+	var rejected error
+	err := o.st.UpdateFunc(ctx, types.ResourceTypeService, ns, name, &fresh, func() error {
+		// As the real orchestrator does: a mutate's own error is never
+		// mistaken for absence, however it is worded.
+		rejected = mutate(&fresh)
+		return rejected
+	})
+	if rejected != nil {
+		return rejected
+	}
+	if err != nil && store.IsNotFoundError(err) {
+		return orchestrator.ErrServiceNotFound
+	}
+	return err
+}
+
+func newConflictController(t *testing.T) (*Controller, *conflictStore) {
+	t.Helper()
+	bs := store.NewBadgerStoreWithOptions(log.NewTestLogger(), store.StoreOptions{
+		ConfigLimits: store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256},
+	})
+	require.NoError(t, bs.Open(t.TempDir()))
+	t.Cleanup(func() { _ = bs.Close() })
+	cs := &conflictStore{BadgerStore: bs}
+	orch := &storeOrchestrator{FakeOrchestrator: orchestrator.NewFakeOrchestrator(), st: cs}
+	return NewController(orch, cs, log.NewTestLogger()), cs
+}
+
+// A restart lands between the cast's read and its write: it moves the
+// service to generation 9 and stamps new instances there. The cast must
+// derive its counters from the restart's record, not its own earlier read,
+// or the template generation goes back to 9 and the restart's instances can
+// never be classified outdated again.
+func TestApply_ServiceRetriesOnTheFreshRecordAfterAConflict(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	stamp := appStamp
+	require.NoError(t, cs.Create(ctx, types.ResourceTypeService, "default", "web", &types.Service{
+		ID: "web-id", Name: "web", Namespace: "default", Image: "nginx:1", Scale: 1,
+		Metadata: &types.ServiceMetadata{Generation: 8, TemplateGeneration: 8, OwnedBy: &stamp},
+	}))
+	cs.inject = func() {
+		var svc types.Service
+		require.NoError(t, cs.Get(ctx, types.ResourceTypeService, "default", "web", &svc))
+		svc.Metadata.Generation, svc.Metadata.TemplateGeneration = 9, 9
+		require.NoError(t, cs.Update(ctx, types.ResourceTypeService, "default", "web", &svc))
+	}
+
+	ref := svcRef("default", "web")
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Services: map[string]*types.Service{
+		ref.Key(): {Name: "web", Namespace: "default", Image: "nginx:2", Scale: 1},
+	}}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionUpdate}))
+
+	var got types.Service
+	require.NoError(t, cs.Get(ctx, types.ResourceTypeService, "default", "web", &got))
+	assert.Equal(t, "nginx:2", got.Image)
+	assert.Greater(t, got.Metadata.TemplateGeneration, int64(9), "the template never goes back past the restart")
+	assert.Equal(t, "web-id", got.ID)
+	require.NotNil(t, a.pre[ref.Key()].Service)
+	assert.Equal(t, int64(9), a.pre[ref.Key()].Service.Metadata.Generation,
+		"the pre-image is the record the committed attempt replaced")
+	payload := a.p.Services[ref.Key()]
+	assert.Empty(t, payload.ID, "each attempt starts from a copy of the payload, so nothing carries into it")
+}
+
+// An API edit lands between the cast's read and its write. The cast's write
+// must number its version after the edit's, and its pre-image must be the
+// edit, so an --atomic revert restores what was really there.
+func TestApply_ConfigmapRetriesOnTheFreshRecordAfterAConflict(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	stamp := appStamp
+	cm := types.OwnerRef{ResourceType: types.ResourceTypeConfigmap, Namespace: "default", Name: "cfg"}
+	require.NoError(t, c.configs.Create(ctx, cmRef(cm), &types.Configmap{Name: "cfg", Namespace: "default",
+		Data: map[string]string{"k": "v1"}, OwnedBy: &stamp}))
+	editVersion := 0
+	cs.inject = func() {
+		cur, err := c.configs.Get(ctx, "default", "cfg")
+		require.NoError(t, err)
+		cur.Data = map[string]string{"k": "edited"}
+		require.NoError(t, c.configs.Update(ctx, "default", "cfg", cur))
+		edited, err := c.configs.Get(ctx, "default", "cfg")
+		require.NoError(t, err)
+		editVersion = edited.Version
+	}
+
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Configmaps: map[string]*types.Configmap{
+		cm.Key(): {Name: "cfg", Namespace: "default", Data: map[string]string{"k": "cast"}},
+	}}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: cm, Action: release.ActionUpdate}))
+
+	got, err := c.configs.Get(ctx, "default", "cfg")
+	require.NoError(t, err)
+	assert.Equal(t, "cast", got.Data["k"])
+	assert.Equal(t, editVersion+1, got.Version, "numbered after the edit's version, not the stale read's")
+	require.NotNil(t, a.pre[cm.Key()].Configmap)
+	assert.Equal(t, "edited", a.pre[cm.Key()].Configmap.Data["k"], "the pre-image is what the write replaced")
+}
+
+// Only an absent release is "no release". A store error, including one from a
+// store that is shutting down, must fail the cast: planning it as a first
+// install would cast over the release that exists.
+func TestRecords_OnlyNotFoundIsAbsent(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	recs := &records{repo: c.releases}
+
+	rel, found, err := recs.Get(ctx, "default", "app")
+	require.NoError(t, err)
+	assert.False(t, found)
+	assert.Nil(t, rel)
+
+	require.NoError(t, cs.Close())
+	_, found, err = recs.Get(ctx, "default", "app")
+	assert.Error(t, err, "a closed store is not an absent release")
+	assert.False(t, found)
+	assert.Error(t, recs.Save(ctx, &types.Release{Name: "app", Namespace: "default"}))
+}
+
+// The cast's class check takes only a missing volume as "the cast creates
+// it". A store that fails after planning read the volume fails the cast
+// before anything is recorded.
+func TestCast_ClassCheckFailsOnAVolumeLookupError(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	cs.volumeGetErr = errors.New("store unavailable")
+	cs.volumeGetsOK = 1 // planning's lookup succeeds; the class check's fails
+
+	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
+	_, _, err := c.Cast(ctx, release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: vol}}},
+		Payloads{Volumes: map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "1Gi"}}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "store unavailable")
+	_, found, gerr := (&records{repo: c.releases}).Get(ctx, "default", "app")
+	require.NoError(t, gerr)
+	assert.False(t, found, "nothing was recorded")
+}

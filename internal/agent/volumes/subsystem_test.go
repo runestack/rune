@@ -38,6 +38,7 @@ type fakeDriver struct {
 	attachErr     error
 	mountErr      error
 	rewriteTarget driver.MountTarget // when non-empty, Mount returns this instead of opts.Target
+	devPrefix     string             // when non-empty, Attach returns <devPrefix><handle>
 }
 
 func (f *fakeDriver) Name() string                      { return f.name }
@@ -54,6 +55,9 @@ func (f *fakeDriver) Attach(_ context.Context, _ driver.OpContext, handle driver
 	f.attachCalls = append(f.attachCalls, node)
 	if f.attachErr != nil {
 		return "", f.attachErr
+	}
+	if f.devPrefix != "" {
+		return driver.DevicePath(f.devPrefix + string(handle)), nil
 	}
 	return driver.DevicePath("/dev/" + handle), nil
 }
@@ -115,12 +119,15 @@ func newSubsystem(t *testing.T, nodeID string) (*Subsystem, *store.TestStore, *f
 		return drv, nil
 	}
 	root := t.TempDir()
+	// Most tests here exercise teardown, so they release on Stop; the
+	// keep-mounted default is tested where it is turned back off.
 	sub, err := New(Config{
-		Store:     ts,
-		NodeID:    nodeID,
-		Lookup:    lookup,
-		MountRoot: root,
-		Logger:    log.NewLogger(),
+		Store:         ts,
+		NodeID:        nodeID,
+		Lookup:        lookup,
+		MountRoot:     root,
+		ReleaseOnStop: true,
+		Logger:        log.NewLogger(),
 	})
 	require.NoError(t, err)
 	return sub, ts, drv
@@ -586,9 +593,10 @@ func newSlowSubsystem(t *testing.T, nodeID string, delay time.Duration, lookupSe
 			}
 			return drv, nil
 		},
-		SecretLookup: lookupSecret,
-		MountRoot:    t.TempDir(),
-		Logger:       log.NewLogger(),
+		SecretLookup:  lookupSecret,
+		MountRoot:     t.TempDir(),
+		ReleaseOnStop: true,
+		Logger:        log.NewLogger(),
 	})
 	require.NoError(t, err)
 	return sub, ts, drv
@@ -1367,3 +1375,485 @@ func TestSubsystem_UnknownDeviceDoesNotUnmountOccupiedPath(t *testing.T) {
 	sub.stateMu.RUnlock()
 	assert.True(t, parked)
 }
+
+// keepSubsystem builds a subsystem with the default keep-mounted Stop,
+// over an existing store, driver and mount root, as a restarted runed
+// would have.
+func keepSubsystem(t *testing.T, ts *store.TestStore, drv *fakeDriver, root string) *Subsystem {
+	t.Helper()
+	sub, err := New(Config{
+		Store:     ts,
+		NodeID:    "node-a",
+		Lookup:    func(context.Context, *types.Volume) (driver.Driver, error) { return drv, nil },
+		MountRoot: root,
+		Logger:    log.NewLogger(),
+	})
+	require.NoError(t, err)
+	return sub
+}
+
+func parkedRecords(t *testing.T, root string) []parkedRecord {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, parkedFile))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	var recs []parkedRecord
+	require.NoError(t, json.Unmarshal(b, &recs))
+	return recs
+}
+
+// runed's shutdown leaves volumes mounted and attached for the
+// containers that keep running, and records them; a restart adopts them.
+func TestSubsystem_StopKeepsMountsAndRestartAdopts(t *testing.T) {
+	ts := store.NewTestStore()
+	drv := &fakeDriver{name: "fake"}
+	root := t.TempDir()
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+
+	first := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, first.Start(ctx))
+	target, ok := first.MountTargetFor(vol.MountKey())
+	require.True(t, ok)
+	require.NoError(t, first.Stop(ctx))
+	_, d, _, u := drv.snapshot()
+	assert.Zero(t, u, "shutdown must not unmount")
+	assert.Zero(t, d, "shutdown must not detach")
+	recs := parkedRecords(t, root)
+	require.Len(t, recs, 1)
+	assert.Equal(t, vol.Handle, recs[0].Handle)
+
+	next := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, next.Start(ctx))
+	t.Cleanup(func() { _ = next.Stop(context.Background()) })
+	got, ok := next.MountTargetFor(vol.MountKey())
+	require.True(t, ok, "the restart adopts the volume")
+	assert.Equal(t, target, got)
+	assert.Empty(t, parkedRecords(t, root), "an adopted volume is no longer pending")
+	_, d, _, _ = drv.snapshot()
+	assert.Zero(t, d)
+}
+
+// After a host reboot the record says mounted but the mount is gone, and
+// the cloud disk may come back under a different device path. Start
+// mounts it again, from the device Attach reports now.
+func TestSubsystem_RestartAfterRebootRemounts(t *testing.T) {
+	ts := store.NewTestStore()
+	drv := &fakeDriver{name: "fake"}
+	root := t.TempDir()
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	first := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, first.Start(ctx))
+	require.NoError(t, first.Stop(ctx))
+	_, _, mountsBefore, _ := drv.snapshot()
+
+	drv.devPrefix = "/dev/disk/by-id/after-reboot-"
+	next := keepSubsystem(t, ts, drv, root)
+	next.cfg.MountTable = fakeMountTable{} // nothing mounted after the reboot
+	require.NoError(t, next.Start(ctx))
+	t.Cleanup(func() { _ = next.Stop(context.Background()) })
+
+	_, ok := next.MountTargetFor(vol.MountKey())
+	require.True(t, ok)
+	drv.mu.Lock()
+	last := drv.mountCalls[len(drv.mountCalls)-1]
+	n := len(drv.mountCalls)
+	drv.mu.Unlock()
+	assert.Equal(t, mountsBefore+1, n, "mounted again")
+	assert.Equal(t, driver.DevicePath("/dev/disk/by-id/after-reboot-"+vol.Handle), last.Device, "from the device path Attach reports now")
+	assert.Empty(t, parkedRecords(t, root))
+}
+
+// A volume deleted or rebound while runed was down is released on the
+// next start; one still bound here whose bring-up fails is left alone.
+func TestSubsystem_RestartReleasesOnlyWhatIsNoLongerWanted(t *testing.T) {
+	ts := store.NewTestStore()
+	drv := &fakeDriver{name: "fake"}
+	root := t.TempDir()
+	ctx := context.Background()
+	gone := boundVolume("gone-0", "prod", "gone-0", "node-a")
+	stays := boundVolume("stays-0", "prod", "stays-0", "node-a")
+	for _, v := range []*types.Volume{gone, stays} {
+		require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, v))
+	}
+	first := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, first.Start(ctx))
+	require.NoError(t, first.Stop(ctx))
+
+	// While runed is down: one volume moves to another node, and the
+	// other's provider credentials stop working.
+	gone.BoundNode = "node-b"
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, gone.Namespace, gone.Name, gone))
+	drv.attachErr = errors.New("provider rejected credentials")
+
+	next := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, next.Start(ctx))
+	t.Cleanup(func() { _ = next.Stop(context.Background()) })
+	next.retryParked(ctx)
+
+	drv.mu.Lock()
+	detaches := len(drv.detachCalls)
+	drv.mu.Unlock()
+	assert.Equal(t, 1, detaches, "only the volume no longer bound here is released")
+	recs := parkedRecords(t, root)
+	require.Len(t, recs, 1)
+	assert.Equal(t, stays.Handle, recs[0].Handle, "the still-bound volume waits for its bring-up")
+}
+
+// The record file is the one #294 introduced; a runed upgraded from that
+// version reads it as written.
+func TestSubsystem_LoadsParkedFileFromEarlierVersion(t *testing.T) {
+	sub, _, _ := newSubsystem(t, "node-a")
+	old := `[
+  {
+    "key": "prod/data-db-0",
+    "namespace": "prod",
+    "name": "data-db-0",
+    "volumeId": "data-db-0",
+    "storageClass": "fake",
+    "handle": "h-data-db-0",
+    "device": "/dev/h-data-db-0",
+    "target": "/var/lib/rune/mounts/prod/data-db-0"
+  }
+]`
+	require.NoError(t, os.WriteFile(filepath.Join(sub.cfg.MountRoot, parkedFile), []byte(old), 0o600))
+	sub.loadParked()
+	sub.stateMu.RLock()
+	p, ok := sub.parked["h-data-db-0"]
+	sub.stateMu.RUnlock()
+	require.True(t, ok)
+	assert.Equal(t, parkedRecord{
+		Key: "prod/data-db-0", Namespace: "prod", Name: "data-db-0", VolumeID: "data-db-0",
+		StorageClass: "fake", Handle: "h-data-db-0", Device: "/dev/h-data-db-0",
+		Target: "/var/lib/rune/mounts/prod/data-db-0",
+	}, p.rec)
+}
+
+// A flush that never returns must not hold up shutdown, even for a caller
+// with no deadline (the start-failure rollback): the mounts are still
+// recorded for the next start.
+func TestSubsystem_StopDoesNotWaitForeverOnFlush(t *testing.T) {
+	orig := flushVolume
+	block := make(chan struct{})
+	flushVolume = func(string) error { <-block; return nil }
+	t.Cleanup(func() { close(block); flushVolume = orig })
+
+	ts := store.NewTestStore()
+	drv := &fakeDriver{name: "fake"}
+	root := t.TempDir()
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	sub := keepSubsystem(t, ts, drv, root)
+	require.NoError(t, sub.Start(ctx))
+
+	done := make(chan struct{})
+	go func() { _ = sub.Stop(context.Background()); close(done) }()
+	// Recorded before the flush: a stop killed mid-flush keeps track.
+	require.Eventually(t, func() bool { return len(parkedRecords(t, root)) == 1 },
+		keepFlushTimeout/2, 20*time.Millisecond, "the mount is recorded before the flush finishes")
+	select {
+	case <-done:
+	case <-time.After(keepFlushTimeout + 2*time.Second):
+		t.Fatal("Stop waited on a flush that never returns")
+	}
+}
+
+func TestStableDevicePath(t *testing.T) {
+	for dev, want := range map[string]bool{
+		"/dev/disk/by-id/scsi-0DO_Volume_data":    true,
+		"/dev/disk/by-uuid/0b7c1e9e-3f2a":         true,
+		"/dev/sdb":                                false,
+		"/dev/nvme1n1":                            false,
+		"/dev/disk/by-path/pci-0000:00:04.0-scsi": false,
+	} {
+		assert.Equal(t, want, stableDevicePath(dev), dev)
+	}
+}
+
+// A record loaded after a reboot must not tear down by a kernel device
+// name, which may now be another, live volume. A by-id path is kept.
+func TestRebuildParkedDropsUnstableDevicePath(t *testing.T) {
+	sub, _, _ := newSubsystem(t, "node-a")
+	ctx := context.Background()
+	rec := parkedRecord{Key: "prod/data-db-0", Namespace: "prod", Name: "data-db-0", VolumeID: "data-db-0",
+		StorageClass: "fake", Handle: "h-data-db-0", Target: "/var/lib/rune/mounts/prod/data-db-0"}
+
+	rec.Device = "/dev/sdb"
+	m, err := sub.rebuildParked(ctx, rec)
+	require.NoError(t, err)
+	assert.Empty(t, m.Device, "a kernel name is not trusted after a reboot")
+
+	rec.Device = "/dev/disk/by-id/scsi-0DO_Volume_data"
+	m, err = sub.rebuildParked(ctx, rec)
+	require.NoError(t, err)
+	assert.Equal(t, driver.DevicePath(rec.Device), m.Device)
+}
+
+// The retry tick mounts a volume from a fresh listing while an older
+// event, from before the volume was bound here, is still queued. Handling
+// that event must not tear the volume down under its container.
+func TestSubsystem_StaleQueuedEventDoesNotUndoTheTick(t *testing.T) {
+	sub, ts, drv := newSubsystem(t, "node-a")
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	require.NoError(t, sub.initialReconcile(ctx)) // the tick mounts it
+	_, ok := sub.MountTargetFor(vol.MountKey())
+	require.True(t, ok)
+
+	stale := *vol
+	stale.BoundNode = "" // as the volume looked before it was bound here
+	require.NoError(t, sub.handle(ctx, store.WatchEvent{
+		Type: store.WatchEventUpdated, ResourceType: types.ResourceTypeVolume,
+		Namespace: vol.Namespace, Name: vol.Name, Resource: &stale,
+	}))
+
+	_, d, _, u := drv.snapshot()
+	assert.Zero(t, u, "a stale event must not unmount")
+	assert.Zero(t, d, "a stale event must not detach")
+	_, ok = sub.MountTargetFor(vol.MountKey())
+	assert.True(t, ok)
+}
+
+// An update event for a row that is gone by the time it is handled is
+// left to the delete event that follows.
+func TestSubsystem_UpdateForDeletedRowIsIgnored(t *testing.T) {
+	sub, _, drv := newSubsystem(t, "node-a")
+	vol := boundVolume("gone-0", "prod", "gone-0", "node-a")
+	require.NoError(t, sub.handle(context.Background(), store.WatchEvent{
+		Type: store.WatchEventUpdated, ResourceType: types.ResourceTypeVolume,
+		Namespace: vol.Namespace, Name: vol.Name, Resource: vol,
+	}))
+	a, _, m, _ := drv.snapshot()
+	assert.Zero(t, a)
+	assert.Zero(t, m, "nothing is mounted from a body whose row is gone")
+}
+
+// deleteEvent is a delete event for vol carrying body, which the Badger
+// store sends as an untyped map.
+func deleteEvent(vol *types.Volume, body map[string]interface{}) store.WatchEvent {
+	return store.WatchEvent{
+		Type: store.WatchEventDeleted, ResourceType: types.ResourceTypeVolume,
+		Namespace: vol.Namespace, Name: vol.Name, Resource: body,
+	}
+}
+
+// A claim-template volume deleted and re-created under the same name
+// shares its mount key, and with Retain it usually adopts the same disk,
+// so the old row's body can even carry the same handle. Its delete event,
+// handled after the new volume is mounted, must leave the mount alone.
+func TestSubsystem_OldDeleteSparesRecreatedVolume(t *testing.T) {
+	cases := map[string]map[string]interface{}{
+		"same handle":      {"id": "data-db-0", "name": "data-db-0", "namespace": "prod", "handle": "h-data-db-0"},
+		"different handle": {"id": "data-db-0", "name": "data-db-0", "namespace": "prod", "handle": "old-disk"},
+		// deleted before it was ever provisioned
+		"no handle": {"id": "data-db-0", "name": "data-db-0", "namespace": "prod"},
+		"no body":   nil,
+	}
+	for name, oldBody := range cases {
+		t.Run(name, func(t *testing.T) {
+			sub, ts, drv := newSubsystem(t, "node-a")
+			ctx := context.Background()
+			fresh := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+			require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, fresh.Namespace, fresh.Name, fresh))
+			require.NoError(t, sub.initialReconcile(ctx))
+
+			require.NoError(t, sub.handle(ctx, deleteEvent(fresh, oldBody)))
+			a, d, m, u := drv.snapshot()
+			assert.Equal(t, 1, a, "attached once")
+			assert.Equal(t, 1, m, "mounted once")
+			assert.Zero(t, u)
+			assert.Zero(t, d)
+			_, ok := sub.MountTargetFor(fresh.MountKey())
+			assert.True(t, ok, "the re-created volume stays mounted")
+
+			// Once its own row is gone, the delete releases it.
+			require.NoError(t, ts.Delete(ctx, types.ResourceTypeVolume, fresh.Namespace, fresh.Name))
+			require.NoError(t, sub.handle(ctx, deleteEvent(fresh, oldBody)))
+			_, d, _, u = drv.snapshot()
+			assert.Equal(t, 1, u)
+			assert.Equal(t, 1, d)
+		})
+	}
+}
+
+// A delete handled while a re-created row of the same name exists acts on
+// that row: if it is bound elsewhere, the mount here comes down.
+func TestSubsystem_OldDeleteReconcilesTheLiveRow(t *testing.T) {
+	sub, ts, drv := newSubsystem(t, "node-a")
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	require.NoError(t, sub.initialReconcile(ctx))
+
+	moved := *vol
+	moved.BoundNode = "node-b"
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &moved))
+	require.NoError(t, sub.handle(ctx, deleteEvent(vol, nil)))
+	_, d, _, u := drv.snapshot()
+	assert.Equal(t, 1, u)
+	assert.Equal(t, 1, d)
+}
+
+// A volume created through the API gets a fresh ID, so a re-created row has
+// a new mount key. The old row's delete must release the mount tracked
+// under the old key and leave the new row's alone.
+func TestSubsystem_OldDeleteReleasesMountOfOldID(t *testing.T) {
+	sub, ts, drv := newSubsystem(t, "node-a")
+	ctx := context.Background()
+	old := boundVolume("uuid-a", "prod", "data", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, old.Namespace, old.Name, old))
+	require.NoError(t, sub.initialReconcile(ctx))
+
+	fresh := boundVolume("uuid-b", "prod", "data", "node-a")
+	require.NoError(t, ts.Delete(ctx, types.ResourceTypeVolume, old.Namespace, old.Name))
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, fresh.Namespace, fresh.Name, fresh))
+	require.NoError(t, sub.reconcile(ctx, fresh)) // the new row's create, handled first
+
+	require.NoError(t, sub.handle(ctx, deleteEvent(old, nil)))
+	_, _, _, u := drv.snapshot()
+	assert.Equal(t, 1, u, "the old row's mount comes down")
+	_, ok := sub.MountTargetFor(old.MountKey())
+	assert.False(t, ok)
+	_, ok = sub.MountTargetFor(fresh.MountKey())
+	assert.True(t, ok, "the new row's mount stays")
+}
+
+// A mount whose delete event was lost or failed is released by the retry
+// tick once the store confirms its row is gone.
+func TestSubsystem_TickReleasesOrphanedMount(t *testing.T) {
+	sub, ts, drv := newSubsystem(t, "node-a")
+	ctx := context.Background()
+	vol := boundVolume("v-1", "prod", "data", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	require.NoError(t, sub.initialReconcile(ctx))
+
+	require.NoError(t, ts.Delete(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name))
+	require.NoError(t, sub.initialReconcile(ctx))
+	_, d, _, u := drv.snapshot()
+	assert.Equal(t, 1, u)
+	assert.Equal(t, 1, d)
+	_, ok := sub.MountTargetFor(vol.MountKey())
+	assert.False(t, ok)
+}
+
+// emptyListStore lists no volumes, as a short or bad listing would.
+type emptyListStore struct{ *store.TestStore }
+
+func (emptyListStore) ListAll(context.Context, types.ResourceType, interface{}) error { return nil }
+
+// The orphan sweep checks each row before releasing, so a listing that
+// misses a live row does not tear down its mount.
+func TestSubsystem_TickSparesMountMissingFromListing(t *testing.T) {
+	sub, ts, drv := newSubsystem(t, "node-a")
+	ctx := context.Background()
+	vol := boundVolume("v-1", "prod", "data", "node-a")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	require.NoError(t, sub.initialReconcile(ctx))
+
+	sub.cfg.Store = emptyListStore{ts}
+	require.NoError(t, sub.initialReconcile(ctx))
+	_, d, _, u := drv.snapshot()
+	assert.Zero(t, u)
+	assert.Zero(t, d)
+	_, ok := sub.MountTargetFor(vol.MountKey())
+	assert.True(t, ok)
+}
+
+// A row re-created with a new ID adopts its predecessor's disk and mounts
+// it at its own path. Releasing the old row's mount, from its delete event
+// or from the tick, must take down only the old path: a full teardown
+// would unmount the disk everywhere and detach it under the new row.
+func TestSubsystem_ReleasingOldIDSparesSharedDisk(t *testing.T) {
+	for _, via := range []string{"delete event", "delete event first", "tick"} {
+		t.Run(via, func(t *testing.T) {
+			sub, ts, drv := newSubsystem(t, "node-a")
+			ctx := context.Background()
+			root := sub.cfg.MountRoot
+			dev := mountinfo.Dev{Major: 8, Minor: 16}
+			sub.cfg.MountTable = fakeMountTable{
+				stacks: map[string][]mountinfo.Dev{
+					filepath.Join(root, "prod", "uuid-a"): {dev},
+					filepath.Join(root, "prod", "uuid-b"): {dev},
+				},
+				devs: map[string]mountinfo.Dev{"/dev/disk-1": dev},
+			}
+			old := boundVolume("uuid-a", "prod", "data", "node-a")
+			old.Handle = "disk-1"
+			require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, old.Namespace, old.Name, old))
+			require.NoError(t, sub.reconcile(ctx, old))
+
+			fresh := boundVolume("uuid-b", "prod", "data", "node-a")
+			fresh.Handle = "disk-1"
+			require.NoError(t, ts.Delete(ctx, types.ResourceTypeVolume, old.Namespace, old.Name))
+			require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, fresh.Namespace, fresh.Name, fresh))
+			switch via {
+			case "tick":
+				require.NoError(t, sub.initialReconcile(ctx))
+			case "delete event first": // the new row's create is still queued
+				require.NoError(t, sub.handle(ctx, deleteEvent(old, nil)))
+			default:
+				require.NoError(t, sub.reconcile(ctx, fresh))
+				require.NoError(t, sub.handle(ctx, deleteEvent(old, nil)))
+			}
+
+			drv.mu.Lock()
+			unmounted, detaches := append([]driver.MountTarget(nil), drv.unmountCalls...), len(drv.detachCalls)
+			drv.mu.Unlock()
+			assert.Equal(t, []driver.MountTarget{driver.MountTarget(filepath.Join(root, "prod", "uuid-a"))}, unmounted)
+			assert.Zero(t, detaches)
+			_, ok := sub.MountTargetFor(fresh.MountKey())
+			assert.True(t, ok)
+			_, ok = sub.MountTargetFor(old.MountKey())
+			assert.False(t, ok)
+		})
+	}
+}
+
+// flakyGetStore fails every volume Get with an error other than not-found.
+type flakyGetStore struct{ *store.TestStore }
+
+func (s flakyGetStore) Get(ctx context.Context, rt types.ResourceType, ns, name string, out interface{}) error {
+	if rt == types.ResourceTypeVolume {
+		return errors.New("store unavailable")
+	}
+	return s.TestStore.Get(ctx, rt, ns, name, out)
+}
+
+// A store error is not "the row is gone": neither the delete event nor
+// the tick's orphan sweep may release on one.
+func TestSubsystem_StoreErrorDoesNotRelease(t *testing.T) {
+	for _, via := range []string{"delete event", "tick"} {
+		t.Run(via, func(t *testing.T) {
+			sub, ts, drv := newSubsystem(t, "node-a")
+			ctx := context.Background()
+			vol := boundVolume("v-1", "prod", "data", "node-a")
+			require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+			require.NoError(t, sub.initialReconcile(ctx))
+
+			sub.cfg.Store = flakyGetStore{ts}
+			if via == "tick" {
+				sub.cfg.Store = flakyEmptyStore{flakyGetStore{ts}}
+				require.Error(t, sub.initialReconcile(ctx))
+			} else {
+				require.Error(t, sub.handle(ctx, deleteEvent(vol, nil)))
+			}
+			_, d, _, u := drv.snapshot()
+			assert.Zero(t, u)
+			assert.Zero(t, d)
+			_, ok := sub.MountTargetFor(vol.MountKey())
+			assert.True(t, ok)
+		})
+	}
+}
+
+// flakyEmptyStore lists no volumes and fails every volume Get.
+type flakyEmptyStore struct{ flakyGetStore }
+
+func (flakyEmptyStore) ListAll(context.Context, types.ResourceType, interface{}) error { return nil }

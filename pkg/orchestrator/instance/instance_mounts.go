@@ -267,11 +267,29 @@ func (b *mountBinder) resolveVolumeMount(ctx context.Context, service *types.Ser
 	if nodeID := b.nodeID(); nodeID != "" {
 		newClaim := service.Namespace + "/" + instance.Name
 		if vol.BoundNode != nodeID || vol.BoundClaim != newClaim {
-			vol.BoundNode = nodeID
-			vol.BoundClaim = newClaim
-			vol.UpdatedAt = time.Now().UTC()
-			if err := b.store.Update(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &vol); err != nil {
+			// Only the binding fields, on the record as stored: writing the
+			// copy read above whole would undo anything written since, such
+			// as a release adopting the volume.
+			var stored types.Volume
+			wrote := false
+			err := b.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
+				wrote = false // UpdateFunc re-runs this on a conflict
+				if stored.BoundNode == nodeID && stored.BoundClaim == newClaim {
+					return store.ErrSkipUpdate
+				}
+				stored.BoundNode = nodeID
+				stored.BoundClaim = newClaim
+				stored.UpdatedAt = time.Now().UTC()
+				wrote = true
+				return nil
+			})
+			if err != nil {
 				return types.ResolvedVolumeMount{}, fmt.Errorf("bind volume %s/%s to node %s: %w", ns, name, nodeID, err)
+			}
+			if wrote {
+				vol = stored
+			} else {
+				vol.BoundNode, vol.BoundClaim = nodeID, newClaim
 			}
 		}
 	}

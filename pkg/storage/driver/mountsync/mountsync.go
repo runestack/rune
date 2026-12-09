@@ -47,3 +47,11 @@ package mountsync
 func Unmount(driver, target string) error {
 	return unmountTarget(driver, target)
 }
+
+// Sync flushes the filesystem mounted at target without unmounting it,
+// for a caller that leaves the volume mounted, such as runed shutting down
+// while containers keep using it. A target with nothing mounted is a
+// no-op. Like Unmount's flush, it is unbounded.
+func Sync(target string) error {
+	return syncMounted(target)
+}

@@ -22,7 +22,6 @@ func TestLoad_DecodesYAMLTagKeys(t *testing.T) {
 	path := filepath.Join(dir, "runefile.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(`
 data_dir: /custom/data
-namespace: staging
 server:
   grpc_address: ":9999"
   http_address: ":9998"
@@ -102,7 +101,6 @@ failed_instance_retention:
 	assert.True(t, cfg.Observability.ClickHouse.AutoMigrate, "clickhouse.auto_migrate defaults true when unset")
 
 	// Single-word keys that worked before must keep working.
-	assert.Equal(t, "staging", cfg.Namespace, "namespace")
 	assert.True(t, cfg.Observability.Enabled, "observability.enabled")
 	assert.Equal(t, "loki", cfg.Observability.Backend, "observability.backend")
 }
@@ -152,7 +150,7 @@ func TestLoad_MissingFileReturnsDefaults(t *testing.T) {
 	require.NoError(t, err)
 	def := Default()
 	assert.Equal(t, def.UI.HandoffTTL, cfg.UI.HandoffTTL)
-	assert.Equal(t, def.Namespace, cfg.Namespace)
+	assert.Equal(t, def.Log.Level, cfg.Log.Level)
 }
 
 // The documented snake_case limit keys must reach the store options; they

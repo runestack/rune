@@ -100,7 +100,7 @@ func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string
 // config so the local storage drivers run cleanly on a developer
 // laptop under --dev-mode:
 //
-//   - allowCreateMissing is forced to true on the local-host driver
+//   - allowCreateMissing defaults to true on the local-host driver when unset
 //     (so MyService.volumes hostPath: ~/proj/data auto-mkdirs instead
 //     of failing with ErrInvalidConfig).
 //   - ~/.rune/volumes is appended to local-host.hostPathAllowlist if
@@ -131,11 +131,11 @@ func applyDevModeStorageOverlay(s *config.Storage, logger log.Logger) {
 	if hostCfg == nil {
 		hostCfg = make(map[string]any, 2)
 	}
-	if _, set := hostCfg["allowCreateMissing"]; !set {
+	if _, _, set := lookupFold(hostCfg, "allowCreateMissing"); !set {
 		hostCfg["allowCreateMissing"] = true
 	}
 	if devVolRoot != "" {
-		raw, ok := hostCfg["hostPathAllowlist"]
+		allowKey, raw, ok := lookupFold(hostCfg, "hostPathAllowlist")
 		var allow []any
 		if ok {
 			if existing, ok2 := raw.([]any); ok2 {
@@ -157,7 +157,7 @@ func applyDevModeStorageOverlay(s *config.Storage, logger log.Logger) {
 		if !present {
 			allow = append(allow, devVolRoot)
 		}
-		hostCfg["hostPathAllowlist"] = allow
+		hostCfg[allowKey] = allow
 	}
 	s.Drivers["local-host"] = hostCfg
 
@@ -167,13 +167,29 @@ func applyDevModeStorageOverlay(s *config.Storage, logger log.Logger) {
 		if mgr == nil {
 			mgr = make(map[string]any, 1)
 		}
-		if _, set := mgr["localVolumeRoot"]; !set {
+		if _, _, set := lookupFold(mgr, "localVolumeRoot"); !set {
 			mgr["localVolumeRoot"] = devVolRoot
 		}
 		s.Drivers["local"] = mgr
 	}
 
+	_, root, _ := lookupFold(s.Drivers["local"], "localVolumeRoot")
+	_, allowCreate, _ := lookupFold(hostCfg, "allowCreateMissing")
 	logger.Info("Dev-mode storage overlay applied",
-		log.Str("dev_volume_root", devVolRoot),
-		log.Bool("allow_create_missing", true))
+		log.Any("local_volume_root", root),
+		log.Any("allow_create_missing", allowCreate))
+}
+
+// lookupFold finds name in a driver config map ignoring case, because viper
+// lowercases runefile keys while the overlay and drivers spell them in
+// camelCase. It returns the key as stored, so a write replaces the
+// operator's entry instead of adding a second one beside it. With no match
+// the returned key is name itself.
+func lookupFold(m map[string]any, name string) (string, any, bool) {
+	for k, v := range m {
+		if strings.EqualFold(k, name) {
+			return k, v, true
+		}
+	}
+	return name, nil, false
 }

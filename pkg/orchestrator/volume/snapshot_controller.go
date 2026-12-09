@@ -46,8 +46,6 @@ type snapshotController struct {
 	driverMu sync.RWMutex
 	drivers  map[string]driver.Driver
 
-	internalUpdates sync.Map
-
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -129,11 +127,17 @@ func (c *snapshotController) run(initial <-chan store.WatchEvent) {
 func (c *snapshotController) handle(ctx context.Context, ev store.WatchEvent) error {
 	switch ev.Type {
 	case store.WatchEventCreated, store.WatchEventUpdated:
-		snap, ok := ev.Resource.(*types.Snapshot)
-		if !ok {
-			return fmt.Errorf("expected *types.Snapshot, got %T", ev.Resource)
+		// As in the volume controller: act on the snapshot as stored now,
+		// since an event queued behind a long driver call carries a phase
+		// that may already have moved on.
+		var live types.Snapshot
+		if err := c.store.Get(ctx, types.ResourceTypeSnapshot, ev.Namespace, ev.Name, &live); err != nil {
+			if store.IsNotFoundError(err) {
+				return nil
+			}
+			return fmt.Errorf("re-read snapshot %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
-		return c.reconcile(ctx, snap)
+		return c.reconcile(ctx, &live)
 	case store.WatchEventDeleted:
 		// Two-phase delete is the controller-driven path (DeleteSnapshot
 		// flips Phase=Deleting and the controller does the driver call,
@@ -311,8 +315,8 @@ func (c *snapshotController) updateStatus(ctx context.Context, snap *types.Snaps
 	snap.Reason = reason
 	snap.Message = message
 	snap.UpdatedAt = time.Now().UTC()
-	c.markSelfUpdate(snap)
-	if err := c.store.Update(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap); err != nil {
+	if err := c.store.Update(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap,
+		store.WithSource(store.EventSourceSnapshotController)); err != nil {
 		return fmt.Errorf("update snapshot %s/%s: %w", snap.Namespace, snap.Name, err)
 	}
 	return nil
@@ -327,16 +331,8 @@ func (c *snapshotController) markFailed(ctx context.Context, snap *types.Snapsho
 	return c.updateStatus(ctx, snap, types.SnapshotPhaseFailed, reason, message)
 }
 
-func (c *snapshotController) markSelfUpdate(snap *types.Snapshot) {
-	c.internalUpdates.Store(volumeKey(snap.Namespace, snap.Name), time.Now())
-}
-
+// isSelfUpdate reports the controller's own writes by the source they
+// carry on the event, as the volume controller does.
 func (c *snapshotController) isSelfUpdate(ev store.WatchEvent) bool {
-	if ev.Type != store.WatchEventUpdated {
-		return false
-	}
-	if _, ok := c.internalUpdates.LoadAndDelete(volumeKey(ev.Namespace, ev.Name)); ok {
-		return true
-	}
-	return false
+	return ev.Type == store.WatchEventUpdated && ev.Source == store.EventSourceSnapshotController
 }

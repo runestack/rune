@@ -62,11 +62,6 @@ type UI struct {
 	RequireTLS bool `yaml:"require_tls"`
 }
 
-type Client struct {
-	Timeout time.Duration `yaml:"timeout"`
-	Retries int           `yaml:"retries"`
-}
-
 type Docker struct {
 	APIVersion                string                 `yaml:"api_version"`
 	FallbackAPIVersion        string                 `yaml:"fallback_api_version"`
@@ -97,27 +92,13 @@ type DockerRegistryAuth struct {
 	Data       map[string]string `yaml:"data"` // inline source (env-expanded)
 }
 
-type Resources struct {
-	CPU struct {
-		DefaultRequest string `yaml:"default_request"`
-		DefaultLimit   string `yaml:"default_limit"`
-	} `yaml:"cpu"`
-	Memory struct {
-		DefaultRequest string `yaml:"default_request"`
-		DefaultLimit   string `yaml:"default_limit"`
-	} `yaml:"memory"`
-}
-
 type Log struct {
 	Level  string `yaml:"level"`
 	Format string `yaml:"format"`
 }
 
 type Auth struct {
-	APIKeys          string `yaml:"api_keys"`
-	Provider         string `yaml:"provider"`
-	Token            string `yaml:"token"`
-	AllowRemoteAdmin bool   `yaml:"allow_remote_admin"`
+	AllowRemoteAdmin bool `yaml:"allow_remote_admin"`
 
 	// RUNE-201 session tuning. Zero values fall back to the built-in defaults
 	// (15m access, 30d sliding refresh, 30s rotation grace).
@@ -138,11 +119,6 @@ type KEKConfig struct {
 		Enabled bool   `yaml:"enabled"`
 		Env     string `yaml:"env"`
 	} `yaml:"passphrase"`
-}
-
-type Plugins struct {
-	Dir     string   `yaml:"dir"`
-	Enabled []string `yaml:"enabled"`
 }
 
 // Networking holds the networking-layer settings (RUNE-040..067).
@@ -223,6 +199,12 @@ type Storage struct {
 	// driver layer; per-driver enforcement is a separate slice.
 	AllowCreateMissing bool `yaml:"allowCreateMissing,omitempty"`
 
+	// ReleaseVolumesOnStop, when true, makes runed unmount and detach
+	// every volume when it stops, for a node being decommissioned. By
+	// default volumes stay mounted for the containers that outlive runed,
+	// and the next start adopts them.
+	ReleaseVolumesOnStop bool `yaml:"releaseVolumesOnStop,omitempty"`
+
 	Drivers map[string]map[string]any `yaml:"drivers,omitempty"`
 }
 
@@ -300,23 +282,19 @@ type ClickHouseConfig struct {
 }
 
 type Config struct {
-	Server    Server    `yaml:"server"`
-	UI        UI        `yaml:"ui"`
-	DataDir   string    `yaml:"data_dir"`
-	Client    Client    `yaml:"client"`
-	Docker    Docker    `yaml:"docker"`
-	Namespace string    `yaml:"namespace"`
-	Auth      Auth      `yaml:"auth"`
-	Resources Resources `yaml:"resources"`
-	Log       Log       `yaml:"log"`
-	Secret    struct {
+	Server  Server `yaml:"server"`
+	UI      UI     `yaml:"ui"`
+	DataDir string `yaml:"data_dir"`
+	Docker  Docker `yaml:"docker"`
+	Auth    Auth   `yaml:"auth"`
+	Log     Log    `yaml:"log"`
+	Secret  struct {
 		Encryption SecretEncryption `yaml:"encryption"`
 		Limits     store.Limits     `yaml:"limits"`
 	} `yaml:"secret"`
 	ConfigResource struct {
 		Limits store.Limits `yaml:"limits"`
 	} `yaml:"config"`
-	Plugins    Plugins    `yaml:"plugins"`
 	Networking Networking `yaml:"networking"`
 	Telemetry  Telemetry  `yaml:"telemetry"`
 	Node       Node       `yaml:"node"`
@@ -358,13 +336,11 @@ type FailedInstanceRetention struct {
 
 func Default() *Config {
 	return &Config{
-		Server:    Server{GRPCAddr: fmt.Sprintf(":%d", DefaultGRPCPort), HTTPAddr: fmt.Sprintf(":%d", DefaultHTTPPort)},
-		UI:        UI{Enabled: true, Path: "/ui", HandoffEnabled: true, HandoffTTL: 60 * time.Second, RequireTLS: true},
-		DataDir:   defaultDataDir(),
-		Client:    Client{Timeout: 30 * time.Second, Retries: 3},
-		Docker:    Docker{FallbackAPIVersion: "1.43", NegotiationTimeoutSeconds: 3},
-		Namespace: "default",
-		Log:       Log{Level: "info", Format: "text"},
+		Server:  Server{GRPCAddr: fmt.Sprintf(":%d", DefaultGRPCPort), HTTPAddr: fmt.Sprintf(":%d", DefaultHTTPPort)},
+		UI:      UI{Enabled: true, Path: "/ui", HandoffEnabled: true, HandoffTTL: 60 * time.Second, RequireTLS: true},
+		DataDir: defaultDataDir(),
+		Docker:  Docker{FallbackAPIVersion: "1.43", NegotiationTimeoutSeconds: 3},
+		Log:     Log{Level: "info", Format: "text"},
 		Secret: struct {
 			Encryption SecretEncryption `yaml:"encryption"`
 			Limits     store.Limits     `yaml:"limits"`

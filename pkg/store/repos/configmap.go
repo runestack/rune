@@ -135,6 +135,33 @@ func (r *ConfigmapRepo) GetVersionN(ctx context.Context, namespace, name string,
 	return nil, fmt.Errorf("version %d of configmap %s/%s not found", version, namespace, name)
 }
 
+// UpdateIf is Update with a precondition on the current configmap, checked
+// inside the write's transaction; a check error aborts the write.
+func (r *ConfigmapRepo) UpdateIf(ctx context.Context, namespace, name string, c *types.Configmap, check func(current *types.Configmap) error, opts ...store.UpdateOption) error {
+	if err := r.validateConfigData(c.Data); err != nil {
+		return err
+	}
+	var stored types.Configmap
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeConfigmap, namespace, name, &stored, func() error {
+		entered = true
+		cur := stored
+		if err := check(&cur); err != nil {
+			return err
+		}
+		next := *c
+		next.CreatedAt = stored.CreatedAt
+		next.UpdatedAt = time.Now()
+		next.Version = stored.Version + 1
+		stored = next
+		return nil
+	}, opts...)
+	if err != nil && !entered && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}
+
 // Rollback rewrites the configmap to the data of a prior version, producing a
 // NEW version (head+1). History is retained.
 func (r *ConfigmapRepo) Rollback(ctx context.Context, namespace, name string, toVersion int, opts ...store.UpdateOption) (*types.Configmap, error) {

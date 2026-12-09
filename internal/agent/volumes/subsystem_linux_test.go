@@ -293,3 +293,72 @@ func run(t *testing.T, name string, args ...string) string {
 	require.NoError(t, err, "%s %s: %s", name, strings.Join(args, " "), out)
 	return strings.TrimSpace(string(out))
 }
+
+// On real loop-backed ext4: runed's shutdown leaves the volume mounted
+// and attached while a container keeps writing to it, and the restarted
+// subsystem adopts that mount instead of mounting the disk again.
+func TestLinux_StopKeepsMountAcrossRestart(t *testing.T) {
+	requireLoop(t)
+	dir := t.TempDir()
+	root := filepath.Join(dir, "mounts")
+	img := filepath.Join(dir, "data.img")
+	makeImage(t, img)
+	ts := store.NewTestStore()
+	ctx := context.Background()
+	vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+	vol.Handle = img
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
+	drv := &loopDriver{fakeDriver{name: "fake"}}
+	newSub := func() *Subsystem {
+		sub, err := New(Config{
+			Store:     ts,
+			NodeID:    "node-a",
+			Lookup:    func(context.Context, *types.Volume) (driver.Driver, error) { return drv, nil },
+			MountRoot: root,
+			Logger:    log.NewLogger(),
+		})
+		require.NoError(t, err)
+		return sub
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("umount", "-l", filepath.Join(root, "prod", vol.ID)).Run()
+		if dev := loopOf(img); dev != "" {
+			_ = exec.Command("losetup", "-d", dev).Run()
+		}
+	})
+
+	first := newSub()
+	require.NoError(t, first.Start(ctx))
+	target, ok := first.MountTargetFor(vol.MountKey())
+	require.True(t, ok)
+	require.NoError(t, os.WriteFile(filepath.Join(target, "owner"), []byte("prod"), 0o644))
+	ctr := ""
+	if dockerOK(t) {
+		ctr = startContainer(t, target)
+	}
+
+	require.NoError(t, first.Stop(ctx))
+	stack, err := mountinfo.Stack(target)
+	require.NoError(t, err)
+	assert.Len(t, stack, 1, "still mounted after shutdown")
+	assert.NotEmpty(t, loopOf(img), "still attached after shutdown")
+	if ctr != "" {
+		run(t, "docker", "exec", ctr, "sh", "-c", "echo during-restart > /data/w && sync")
+		assert.Equal(t, "prod", ctrRead(t, ctr))
+	}
+
+	next := newSub()
+	require.NoError(t, next.Start(ctx))
+	t.Cleanup(func() { _ = next.Stop(context.Background()) })
+	got, ok := next.MountTargetFor(vol.MountKey())
+	require.True(t, ok, "the restart adopts the mount")
+	assert.Equal(t, target, got)
+	stack, err = mountinfo.Stack(target)
+	require.NoError(t, err)
+	assert.Len(t, stack, 1, "adoption must not mount the disk a second time")
+	b, err := os.ReadFile(filepath.Join(target, "w"))
+	if ctr != "" {
+		require.NoError(t, err)
+		assert.Equal(t, "during-restart\n", string(b), "the container's write landed on the same disk")
+	}
+}

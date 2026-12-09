@@ -61,11 +61,22 @@ type Controller struct {
 	// mid-apply and has to be rolled back, and on the --detach path it
 	// lands in a background goroutine nobody is watching. Nil disables.
 	admission *authz.Gate
+
+	// validateVolume runs in the admit hook, after the verb checks: its
+	// errors describe storage classes and the hostPath allowlist, which a
+	// denied caller must not learn.
+	validateVolume func(context.Context, *types.Volume) error
 }
 
 // SetAdmission installs the payload-admission gate. Wired by the API
 // server when authentication is on; nil leaves admission off.
 func (c *Controller) SetAdmission(gate *authz.Gate) { c.admission = gate }
+
+// SetVolumeValidator installs the checks CreateVolume applies, such as the
+// local-host hostPath allowlist, for a cast's volume payloads. Nil skips them.
+func (c *Controller) SetVolumeValidator(validate func(context.Context, *types.Volume) error) {
+	c.validateVolume = validate
+}
 
 // admit checks every service payload in the release against the
 // admission gate, using the caller's context — the only place in the
@@ -139,6 +150,71 @@ func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	return rel, plan, err
 }
 
+// admitter admits the plan, then refuses a cast that would change the
+// storage class of a volume whose provisioning has started. It runs before
+// anything is recorded or applied, and after the verb checks, so a denied
+// caller learns nothing about a volume's class.
+func (c *Controller) admitter(p Payloads) release.Admit {
+	return func(ctx context.Context, plan *release.Plan) error {
+		if err := c.admitPlan(ctx, plan); err != nil {
+			return err
+		}
+		// Only the plan's own changes, each already admitted: a payload the
+		// plan does not name must not make this read another namespace.
+		for _, ch := range plan.Changes {
+			if ch.Action == release.ActionPrune {
+				continue
+			}
+			if ch.Ref.ResourceType == types.ResourceTypeService {
+				if err := c.checkReservedLabels(ctx, p.Services[ch.Ref.Key()]); err != nil {
+					return err
+				}
+				continue
+			}
+			if ch.Ref.ResourceType != types.ResourceTypeVolume {
+				continue
+			}
+			v := p.Volumes[ch.Ref.Key()]
+			if v == nil {
+				continue
+			}
+			if c.validateVolume != nil {
+				if err := c.validateVolume(ctx, v); err != nil {
+					return fmt.Errorf("%w %s: %v", ErrInvalidPayload, ch.Ref.Key(), err)
+				}
+			}
+			stored, err := c.volumes.Get(ctx, v.Namespace, v.Name)
+			if store.IsNotFoundError(err) {
+				continue // absent: the cast creates it
+			}
+			if err != nil {
+				return err
+			}
+			if err := c.volumes.CheckStorageClassChange(ctx, stored, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// checkReservedLabels refuses reserved labels the payload adds or changes
+// against the stored service.
+func (c *Controller) checkReservedLabels(ctx context.Context, svc *types.Service) error {
+	if svc == nil {
+		return nil
+	}
+	var stored map[string]string
+	cur, err := c.orch.GetService(ctx, svc.Namespace, svc.Name)
+	switch {
+	case err == nil:
+		stored = cur.Labels
+	case !errors.Is(err, orchestrator.ErrServiceNotFound) && !store.IsNotFoundError(err):
+		return err
+	}
+	return types.CheckReservedLabels(stored, svc.Labels)
+}
+
 func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
 	// Admit before planning: nothing in this release reaches the store
 	// unless every payload passes.
@@ -149,7 +225,11 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// Precompute the revision so the OwnedBy stamp matches the record Reconcile
 	// will write (Reconcile derives the same value independently).
 	revision := 1
-	if cur, err := c.releases.GetByName(ctx, spec.Namespace, spec.Name); err == nil && cur != nil {
+	cur, found, err := (&records{repo: c.releases}).Get(ctx, spec.Namespace, spec.Name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if found {
 		revision = cur.Revision + 1
 	}
 
@@ -171,7 +251,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	live := &liveLookup{c: c}
 
 	if !spec.Detach {
-		return release.Reconcile(ctx, spec, recs, live, a, c.admitPlan)
+		return release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 	}
 
 	// Detach (C3-a): plan + record the pending intent synchronously, then hand
@@ -179,7 +259,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// context (the request ctx is cancelled once Cast returns), and return the
 	// pending release immediately. Prepare already rejects a detach plan that
 	// prunes (ErrDetachWouldPrune), so the background half is never destructive.
-	prep, err := release.Prepare(ctx, spec, recs, live, c.admitPlan)
+	prep, err := release.Prepare(ctx, spec, recs, live, c.admitter(p))
 	if err != nil {
 		if prep != nil {
 			return nil, prep.Plan, err
@@ -208,16 +288,24 @@ type records struct{ repo *repos.ReleaseRepo }
 
 func (r *records) Get(ctx context.Context, namespace, name string) (*types.Release, bool, error) {
 	rel, err := r.repo.GetByName(ctx, namespace, name)
-	if err != nil {
-		// TODO: distinguish not-found from transient store errors via a
-		// store.IsNotFound sentinel rather than treating all errors as absent.
+	switch {
+	case err == nil:
+		return rel, true, nil
+	case store.IsNotFoundError(err):
 		return nil, false, nil
+	default:
+		// Any other failure, a closing store included, is not "no release":
+		// planning it as a first install would cast over the existing one.
+		return nil, false, err
 	}
-	return rel, true, nil
 }
 
 func (r *records) Save(ctx context.Context, rel *types.Release) error {
-	if _, found, _ := r.Get(ctx, rel.Namespace, rel.Name); found {
+	_, found, err := r.Get(ctx, rel.Namespace, rel.Name)
+	if err != nil {
+		return err
+	}
+	if found {
 		return r.repo.Update(ctx, rel)
 	}
 	return r.repo.Create(ctx, rel)
@@ -392,9 +480,23 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		}
 		stamp := a.stamp
 		s.OwnedBy = &stamp
-		if existing, err := a.c.secrets.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			a.capture(ref, preImage{Existed: true, Secret: copySecret(existing)})
-			return a.c.secrets.Update(ctx, ref.Namespace, ref.Name, s)
+		// The owner check and the pre-image both come from inside the write,
+		// so a refused write leaves nothing for a revert to put back, and the
+		// pre-image is what the write actually replaced.
+		var before *types.Secret
+		err := a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, s, func(cur *types.Secret) error {
+			if err := a.ownerCheck(change)(cur.OwnedBy); err != nil {
+				return err
+			}
+			before = copySecret(cur)
+			return nil
+		})
+		switch {
+		case err == nil:
+			a.capture(ref, preImage{Existed: true, Secret: before})
+			return nil
+		case !errors.Is(err, repos.ErrNotFound):
+			return err
 		}
 		a.capture(ref, preImage{})
 		return a.c.secrets.Create(ctx, s)
@@ -405,9 +507,20 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		}
 		stamp := a.stamp
 		cm.OwnedBy = &stamp
-		if existing, err := a.c.configs.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			a.capture(ref, preImage{Existed: true, Configmap: deepCopy(existing)})
-			return a.c.configs.Update(ctx, ref.Namespace, ref.Name, cm)
+		var before *types.Configmap
+		err := a.c.configs.UpdateIf(ctx, ref.Namespace, ref.Name, cm, func(cur *types.Configmap) error {
+			if err := a.ownerCheck(change)(cur.OwnedBy); err != nil {
+				return err
+			}
+			before = deepCopy(cur)
+			return nil
+		})
+		switch {
+		case err == nil:
+			a.capture(ref, preImage{Existed: true, Configmap: before})
+			return nil
+		case !errors.Is(err, repos.ErrNotFound):
+			return err
 		}
 		a.capture(ref, preImage{})
 		return a.c.configs.Create(ctx, cmRef(ref), cm)
@@ -417,15 +530,26 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 			return fmt.Errorf("no rendered payload for volume %s", ref.Key())
 		}
 		stamp := a.stamp
-		if existing, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			a.capture(ref, preImage{Existed: true, Volume: deepCopy(existing)})
-			// Control-plane fields (ID, Handle, Status, bindings) are the
-			// server's; a cast must not set them (a client-chosen Handle on
-			// an Available volume is bind-mounted verbatim). Stamp ownership
-			// after, so the carry doesn't drop this revision's stamp.
-			types.CarryServerOwnedVolumeFields(existing, v)
-			v.OwnedBy = &stamp
-			return a.c.volumes.Update(ctx, v)
+		// UpdateIf takes the control-plane fields (ID, Handle, Status,
+		// bindings) from the stored volume in its transaction: a cast must not
+		// set them, since a client-chosen Handle on an Available volume is
+		// bind-mounted verbatim.
+		update := *v
+		update.OwnedBy = &stamp
+		var before *types.Volume
+		err := a.c.volumes.UpdateIf(ctx, &update, func(cur *types.Volume) error {
+			if err := a.ownerCheck(change)(cur.OwnedBy); err != nil {
+				return err
+			}
+			before = deepCopy(cur)
+			return nil
+		})
+		switch {
+		case err == nil:
+			a.capture(ref, preImage{Existed: true, Volume: before})
+			return nil
+		case !errors.Is(err, repos.ErrNotFound):
+			return err
 		}
 		a.capture(ref, preImage{})
 		types.ZeroServerOwnedVolumeFields(v)
@@ -457,10 +581,28 @@ func (a *applier) mayWriteOver(stored *types.Service, change release.PlannedChan
 	if stored.Metadata != nil {
 		owner = stored.Metadata.OwnedBy
 	}
-	if change.Action != release.ActionAdopt && !owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
-		return fmt.Errorf("%s is no longer owned by this release; cast again to see who owns it", ref.Key())
+	return a.ownerCheck(change)(owner)
+}
+
+// ownerCheck refuses to write over a resource that changed hands since the
+// plan, unless the change adopts it. Writers run it inside their transaction,
+// so nothing can change between the check and the write.
+func (a *applier) ownerCheck(change release.PlannedChange) func(*types.OwnedBy) error {
+	return func(owner *types.OwnedBy) error {
+		if change.Action == release.ActionAdopt || owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+			return nil
+		}
+		return fmt.Errorf("%s is no longer owned by this release; cast again to see who owns it", change.Ref.Key())
 	}
-	return nil
+}
+
+// stillOurs refuses a revert over a resource this release does not own now:
+// restoring or deleting it would undo its current owner's write.
+func (a *applier) stillOurs(ref types.OwnerRef, owner *types.OwnedBy) error {
+	if owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+		return nil
+	}
+	return fmt.Errorf("%s is not this release's any more; leaving it as it is", ref.Key())
 }
 
 // applyService writes the rendered service over the stored one, carrying
@@ -518,15 +660,7 @@ func (a *applier) applyService(ctx context.Context, change release.PlannedChange
 	}
 	sanitizeServerFields(created)
 	created.Metadata.OwnedBy = &stamp
-	if err := a.c.orch.CreateService(ctx, created); err != nil {
-		if store.IsAlreadyExistsError(err) {
-			// Someone else's service took the name: this create never
-			// landed, and a revert must not delete theirs.
-			delete(a.pre, ref.Key())
-		}
-		return err
-	}
-	return nil
+	return a.c.orch.CreateService(ctx, created)
 }
 
 func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
@@ -690,31 +824,32 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 	}
 
 	if !pi.Existed {
-		// Created (or attempted) by this cast: remove it if it landed.
+		// Created (or attempted) by this cast: remove it if it landed and is
+		// still ours. What is there may be someone else's: a create that lost
+		// the name to another writer, or one another release adopted since.
+		state, err := (&liveLookup{c: a.c}).Lookup(ref)
+		if err != nil {
+			return err
+		}
+		if !state.Exists {
+			return nil // never landed
+		}
+		if !state.OwnedBy.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+			a.c.log.Info("Not removing a resource another owner now holds", log.Str("resource", ref.Key()))
+			return nil
+		}
 		switch ref.ResourceType {
 		case types.ResourceTypeService:
-			if _, err := a.c.orch.GetService(ctx, ref.Namespace, ref.Name); err != nil {
-				return nil // never landed
-			}
 			_, err := a.c.orch.DeleteService(ctx, &types.DeletionRequest{
 				Namespace: ref.Namespace,
 				Name:      ref.Name,
 			})
 			return err
 		case types.ResourceTypeSecret:
-			if _, err := a.c.secrets.Get(ctx, ref.Namespace, ref.Name); err != nil {
-				return nil
-			}
 			return a.c.secrets.Delete(ctx, ref.Namespace, ref.Name)
 		case types.ResourceTypeConfigmap:
-			if _, err := a.c.configs.Get(ctx, ref.Namespace, ref.Name); err != nil {
-				return nil
-			}
 			return a.c.configs.Delete(ctx, ref.Namespace, ref.Name)
 		case types.ResourceTypeVolume:
-			if _, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name); err != nil {
-				return nil
-			}
 			return a.c.volumes.Delete(ctx, ref.Namespace, ref.Name)
 		default:
 			return nil
@@ -805,24 +940,37 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		if pi.Secret == nil {
 			return fmt.Errorf("pre-image for %s lost", ref.Key())
 		}
-		if _, err := a.c.secrets.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			return a.c.secrets.Update(ctx, ref.Namespace, ref.Name, pi.Secret)
+		err := a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, pi.Secret, func(cur *types.Secret) error {
+			return a.stillOurs(ref, cur.OwnedBy)
+		})
+		if err == nil || !errors.Is(err, repos.ErrNotFound) {
+			return err
 		}
 		return a.c.secrets.Create(ctx, pi.Secret)
 	case types.ResourceTypeConfigmap:
 		if pi.Configmap == nil {
 			return fmt.Errorf("pre-image for %s lost", ref.Key())
 		}
-		if _, err := a.c.configs.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			return a.c.configs.Update(ctx, ref.Namespace, ref.Name, pi.Configmap)
+		err := a.c.configs.UpdateIf(ctx, ref.Namespace, ref.Name, pi.Configmap, func(cur *types.Configmap) error {
+			return a.stillOurs(ref, cur.OwnedBy)
+		})
+		if err == nil || !errors.Is(err, repos.ErrNotFound) {
+			return err
 		}
 		return a.c.configs.Create(ctx, cmRef(ref), pi.Configmap)
 	case types.ResourceTypeVolume:
 		if pi.Volume == nil {
 			return fmt.Errorf("pre-image for %s lost", ref.Key())
 		}
-		if _, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name); err == nil {
-			return a.c.volumes.Update(ctx, pi.Volume)
+		// UpdateIf keeps the server-owned fields as they are now: putting
+		// back the pre-image's Handle or Status would undo provisioning that
+		// happened since, and a volume set back to Pending is provisioned
+		// again.
+		err := a.c.volumes.UpdateIf(ctx, pi.Volume, func(cur *types.Volume) error {
+			return a.stillOurs(ref, cur.OwnedBy)
+		})
+		if err == nil || !errors.Is(err, repos.ErrNotFound) {
+			return err
 		}
 		// A delete-policy volume's storage went with its record, so a
 		// recreated record would point at nothing. Report it instead.
@@ -907,8 +1055,10 @@ func carryServerState(stored, rendered *types.Service) error {
 		// reach a container. Refuse rather than report success.
 		return fmt.Errorf("service %s/%s has an exhausted generation counter", stored.Namespace, stored.Name)
 	}
-	if stored.ID != "" {
-		rendered.ID = stored.ID
+	// A legacy record has no ID; mint one rather than keep the payload's.
+	rendered.ID = stored.ID
+	if rendered.ID == "" {
+		rendered.ID = uuid.New().String()
 	}
 
 	resetObservedState(rendered)
