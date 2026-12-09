@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -56,11 +57,17 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid payloads: %v", err)
 	}
+	if err := releasectl.ValidatePayloads(payloads); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
 	rel, plan, err := s.ctl.Cast(ctx, spec, payloads)
 	if err != nil {
 		if authz.IsDenied(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		if errors.Is(err, types.ErrReservedLabel) || errors.Is(err, releasectl.ErrInvalidPayload) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		// A conflict plan is an actionable client error, not an internal fault.
 		resp := &generated.CastResponse{Plan: toProtoPlan(plan)}

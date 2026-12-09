@@ -61,11 +61,22 @@ type Controller struct {
 	// mid-apply and has to be rolled back, and on the --detach path it
 	// lands in a background goroutine nobody is watching. Nil disables.
 	admission *authz.Gate
+
+	// validateVolume runs in the admit hook, after the verb checks: its
+	// errors describe storage classes and the hostPath allowlist, which a
+	// denied caller must not learn.
+	validateVolume func(context.Context, *types.Volume) error
 }
 
 // SetAdmission installs the payload-admission gate. Wired by the API
 // server when authentication is on; nil leaves admission off.
 func (c *Controller) SetAdmission(gate *authz.Gate) { c.admission = gate }
+
+// SetVolumeValidator installs the checks CreateVolume applies, such as the
+// local-host hostPath allowlist, for a cast's volume payloads. Nil skips them.
+func (c *Controller) SetVolumeValidator(validate func(context.Context, *types.Volume) error) {
+	c.validateVolume = validate
+}
 
 // admit checks every service payload in the release against the
 // admission gate, using the caller's context — the only place in the
@@ -148,15 +159,29 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		if err := c.admitPlan(ctx, plan); err != nil {
 			return err
 		}
-		// Only the plan's own volume changes, each already admitted: a payload
-		// the plan does not name must not make this read another namespace.
+		// Only the plan's own changes, each already admitted: a payload the
+		// plan does not name must not make this read another namespace.
 		for _, ch := range plan.Changes {
-			if ch.Ref.ResourceType != types.ResourceTypeVolume || ch.Action == release.ActionPrune {
+			if ch.Action == release.ActionPrune {
+				continue
+			}
+			if ch.Ref.ResourceType == types.ResourceTypeService {
+				if err := c.checkReservedLabels(ctx, p.Services[ch.Ref.Key()]); err != nil {
+					return err
+				}
+				continue
+			}
+			if ch.Ref.ResourceType != types.ResourceTypeVolume {
 				continue
 			}
 			v := p.Volumes[ch.Ref.Key()]
 			if v == nil {
 				continue
+			}
+			if c.validateVolume != nil {
+				if err := c.validateVolume(ctx, v); err != nil {
+					return fmt.Errorf("%w %s: %v", ErrInvalidPayload, ch.Ref.Key(), err)
+				}
 			}
 			stored, err := c.volumes.Get(ctx, v.Namespace, v.Name)
 			if store.IsNotFoundError(err) {
@@ -171,6 +196,23 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		}
 		return nil
 	}
+}
+
+// checkReservedLabels refuses reserved labels the payload adds or changes
+// against the stored service.
+func (c *Controller) checkReservedLabels(ctx context.Context, svc *types.Service) error {
+	if svc == nil {
+		return nil
+	}
+	var stored map[string]string
+	cur, err := c.orch.GetService(ctx, svc.Namespace, svc.Name)
+	switch {
+	case err == nil:
+		stored = cur.Labels
+	case !errors.Is(err, orchestrator.ErrServiceNotFound) && !store.IsNotFoundError(err):
+		return err
+	}
+	return types.CheckReservedLabels(stored, svc.Labels)
 }
 
 func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
@@ -1013,8 +1055,10 @@ func carryServerState(stored, rendered *types.Service) error {
 		// reach a container. Refuse rather than report success.
 		return fmt.Errorf("service %s/%s has an exhausted generation counter", stored.Namespace, stored.Name)
 	}
-	if stored.ID != "" {
-		rendered.ID = stored.ID
+	// A legacy record has no ID; mint one rather than keep the payload's.
+	rendered.ID = stored.ID
+	if rendered.ID == "" {
+		rendered.ID = uuid.New().String()
 	}
 
 	resetObservedState(rendered)

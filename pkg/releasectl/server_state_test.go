@@ -227,7 +227,8 @@ func TestCarryServerState_NilSafe(t *testing.T) {
 	assert.Equal(t, "NEW", rendered.ID, "a nil stored service must change nothing")
 
 	carryServerState(&types.Service{}, rendered)
-	assert.Equal(t, "NEW", rendered.ID, "an empty stored ID must not blank the rendered one")
+	assert.NotEmpty(t, rendered.ID, "an empty stored ID must not blank the rendered one")
+	assert.NotEqual(t, "NEW", rendered.ID, "nor keep the payload's: the server mints it")
 	require.NotNil(t, rendered.Metadata, "a stored service without metadata must not leave it nil")
 	assert.EqualValues(t, 1, rendered.Metadata.Generation, "an empty stored spec differs, so the counter moves")
 	assert.EqualValues(t, 1, rendered.Metadata.LastNonZeroScale)

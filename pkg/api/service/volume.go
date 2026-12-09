@@ -67,6 +67,12 @@ func WithDriverConfigs(cfg map[string]map[string]any) VolumeServiceOption {
 	return func(s *VolumeService) { s.driverConfigs = cfg }
 }
 
+// ValidateVolume applies the checks CreateVolume does to v, for another
+// writer of volumes such as a cast.
+func (s *VolumeService) ValidateVolume(ctx context.Context, v *types.Volume) error {
+	return s.validateAgainstStorageClass(ctx, v)
+}
+
 // NewVolumeService constructs a VolumeService.
 func NewVolumeService(st store.Store, logger log.Logger, opts ...VolumeServiceOption) *VolumeService {
 	s := &VolumeService{
