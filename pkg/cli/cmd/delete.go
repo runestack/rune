@@ -216,11 +216,11 @@ func runDelete(cmd *cobra.Command, args []string, opts *deleteOptions) error {
 					return nil
 				}
 				// Volume path (namespaced). --force here skips a confirmation
-				// prompt; it never deletes a volume that is in use, and that
-				// refusal is reported rather than read as not-found.
+				// prompt; it never deletes a volume that is in use. Its
+				// refusals are reported rather than read as not-found.
 				if err := runDeleteVolume(cmd.Context(), target, opts, false); err == nil {
 					return nil
-				} else if strings.Contains(err.Error(), "is in use by instance") {
+				} else if isVolumeDeleteRefusal(err) {
 					return err
 				}
 				// StorageClass path (cluster-scoped)
@@ -985,6 +985,15 @@ func runDeleteConfigmap(ctx context.Context, name string, opts *deleteOptions) e
 	}
 	fmt.Printf("Config %s/%s deleted\n", opts.namespace, name)
 	return nil
+}
+
+// isVolumeDeleteRefusal reports a volume delete that found the volume but
+// would not, or did not finish, deleting it.
+func isVolumeDeleteRefusal(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "is in use by instance") ||
+		strings.Contains(msg, "changed while deleting") ||
+		strings.Contains(msg, "is marked Released")
 }
 
 // runDeleteVolume deletes a volume by name using the VolumeClient.

@@ -268,6 +268,44 @@ func (m *MemoryStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 	return nil
 }
 
+// DeleteFunc implements Store.DeleteFunc under the store's write lock, so
+// no retry is needed. Like the rest of this store it emits no events.
+func (m *MemoryStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace, name string, target interface{}, check func() error) error {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+
+	nsMap, ok := m.data[resourceType]
+	if !ok {
+		return fmt.Errorf("resource type not found: %s", resourceType)
+	}
+	objMap, ok := nsMap[namespace]
+	if !ok {
+		return fmt.Errorf("namespace not found: %s", namespace)
+	}
+	stored, exists := objMap[name]
+	if !exists {
+		return fmt.Errorf("object not found: %s", name)
+	}
+	// Marshal before resetting target: this store may hand out the stored
+	// pointer itself (see UpdateFunc).
+	b, err := json.Marshal(stored)
+	if err != nil {
+		return fmt.Errorf("failed to serialize stored resource: %w", err)
+	}
+	resetTarget(target)
+	if err := json.Unmarshal(b, target); err != nil {
+		return fmt.Errorf("failed to deserialize resource: %w", err)
+	}
+	if err := check(); err != nil {
+		if errors.Is(err, ErrSkipUpdate) {
+			return nil
+		}
+		return err
+	}
+	delete(objMap, name)
+	return nil
+}
+
 // Delete deletes an object from the memory store.
 func (m *MemoryStore) Delete(ctx context.Context, resourceType types.ResourceType, namespace, name string) error {
 	m.mutex.Lock()

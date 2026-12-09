@@ -645,14 +645,42 @@ type statusAtDeleteStore struct {
 	seen types.VolumeStatus
 }
 
-func (s *statusAtDeleteStore) Delete(ctx context.Context, rt types.ResourceType, ns, name string) error {
+func (s *statusAtDeleteStore) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error) error {
 	if rt == types.ResourceTypeVolume {
 		var v types.Volume
 		if err := s.Store.Get(ctx, rt, ns, name, &v); err == nil {
 			s.seen = v.Status
 		}
 	}
-	return s.Store.Delete(ctx, rt, ns, name)
+	return s.Store.DeleteFunc(ctx, rt, ns, name, target, check)
+}
+
+// writeBeforeDeleteStore writes the volume once, just before deleting it.
+type writeBeforeDeleteStore struct {
+	store.Store
+}
+
+func (s *writeBeforeDeleteStore) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error) error {
+	var v types.Volume
+	if err := s.Store.UpdateFunc(ctx, rt, ns, name, &v, func() error {
+		v.UpdatedAt = v.UpdatedAt.Add(time.Second)
+		return nil
+	}); err != nil {
+		return err
+	}
+	return s.Store.DeleteFunc(ctx, rt, ns, name, target, check)
+}
+
+// The delete removes only the record it fenced: a write after the fence
+// is something its check has not seen.
+func TestVolumeServiceDeleteRefusesAWriteAfterTheFence(t *testing.T) {
+	svc := deleteFixture(t, types.InstanceStatusStopped)
+	svc.store = &writeBeforeDeleteStore{Store: svc.store}
+	_, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns"})
+	wantCode(t, err, codes.Aborted)
+	if v, ok := storedDeleteFixture(t, svc); !ok || v.Status != types.VolumeStatusReleased {
+		t.Fatalf("want the fenced row kept, got exists=%v %+v", ok, v)
+	}
 }
 
 // A plain delete fences the volume before deleting it, so a bind that
@@ -671,5 +699,17 @@ func TestVolumeServiceDeleteFencesFirst(t *testing.T) {
 	}
 	if rec.seen != types.VolumeStatusReleased {
 		t.Fatalf("deleted while %q; want it fenced as Released first", rec.seen)
+	}
+}
+
+// A plain detach aborts on a bind that shares the volume without moving
+// the binding: that bind may bring a user the detach did not see.
+func TestVolumeServiceDetachRefusesABindThatKeepsTheBinding(t *testing.T) {
+	svc := deleteFixture(t, types.InstanceStatusStopped)
+	svc.store = &touchRaceStore{Store: svc.store}
+	_, err := svc.DetachVolume(context.Background(), &generated.DetachVolumeRequest{Name: "data", Namespace: "ns"})
+	wantCode(t, err, codes.Aborted)
+	if v, _ := storedDeleteFixture(t, svc); v.BoundNode != "n1" || v.BoundClaim != "ns/api-0" {
+		t.Fatalf("the binding was cleared: %+v", v)
 	}
 }

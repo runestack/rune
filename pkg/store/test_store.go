@@ -394,6 +394,45 @@ func (s *TestStore) UpdateFunc(ctx context.Context, resourceType types.ResourceT
 	return nil
 }
 
+// DeleteFunc implements Store.DeleteFunc. The write lock makes the read,
+// check and delete atomic, so no retry is needed.
+func (s *TestStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	if !s.opened {
+		return errors.New("store is not opened")
+	}
+	if _, exists := s.data[resourceType]; !exists {
+		return fmt.Errorf("resource type %s not found", resourceType)
+	}
+	if _, exists := s.data[resourceType][namespace]; !exists {
+		return fmt.Errorf("namespace %s not found in resource type %s", namespace, resourceType)
+	}
+	stored, exists := s.data[resourceType][namespace][name]
+	if !exists {
+		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+	}
+	b, err := json.Marshal(stored)
+	if err != nil {
+		return fmt.Errorf("failed to serialize stored resource: %w", err)
+	}
+	resetTarget(target)
+	if err := json.Unmarshal(b, target); err != nil {
+		return fmt.Errorf("failed to deserialize resource: %w", err)
+	}
+	if err := check(); err != nil {
+		if errors.Is(err, ErrSkipUpdate) {
+			return nil
+		}
+		return err
+	}
+	eventCopy := s.deepCopy(stored)
+	delete(s.data[resourceType][namespace], name)
+	s.sendWatchEvent(resourceType, namespace, WatchEventDeleted, name, eventCopy)
+	return nil
+}
+
 // Delete implements the Store interface.
 func (s *TestStore) Delete(ctx context.Context, resourceType types.ResourceType, namespace string, name string) error {
 	s.mutex.Lock()

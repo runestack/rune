@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -118,6 +119,9 @@ func (b *mountBinder) resolveMounts(ctx context.Context, service *types.Service,
 	// reconcile error so the instance status reports the cause; the
 	// service reconciler retries on the next tick.
 	if len(service.Volumes) > 0 {
+		if err := b.recordIntendedMounts(ctx, service, instance); err != nil {
+			return err
+		}
 		instance.Metadata.VolumeMounts = make([]types.ResolvedVolumeMount, 0, len(service.Volumes))
 		for _, m := range service.Volumes {
 			resolved, err := b.resolveVolumeMount(ctx, service, instance, m)
@@ -229,22 +233,10 @@ func (b *mountBinder) resolveVolumeMount(ctx context.Context, service *types.Ser
 
 	// Resolve the Volume reference: ClaimTemplate drives idempotent
 	// auto-creation, Claim is a straight lookup.
-	var ns, name string
+	ns, name := mountedVolumeRef(service, instance, m)
 	if m.ClaimTemplate != nil {
-		ns = service.Namespace
-		// The per-replica volume binds to the instance's ordinal slot. Ordinal
-		// is now carried explicitly on the instance (set at creation), not
-		// parsed back out of the name — so the name format is free to change.
-		ordinal := instance.Ordinal
-		name = fmt.Sprintf("%s-%s-%d", m.Name, service.Name, ordinal)
-		if err := b.ensureClaimTemplateVolume(ctx, service, m, name, ordinal); err != nil {
+		if err := b.ensureClaimTemplateVolume(ctx, service, m, name, instance.Ordinal); err != nil {
 			return types.ResolvedVolumeMount{}, fmt.Errorf("ensure claim-template volume %s/%s: %w", ns, name, err)
-		}
-	} else {
-		ns = service.Namespace
-		name = m.Claim.Name
-		if idx := strings.Index(name, "/"); idx > 0 {
-			ns, name = name[:idx], name[idx+1:]
 		}
 	}
 
@@ -315,6 +307,68 @@ func (b *mountBinder) resolveVolumeMount(ctx context.Context, service *types.Ser
 		ReadOnly:        m.ReadOnly,
 		SubPath:         m.SubPath,
 	}, nil
+}
+
+// mountedVolumeRef names the volume a service mount resolves to. A
+// claim-template volume binds to the instance's ordinal slot, carried on
+// the instance rather than parsed from its name.
+func mountedVolumeRef(service *types.Service, instance *types.Instance, m types.VolumeMount) (ns, name string) {
+	ns = service.Namespace
+	if m.ClaimTemplate != nil {
+		return ns, fmt.Sprintf("%s-%s-%d", m.Name, service.Name, instance.Ordinal)
+	}
+	name = m.Claim.Name
+	if idx := strings.Index(name, "/"); idx > 0 {
+		ns, name = name[:idx], name[idx+1:]
+	}
+	return ns, name
+}
+
+// recordIntendedMounts stores, before any of them is bound, the volumes
+// the instance is about to mount, so it counts as their user
+// (types.VolumeUsers) from the moment it may bind or share one. Otherwise
+// a reader that shares a volume without taking its claim is invisible
+// until its Starting write, and a delete or detach in between unmounts the
+// volume under it. All are written at once: a partial list would read as
+// "recorded without" the rest. A recorded mount that is unchanged keeps
+// its resolved source.
+func (b *mountBinder) recordIntendedMounts(ctx context.Context, service *types.Service, instance *types.Instance) error {
+	intended := make([]types.ResolvedVolumeMount, 0, len(service.Volumes))
+	for _, m := range service.Volumes {
+		if (m.Claim == nil) == (m.ClaimTemplate == nil) {
+			continue // resolveVolumeMount reports it
+		}
+		ns, name := mountedVolumeRef(service, instance, m)
+		intended = append(intended, types.ResolvedVolumeMount{
+			Name: m.Name, MountPath: m.MountPath, VolumeName: name, VolumeNamespace: ns,
+			ReadOnly: m.ReadOnly, SubPath: m.SubPath,
+		})
+	}
+	var stored types.Instance
+	err := b.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &stored, func() error {
+		if stored.Metadata == nil {
+			stored.Metadata = &types.InstanceMetadata{}
+		}
+		next := make([]types.ResolvedVolumeMount, len(intended))
+		copy(next, intended)
+		for i := range next {
+			for _, old := range stored.Metadata.VolumeMounts {
+				if old.Name == next[i].Name && old.VolumeName == next[i].VolumeName &&
+					old.VolumeNamespace == next[i].VolumeNamespace && old.ReadOnly == next[i].ReadOnly {
+					next[i].Source = old.Source
+				}
+			}
+		}
+		if reflect.DeepEqual(next, stored.Metadata.VolumeMounts) {
+			return store.ErrSkipUpdate
+		}
+		stored.Metadata.VolumeMounts = next
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("record the volumes instance %s will mount (will retry): %w", instance.Name, err)
+	}
+	return nil
 }
 
 // ensureClaimTemplateVolume creates the per-replica Volume row from a
@@ -461,11 +515,28 @@ func (b *mountBinder) checkVolumeUsers(ctx context.Context, vol types.Volume, in
 		return false, fmt.Errorf("volume %s/%s: check which instances use it (will retry): %w", vol.Namespace, vol.Name, err)
 	}
 	users := types.VolumeUsers(vol, instances, instance.ID)
-	if holder := types.VolumeHolder(vol, users, nodeID, readOnly); holder != nil {
+	blocking := users
+	if vol.BoundNode == nodeID {
+		blocking = make([]types.Instance, 0, len(users))
+		for _, u := range users {
+			if !stillBinding(u, vol) {
+				blocking = append(blocking, u)
+			}
+		}
+	}
+	if holder := types.VolumeHolder(vol, blocking, nodeID, readOnly); holder != nil {
 		return false, types.VolumeInUseError(vol, *holder, nodeID)
 	}
 	// A writer of a ReadWriteOnce volume takes the claim even when no one
 	// else writes; everyone else shares.
 	rwo := vol.AccessMode != types.AccessModeRWX && vol.AccessMode != types.AccessModeROX
 	return len(users) > 0 && (readOnly || !rwo), nil
+}
+
+// stillBinding reports that in is a ReadWriteOnce writer that has not
+// taken vol's claim yet. It cannot write until it does, and the claim's
+// compare-and-set decides between it and this bind; refusing each other
+// instead would leave two such writers both refused on every retry.
+func stillBinding(in types.Instance, vol types.Volume) bool {
+	return in.Status == types.InstanceStatusPending && vol.BoundClaim != types.NS(in.Namespace)+"/"+in.Name
 }

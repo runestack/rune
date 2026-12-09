@@ -196,22 +196,40 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, req *generated.DeleteV
 	if req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
-	if !req.Force {
-		if err := s.fenceUnusedVolume(ctx, types.NS(req.Namespace), req.Name); err != nil {
-			return nil, err
+	if req.Force {
+		if err := s.repo.Delete(ctx, types.NS(req.Namespace), req.Name); err != nil {
+			if store.IsNotFoundError(err) {
+				return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
+			}
+			return nil, status.Errorf(codes.Internal, "delete: %v", err)
 		}
+		return &generated.Status{Code: int32(codes.OK)}, nil
 	}
-	if err := s.repo.Delete(ctx, types.NS(req.Namespace), req.Name); err != nil {
-		if store.IsNotFoundError(err) {
-			return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
-		}
-		if !req.Force {
-			return nil, status.Errorf(codes.Internal, "delete: volume %s/%s is marked Released and unmounted but its row remains; run the delete again: %v",
-				req.Namespace, req.Name, err)
-		}
-		return nil, status.Errorf(codes.Internal, "delete: %v", err)
+	fencedAt, err := s.fenceUnusedVolume(ctx, types.NS(req.Namespace), req.Name)
+	if err != nil {
+		return nil, err
 	}
-	return &generated.Status{Code: int32(codes.OK)}, nil
+	// Delete only the record as fenced: a write since then, which no bind
+	// makes to a Released volume, is something this delete has not checked.
+	var stored types.Volume
+	err = s.store.DeleteFunc(ctx, types.ResourceTypeVolume, types.NS(req.Namespace), req.Name, &stored, func() error {
+		if stored.Status != types.VolumeStatusReleased || !stored.UpdatedAt.Equal(fencedAt) {
+			return errDeleteRaced
+		}
+		return nil
+	})
+	switch {
+	case err == nil:
+		return &generated.Status{Code: int32(codes.OK)}, nil
+	case store.IsNotFoundError(err):
+		return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
+	case errors.Is(err, errDeleteRaced):
+		return nil, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; it is marked Released, run the delete again",
+			req.Namespace, req.Name)
+	default:
+		return nil, status.Errorf(codes.Internal, "delete: volume %s/%s is marked Released and unmounted but its row remains; run the delete again: %v",
+			req.Namespace, req.Name, err)
+	}
 }
 
 func (s *VolumeService) ListVolumes(ctx context.Context, req *generated.ListVolumesRequest) (*generated.ListVolumesResponse, error) {
@@ -391,25 +409,26 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 }
 
 // fenceUnusedVolume refuses while the volume has users, then marks it
-// Released, provided the row is unchanged since it was read. Every bind
+// Released, provided the row is unchanged since it was read, and returns
+// the UpdatedAt it stamped. Every bind
 // writes the row, and only to an Available or Bound volume, so a bind that
 // lands after the check either changes the row first (this returns
 // Aborted) or is refused.
-func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name string) error {
+func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name string) (time.Time, error) {
 	v, err := s.repo.Get(ctx, namespace, name)
 	if err != nil {
 		if store.IsNotFoundError(err) {
-			return status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
+			return time.Time{}, status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
 		}
-		return status.Errorf(codes.Internal, "get: %v", err)
+		return time.Time{}, status.Errorf(codes.Internal, "get: %v", err)
 	}
 	var instances []types.Instance
 	if err := s.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
-		return status.Errorf(codes.Internal, "delete: check which instances use the volume: %v", err)
+		return time.Time{}, status.Errorf(codes.Internal, "delete: check which instances use the volume: %v", err)
 	}
 	if users := types.VolumeUsers(*v, instances, ""); len(users) > 0 {
 		u := users[0]
-		return status.Errorf(codes.FailedPrecondition,
+		return time.Time{}, status.Errorf(codes.FailedPrecondition,
 			"delete: volume %s/%s is in use by instance %s/%s (%s) on node %s; `rune volume delete --force` deletes it anyway (data-loss risk)",
 			v.Namespace, v.Name, u.Namespace, u.Name, u.Status, v.BoundNode)
 	}
@@ -428,13 +447,13 @@ func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name s
 	}, store.WithSource(store.EventSourceAPI))
 	switch {
 	case errors.Is(err, errDeleteRaced):
-		return status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; retry", v.Namespace, v.Name)
+		return time.Time{}, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; retry", v.Namespace, v.Name)
 	case store.IsNotFoundError(err):
-		return status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
+		return time.Time{}, status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
 	case err != nil:
-		return status.Errorf(codes.Internal, "delete: %v", err)
+		return time.Time{}, status.Errorf(codes.Internal, "delete: %v", err)
 	}
-	return nil
+	return stored.UpdatedAt, nil
 }
 
 // errDetachRaced aborts a plain detach whose volume's binding changed after
@@ -471,11 +490,11 @@ func (s *VolumeService) DetachVolume(ctx context.Context, req *generated.DetachV
 		}
 	}
 	// Only the detach fields, on the record as stored. A plain detach also
-	// requires the binding it checked: a bind that landed since may have a
-	// user it has not seen.
+	// requires the row it checked: every bind writes it, even one that
+	// shares the binding, and may bring a user it has not seen.
 	var stored types.Volume
 	err = s.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
-		if !req.Force && (stored.BoundNode != v.BoundNode || stored.BoundClaim != v.BoundClaim) {
+		if !req.Force && (stored.BoundNode != v.BoundNode || stored.BoundClaim != v.BoundClaim || !stored.UpdatedAt.Equal(v.UpdatedAt)) {
 			return errDetachRaced
 		}
 		stored.BoundClaim = ""
@@ -495,7 +514,7 @@ func (s *VolumeService) DetachVolume(ctx context.Context, req *generated.DetachV
 		return nil
 	}, store.WithSource(store.EventSourceAPI))
 	if errors.Is(err, errDetachRaced) {
-		return nil, status.Errorf(codes.Aborted, "detach: volume %s/%s: its binding changed while detaching; retry", v.Namespace, v.Name)
+		return nil, status.Errorf(codes.Aborted, "detach: volume %s/%s changed while detaching; retry", v.Namespace, v.Name)
 	}
 	if err != nil {
 		s.logger.Error("detach update failed", log.Err(err), log.Str("ns", v.Namespace), log.Str("name", v.Name))

@@ -396,6 +396,60 @@ func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 	}
 }
 
+// DeleteFunc implements Store.DeleteFunc.
+func (s *BadgerStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error) error {
+	key := MakeKey(resourceType, namespace, name)
+	for attempt := 0; ; attempt++ {
+		resource, err := s.deleteFuncAttempt(key, resourceType, namespace, name, target, check)
+		if err == nil {
+			s.emitWatchEvent(WatchEventDeleted, resourceType, namespace, name, resource, "")
+			return nil
+		}
+		if errors.Is(err, ErrSkipUpdate) {
+			return nil
+		}
+		if errors.Is(err, badger.ErrConflict) && attempt < updateFuncMaxRetries {
+			continue
+		}
+		return err
+	}
+}
+
+// deleteFuncAttempt reads, checks and deletes in one transaction, and
+// returns the deleted record as Delete puts it in the event.
+func (s *BadgerStore) deleteFuncAttempt(key []byte, resourceType types.ResourceType, namespace, name string, target interface{}, check func() error) (interface{}, error) {
+	txn := s.db.NewTransaction(true)
+	defer txn.Discard()
+
+	// The read enrolls the key in the transaction's read set, so a write to
+	// it before the commit fails the commit with ErrConflict.
+	item, err := txn.Get(key)
+	if err == badger.ErrKeyNotFound {
+		return nil, fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to get resource: %w", err)
+	}
+	val, err := item.ValueCopy(nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read resource: %w", err)
+	}
+	resetTarget(target)
+	if err := json.Unmarshal(val, target); err != nil {
+		return nil, fmt.Errorf("failed to deserialize resource: %w", err)
+	}
+	var resource interface{}
+	if err := json.Unmarshal(val, &resource); err != nil {
+		return nil, fmt.Errorf("failed to deserialize resource: %w", err)
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	if err := txn.Delete(key); err != nil {
+		return nil, fmt.Errorf("failed to delete resource: %w", err)
+	}
+	return resource, txn.Commit()
+}
+
 // Delete deletes a resource.
 func (s *BadgerStore) Delete(ctx context.Context, resourceType types.ResourceType, namespace string, name string) error {
 	s.logger.Debug("Deleting resource",
@@ -827,7 +881,8 @@ func (t *BadgerTransaction) Create(resourceType types.ResourceType, namespace st
 		return fmt.Errorf("failed to store version: %w", err)
 	}
 
-	// Note: Watch events will be emitted after transaction commit
+	// Note: a Transaction emits no watch events, so a write that watchers
+	// must see does not belong in one.
 
 	return nil
 }
@@ -904,7 +959,8 @@ func (t *BadgerTransaction) Update(resourceType types.ResourceType, namespace st
 		return fmt.Errorf("failed to store version: %w", err)
 	}
 
-	// Note: Watch events will be emitted after transaction commit
+	// Note: a Transaction emits no watch events, so a write that watchers
+	// must see does not belong in one.
 
 	return nil
 }
@@ -929,7 +985,8 @@ func (t *BadgerTransaction) Delete(resourceType types.ResourceType, namespace st
 	}
 
 	// Note: We don't delete versions to maintain history
-	// Note: Watch events will be emitted after transaction commit
+	// Note: a Transaction emits no watch events, so a write that watchers
+	// must see does not belong in one.
 
 	return nil
 }

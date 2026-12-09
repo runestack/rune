@@ -69,6 +69,17 @@ type Store interface {
 	// Delete deletes a resource.
 	Delete(ctx context.Context, resourceType types.ResourceType, namespace string, name string) error
 
+	// DeleteFunc deletes a resource only if check accepts it as stored: the
+	// delete counterpart of UpdateFunc, for a check-then-delete that must not
+	// act on a record changed since it was checked. It reads the resource into
+	// target and runs check in the same transaction as the delete. An error
+	// from check aborts and is returned (ErrSkipUpdate aborts with nil). A
+	// write that lands between the read and the delete makes the whole read
+	// and check run again, so check may run more than once and, as with
+	// mutate, must not read the store. The delete emits the event Delete
+	// emits. Returns a not-found error if the resource is absent.
+	DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error) error
+
 	// Watch sets up a watch for changes to resources of a given type.
 	Watch(ctx context.Context, resourceType types.ResourceType, namespace string) (<-chan WatchEvent, error)
 

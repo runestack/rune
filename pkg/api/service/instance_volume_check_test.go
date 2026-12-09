@@ -198,3 +198,11 @@ func TestStartInstance_SeesTheBinderTurnOnAfterWiring(t *testing.T) {
 	binds = true
 	wantRefused(t, startID1(svc), r, "isn't bound")
 }
+
+// Unlike a bind, a start never takes the claim, so a writer still binding
+// would not see it: start refuses rather than leaving the claim to decide.
+func TestStartInstance_RefusesWhileAWriterIsStillBinding(t *testing.T) {
+	svc, r := startFixture(t, "n1", "default/api-1",
+		mountingData("id-0", "api-0", "n1", types.InstanceStatusPending, false), toStart(types.InstanceStatusStopped, false))
+	wantRefused(t, startID1(svc), r, "is in use by instance default/api-0 (Pending)")
+}
