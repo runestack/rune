@@ -282,3 +282,18 @@ func TestDeleteService_AbandonFinalizers(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, codes.FailedPrecondition, st.Code())
 }
+
+// Precondition is for in-process callers. Nothing in an API request may set
+// it, however the request is filled in.
+func TestDeleteService_TheAPINeverSetsAPrecondition(t *testing.T) {
+	ctx := context.Background()
+	fake := &abandonRecordingOrchestrator{FakeOrchestrator: orchestrator.NewFakeOrchestrator()}
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	require.NoError(t, fake.CreateService(ctx, &types.Service{Name: "db", Namespace: "default"}))
+
+	_, err := svc.DeleteService(ctx, &generated.DeleteServiceRequest{Name: "db", Namespace: "default",
+		Force: true, Detach: true, GracePeriod: 5, Now: true, IgnoreNotFound: true, Finalizers: []string{"x"}})
+	require.NoError(t, err)
+	require.NotNil(t, fake.got)
+	assert.Nil(t, fake.got.Precondition)
+}

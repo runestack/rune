@@ -1049,6 +1049,11 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		if fresh.Metadata.DeletionTimestamp != nil {
 			return store.ErrSkipUpdate // already tombstoned by a racing re-issue
 		}
+		if request.Precondition != nil {
+			if err := request.Precondition(&fresh); err != nil {
+				return err
+			}
+		}
 		now := time.Now()
 		fresh.Metadata.DeletionTimestamp = &now
 		fresh.Metadata.Finalizers = fins
