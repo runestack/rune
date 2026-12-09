@@ -217,6 +217,7 @@ func (s *APIServer) Start() error {
 	s.namespaceService = service.NewNamespaceService(s.store, s.logger)
 	s.serviceService = service.NewServiceService(s.store, s.orchestrator, s.runnerManager, s.logger)
 	s.instanceService = service.NewInstanceService(s.store, s.runnerManager, s.logger)
+	s.instanceService.SetBindsVolumes(s.orchestrator.BindsVolumes)
 	s.logService = service.NewLogService(s.store, s.logger, s.orchestrator)
 	s.execService = service.NewExecService(s.logger, s.orchestrator)
 	// control_plane port-forwarding (for `rune ui`) dials runed's own HTTP

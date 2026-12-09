@@ -374,6 +374,8 @@ func (c *FakeController) IsInstanceCompatibleWithService(ctx context.Context, in
 // SetEndpointPublisher is a no-op on the fake.
 func (c *FakeController) SetEndpointPublisher(_ EndpointPublisher, _ string) {}
 
+func (c *FakeController) BindsVolumes() bool { return false }
+
 // RepublishServiceByInstance is a no-op on the fake. Tests that need
 // to observe republish calls should track them via a custom field.
 func (c *FakeController) RepublishServiceByInstance(_ context.Context, _ *types.Instance) {

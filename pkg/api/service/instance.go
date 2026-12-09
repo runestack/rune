@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/client"
@@ -23,6 +24,14 @@ type InstanceService struct {
 	store         store.Store
 	runnerManager manager.IRunnerManager
 	logger        log.Logger
+	bindsVolumes  func() bool
+}
+
+// SetBindsVolumes tells the service whether the orchestrator binds the
+// volumes instances mount. It is read at each start, because the binder
+// gets its node identity only after runed starts.
+func (s *InstanceService) SetBindsVolumes(binds func() bool) {
+	s.bindsVolumes = binds
 }
 
 // NewInstanceService creates a new InstanceService with the given store, runners, and logger.
@@ -212,20 +221,120 @@ func (s *InstanceService) StartInstance(ctx context.Context, req *generated.Inst
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkVolumes(ctx, instance); err != nil {
+		return nil, err
+	}
+	return s.start(ctx, instance)
+}
 
+func (s *InstanceService) start(ctx context.Context, instance *types.Instance) (*generated.InstanceResponse, error) {
 	runnerToUse, err := s.runnerManager.GetInstanceRunner(instance)
 	if err != nil {
 		return nil, err
 	}
-
-	// Start the instance
 	if err := runnerToUse.Start(ctx, instance); err != nil {
-		s.logger.Error("Failed to start instance", log.Str("id", req.Id), log.Err(err))
+		s.logger.Error("Failed to start instance", log.Str("id", instance.ID), log.Err(err))
 		return nil, status.Errorf(codes.Internal, "failed to start instance: %v", err)
 	}
+	return s.GetInstance(ctx, &generated.GetInstanceRequest{Id: instance.ID})
+}
 
-	// Get the updated instance
-	return s.GetInstance(ctx, &generated.GetInstanceRequest{Id: req.Id})
+// checkVolumes refuses to start an instance's container where the
+// orchestrator's binder would not let it use its volumes. Starting goes
+// straight to the runner, and the stored status stays as it was, so a
+// container started here is invisible to later binds: it must not be one
+// that another instance could be given the volume alongside.
+//
+//   - An instance the orchestrator retired (Failed, Deleted) may have a
+//     replacement that holds or will take its volumes.
+//   - A volume bound to another node is not mounted on this one.
+//   - The binder's rule (types.VolumeHolder) decides whether a user stops it.
+//   - A writer of a ReadWriteOnce volume claimed by another instance would
+//     be a second writer once that instance starts.
+//   - With a binder, an unbound volume is not mounted on any node, so the
+//     container would write to the node's own disk instead. Without one
+//     volumes are never bound, and containers use them as they are.
+func (s *InstanceService) checkVolumes(ctx context.Context, instance *types.Instance) error {
+	if instance.Metadata == nil || len(instance.Metadata.VolumeMounts) == 0 {
+		return nil
+	}
+	if instance.Status == types.InstanceStatusFailed || instance.Status == types.InstanceStatusDeleted {
+		return status.Errorf(codes.FailedPrecondition,
+			"instance %s/%s is %s, so another instance may hold its volumes; %s instead",
+			instance.Namespace, instance.Name, instance.Status, restartHint(instance))
+	}
+	var instances []types.Instance
+	if err := s.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
+		return status.Errorf(codes.Internal, "check which instances use its volumes: %v", err)
+	}
+	for _, m := range instance.Metadata.VolumeMounts {
+		vol, err := s.mountedVolume(ctx, instance, m)
+		if err != nil {
+			return err
+		}
+		binds := s.bindsVolumes != nil && s.bindsVolumes()
+		if err := checkVolumeForStart(vol, instance, m.ReadOnly, instances, binds); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *InstanceService) mountedVolume(ctx context.Context, instance *types.Instance, m types.ResolvedVolumeMount) (types.Volume, error) {
+	ns := m.VolumeNamespace
+	if ns == "" {
+		ns = instance.Namespace
+	}
+	var vol types.Volume
+	if err := s.store.Get(ctx, types.ResourceTypeVolume, types.NS(ns), m.VolumeName, &vol); err != nil {
+		if store.IsNotFoundError(err) {
+			return vol, status.Errorf(codes.FailedPrecondition, "volume %s/%s no longer exists; %s instead", ns, m.VolumeName, restartHint(instance))
+		}
+		return vol, status.Errorf(codes.Internal, "get volume %s/%s: %v", ns, m.VolumeName, err)
+	}
+	return vol, nil
+}
+
+// restartHint names the command that replaces instance through the
+// orchestrator, which checks and binds its volumes.
+func restartHint(instance *types.Instance) string {
+	if instance.ServiceName == "" {
+		return "`rune restart` its service"
+	}
+	return fmt.Sprintf("`rune restart %s -n %s`", instance.ServiceName, types.NS(instance.Namespace))
+}
+
+func checkVolumeForStart(vol types.Volume, instance *types.Instance, readOnly bool, instances []types.Instance, binds bool) error {
+	if vol.BoundNode == "" {
+		if !binds {
+			return nil
+		}
+		return status.Errorf(codes.FailedPrecondition, "volume %s/%s isn't bound; %s so it binds",
+			vol.Namespace, vol.Name, restartHint(instance))
+	}
+	node := instance.NodeID
+	if node == "" {
+		node = vol.BoundNode // as types.VolumeUsers assumes
+	}
+	users := types.VolumeUsers(vol, instances, instance.ID)
+	if holder := types.VolumeHolder(vol, users, node, readOnly); holder != nil {
+		return status.Error(codes.FailedPrecondition, types.VolumeInUseError(vol, *holder, node).Error())
+	}
+	if vol.BoundNode != node {
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s/%s is bound to node %s, not node %s where this instance runs; %s instead",
+			vol.Namespace, vol.Name, vol.BoundNode, node, restartHint(instance))
+	}
+	rwo := vol.AccessMode != types.AccessModeRWX && vol.AccessMode != types.AccessModeROX
+	if !readOnly && rwo {
+		if claimNS, claimName, ok := strings.Cut(vol.BoundClaim, "/"); ok && !strings.Contains(claimName, "/") &&
+			(claimName != instance.Name || types.NS(claimNS) != types.NS(instance.Namespace)) {
+			return status.Errorf(codes.FailedPrecondition,
+				"volume %s/%s is claimed by instance %s, and the volume is %s; %s instead",
+				vol.Namespace, vol.Name, vol.BoundClaim, vol.AccessMode, restartHint(instance))
+		}
+	}
+	return nil
 }
 
 // StopInstance stops an instance.
@@ -271,14 +380,19 @@ func (s *InstanceService) RestartInstance(ctx context.Context, req *generated.In
 		return nil, status.Error(codes.InvalidArgument, "instance ID is required")
 	}
 
-	// First stop the instance
-	_, err := s.StopInstance(ctx, req)
+	// Checked once, before stopping, so a restart that may not start again
+	// leaves the instance as it was.
+	instance, err := s.loadInstance(ctx, "", req.Id)
 	if err != nil {
 		return nil, err
 	}
-
-	// Then start it again
-	return s.StartInstance(ctx, req)
+	if err := s.checkVolumes(ctx, instance); err != nil {
+		return nil, err
+	}
+	if _, err := s.StopInstance(ctx, req); err != nil {
+		return nil, err
+	}
+	return s.start(ctx, instance)
 }
 
 // instanceModelToProto converts a domain model instance to a protobuf message.
