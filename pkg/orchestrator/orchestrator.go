@@ -494,10 +494,9 @@ func (o *orchestrator) CreateService(ctx context.Context, service *types.Service
 
 func (o *orchestrator) UpdateServiceFunc(ctx context.Context, namespace, name string, mutate func(*types.Service) error) error {
 	var fresh types.Service
-	// Wrapped so a caller's own error is never mistaken for absence: the store
-	// reports not-found by message, and a mutate that rejects something for a
-	// reason phrased "… not found" would otherwise read as "no such service"
-	// — which callers answer by creating one.
+	// Wrapped so a caller's own error is never mistaken for absence, even one
+	// that wraps store.ErrNotFound: callers answer "no such service" by
+	// creating one.
 	err := o.store.UpdateFunc(ctx, types.ResourceTypeService, namespace, name, &fresh, func() error {
 		if err := mutate(&fresh); err != nil {
 			return mutateRejected{err}
@@ -508,7 +507,7 @@ func (o *orchestrator) UpdateServiceFunc(ctx context.Context, namespace, name st
 	if errors.As(err, &rejected) {
 		return rejected.err
 	}
-	if err != nil && store.IsNotFoundError(err) {
+	if err != nil && errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("%w: %s/%s", ErrServiceNotFound, namespace, name)
 	}
 	return err
@@ -546,8 +545,7 @@ func (o *orchestrator) UpdateService(ctx context.Context, service *types.Service
 }
 
 func (o *orchestrator) DeleteService(ctx context.Context, request *types.DeletionRequest) (*types.DeletionResponse, error) {
-	// The controller reports a missing service by message. Only that becomes
-	// ErrServiceNotFound: a precondition's refusal or a validation failure
+	// Only a missing service becomes ErrServiceNotFound: a precondition's refusal or a validation failure
 	// worded "… not found" must not read as the service being gone.
 	req := *request
 	var refused error
@@ -558,7 +556,7 @@ func (o *orchestrator) DeleteService(ctx context.Context, request *types.Deletio
 		}
 	}
 	resp, err := o.serviceController.DeleteService(ctx, &req)
-	if err != nil && refused == nil && !types.IsValidationError(err) && store.IsNotFoundError(err) {
+	if err != nil && refused == nil && !types.IsValidationError(err) && errors.Is(err, store.ErrNotFound) {
 		return resp, fmt.Errorf("%w: %s/%s", ErrServiceNotFound, request.Namespace, request.Name)
 	}
 	return resp, err

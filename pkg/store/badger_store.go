@@ -213,7 +213,7 @@ func (s *BadgerStore) Get(ctx context.Context, resourceType types.ResourceType, 
 	// Get the item
 	item, err := txn.Get(key)
 	if err == badger.ErrKeyNotFound {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	} else if err != nil {
 		return fmt.Errorf("failed to get resource: %w", err)
 	}
@@ -263,7 +263,7 @@ func (s *BadgerStore) Update(ctx context.Context, resourceType types.ResourceTyp
 	// Check if the resource exists
 	_, err = txn.Get(key)
 	if err == badger.ErrKeyNotFound {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	} else if err != nil {
 		return fmt.Errorf("failed to check existing resource: %w", err)
 	}
@@ -335,7 +335,7 @@ func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 			// Read current into target — this enrolls the key in the read set.
 			item, err := txn.Get(key)
 			if err == badger.ErrKeyNotFound {
-				return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+				return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 			} else if err != nil {
 				return fmt.Errorf("failed to get resource: %w", err)
 			}
@@ -426,7 +426,7 @@ func (s *BadgerStore) deleteFuncAttempt(key []byte, resourceType types.ResourceT
 	// it before the commit fails the commit with ErrConflict.
 	item, err := txn.Get(key)
 	if err == badger.ErrKeyNotFound {
-		return nil, fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return nil, fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	} else if err != nil {
 		return nil, fmt.Errorf("failed to get resource: %w", err)
 	}
@@ -468,7 +468,7 @@ func (s *BadgerStore) Delete(ctx context.Context, resourceType types.ResourceTyp
 	// Check if the resource exists and read it for the watch event
 	item, err := txn.Get(key)
 	if err == badger.ErrKeyNotFound {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	} else if err != nil {
 		return fmt.Errorf("failed to check existing resource: %w", err)
 	}
@@ -626,7 +626,7 @@ func (s *BadgerStore) GetVersion(ctx context.Context, resourceType types.Resourc
 	// Get the item
 	item, err := txn.Get(versionKey)
 	if err == badger.ErrKeyNotFound {
-		return nil, fmt.Errorf("version %s of resource %s/%s/%s not found", version, resourceType, namespace, name)
+		return nil, fmt.Errorf("version %s of resource %s/%s/%s %w", version, resourceType, namespace, name, ErrNotFound)
 	} else if err != nil {
 		return nil, fmt.Errorf("failed to get version: %w", err)
 	}
@@ -896,7 +896,7 @@ func (t *BadgerTransaction) Get(resourceType types.ResourceType, namespace strin
 	// Get the item
 	item, err := t.txn.Get(key)
 	if err == badger.ErrKeyNotFound {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	} else if err != nil {
 		return fmt.Errorf("failed to get resource: %w", err)
 	}
@@ -922,7 +922,7 @@ func (t *BadgerTransaction) Update(resourceType types.ResourceType, namespace st
 	// Check if the resource exists
 	_, err = t.txn.Get(key)
 	if err == badger.ErrKeyNotFound {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	} else if err != nil {
 		return fmt.Errorf("failed to check existing resource: %w", err)
 	}
@@ -974,7 +974,7 @@ func (t *BadgerTransaction) Delete(resourceType types.ResourceType, namespace st
 	// Check if the resource exists
 	_, err := t.txn.Get(key)
 	if err == badger.ErrKeyNotFound {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	} else if err != nil {
 		return fmt.Errorf("failed to check existing resource: %w", err)
 	}

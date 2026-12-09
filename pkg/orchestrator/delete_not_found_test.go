@@ -3,11 +3,16 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator/service"
+	"github.com/runestack/rune/pkg/runner/manager"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // deleteStub is a service controller whose DeleteService is run.
@@ -32,7 +37,10 @@ func TestDeleteService_OnlyAMissingServiceIsNotFound(t *testing.T) {
 		missing bool
 	}{
 		{name: "missing", missing: true, run: func(*types.DeletionRequest) (*types.DeletionResponse, error) {
-			return nil, errors.New("service not found: resource service/default/web not found")
+			return nil, fmt.Errorf("service %w: default/web", store.ErrNotFound)
+		}},
+		{name: "badger value log", run: func(*types.DeletionRequest) (*types.DeletionResponse, error) {
+			return nil, errors.New("read service default/web for deletion: file with ID: 3 not found")
 		}},
 		{name: "refused", pre: func(*types.Service) error { return refusal },
 			run: func(req *types.DeletionRequest) (*types.DeletionResponse, error) {
@@ -53,5 +61,48 @@ func TestDeleteService_OnlyAMissingServiceIsNotFound(t *testing.T) {
 			assert.Error(t, err)
 			assert.Equal(t, tc.missing, errors.Is(err, ErrServiceNotFound), "%v", err)
 		})
+	}
+}
+
+// failingUpdateStore fails every UpdateFunc with failure.
+type failingUpdateStore struct {
+	*store.TestStore
+	failure error
+}
+
+func (s failingUpdateStore) UpdateFunc(context.Context, types.ResourceType, string, string, interface{}, func() error, ...store.UpdateOption) error {
+	return s.failure
+}
+
+// Callers answer ErrServiceNotFound from an update by creating the service,
+// so a store failure worded "not found" must not become it.
+func TestUpdateServiceFunc_OnlyAMissingServiceIsNotFound(t *testing.T) {
+	ctx := context.Background()
+	noop := func(*types.Service) error { return nil }
+
+	o := &orchestrator{store: store.NewTestStore()}
+	assert.ErrorIs(t, o.UpdateServiceFunc(ctx, "default", "web", noop), ErrServiceNotFound)
+
+	failure := errors.New("file with ID: 3 not found")
+	o = &orchestrator{store: failingUpdateStore{TestStore: store.NewTestStore(), failure: failure}}
+	err := o.UpdateServiceFunc(ctx, "default", "web", noop)
+	assert.ErrorIs(t, err, failure)
+	assert.NotErrorIs(t, err, ErrServiceNotFound)
+}
+
+// The real controller's missing service reaches callers as ErrServiceNotFound.
+func TestDeleteService_AMissingServiceIsNotFoundEndToEnd(t *testing.T) {
+	st := store.NewTestStore()
+	require.NoError(t, st.Open(""))
+	o, err := NewOrchestrator(OrchestratorOptions{
+		Store:         st,
+		Logger:        log.NewTestLogger(),
+		RunnerManager: manager.NewTestRunnerManager(nil),
+	})
+	require.NoError(t, err)
+	for _, ignore := range []bool{false, true} {
+		_, err := o.DeleteService(context.Background(), &types.DeletionRequest{
+			Namespace: "default", Name: "missing", IgnoreNotFound: ignore})
+		assert.ErrorIs(t, err, ErrServiceNotFound, "IgnoreNotFound=%v", ignore)
 	}
 }

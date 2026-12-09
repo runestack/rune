@@ -3,6 +3,7 @@ package repos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -207,8 +208,8 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 		stored = next
 		return nil
 	}, opts...)
-	if err != nil && !entered && store.IsNotFoundError(err) {
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	if err != nil && !entered && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	}
 	return err
 }
@@ -235,8 +236,8 @@ func (r *VolumeRepo) DeleteIf(ctx context.Context, namespace, name string, check
 		checkErr = check(&cur)
 		return checkErr
 	})
-	if err != nil && checkErr == nil && store.IsNotFoundError(err) {
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	if err != nil && checkErr == nil && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	}
 	return err
 }

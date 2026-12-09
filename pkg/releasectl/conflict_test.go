@@ -31,18 +31,21 @@ type conflictStore struct {
 	// type deleteFuncFor if that is set.
 	beforeDeleteFunc func()
 	deleteFuncFor    types.ResourceType
-	// volumeGetErr, when set, fails volume reads after the first
-	// volumeGetsOK of them.
-	volumeGetErr error
-	volumeGetsOK int
+	// deleteFuncErr, when set, fails the next DeleteFunc.
+	deleteFuncErr error
+	// getErr, when set, fails reads of type getErrFor after the first
+	// getsOK of them.
+	getErr    error
+	getErrFor types.ResourceType
+	getsOK    int
 }
 
 func (s *conflictStore) Get(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}) error {
-	if rt == types.ResourceTypeVolume && s.volumeGetErr != nil {
-		if s.volumeGetsOK == 0 {
-			return s.volumeGetErr
+	if rt == s.getErrFor && s.getErr != nil {
+		if s.getsOK == 0 {
+			return s.getErr
 		}
-		s.volumeGetsOK--
+		s.getsOK--
 	}
 	return s.BadgerStore.Get(ctx, rt, ns, name, target)
 }
@@ -51,6 +54,10 @@ func (s *conflictStore) DeleteFunc(ctx context.Context, rt types.ResourceType, n
 	if f := s.beforeDeleteFunc; f != nil && (s.deleteFuncFor == "" || s.deleteFuncFor == rt) {
 		s.beforeDeleteFunc = nil
 		f()
+	}
+	if err := s.deleteFuncErr; err != nil {
+		s.deleteFuncErr = nil
+		return err
 	}
 	return s.BadgerStore.DeleteFunc(ctx, rt, ns, name, target, check, opts...)
 }
@@ -105,7 +112,7 @@ func (o *storeOrchestrator) UpdateServiceFunc(ctx context.Context, ns, name stri
 	if rejected != nil {
 		return rejected
 	}
-	if err != nil && store.IsNotFoundError(err) {
+	if err != nil && errors.Is(err, store.ErrNotFound) {
 		return orchestrator.ErrServiceNotFound
 	}
 	return err
@@ -142,7 +149,7 @@ func (o *storeOrchestrator) DeleteService(ctx context.Context, req *types.Deleti
 	if rejected != nil {
 		return nil, rejected
 	}
-	if err != nil && store.IsNotFoundError(err) {
+	if err != nil && errors.Is(err, store.ErrNotFound) {
 		return nil, orchestrator.ErrServiceNotFound
 	}
 	return &types.DeletionResponse{Status: "in_progress", AlreadyDeleting: already}, err
@@ -250,6 +257,11 @@ func TestRecords_OnlyNotFoundIsAbsent(t *testing.T) {
 	assert.False(t, found)
 	assert.Nil(t, rel)
 
+	cs.getErr, cs.getErrFor = errors.New("file with ID: 3 not found"), types.ResourceTypeRelease
+	_, _, err = recs.Get(ctx, "default", "app")
+	assert.Error(t, err, "a failed read worded \"not found\" is not an absent release")
+	cs.getErr = nil
+
 	require.NoError(t, cs.Close())
 	_, found, err = recs.Get(ctx, "default", "app")
 	assert.Error(t, err, "a closed store is not an absent release")
@@ -263,15 +275,16 @@ func TestRecords_OnlyNotFoundIsAbsent(t *testing.T) {
 func TestCast_ClassCheckFailsOnAVolumeLookupError(t *testing.T) {
 	c, cs := newConflictController(t)
 	ctx := context.Background()
-	cs.volumeGetErr = errors.New("store unavailable")
-	cs.volumeGetsOK = 1 // planning's lookup succeeds; the class check's fails
+	cs.getErr = errors.New("file with ID: 3 not found") // Badger's missing value-log file
+	cs.getErrFor = types.ResourceTypeVolume
+	cs.getsOK = 1 // planning's lookup succeeds; the class check's fails
 
 	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data"}
 	_, _, err := c.Cast(ctx, release.ReleaseSpec{Name: "app", Namespace: "default",
 		Resources: []release.DesiredResource{{Ref: vol}}},
 		Payloads{Volumes: map[string]*types.Volume{vol.Key(): {Name: "data", Namespace: "default", StorageClassName: "local", Size: "1Gi"}}})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "store unavailable")
+	assert.Contains(t, err.Error(), "file with ID: 3 not found")
 	_, found, gerr := (&records{repo: c.releases}).Get(ctx, "default", "app")
 	require.NoError(t, gerr)
 	assert.False(t, found, "nothing was recorded")

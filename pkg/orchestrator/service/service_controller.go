@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -947,11 +948,11 @@ func (sc *serviceController) getServiceForDeletion(ctx context.Context, request 
 	if err := sc.store.Get(ctx, types.ResourceTypeService, request.Namespace, request.Name, &service); err != nil {
 		// Only a missing record may read as "not found": callers treat that
 		// as the service being gone, which a failed read is not.
-		if !store.IsNotFoundError(err) {
+		if !errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("read service %s/%s for deletion: %w", request.Namespace, request.Name, err)
 		}
 		if request.IgnoreNotFound {
-			return nil, fmt.Errorf("service not found: %s/%s", request.Namespace, request.Name)
+			return nil, fmt.Errorf("service %w: %s/%s", store.ErrNotFound, request.Namespace, request.Name)
 		}
 		return nil, fmt.Errorf("service not found: %w", err)
 	}

@@ -2,6 +2,7 @@ package repos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -83,8 +84,8 @@ func (r *ReleaseRepo) UpdateFunc(ctx context.Context, namespace, name string, mu
 		mutateErr = mutate(&stored)
 		return mutateErr
 	})
-	if err != nil && mutateErr == nil && store.IsNotFoundError(err) {
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	if err != nil && mutateErr == nil && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	}
 	return err
 }
@@ -114,8 +115,8 @@ func (r *ReleaseRepo) DeleteIf(ctx context.Context, namespace, name string, chec
 		checkErr = check(&cur)
 		return checkErr
 	})
-	if err != nil && checkErr == nil && store.IsNotFoundError(err) {
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	if err != nil && checkErr == nil && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	}
 	return err
 }

@@ -88,7 +88,7 @@ func (fo *FakeOrchestrator) GetInstanceByID(ctx context.Context, namespace, inst
 	defer fo.mu.RUnlock()
 	inst, ok := fo.instances[instanceID]
 	if !ok {
-		return nil, errors.New("resource not found")
+		return nil, fmt.Errorf("resource %w", store.ErrNotFound)
 	}
 	return inst, nil
 }
@@ -197,7 +197,7 @@ func (fo *FakeOrchestrator) ScaleService(ctx context.Context, namespace, name st
 	key := namespace + "/" + name
 	svc, ok := fo.services[key]
 	if !ok {
-		return errors.New("resource not found")
+		return fmt.Errorf("resource %w", store.ErrNotFound)
 	}
 	svc.Scale = scale
 	return nil
@@ -263,7 +263,7 @@ func (fo *FakeOrchestrator) GetService(ctx context.Context, namespace, name stri
 	key := namespace + "/" + name
 	service, exists := fo.services[key]
 	if !exists {
-		return nil, errors.New("resource not found")
+		return nil, fmt.Errorf("resource %w", store.ErrNotFound)
 	}
 	return service, nil
 }
@@ -288,7 +288,7 @@ func (fo *FakeOrchestrator) GetInstanceStatus(ctx context.Context, namespace, in
 	defer fo.mu.RUnlock()
 	instance, exists := fo.instances[instanceID]
 	if !exists {
-		return nil, errors.New("resource not found")
+		return nil, fmt.Errorf("resource %w", store.ErrNotFound)
 	}
 	return &types.InstanceStatusInfo{
 		Status:        instance.Status,

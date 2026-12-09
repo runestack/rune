@@ -196,7 +196,7 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 				}
 			}
 			stored, err := c.volumes.Get(ctx, v.Namespace, v.Name)
-			if store.IsNotFoundError(err) {
+			if errors.Is(err, store.ErrNotFound) {
 				continue // absent: the cast creates it
 			}
 			if err != nil {
@@ -221,7 +221,7 @@ func (c *Controller) checkReservedLabels(ctx context.Context, svc *types.Service
 	switch {
 	case err == nil:
 		stored = cur.Labels
-	case !errors.Is(err, orchestrator.ErrServiceNotFound) && !store.IsNotFoundError(err):
+	case !isAbsent(err):
 		return err
 	}
 	return types.CheckReservedLabels(stored, svc.Labels)
@@ -325,7 +325,7 @@ func (r *records) Get(ctx context.Context, namespace, name string) (*types.Relea
 	switch {
 	case err == nil:
 		return rel, true, nil
-	case store.IsNotFoundError(err):
+	case errors.Is(err, store.ErrNotFound):
 		return nil, false, nil
 	default:
 		// Any other failure, a closing store included, is not "no release":
@@ -417,7 +417,7 @@ func absentOr(err error) (release.LiveState, error) {
 
 // isAbsent reports a read or delete that found nothing under the name.
 func isAbsent(err error) bool {
-	return errors.Is(err, orchestrator.ErrServiceNotFound) || store.IsNotFoundError(err)
+	return errors.Is(err, orchestrator.ErrServiceNotFound) || errors.Is(err, store.ErrNotFound)
 }
 
 // --- Applier: materialize/prune/verify against the cluster ---

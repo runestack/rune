@@ -2,14 +2,11 @@ package releasectl
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
-	"github.com/runestack/rune/pkg/orchestrator"
-	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -58,7 +55,7 @@ func (c *Controller) waitForTeardown(ctx context.Context, td *teardownError) err
 	for {
 		svc, err := c.orch.GetService(ctx, td.ref.Namespace, td.ref.Name)
 		switch {
-		case errors.Is(err, orchestrator.ErrServiceNotFound) || store.IsNotFoundError(err):
+		case isAbsent(err):
 			return nil
 		case err != nil:
 			// A lookup cut off by the wait's own deadline says nothing about
