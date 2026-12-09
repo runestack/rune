@@ -192,6 +192,10 @@ type Orchestrator struct {
 	mu       sync.Mutex
 	requests map[string]*requestState // keyed by Request.Key()
 	wakeCh   chan struct{}            // signals the run loop
+
+	// afterSubmitRead, when set, runs between Submit's store read and its
+	// use, where a tick can interleave. Tests only.
+	afterSubmitRead func()
 }
 
 type requestState struct {
@@ -268,26 +272,34 @@ func (o *Orchestrator) Submit(req Request) {
 	// the existing Pending → attemptIssue path. A live, non-expired
 	// cert short-circuits straight to Issued. A failed read leaves the
 	// request unprobed, so process reads again before issuing.
-	if cert, _, err := o.cfg.Certs.Get(context.Background(), req.Host); err == nil {
-		o.mu.Lock()
-		state.unprobed = false
-		o.mu.Unlock()
+	cert, _, err := o.cfg.Certs.Get(context.Background(), req.Host)
+	if f := o.afterSubmitRead; f != nil {
+		f()
+	}
+	if err == nil {
 		o.reuse(context.Background(), state, cert, now)
 	}
 	o.wake()
 }
 
-// reuse moves s straight to Issued when cert, read from the store, is live
-// and well away from expiry, and reports whether it did.
+// reuse records a successful store read of cert for s: s is probed, and
+// moves straight to Issued when cert is live and well away from expiry. It
+// reports whether it did. Both happen in one critical section, so a tick
+// never sees s probed but still Pending over a live cert.
 func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert []byte, now time.Time) bool {
-	if len(cert) == 0 {
-		return false
-	}
-	expiry, perr := certNotAfter(cert)
-	if perr != nil || !expiry.After(now.Add(o.cfg.RenewBefore)) {
-		return false
+	live := false
+	var expiry time.Time
+	if len(cert) > 0 {
+		var perr error
+		expiry, perr = certNotAfter(cert)
+		live = perr == nil && expiry.After(now.Add(o.cfg.RenewBefore))
 	}
 	o.mu.Lock()
+	s.unprobed = false
+	if !live {
+		o.mu.Unlock()
+		return false
+	}
 	s.status.State = types.IngressCertIssued
 	s.status.IssuedAt = nil // we don't know when LE issued it; leave nil
 	s.status.ExpiresAt = &expiry
@@ -329,9 +341,6 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 		_ = o.cfg.Status.UpdateIngressCert(ctx, ns, name, snapshotStatus(s, &o.mu))
 		return false
 	}
-	o.mu.Lock()
-	s.unprobed = false
-	o.mu.Unlock()
 	return !o.reuse(ctx, s, cert, now)
 }
 

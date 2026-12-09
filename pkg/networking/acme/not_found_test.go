@@ -195,3 +195,24 @@ func TestOrchestrator_AFailedWriteIsReadBackBeforeIssuingAgain(t *testing.T) {
 	got, _ = o.Status(req)
 	assert.Equal(t, types.IngressCertIssued, got.State)
 }
+
+// A tick between Submit's successful read and its use of it must not issue:
+// the request is still unprobed until reuse records the read and, for a live
+// cert, Issued, together.
+func TestOrchestrator_ATickBetweenSubmitsReadAndReuseDoesNotIssue(t *testing.T) {
+	now := time.Now()
+	ctx := context.Background()
+	const host = "api.example.com"
+	mem := NewMemCertStore()
+	require.NoError(t, mem.Set(ctx, host, makeCert(t, now.Add(60*24*time.Hour)), makeKey(t)))
+	iss := &fakeIssuer{}
+	iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: makeKey(t)})
+	o := newOrch(t, iss, mem, newFakeStatus(), func() time.Time { return now })
+	o.afterSubmitRead = func() { tick(o) }
+
+	req := Request{Namespace: "prod", Name: "api", Host: host}
+	o.Submit(req)
+	assert.Zero(t, iss.calls.Load(), "issued over a live cert")
+	got, _ := o.Status(req)
+	assert.Equal(t, types.IngressCertIssued, got.State)
+}

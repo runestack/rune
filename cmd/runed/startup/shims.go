@@ -23,7 +23,14 @@ func (w acmeCertStoreWithReload) Set(ctx context.Context, host string, cert, key
 	if err := w.store.Set(ctx, host, cert, key); err != nil {
 		return err
 	}
-	return w.loader.Reload(ctx, host)
+	if err := w.loader.Reload(ctx, host); err != nil {
+		// The new cert is stored, and the orchestrator's retry may find it
+		// there and keep it without writing again. Drop the cached old cert
+		// so the next handshake loads the new one from the store.
+		w.loader.Forget(host)
+		return err
+	}
+	return nil
 }
 
 func (w acmeCertStoreWithReload) Get(ctx context.Context, host string) ([]byte, []byte, error) {
