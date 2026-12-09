@@ -294,6 +294,7 @@ func loginDialOptions(server string, tctx Context, tok string) *client.ClientOpt
 	o := client.DefaultClientOptions()
 	o.Address = ensureDefaultGRPCPort(server)
 	o.Token = tok
+	o.DialTimeout = loginDialTimeout
 	o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile)
 	serverChanged := tctx.Server != "" && !sameServerAddr(server, tctx.Server)
 	if serverChanged && (tctx.TLS || tctx.CAFingerprint != "" || tctx.CAFile != "" || schemeIsTLS(tctx.Server)) {
@@ -389,26 +390,6 @@ func warnIfPlaintextCredential(opts *client.ClientOptions) {
 }
 
 func hasCredential(o *client.ClientOptions) bool { return o.Token != "" || o.RefreshToken != "" }
-
-// loginDialOptions builds the dial options for a login target, using the
-// target context's TLS (not the ambient one). When the target host differs
-// from the context's stored server the stored pin no longer applies, but a TLS
-// context implies the new server is TLS too, so TLS is forced on without a pin
-// (warn-only posture; the user re-pins with `rune context trust`) rather than
-// dropping to plaintext and failing the handshake against a TLS server. tok is
-// the bearer ("" for the no-auth enroll/refresh dials). The dial is opened via
-// loginDial, which preflights the cert so a bad one reports fast.
-func loginDialOptions(server string, tctx Context, tok string) *client.ClientOptions {
-	o := client.DefaultClientOptions()
-	o.Address = ensureDefaultGRPCPort(server)
-	o.Token = tok
-	o.DialTimeout = loginDialTimeout
-	o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile)
-	if tctx.Server != "" && !sameServerAddr(server, tctx.Server) && tctx.TLS {
-		o.UseTLS = true
-	}
-	return o
-}
 
 // shouldWarnPlaintextSecret reports whether a no-bearer enroll/refresh dial
 // would send the code/grant (secrets in the RPC body) in clear over a

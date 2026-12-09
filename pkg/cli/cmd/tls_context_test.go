@@ -343,6 +343,8 @@ func TestLoginDialOptions(t *testing.T) {
 	}{
 		{"same server keeps tls+pin", "prodhost:7863", tlsCtx, true, "sha256:abcd"},
 		{"server change forces tls, drops pin", "newhost:7863", tlsCtx, true, ""},
+		{"server change with only tls forces tls", "newhost:7863", Context{Server: "prodhost:7863", TLS: true}, true, ""},
+		{"server change with only caFile forces tls", "newhost:7863", Context{Server: "prodhost:7863", CAFile: "/ca.pem"}, true, ""},
 		{"server change on a plaintext context stays plaintext", "newhost:7863", Context{Server: "prodhost:7863"}, false, ""},
 		{"new context (no stored server) does not force tls", "newhost:7863", Context{}, false, ""},
 	}
