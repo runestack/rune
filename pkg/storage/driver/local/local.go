@@ -103,8 +103,8 @@ func factoryHost(raw map[string]any) (driver.Driver, error) {
 // Keys are matched case-insensitively because the runefile loader
 // (viper) lowercases nested map keys, while in-process callers and
 // driver tests typically use the camelCase spelling published in the
-// design doc. The lookup checks the lowercased form first and falls
-// back to the original spelling for callers who pre-normalised.
+// design doc. Every key is lowercased once, and each lookup is by the
+// lowercased name, so any spelling matches.
 func parseConfig(raw map[string]any) (*Config, error) {
 	cfg := &Config{}
 	if raw == nil {
