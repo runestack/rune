@@ -424,7 +424,22 @@ func TestUninstall_PurgeStopsIfTheRecordWasTakenOver(t *testing.T) {
 	ctx := context.Background()
 	castConfigRelease(t, c)
 
-	cs.onDelete = overwriteRelease(t, cs, func(r *types.Release) { r.Operation = "a-later-cast" })
+	cs.beforeDeleteFunc = overwriteRelease(t, cs, func(r *types.Release) { r.Operation = "a-later-cast" })
+	err := c.Uninstall(ctx, "default", "app", UninstallOptions{Purge: true})
+	require.ErrorIs(t, err, release.ErrReleaseConflict)
+	_, err = c.releases.GetByName(ctx, "default", "app")
+	require.NoError(t, err, "the record stands")
+}
+
+// The takeover lands after the uninstall's last look at the record, as the
+// purge deletes it. Only a check inside the delete's transaction sees it.
+func TestUninstall_PurgeKeepsARecordTakenOverAsItDeletes(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	castConfigRelease(t, c)
+
+	cs.deleteFuncFor = types.ResourceTypeRelease
+	cs.beforeDeleteFunc = overwriteRelease(t, cs, func(r *types.Release) { r.Operation = "a-later-cast" })
 	err := c.Uninstall(ctx, "default", "app", UninstallOptions{Purge: true})
 	require.ErrorIs(t, err, release.ErrReleaseConflict)
 	_, err = c.releases.GetByName(ctx, "default", "app")
@@ -503,7 +518,7 @@ func TestUninstall_StopsPruningOnceTheRecordIsTakenOver(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	cs.onDelete = overwriteRelease(t, cs, func(r *types.Release) { r.Operation = "a-later-cast" })
+	cs.beforeDeleteFunc = overwriteRelease(t, cs, func(r *types.Release) { r.Operation = "a-later-cast" })
 	err = c.Uninstall(ctx, "default", "app", UninstallOptions{})
 	require.ErrorIs(t, err, release.ErrReleaseConflict)
 	_, errA := c.configs.Get(ctx, "default", "a")

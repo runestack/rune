@@ -103,6 +103,23 @@ func (r *ReleaseRepo) Delete(ctx context.Context, namespace, name string) error 
 	return r.base.Delete(ctx, namespace, name)
 }
 
+// DeleteIf hard-removes the release record only if check accepts it as
+// stored, checked inside the delete's transaction; a check error aborts the
+// delete.
+func (r *ReleaseRepo) DeleteIf(ctx context.Context, namespace, name string, check func(cur *types.Release) error) error {
+	var stored types.Release
+	var checkErr error
+	err := r.base.core.DeleteFunc(ctx, types.ResourceTypeRelease, namespace, name, &stored, func() error {
+		cur := stored
+		checkErr = check(&cur)
+		return checkErr
+	})
+	if err != nil && checkErr == nil && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}
+
 // List returns releases within a namespace.
 func (r *ReleaseRepo) List(ctx context.Context, namespace string) ([]*types.Release, error) {
 	return r.base.List(ctx, namespace)

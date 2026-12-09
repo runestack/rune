@@ -778,30 +778,73 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 		}
 	}
 
+	kept, err := a.deleteIfOurs(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if kept {
+		a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
+		return nil
+	}
+	if ref.ResourceType == types.ResourceTypeService {
+		markPruned()
+	}
+	return nil
+}
+
+// errNotOurs aborts a delete whose resource another owner took since it was
+// looked up.
+var errNotOurs = errors.New("not this release's resource")
+
+// deleteIfOurs deletes ref only if it still carries this release's stamp,
+// checked inside the delete's transaction: a lookup before the delete cannot
+// see a newer revision restamp it in between. It reports kept when it left
+// the resource to another owner.
+func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (kept bool, err error) {
+	check := func(owner *types.OwnedBy) error {
+		if !a.ours(owner) {
+			return errNotOurs
+		}
+		return nil
+	}
 	switch ref.ResourceType {
 	case types.ResourceTypeService:
+		// A service already being deleted is not checked: whoever started
+		// that, it ends with the service gone, which is all this wants.
 		// TODO: honor grace period / finalizers via DeletionRequest options.
-		_, err := a.c.orch.DeleteService(ctx, &types.DeletionRequest{
+		_, err = a.c.orch.DeleteService(ctx, &types.DeletionRequest{
 			Namespace: ref.Namespace,
 			Name:      ref.Name,
+			Precondition: func(cur *types.Service) error {
+				var owner *types.OwnedBy
+				if cur.Metadata != nil {
+					owner = cur.Metadata.OwnedBy
+				}
+				return check(owner)
+			},
 		})
-		if err != nil {
-			return err
-		}
-		markPruned()
-		return nil
 	case types.ResourceTypeSecret:
-		return a.c.secrets.Delete(ctx, ref.Namespace, ref.Name)
+		err = a.c.secrets.DeleteIf(ctx, ref.Namespace, ref.Name, func(cur *types.Secret) error {
+			return check(cur.OwnedBy)
+		})
 	case types.ResourceTypeConfigmap:
-		return a.c.configs.Delete(ctx, ref.Namespace, ref.Name)
+		err = a.c.configs.DeleteIf(ctx, ref.Namespace, ref.Name, func(cur *types.Configmap) error {
+			return check(cur.OwnedBy)
+		})
 	case types.ResourceTypeVolume:
 		// TODO: honor reclaim policy (retain → release, not destroy) and
 		// --keep-volumes before deleting the volume record.
-		return a.c.volumes.Delete(ctx, ref.Namespace, ref.Name)
+		err = a.c.volumes.DeleteIf(ctx, ref.Namespace, ref.Name, func(cur *types.Volume) error {
+			return check(cur.OwnedBy)
+		})
 	default:
-		// Shared cluster kinds are referenced, never pruned (Decision D2).
-		return nil
+		// Shared cluster kinds are referenced, never deleted.
+		return false, nil
 	}
+	if errors.Is(err, errNotOurs) {
+		return true, nil
+	}
+	return false, err
 }
 
 func (a *applier) noteApplied(ref types.OwnerRef, generation, templateGeneration int64) {
@@ -922,26 +965,17 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		if !state.Exists {
 			return nil // never landed
 		}
-		if !a.ours(state.OwnedBy) {
+		kept := !a.ours(state.OwnedBy)
+		if !kept {
+			kept, err = a.deleteIfOurs(ctx, ref)
+			if err != nil {
+				return err
+			}
+		}
+		if kept {
 			a.c.log.Info("Not removing a resource another owner now holds", log.Str("resource", ref.Key()))
-			return nil
 		}
-		switch ref.ResourceType {
-		case types.ResourceTypeService:
-			_, err := a.c.orch.DeleteService(ctx, &types.DeletionRequest{
-				Namespace: ref.Namespace,
-				Name:      ref.Name,
-			})
-			return err
-		case types.ResourceTypeSecret:
-			return a.c.secrets.Delete(ctx, ref.Namespace, ref.Name)
-		case types.ResourceTypeConfigmap:
-			return a.c.configs.Delete(ctx, ref.Namespace, ref.Name)
-		case types.ResourceTypeVolume:
-			return a.c.volumes.Delete(ctx, ref.Namespace, ref.Name)
-		default:
-			return nil
-		}
+		return nil
 	}
 
 	// Existed before the cast: restore the captured state (with its original

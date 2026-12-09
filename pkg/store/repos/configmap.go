@@ -97,6 +97,22 @@ func (r *ConfigmapRepo) Delete(ctx context.Context, namespace, name string) erro
 	return r.base.Delete(ctx, namespace, name)
 }
 
+// DeleteIf deletes the configmap only if check accepts it as stored, checked
+// inside the delete's transaction; a check error aborts the delete.
+func (r *ConfigmapRepo) DeleteIf(ctx context.Context, namespace, name string, check func(current *types.Configmap) error) error {
+	var stored types.Configmap
+	var checkErr error
+	err := r.base.core.DeleteFunc(ctx, types.ResourceTypeConfigmap, namespace, name, &stored, func() error {
+		cur := stored
+		checkErr = check(&cur)
+		return checkErr
+	})
+	if err != nil && checkErr == nil && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}
+
 // ListVersions returns every historical version of a configmap, newest first.
 // The core store keeps each Update as a distinct version row (the same
 // machinery that backs `rune secret versions`), so this just reads that history
