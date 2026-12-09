@@ -763,6 +763,7 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 	// Capture the pre-image before deleting so an atomic rollback can restore
 	// a pruned resource (capture is first-touch-wins, so this never clobbers a
 	// pre-image taken before an earlier Apply of the same ref).
+	_, hadPre := a.pre[ref.Key()]
 	a.capturePreDelete(ctx, ref)
 	alreadyTerminating := false
 	if pi, ok := a.pre[ref.Key()]; ok && pi.Service != nil && pi.Service.Metadata != nil {
@@ -783,6 +784,12 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 		return err
 	}
 	if kept {
+		// Nothing was deleted, so a rollback has nothing to restore. Left
+		// here, the pre-image would have Revert recreate our old copy if the
+		// new owner deletes the resource first.
+		if !hadPre {
+			delete(a.pre, ref.Key())
+		}
 		a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
 		return nil
 	}

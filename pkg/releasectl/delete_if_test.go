@@ -161,3 +161,53 @@ func TestApplier_DeletesWhatIsStillOurs(t *testing.T) {
 		})
 	}
 }
+
+// A newer revision adopts the resource during the prune, so the prune keeps
+// it. A later rollback of this cast must leave it to its new owner: no error
+// while the owner holds it, and no recreating our old copy once the owner has
+// deleted it.
+func TestApplier_ARollbackLeavesWhatAPruneKept(t *testing.T) {
+	older, newer := appStamp, appStamp
+	older.Revision, newer.Revision = 1, 2
+	for _, tg := range restampTargets() {
+		ref := types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"}
+		t.Run(string(tg.kind)+"/adopted", func(t *testing.T) {
+			c, cs := newConflictController(t)
+			tg.create(t, c, &older)
+			cs.beforeDeleteFunc = func() { tg.restamp(t, cs, &newer) }
+			a := &applier{c: c, stamp: older}
+			require.NoError(t, a.Prune(context.Background(), ref))
+
+			require.NoError(t, a.Revert(context.Background(), ref))
+		})
+		t.Run(string(tg.kind)+"/adopted-then-deleted", func(t *testing.T) {
+			c, cs := newConflictController(t)
+			tg.create(t, c, &older)
+			cs.beforeDeleteFunc = func() { tg.restamp(t, cs, &newer) }
+			a := &applier{c: c, stamp: older}
+			require.NoError(t, a.Prune(context.Background(), ref))
+			require.NoError(t, cs.BadgerStore.Delete(context.Background(), tg.kind, "default", "cfg"))
+
+			require.NoError(t, a.Revert(context.Background(), ref))
+			require.Error(t, tg.exists(c), "the rollback recreated the %s the new owner deleted", tg.kind)
+		})
+	}
+}
+
+// A refused prune drops only the pre-image it took itself. One an earlier
+// step of the cast took is still that step's to roll back.
+func TestApplier_ARefusedPruneKeepsAnEarlierPreImage(t *testing.T) {
+	older, newer := appStamp, appStamp
+	older.Revision, newer.Revision = 1, 2
+	c, cs := newConflictController(t)
+	tg := restampTargets()[0]
+	ref := types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"}
+	tg.create(t, c, &older)
+	cs.beforeDeleteFunc = func() { tg.restamp(t, cs, &newer) }
+	earlier := preImage{Existed: false}
+	a := &applier{c: c, stamp: older, pre: map[string]preImage{ref.Key(): earlier}}
+
+	require.NoError(t, a.Prune(context.Background(), ref))
+	require.Contains(t, a.pre, ref.Key())
+	require.Equal(t, earlier, a.pre[ref.Key()])
+}
