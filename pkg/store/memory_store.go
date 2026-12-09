@@ -45,17 +45,17 @@ func (m *MemoryStore) Get(ctx context.Context, resourceType types.ResourceType, 
 
 	nsMap, ok := m.data[resourceType]
 	if !ok {
-		return fmt.Errorf("resource type not found: %s", resourceType)
+		return fmt.Errorf("resource type %w: %s", ErrNotFound, resourceType)
 	}
 
 	objMap, ok := nsMap[namespace]
 	if !ok {
-		return fmt.Errorf("namespace not found: %s", namespace)
+		return fmt.Errorf("namespace %w: %s", ErrNotFound, namespace)
 	}
 
 	obj, ok := objMap[name]
 	if !ok {
-		return fmt.Errorf("object not found: %s", name)
+		return fmt.Errorf("object %w: %s", ErrNotFound, name)
 	}
 
 	// Convert the stored object to the target type using JSON marshaling/unmarshaling
@@ -178,17 +178,17 @@ func (m *MemoryStore) Update(ctx context.Context, resourceType types.ResourceTyp
 
 	nsMap, ok := m.data[resourceType]
 	if !ok {
-		return fmt.Errorf("resource type not found: %s", resourceType)
+		return fmt.Errorf("resource type %w: %s", ErrNotFound, resourceType)
 	}
 
 	objMap, ok := nsMap[namespace]
 	if !ok {
-		return fmt.Errorf("namespace not found: %s", namespace)
+		return fmt.Errorf("namespace %w: %s", ErrNotFound, namespace)
 	}
 
 	_, exists := objMap[name]
 	if !exists {
-		return fmt.Errorf("object not found: %s", name)
+		return fmt.Errorf("object %w: %s", ErrNotFound, name)
 	}
 
 	// Increment generation for service resources
@@ -224,15 +224,15 @@ func (m *MemoryStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 
 	nsMap, ok := m.data[resourceType]
 	if !ok {
-		return fmt.Errorf("resource type not found: %s", resourceType)
+		return fmt.Errorf("resource type %w: %s", ErrNotFound, resourceType)
 	}
 	objMap, ok := nsMap[namespace]
 	if !ok {
-		return fmt.Errorf("namespace not found: %s", namespace)
+		return fmt.Errorf("namespace %w: %s", ErrNotFound, namespace)
 	}
 	stored, exists := objMap[name]
 	if !exists {
-		return fmt.Errorf("object not found: %s", name)
+		return fmt.Errorf("object %w: %s", ErrNotFound, name)
 	}
 
 	// Load the current value into target (JSON round-trip mirrors Badger).
@@ -277,15 +277,15 @@ func (m *MemoryStore) DeleteFunc(ctx context.Context, resourceType types.Resourc
 
 	nsMap, ok := m.data[resourceType]
 	if !ok {
-		return fmt.Errorf("resource type not found: %s", resourceType)
+		return fmt.Errorf("resource type %w: %s", ErrNotFound, resourceType)
 	}
 	objMap, ok := nsMap[namespace]
 	if !ok {
-		return fmt.Errorf("namespace not found: %s", namespace)
+		return fmt.Errorf("namespace %w: %s", ErrNotFound, namespace)
 	}
 	stored, exists := objMap[name]
 	if !exists {
-		return fmt.Errorf("object not found: %s", name)
+		return fmt.Errorf("object %w: %s", ErrNotFound, name)
 	}
 	// Marshal before resetting target: this store may hand out the stored
 	// pointer itself (see UpdateFunc).
@@ -314,17 +314,17 @@ func (m *MemoryStore) Delete(ctx context.Context, resourceType types.ResourceTyp
 
 	nsMap, ok := m.data[resourceType]
 	if !ok {
-		return fmt.Errorf("resource type not found: %s", resourceType)
+		return fmt.Errorf("resource type %w: %s", ErrNotFound, resourceType)
 	}
 
 	objMap, ok := nsMap[namespace]
 	if !ok {
-		return fmt.Errorf("namespace not found: %s", namespace)
+		return fmt.Errorf("namespace %w: %s", ErrNotFound, namespace)
 	}
 
 	_, exists := objMap[name]
 	if !exists {
-		return fmt.Errorf("object not found: %s", name)
+		return fmt.Errorf("object %w: %s", ErrNotFound, name)
 	}
 
 	delete(objMap, name)

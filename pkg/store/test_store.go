@@ -198,11 +198,11 @@ func (s *TestStore) Get(ctx context.Context, resourceType types.ResourceType, na
 	// race detector is enabled.
 	typeBucket, ok := s.data[resourceType]
 	if !ok {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	}
 	nsBucket, ok := typeBucket[namespace]
 	if !ok {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	}
 
 	if data, exists := nsBucket[name]; exists {
@@ -241,7 +241,7 @@ func (s *TestStore) Get(ctx context.Context, resourceType types.ResourceType, na
 		return fmt.Errorf("cannot set resource data: incompatible types (try using a pointer to the correct type)")
 	}
 
-	return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+	return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 }
 
 // List implements the Store interface.
@@ -259,7 +259,7 @@ func (s *TestStore) List(ctx context.Context, resourceType types.ResourceType, n
 	}
 
 	if _, exists := s.data[resourceType][namespace]; !exists {
-		return fmt.Errorf("namespace %s not found in resource type %s", namespace, resourceType)
+		return fmt.Errorf("namespace %s %w in resource type %s", namespace, ErrNotFound, resourceType)
 	}
 
 	result := make([]interface{}, 0, len(s.data[resourceType][namespace]))
@@ -307,15 +307,15 @@ func (s *TestStore) Update(ctx context.Context, resourceType types.ResourceType,
 	}
 
 	if _, exists := s.data[resourceType]; !exists {
-		return fmt.Errorf("resource type %s not found", resourceType)
+		return fmt.Errorf("resource type %s %w", resourceType, ErrNotFound)
 	}
 
 	if _, exists := s.data[resourceType][namespace]; !exists {
-		return fmt.Errorf("namespace %s not found in resource type %s", namespace, resourceType)
+		return fmt.Errorf("namespace %s %w in resource type %s", namespace, ErrNotFound, resourceType)
 	}
 
 	if _, exists := s.data[resourceType][namespace][name]; !exists {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	}
 
 	// Create a deep copy of the resource
@@ -353,14 +353,14 @@ func (s *TestStore) UpdateFunc(ctx context.Context, resourceType types.ResourceT
 		return errors.New("store is not opened")
 	}
 	if _, exists := s.data[resourceType]; !exists {
-		return fmt.Errorf("resource type %s not found", resourceType)
+		return fmt.Errorf("resource type %s %w", resourceType, ErrNotFound)
 	}
 	if _, exists := s.data[resourceType][namespace]; !exists {
-		return fmt.Errorf("namespace %s not found in resource type %s", namespace, resourceType)
+		return fmt.Errorf("namespace %s %w in resource type %s", namespace, ErrNotFound, resourceType)
 	}
 	stored, exists := s.data[resourceType][namespace][name]
 	if !exists {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	}
 
 	// Load the current value into target (JSON round-trip, same as Get).
@@ -405,14 +405,14 @@ func (s *TestStore) DeleteFunc(ctx context.Context, resourceType types.ResourceT
 		return errors.New("store is not opened")
 	}
 	if _, exists := s.data[resourceType]; !exists {
-		return fmt.Errorf("resource type %s not found", resourceType)
+		return fmt.Errorf("resource type %s %w", resourceType, ErrNotFound)
 	}
 	if _, exists := s.data[resourceType][namespace]; !exists {
-		return fmt.Errorf("namespace %s not found in resource type %s", namespace, resourceType)
+		return fmt.Errorf("namespace %s %w in resource type %s", namespace, ErrNotFound, resourceType)
 	}
 	stored, exists := s.data[resourceType][namespace][name]
 	if !exists {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	}
 	b, err := json.Marshal(stored)
 	if err != nil {
@@ -444,15 +444,15 @@ func (s *TestStore) Delete(ctx context.Context, resourceType types.ResourceType,
 	}
 
 	if _, exists := s.data[resourceType]; !exists {
-		return fmt.Errorf("resource type %s not found", resourceType)
+		return fmt.Errorf("resource type %s %w", resourceType, ErrNotFound)
 	}
 
 	if _, exists := s.data[resourceType][namespace]; !exists {
-		return fmt.Errorf("namespace %s not found in resource type %s", namespace, resourceType)
+		return fmt.Errorf("namespace %s %w in resource type %s", namespace, ErrNotFound, resourceType)
 	}
 
 	if _, exists := s.data[resourceType][namespace][name]; !exists {
-		return fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+		return fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 	}
 
 	// Get resource before deleting for watch event
@@ -547,11 +547,11 @@ func (s *TestStore) GetVersion(ctx context.Context, resourceType types.ResourceT
 	}
 
 	if _, exists := s.history[resourceType]; !exists {
-		return nil, fmt.Errorf("resource type %s not found", resourceType)
+		return nil, fmt.Errorf("resource type %s %w", resourceType, ErrNotFound)
 	}
 
 	if _, exists := s.history[resourceType][namespace]; !exists {
-		return nil, fmt.Errorf("namespace %s not found in resource type %s", namespace, resourceType)
+		return nil, fmt.Errorf("namespace %s %w in resource type %s", namespace, ErrNotFound, resourceType)
 	}
 
 	if versions, exists := s.history[resourceType][namespace][name]; exists {
@@ -560,10 +560,10 @@ func (s *TestStore) GetVersion(ctx context.Context, resourceType types.ResourceT
 				return v.Resource, nil
 			}
 		}
-		return nil, fmt.Errorf("version %s not found for resource %s/%s/%s", version, resourceType, namespace, name)
+		return nil, fmt.Errorf("version %s %w for resource %s/%s/%s", version, ErrNotFound, resourceType, namespace, name)
 	}
 
-	return nil, fmt.Errorf("resource %s/%s/%s not found", resourceType, namespace, name)
+	return nil, fmt.Errorf("resource %s/%s/%s %w", resourceType, namespace, name, ErrNotFound)
 }
 
 // Transaction implements the Store interface.
