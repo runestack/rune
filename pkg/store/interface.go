@@ -154,6 +154,13 @@ const (
 	EventSourceAPI              EventSource = "api"
 	EventSourceReconciler       EventSource = "reconciler"
 	EventSourceHealthController EventSource = "health-controller"
+	// EventSourceVolumeController marks the volume controller's own status
+	// writes, so it can tell them from everyone else's. No other writer
+	// may use it.
+	EventSourceVolumeController EventSource = "volume-controller"
+	// EventSourceSnapshotController does the same for the snapshot
+	// controller.
+	EventSourceSnapshotController EventSource = "snapshot-controller"
 )
 
 // UpdateOption is a function that configures update options
