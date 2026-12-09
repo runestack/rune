@@ -155,7 +155,7 @@ func (s *Subsystem) retryParked(ctx context.Context) {
 func (s *Subsystem) stillWanted(ctx context.Context, rec parkedRecord) bool {
 	var vol types.Volume
 	if err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, rec.Namespace, rec.Name, &vol); err != nil {
-		return !store.IsNotFoundError(err)
+		return !errors.Is(err, store.ErrNotFound)
 	}
 	return vol.Handle == rec.Handle && s.shouldMount(&vol)
 }

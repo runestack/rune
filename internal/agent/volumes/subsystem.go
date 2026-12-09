@@ -606,7 +606,7 @@ func (s *Subsystem) handle(ctx context.Context, ev store.WatchEvent) error {
 		// also the writer's own object, shared with other watchers.
 		var vol types.Volume
 		if err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &vol); err != nil {
-			if store.IsNotFoundError(err) {
+			if errors.Is(err, store.ErrNotFound) {
 				return nil // deleted since; its delete event follows
 			}
 			return fmt.Errorf("agent.volumes: re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)
@@ -619,7 +619,7 @@ func (s *Subsystem) handle(ctx context.Context, ev store.WatchEvent) error {
 		// the row exists, this delete is old news and the live row decides.
 		var vol types.Volume
 		err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &vol)
-		if err != nil && !store.IsNotFoundError(err) {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			// The retry tick's orphan sweep releases it later.
 			return fmt.Errorf("agent.volumes: re-read deleted volume %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
@@ -689,7 +689,7 @@ func (s *Subsystem) releaseOrphans(ctx context.Context, listed map[string]bool) 
 		switch {
 		case err == nil:
 			keep = vol.MountKey()
-		case !store.IsNotFoundError(err):
+		case !errors.Is(err, store.ErrNotFound):
 			if firstErr == nil {
 				firstErr = err
 			}
