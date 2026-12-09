@@ -469,14 +469,19 @@ func ValidateMountPathConflicts(owner string, scale int, vols []VolumeMount, sec
 			return err
 		}
 	}
-	// RWO + scale>1 invariant: a `claim:` reference (existing volume) at
-	// scale>1 cannot bind, because RWO is single-attach. claimTemplate is
-	// fine — each replica gets its own volume.
-	if scale > 1 {
-		for _, m := range vols {
-			if m.Claim != nil {
-				return NewValidationError(fmt.Sprintf("%s: volume mount %q: claim references a single volume but scale=%d (use claimTemplate for per-replica volumes)", owner, m.Name, scale))
-			}
+	return ValidateClaimScale(owner, scale, vols)
+}
+
+// ValidateClaimScale refuses a `claim:` mount (one existing volume) at
+// scale > 1: replicas past the first could never bind it. claimTemplate is
+// fine, since each replica gets its own volume.
+func ValidateClaimScale(owner string, scale int, vols []VolumeMount) error {
+	if scale <= 1 {
+		return nil
+	}
+	for _, m := range vols {
+		if m.Claim != nil {
+			return NewValidationError(fmt.Sprintf("%s: volume mount %q: claim references a single volume but scale=%d (use claimTemplate for per-replica volumes)", owner, m.Name, scale))
 		}
 	}
 	return nil

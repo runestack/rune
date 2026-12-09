@@ -5,6 +5,7 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -261,37 +262,13 @@ func (b *mountBinder) resolveVolumeMount(ctx context.Context, service *types.Ser
 	// side volumes Subsystem will Attach + Mount it. The Subsystem
 	// gates on BoundNode == nodeID (see internal/agent/volumes/
 	// subsystem.go shouldMount). BoundClaim records which instance
-	// currently owns the binding — refreshed on every instance change
-	// (e.g. `rune restart` cycling 1→0→1) so the row doesn't keep
-	// pointing at a Deleted instance after a restart.
+	// currently owns the binding.
 	if nodeID := b.nodeID(); nodeID != "" {
-		newClaim := service.Namespace + "/" + instance.Name
-		if vol.BoundNode != nodeID || vol.BoundClaim != newClaim {
-			// Only the binding fields, on the record as stored: writing the
-			// copy read above whole would undo anything written since, such
-			// as a release adopting the volume.
-			var stored types.Volume
-			wrote := false
-			err := b.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
-				wrote = false // UpdateFunc re-runs this on a conflict
-				if stored.BoundNode == nodeID && stored.BoundClaim == newClaim {
-					return store.ErrSkipUpdate
-				}
-				stored.BoundNode = nodeID
-				stored.BoundClaim = newClaim
-				stored.UpdatedAt = time.Now().UTC()
-				wrote = true
-				return nil
-			})
-			if err != nil {
-				return types.ResolvedVolumeMount{}, fmt.Errorf("bind volume %s/%s to node %s: %w", ns, name, nodeID, err)
-			}
-			if wrote {
-				vol = stored
-			} else {
-				vol.BoundNode, vol.BoundClaim = nodeID, newClaim
-			}
+		bound, err := b.bindVolume(ctx, vol, service.Namespace+"/"+instance.Name, instance, nodeID, m.ReadOnly)
+		if err != nil {
+			return types.ResolvedVolumeMount{}, err
 		}
+		vol = bound
 	}
 
 	// Resolve the bind source. When a MountResolver is wired (production
@@ -384,4 +361,141 @@ func (b *mountBinder) ensureClaimTemplateVolume(ctx context.Context, service *ty
 		return err
 	}
 	return nil
+}
+
+// errClaimMoved aborts a bind whose claim changed after its holder was
+// checked, so the check runs again against the new claim.
+var errClaimMoved = errors.New("volume claim changed during bind")
+
+// bindAttempts bounds how often a bind re-checks a claim that keeps moving.
+const bindAttempts = 3
+
+// bindVolume points vol's binding at this node and instance, unless an
+// instance that may still be running uses it. Taking the binding moves
+// BoundNode, and the agent on the old node then unmounts the volume under
+// whatever is running there.
+func (b *mountBinder) bindVolume(ctx context.Context, vol types.Volume, newClaim string, instance *types.Instance, nodeID string, readOnly bool) (types.Volume, error) {
+	for attempt := 0; attempt < bindAttempts; attempt++ {
+		if vol.Status != types.VolumeStatusAvailable && vol.Status != types.VolumeStatusBound {
+			return vol, fmt.Errorf("volume %s/%s is not ready (status=%s, reason=%q)", vol.Namespace, vol.Name, vol.Status, vol.StatusReason)
+		}
+		// Users are read outside the write transaction: the lock-based
+		// stores deadlock on a read inside UpdateFunc. The write then
+		// re-checks that the binding is still the one checked here.
+		shared, err := b.checkVolumeUsers(ctx, vol, instance, nodeID, readOnly)
+		if err != nil {
+			return vol, err
+		}
+		if shared || (vol.BoundNode == nodeID && vol.BoundClaim == newClaim) {
+			return vol, nil
+		}
+		bound, err := b.writeBinding(ctx, vol, nodeID, newClaim)
+		if errors.Is(err, errClaimMoved) {
+			var fresh types.Volume
+			if err := b.store.Get(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &fresh); err != nil {
+				return vol, fmt.Errorf("bind volume %s/%s: re-read: %w", vol.Namespace, vol.Name, err)
+			}
+			vol = fresh
+			continue
+		}
+		return bound, err
+	}
+	return vol, fmt.Errorf("bind volume %s/%s: its claim kept changing (will retry)", vol.Namespace, vol.Name)
+}
+
+// writeBinding points vol's binding at nodeID and newClaim, on the record
+// as stored: writing the copy read earlier whole would undo anything
+// written since, such as a release adopting the volume. It returns
+// errClaimMoved if the binding is no longer the one in vol.
+func (b *mountBinder) writeBinding(ctx context.Context, vol types.Volume, nodeID, newClaim string) (types.Volume, error) {
+	var stored types.Volume
+	wrote := false
+	err := b.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
+		wrote = false // UpdateFunc re-runs this on a conflict
+		if stored.BoundNode != vol.BoundNode || stored.BoundClaim != vol.BoundClaim {
+			return errClaimMoved
+		}
+		stored.BoundNode = nodeID
+		stored.BoundClaim = newClaim
+		stored.UpdatedAt = time.Now().UTC()
+		wrote = true
+		return nil
+	})
+	if errors.Is(err, errClaimMoved) {
+		return vol, err
+	}
+	if err != nil {
+		return vol, fmt.Errorf("bind volume %s/%s to node %s: %w", vol.Namespace, vol.Name, nodeID, err)
+	}
+	if wrote {
+		return stored, nil
+	}
+	return vol, nil
+}
+
+// checkVolumeUsers refuses the bind while an instance that may be running
+// uses vol where it is mounted (see types.VolumeUsers): taking the binding
+// from another node unmounts it under them, and on this node two writers of
+// a ReadWriteOnce volume are refused. A user recorded on another node lost
+// the volume when the binding left it; that is how `rune volume detach
+// --force` frees a volume held on a lost node.
+//
+// shared reports that the volume is bound here and this mount may share it
+// without the claim: read-only, or a volume many may use. A writer of a
+// ReadWriteOnce volume always takes the claim, so two such writers racing
+// meet in the compare-and-set write. A lookup error refuses: guessing wrong
+// here is a disk pulled from under a running container.
+func (b *mountBinder) checkVolumeUsers(ctx context.Context, vol types.Volume, instance *types.Instance, nodeID string, readOnly bool) (shared bool, err error) {
+	if vol.BoundNode == "" {
+		return false, nil
+	}
+	var instances []types.Instance
+	if err := b.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
+		return false, fmt.Errorf("volume %s/%s: check which instances use it (will retry): %w", vol.Namespace, vol.Name, err)
+	}
+	users := types.VolumeUsers(vol, instances, instance.ID)
+	if len(users) == 0 {
+		return false, nil
+	}
+	if vol.BoundNode != nodeID {
+		return false, inUseError(vol, users[0], nodeID)
+	}
+	if !readOnly && vol.AccessMode != types.AccessModeRWX && vol.AccessMode != types.AccessModeROX {
+		for _, u := range users {
+			if writesVolume(u, vol) {
+				return false, inUseError(vol, u, nodeID)
+			}
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+// writesVolume reports whether in may write vol. An instance whose mounts
+// are not recorded yet counts as a writer.
+func writesVolume(in types.Instance, vol types.Volume) bool {
+	readOnly, found := types.VolumeMountOf(in, vol)
+	return !found || !readOnly
+}
+
+// inUseError explains a refused bind and what the operator can do.
+func inUseError(vol types.Volume, user types.Instance, nodeID string) error {
+	mode := vol.AccessMode
+	if mode == "" {
+		mode = types.AccessModeRWO
+	}
+	node := vol.BoundNode
+	msg := fmt.Sprintf("volume %s/%s is in use by instance %s/%s (%s) on node %s",
+		vol.Namespace, vol.Name, types.NS(user.Namespace), user.Name, user.Status, node)
+	if node == nodeID {
+		return fmt.Errorf("%s: the volume is %s, so only one instance may write it", msg, mode)
+	}
+	if mode == types.AccessModeRWX || mode == types.AccessModeROX {
+		msg += fmt.Sprintf(": a %s volume is shared only on the node it is bound to", mode)
+	} else {
+		msg += fmt.Sprintf(": the volume is %s", mode)
+	}
+	return fmt.Errorf("%s. If node %s is lost, run `rune volume detach %s -n %s --force` once that node is gone, "+
+		"then `rune restart` this service if its instance has stalled",
+		msg, node, vol.Name, vol.Namespace)
 }

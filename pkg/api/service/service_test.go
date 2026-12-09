@@ -116,6 +116,50 @@ func TestScaleService(t *testing.T) {
 	}
 }
 
+// A `claim:` volume cannot be shared by several replicas: cast refuses it,
+// and so must a later scale.
+func TestScaleService_RefusesAClaimPastOneReplica(t *testing.T) {
+	ctx := context.Background()
+	fakeOrchestrator := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fakeOrchestrator, nil, log.NewTestLogger())
+	require.NoError(t, fakeOrchestrator.CreateService(ctx, &types.Service{
+		ID: "svc-id", Name: "api", Namespace: "default", Scale: 1, Metadata: &types.ServiceMetadata{},
+		Volumes: []types.VolumeMount{{Name: "data", MountPath: "/data", Claim: &types.VolumeClaim{Name: "data"}}},
+	}))
+
+	_, err := svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "api", Namespace: "default", Scale: 2})
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.InvalidArgument, st.Code())
+	assert.Contains(t, st.Message(), "claim references a single volume but scale=2")
+
+	_, err = svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "api", Namespace: "default", Scale: 0})
+	require.NoError(t, err, "scaling down is fine")
+}
+
+// Only scaling up is checked, and only against the claim rule: a service
+// stored before the rule, or with a spec cast would now refuse, can shrink.
+func TestScaleService_LegacyServiceCanScaleDown(t *testing.T) {
+	ctx := context.Background()
+	fakeOrchestrator := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fakeOrchestrator, nil, log.NewTestLogger())
+	require.NoError(t, fakeOrchestrator.CreateService(ctx, &types.Service{
+		ID: "svc-a", Name: "api", Namespace: "default", Scale: 3, Metadata: &types.ServiceMetadata{},
+		Volumes: []types.VolumeMount{{Name: "data", MountPath: "/data", Claim: &types.VolumeClaim{Name: "data"}}},
+	}))
+	require.NoError(t, fakeOrchestrator.CreateService(ctx, &types.Service{
+		ID: "svc-b", Name: "sys", Namespace: "default", Scale: 1, Metadata: &types.ServiceMetadata{},
+		Volumes: []types.VolumeMount{{Name: "proc", MountPath: "/proc"}},
+	}))
+
+	_, err := svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "api", Namespace: "default", Scale: 2})
+	require.NoError(t, err, "a claim service already past one replica can shrink")
+	_, err = svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "sys", Namespace: "default", Scale: 0})
+	require.NoError(t, err, "a spec failing the mount blocklist can still scale to 0")
+	_, err = svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "sys", Namespace: "default", Scale: 2})
+	require.NoError(t, err, "scaling up checks only the claim rule")
+}
+
 func TestCreateService_DependencyCycleValidation(t *testing.T) {
 	ctx := context.Background()
 	logger := log.NewTestLogger()

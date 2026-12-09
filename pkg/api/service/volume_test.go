@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/authctx"
@@ -216,54 +217,84 @@ func TestVolumeServiceRetryProvision(t *testing.T) {
 }
 
 // TestVolumeServiceDetach exercises the detach RPC: without --force a
-// Bound volume is refused; with --force the bind state is cleared and
-// the volume is moved to Available.
+// volume an instance may still be running on is refused; with --force, or
+// once no instance uses it, the bind state is cleared and the volume is
+// moved to Available.
 func TestVolumeServiceDetach(t *testing.T) {
 	ctx := context.Background()
-	svc := newVolumeTestService(t)
+	bound := func(svc *VolumeService) {
+		seedRawVolume(t, svc, &types.Volume{
+			Name: "bound", Namespace: "ns", StorageClassName: "local",
+			Size: "1Gi", AccessMode: types.AccessModeRWO,
+			Status: types.VolumeStatusAvailable, BoundClaim: "ns/api-0", BoundNode: "n1",
+			Handle: "/var/lib/rune/v/ns/bound", OwnerService: "ns/svc",
+		})
+	}
+	user := func(svc *VolumeService, st types.InstanceStatus) {
+		in := &types.Instance{ID: "id-0", Name: "api-0", Namespace: "ns", NodeID: "n1", Status: st,
+			Metadata: &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{{Name: "data", VolumeName: "bound", VolumeNamespace: "ns"}}}}
+		if err := svc.store.Create(ctx, types.ResourceTypeInstance, "ns", in.ID, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cleared := func(resp *generated.VolumeResponse) {
+		t.Helper()
+		if resp.Volume.BoundClaim != "" || resp.Volume.BoundNode != "" || resp.Volume.OwnerService != "" {
+			t.Fatalf("expected bind state cleared, got %+v", resp.Volume)
+		}
+		if resp.Volume.Status != "Available" {
+			t.Fatalf("expected Available after detach, got %q", resp.Volume.Status)
+		}
+	}
 
-	seedRawVolume(t, svc, &types.Volume{
-		Name: "bound", Namespace: "ns", StorageClassName: "local",
-		Size: "1Gi", AccessMode: types.AccessModeRWO,
-		Status: types.VolumeStatusBound, BoundClaim: "svc/data/0", BoundNode: "n1",
-		Handle: "/var/lib/rune/v/ns/bound", OwnerService: "ns/svc",
+	t.Run("plain detach is refused while an instance uses the volume", func(t *testing.T) {
+		svc := newVolumeTestService(t)
+		bound(svc)
+		user(svc, types.InstanceStatusRunning)
+		_, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "bound", Namespace: "ns"})
+		if st, ok := status.FromError(err); !ok || st.Code() != codes.FailedPrecondition {
+			t.Fatalf("expected FailedPrecondition, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "in use by instance ns/api-0 (Running)") {
+			t.Fatalf("unexpected message: %v", err)
+		}
 	})
-
-	// Soft detach refused.
-	_, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "bound", Namespace: "ns"})
-	if err == nil {
-		t.Fatalf("expected FailedPrecondition for soft detach of Bound volume")
-	}
-	if st, ok := status.FromError(err); !ok || st.Code() != codes.FailedPrecondition {
-		t.Fatalf("expected FailedPrecondition, got %v", err)
-	}
-
-	// Force detach succeeds and clears state.
-	resp, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "bound", Namespace: "ns", Force: true})
-	if err != nil {
-		t.Fatalf("force detach: %v", err)
-	}
-	if resp.Volume.BoundClaim != "" || resp.Volume.BoundNode != "" || resp.Volume.OwnerService != "" {
-		t.Fatalf("expected bind state cleared, got %+v", resp.Volume)
-	}
-	if resp.Volume.Status != "Available" {
-		t.Fatalf("expected Available after force-detach, got %q", resp.Volume.Status)
-	}
-
-	// Soft detach of an already-detached volume succeeds (no-op-ish).
-	resp2, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "bound", Namespace: "ns"})
-	if err != nil {
-		t.Fatalf("soft detach of cleared volume: %v", err)
-	}
-	if resp2.Volume.Status != "Available" {
-		t.Fatalf("expected Available, got %q", resp2.Volume.Status)
-	}
-
-	// Missing volume is NotFound.
-	_, err = svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "nope", Namespace: "ns"})
-	if st, ok := status.FromError(err); !ok || st.Code() != codes.NotFound {
-		t.Fatalf("expected NotFound, got %v", err)
-	}
+	t.Run("force detach clears it anyway", func(t *testing.T) {
+		svc := newVolumeTestService(t)
+		bound(svc)
+		user(svc, types.InstanceStatusRunning)
+		resp, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "bound", Namespace: "ns", Force: true})
+		if err != nil {
+			t.Fatalf("force detach: %v", err)
+		}
+		cleared(resp)
+	})
+	t.Run("plain detach is allowed once no instance uses it", func(t *testing.T) {
+		svc := newVolumeTestService(t)
+		bound(svc)
+		user(svc, types.InstanceStatusStopped)
+		resp, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "bound", Namespace: "ns"})
+		if err != nil {
+			t.Fatalf("plain detach: %v", err)
+		}
+		cleared(resp)
+	})
+	t.Run("force detach with no users", func(t *testing.T) {
+		svc := newVolumeTestService(t)
+		bound(svc)
+		resp, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "bound", Namespace: "ns", Force: true})
+		if err != nil {
+			t.Fatalf("force detach: %v", err)
+		}
+		cleared(resp)
+	})
+	t.Run("missing volume is NotFound", func(t *testing.T) {
+		svc := newVolumeTestService(t)
+		_, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "nope", Namespace: "ns"})
+		if st, ok := status.FromError(err); !ok || st.Code() != codes.NotFound {
+			t.Fatalf("expected NotFound, got %v", err)
+		}
+	})
 }
 
 // denyAuth refuses every verb, standing in for a token pinned elsewhere.
@@ -443,5 +474,47 @@ func TestRetryProvision_RefusesAVolumeWithStorageThatFailedOtherwise(t *testing.
 	_, err := svc.RetryProvisionVolume(ctx, &generated.RetryProvisionVolumeRequest{Name: "data", Namespace: "ns"})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("want FailedPrecondition, got %v", err)
+	}
+}
+
+// bindingRaceStore binds the volume again just before the detach writes.
+type bindingRaceStore struct {
+	store.Store
+	once sync.Once
+}
+
+func (s *bindingRaceStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	if rt == types.ResourceTypeVolume {
+		s.once.Do(func() {
+			var v types.Volume
+			_ = s.Store.UpdateFunc(ctx, rt, ns, name, &v, func() error {
+				v.BoundNode, v.BoundClaim = "n2", "ns/api-1"
+				return nil
+			})
+		})
+	}
+	return s.Store.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// A plain detach must not clear a binding made after it checked for users.
+func TestVolumeServiceDetachRefusesARebind(t *testing.T) {
+	ctx := context.Background()
+	svc := newVolumeTestService(t)
+	seedRawVolume(t, svc, &types.Volume{
+		Name: "vol", Namespace: "ns", StorageClassName: "local", Size: "1Gi", AccessMode: types.AccessModeRWO,
+		Status: types.VolumeStatusAvailable, BoundClaim: "ns/gone", BoundNode: "n1", Handle: "/v",
+	})
+	svc.store = &bindingRaceStore{Store: svc.store}
+
+	_, err := svc.DetachVolume(ctx, &generated.DetachVolumeRequest{Name: "vol", Namespace: "ns"})
+	if st, ok := status.FromError(err); !ok || st.Code() != codes.Aborted {
+		t.Fatalf("expected Aborted, got %v", err)
+	}
+	var v types.Volume
+	if err := svc.store.Get(ctx, types.ResourceTypeVolume, "ns", "vol", &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.BoundNode != "n2" || v.BoundClaim != "ns/api-1" {
+		t.Fatalf("the new binding was cleared: %+v", v)
 	}
 }
