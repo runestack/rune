@@ -3,6 +3,7 @@
 package mountsync
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,33 +28,46 @@ import (
 func TestUnmountFlushesWhenAnotherMountHoldsTheSuperblock(t *testing.T) {
 	requireLoopMount(t)
 
-	for _, tc := range []struct {
-		name      string
-		bare      bool // tear down with a bare umount(2)
-		wantBytes int
-	}{
-		{"bare umount(2) loses the write", true, 0},
-		{"mountsync.Unmount keeps it", false, 90},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir, img, target := heldMountFixture(t)
-
-			// The workload writes and does not fsync.
-			writeManifest(t, target)
-
-			if tc.bare {
+	t.Run("bare umount(2) loses the write", func(t *testing.T) {
+		// Kernel writeback or a sync(2) anywhere on the host can flush the
+		// page before the capture, so one attempt may not show the loss.
+		// The fixture must show it in at least one.
+		const attempts = 5
+		for i := 1; i <= attempts; i++ {
+			var got int
+			ok := t.Run(fmt.Sprintf("attempt %d", i), func(t *testing.T) {
+				dir, img, target := heldMountFixture(t)
+				writeManifest(t, target)
 				if err := unix.Unmount(target, 0); err != nil {
 					t.Fatalf("bare umount: %v", err)
 				}
-			} else if err := Unmount("test", target); err != nil {
-				t.Fatalf("Unmount: %v", err)
+				got = bytesOnDevice(t, dir, img)
+			})
+			if !ok {
+				return
 			}
+			switch got {
+			case 0:
+				return
+			case 90:
+				t.Logf("attempt %d: written back before the capture", i)
+			default:
+				t.Fatalf("recovered %d bytes from the raw device, want 0", got)
+			}
+		}
+		t.Errorf("a bare umount(2) never lost the write in %d attempts: the fixture no longer reproduces the bug", attempts)
+	})
 
-			if got := bytesOnDevice(t, dir, img); got != tc.wantBytes {
-				t.Errorf("recovered %d bytes from the raw device, want %d", got, tc.wantBytes)
-			}
-		})
-	}
+	t.Run("mountsync.Unmount keeps it", func(t *testing.T) {
+		dir, img, target := heldMountFixture(t)
+		writeManifest(t, target)
+		if err := Unmount("test", target); err != nil {
+			t.Fatalf("Unmount: %v", err)
+		}
+		if got := bytesOnDevice(t, dir, img); got != 90 {
+			t.Errorf("recovered %d bytes from the raw device, want 90", got)
+		}
+	})
 }
 
 // heldMountFixture builds the production shape: an ext4 volume mounted
