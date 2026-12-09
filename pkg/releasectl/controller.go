@@ -409,10 +409,15 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 // fails otherwise: planning a store error as "absent" would create over, or
 // skip the ownership check on, whatever is really there.
 func absentOr(err error) (release.LiveState, error) {
-	if errors.Is(err, orchestrator.ErrServiceNotFound) || store.IsNotFoundError(err) {
+	if isAbsent(err) {
 		return release.LiveState{Exists: false}, nil
 	}
 	return release.LiveState{}, err
+}
+
+// isAbsent reports a read or delete that found nothing under the name.
+func isAbsent(err error) bool {
+	return errors.Is(err, orchestrator.ErrServiceNotFound) || store.IsNotFoundError(err)
 }
 
 // --- Applier: materialize/prune/verify against the cluster ---
@@ -765,36 +770,28 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 	// pre-image taken before an earlier Apply of the same ref).
 	_, hadPre := a.pre[ref.Key()]
 	a.capturePreDelete(ctx, ref)
-	alreadyTerminating := false
-	if pi, ok := a.pre[ref.Key()]; ok && pi.Service != nil && pi.Service.Metadata != nil {
-		alreadyTerminating = pi.Service.Metadata.DeletionTimestamp != nil
-	}
-	markPruned := func() {
-		if alreadyTerminating {
-			return
-		}
-		if pi, ok := a.pre[ref.Key()]; ok {
-			pi.Pruned = true
-			a.pre[ref.Key()] = pi
-		}
-	}
 
-	kept, err := a.deleteIfOurs(ctx, ref)
+	outcome, err := a.deleteIfOurs(ctx, ref)
 	if err != nil {
 		return err
 	}
-	if kept {
-		// Nothing was deleted, so a rollback has nothing to restore. Left
-		// here, the pre-image would have Revert recreate our old copy if the
-		// new owner deletes the resource first.
+	switch outcome {
+	case outcomeKept, outcomeGone, outcomeAlreadyDeleting:
+		// This prune deleted nothing, so a rollback has nothing to restore.
+		// Left here, the pre-image would have Revert recreate or rewrite our
+		// old copy over its new owner, or over whoever deleted it first.
 		if !hadPre {
 			delete(a.pre, ref.Key())
 		}
-		a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
-		return nil
-	}
-	if ref.ResourceType == types.ResourceTypeService {
-		markPruned()
+		if outcome == outcomeKept {
+			a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
+		}
+	case outcomeDeleted:
+		// Revert lifts or recreates only a teardown this prune started.
+		if pi, ok := a.pre[ref.Key()]; ok && ref.ResourceType == types.ResourceTypeService {
+			pi.Pruned = true
+			a.pre[ref.Key()] = pi
+		}
 	}
 	return nil
 }
@@ -803,23 +800,40 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 // looked up.
 var errNotOurs = errors.New("not this release's resource")
 
+// deleteOutcome is what deleteIfOurs did with a resource.
+type deleteOutcome int
+
+const (
+	outcomeDeleted deleteOutcome = iota
+	// outcomeKept: another owner holds it now, so it was left alone.
+	outcomeKept
+	// outcomeGone: it was deleted before this delete reached it.
+	outcomeGone
+	// outcomeAlreadyDeleting: a service someone else had already marked for
+	// deletion.
+	outcomeAlreadyDeleting
+)
+
 // deleteIfOurs deletes ref only if it still carries this release's stamp,
 // checked inside the delete's transaction: a lookup before the delete cannot
 // see a newer revision restamp it in between. It reports kept when it left
 // the resource to another owner.
-func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (kept bool, err error) {
+func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteOutcome, error) {
 	check := func(owner *types.OwnedBy) error {
 		if !a.ours(owner) {
 			return errNotOurs
 		}
 		return nil
 	}
+	var err error
+	gone := func(err error) bool { return errors.Is(err, repos.ErrNotFound) }
 	switch ref.ResourceType {
 	case types.ResourceTypeService:
 		// A service already being deleted is not checked: whoever started
 		// that, it ends with the service gone, which is all this wants.
 		// TODO: honor grace period / finalizers via DeletionRequest options.
-		_, err = a.c.orch.DeleteService(ctx, &types.DeletionRequest{
+		var resp *types.DeletionResponse
+		resp, err = a.c.orch.DeleteService(ctx, &types.DeletionRequest{
 			Namespace: ref.Namespace,
 			Name:      ref.Name,
 			Precondition: func(cur *types.Service) error {
@@ -830,6 +844,10 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (kept bo
 				return check(owner)
 			},
 		})
+		if err == nil && resp != nil && resp.AlreadyDeleting {
+			return outcomeAlreadyDeleting, nil
+		}
+		gone = func(err error) bool { return errors.Is(err, orchestrator.ErrServiceNotFound) }
 	case types.ResourceTypeSecret:
 		err = a.c.secrets.DeleteIf(ctx, ref.Namespace, ref.Name, func(cur *types.Secret) error {
 			return check(cur.OwnedBy)
@@ -846,12 +864,17 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (kept bo
 		})
 	default:
 		// Shared cluster kinds are referenced, never deleted.
-		return false, nil
+		return outcomeDeleted, nil
 	}
-	if errors.Is(err, errNotOurs) {
-		return true, nil
+	switch {
+	case err == nil:
+		return outcomeDeleted, nil
+	case errors.Is(err, errNotOurs):
+		return outcomeKept, nil
+	case gone(err):
+		return outcomeGone, nil
 	}
-	return false, err
+	return outcomeDeleted, err
 }
 
 func (a *applier) noteApplied(ref types.OwnerRef, generation, templateGeneration int64) {
@@ -974,10 +997,11 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		}
 		kept := !a.ours(state.OwnedBy)
 		if !kept {
-			kept, err = a.deleteIfOurs(ctx, ref)
+			outcome, err := a.deleteIfOurs(ctx, ref)
 			if err != nil {
 				return err
 			}
+			kept = outcome == outcomeKept
 		}
 		if kept {
 			a.c.log.Info("Not removing a resource another owner now holds", log.Str("resource", ref.Key()))

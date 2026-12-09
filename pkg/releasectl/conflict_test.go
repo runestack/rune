@@ -77,6 +77,8 @@ func (s *conflictStore) UpdateFunc(ctx context.Context, rt types.ResourceType, n
 type storeOrchestrator struct {
 	*orchestrator.FakeOrchestrator
 	st store.Store
+	// deleteErr, when set, fails the next DeleteService.
+	deleteErr error
 }
 
 func (o *storeOrchestrator) GetService(ctx context.Context, ns, name string) (*types.Service, error) {
@@ -112,13 +114,20 @@ func (o *storeOrchestrator) UpdateServiceFunc(ctx context.Context, ns, name stri
 // DeleteService marks the service for deletion as the real orchestrator
 // does, with the precondition checked inside the write.
 func (o *storeOrchestrator) DeleteService(ctx context.Context, req *types.DeletionRequest) (*types.DeletionResponse, error) {
+	if err := o.deleteErr; err != nil {
+		o.deleteErr = nil
+		return nil, err
+	}
 	var fresh types.Service
 	var rejected error
+	already := false
 	err := o.st.UpdateFunc(ctx, types.ResourceTypeService, req.Namespace, req.Name, &fresh, func() error {
+		already = false
 		if fresh.Metadata == nil {
 			fresh.Metadata = &types.ServiceMetadata{}
 		}
 		if fresh.Metadata.DeletionTimestamp != nil {
+			already = true
 			return store.ErrSkipUpdate
 		}
 		if req.Precondition != nil {
@@ -133,7 +142,10 @@ func (o *storeOrchestrator) DeleteService(ctx context.Context, req *types.Deleti
 	if rejected != nil {
 		return nil, rejected
 	}
-	return &types.DeletionResponse{Status: "in_progress"}, err
+	if err != nil && store.IsNotFoundError(err) {
+		return nil, orchestrator.ErrServiceNotFound
+	}
+	return &types.DeletionResponse{Status: "in_progress", AlreadyDeleting: already}, err
 }
 
 func newConflictController(t *testing.T) (*Controller, *conflictStore) {
