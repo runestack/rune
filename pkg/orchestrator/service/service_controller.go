@@ -945,6 +945,11 @@ func (sc *serviceController) ownerFromInstanceEvent(event store.WatchEvent) (nam
 func (sc *serviceController) getServiceForDeletion(ctx context.Context, request *types.DeletionRequest) (*types.Service, error) {
 	var service types.Service
 	if err := sc.store.Get(ctx, types.ResourceTypeService, request.Namespace, request.Name, &service); err != nil {
+		// Only a missing record may read as "not found": callers treat that
+		// as the service being gone, which a failed read is not.
+		if !store.IsNotFoundError(err) {
+			return nil, fmt.Errorf("read service %s/%s for deletion: %w", request.Namespace, request.Name, err)
+		}
 		if request.IgnoreNotFound {
 			return nil, fmt.Errorf("service not found: %s/%s", request.Namespace, request.Name)
 		}
@@ -1042,11 +1047,14 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 	// stamped it loses the CAS race and is treated as idempotent success.
 	taskID := fmt.Sprintf("delete-%s-%s-%d", service.Namespace, service.Name, time.Now().Unix())
 	var fresh types.Service
+	raced := false
 	err := sc.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
+		raced = false
 		if fresh.Metadata == nil {
 			fresh.Metadata = &types.ServiceMetadata{}
 		}
 		if fresh.Metadata.DeletionTimestamp != nil {
+			raced = true
 			return store.ErrSkipUpdate // already tombstoned by a racing re-issue
 		}
 		if request.Precondition != nil {
@@ -1099,6 +1107,9 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		DeletionID: taskID,
 		Status:     "in_progress",
 		Finalizers: deletionOperation.Finalizers,
+		// A racing request tombstoned it first. This one still records an
+		// operation, so the ID it returns can be polled.
+		AlreadyDeleting: raced,
 	}, nil
 }
 
@@ -1222,8 +1233,9 @@ func deletionFinalizerList(service *types.Service) []types.FinalizerType {
 // already-tombstoned service, reusing the existing shim operation if present.
 func (sc *serviceController) inProgressDeletionResponse(ctx context.Context, service *types.Service) *types.DeletionResponse {
 	resp := &types.DeletionResponse{
-		DeletionID: fmt.Sprintf("delete-%s-%s", service.Namespace, service.Name),
-		Status:     "in_progress",
+		DeletionID:      fmt.Sprintf("delete-%s-%s", service.Namespace, service.Name),
+		Status:          "in_progress",
+		AlreadyDeleting: true,
 	}
 	var ops []types.DeletionOperation
 	if err := sc.store.List(ctx, types.ResourceTypeDeletionOperation, service.Namespace, &ops); err == nil {
