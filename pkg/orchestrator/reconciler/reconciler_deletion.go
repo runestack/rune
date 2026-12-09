@@ -233,9 +233,15 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 			continue
 		}
 
-		released, moved := r.releaseVolumeBinding(ctx, v)
+		released, moved, touched := r.releaseVolumeBinding(ctx, v)
 		if released {
 			unbound++
+		}
+		if touched {
+			// Same binding, but written since it was listed: a bind that
+			// shares the volume writes it, and may bring a user not checked.
+			deleteErrs = append(deleteErrs, fmt.Errorf("volume %s changed during teardown; retrying", v.Name))
+			continue
 		}
 		if moved {
 			// Bound since it was listed; its users were not checked.
@@ -281,14 +287,20 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 }
 
 // releaseVolumeBinding clears v's binding on the record as stored, only if
-// it is still the binding v was listed with. moved reports that it is not:
-// the volume was bound since, by an instance whose use was never checked.
-func (r *Reconciler) releaseVolumeBinding(ctx context.Context, v *types.Volume) (released, moved bool) {
+// it is still the binding v was listed with and the row is unchanged since.
+// moved reports that the binding changed: the volume was bound since, by an
+// instance whose use was never checked. touched reports the same binding
+// rewritten, which a bind that shares the volume does.
+func (r *Reconciler) releaseVolumeBinding(ctx context.Context, v *types.Volume) (released, moved, touched bool) {
 	var stored types.Volume
 	err := r.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
-		released, moved = false, false // UpdateFunc re-runs this on a conflict
+		released, moved, touched = false, false, false // UpdateFunc re-runs this on a conflict
 		if stored.BoundNode != v.BoundNode || stored.BoundClaim != v.BoundClaim {
 			moved = true
+			return store.ErrSkipUpdate
+		}
+		if !stored.UpdatedAt.Equal(v.UpdatedAt) {
+			touched = true
 			return store.ErrSkipUpdate
 		}
 		if stored.BoundNode == "" && stored.BoundClaim == "" {
@@ -305,9 +317,9 @@ func (r *Reconciler) releaseVolumeBinding(ctx context.Context, v *types.Volume) 
 	if err != nil {
 		r.logger.Warn("Failed to release volume bind state during teardown",
 			log.Str("volume", v.Name), log.Err(err))
-		return false, false
+		return false, false, false
 	}
-	return released, moved
+	return released, moved, touched
 }
 
 // setTeardownWait records on the tombstoned service why its teardown is

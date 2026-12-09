@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -85,6 +86,32 @@ func TestCleanupServiceVolumesLeavesARebindAlone(t *testing.T) {
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "shared", &v))
 	assert.Equal(t, "default/web-0", v.BoundClaim, "the new binding stays")
 	assert.Equal(t, "node-a", v.BoundNode)
+}
+
+// A bind that shares the volume rewrites its row without moving the
+// binding, and may bring a user teardown did not see. Teardown retries
+// rather than unbinding, for a volume it does not own as well.
+func TestCleanupServiceVolumesRetriesAfterASharingBind(t *testing.T) {
+	ctx := context.Background()
+	ts := store.NewTestStore()
+	vol := &types.Volume{ID: "v-4", Name: "shared", Namespace: "default", Handle: "/data/shared",
+		Status: types.VolumeStatusBound, BoundNode: "node-a", BoundClaim: "default/api-0"}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", vol.Name, vol))
+	inst := &types.Instance{ID: "i-1", Name: "api-0", Namespace: "default", ServiceName: "api", ServiceID: "svc"}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeInstance, "default", inst.Name, inst))
+
+	share := func() {
+		var v types.Volume
+		require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "shared", &v))
+		v.UpdatedAt = v.UpdatedAt.Add(time.Second)
+		require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "shared", &v))
+	}
+	r := &Reconciler{store: &interleavingStore{Store: ts, before: share}, logger: log.NewLogger()}
+	assert.Error(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}))
+
+	var v types.Volume
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "shared", &v))
+	assert.Equal(t, "node-a", v.BoundNode, "the binding stays until the next pass checks its users")
 }
 
 // Tearing a service down must not unbind a volume another service's
