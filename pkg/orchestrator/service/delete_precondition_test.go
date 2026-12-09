@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator/health"
@@ -19,9 +20,14 @@ import (
 type afterGetStore struct {
 	*store.TestStore
 	afterGet func()
+	// getErr, when set, fails service reads.
+	getErr error
 }
 
 func (s *afterGetStore) Get(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}) error {
+	if s.getErr != nil && rt == types.ResourceTypeService {
+		return s.getErr
+	}
 	err := s.TestStore.Get(ctx, rt, ns, name, target)
 	if f := s.afterGet; f != nil && rt == types.ResourceTypeService {
 		s.afterGet = nil
@@ -106,4 +112,53 @@ func TestDeleteService_PreconditionSkippedForAServiceAlreadyBeingDeleted(t *test
 	var got types.Service
 	require.NoError(t, st.TestStore.Get(ctx, types.ResourceTypeService, "default", "svc", &got))
 	assert.NotNil(t, got.Metadata.DeletionTimestamp, "the service is still being deleted")
+}
+
+// A delete that finds the service already being deleted started nothing, and
+// says so, whether the tombstone was there when it read the service or landed
+// between that read and its own write.
+func TestDeleteService_ReportsATeardownAlreadyUnderWay(t *testing.T) {
+	t.Run("fresh", func(t *testing.T) {
+		ctx, _, controller := setupPreconditionTest(t)
+		resp, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc"})
+		require.NoError(t, err)
+		assert.False(t, resp.AlreadyDeleting)
+	})
+	t.Run("tombstoned before the read", func(t *testing.T) {
+		ctx, _, controller := setupPreconditionTest(t)
+		_, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc"})
+		require.NoError(t, err)
+		resp, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc"})
+		require.NoError(t, err)
+		assert.True(t, resp.AlreadyDeleting)
+	})
+	t.Run("tombstoned after the read", func(t *testing.T) {
+		ctx, st, controller := setupPreconditionTest(t)
+		st.afterGet = func() {
+			var cur types.Service
+			require.NoError(t, st.TestStore.Get(ctx, types.ResourceTypeService, "default", "svc", &cur))
+			md := *cur.Metadata
+			now := time.Now()
+			md.DeletionTimestamp = &now
+			cur.Metadata = &md
+			require.NoError(t, st.TestStore.Update(ctx, types.ResourceTypeService, "default", "svc", &cur))
+		}
+		resp, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc"})
+		require.NoError(t, err)
+		assert.True(t, resp.AlreadyDeleting)
+		_, err = controller.GetDeletionStatus(ctx, "default", resp.DeletionID)
+		assert.NoError(t, err, "the returned deletion ID cannot be polled")
+	})
+}
+
+// A read that fails is not a missing service: callers treat "not found" as
+// the service being gone.
+func TestDeleteService_AFailedReadIsNotNotFound(t *testing.T) {
+	ctx, st, controller := setupPreconditionTest(t)
+	st.getErr = errors.New("failed to get resource: disk failed")
+
+	_, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc"})
+	require.Error(t, err)
+	assert.False(t, store.IsNotFoundError(err), "%v", err)
+	assert.ErrorIs(t, err, st.getErr)
 }

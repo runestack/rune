@@ -230,6 +230,13 @@ func (fo *FakeOrchestrator) DeleteService(ctx context.Context, request *types.De
 	defer fo.mu.Unlock()
 	key := request.Namespace + "/" + request.Name
 	if svc, ok := fo.services[key]; ok && fo.tombstoneOnDelete {
+		if svc.Metadata != nil && svc.Metadata.DeletionTimestamp != nil {
+			return &types.DeletionResponse{
+				DeletionID:      "fake-deletion-" + request.Name,
+				Status:          "in_progress",
+				AlreadyDeleting: true,
+			}, nil
+		}
 		now := time.Now()
 		if svc.Metadata == nil {
 			svc.Metadata = &types.ServiceMetadata{}

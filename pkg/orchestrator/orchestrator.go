@@ -546,7 +546,22 @@ func (o *orchestrator) UpdateService(ctx context.Context, service *types.Service
 }
 
 func (o *orchestrator) DeleteService(ctx context.Context, request *types.DeletionRequest) (*types.DeletionResponse, error) {
-	return o.serviceController.DeleteService(ctx, request)
+	// The controller reports a missing service by message. Only that becomes
+	// ErrServiceNotFound: a precondition's refusal or a validation failure
+	// worded "… not found" must not read as the service being gone.
+	req := *request
+	var refused error
+	if pre := request.Precondition; pre != nil {
+		req.Precondition = func(svc *types.Service) error {
+			refused = pre(svc)
+			return refused
+		}
+	}
+	resp, err := o.serviceController.DeleteService(ctx, &req)
+	if err != nil && refused == nil && !types.IsValidationError(err) && store.IsNotFoundError(err) {
+		return resp, fmt.Errorf("%w: %s/%s", ErrServiceNotFound, request.Namespace, request.Name)
+	}
+	return resp, err
 }
 
 func (o *orchestrator) GetService(ctx context.Context, namespace, name string) (*types.Service, error) {

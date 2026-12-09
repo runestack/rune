@@ -2,20 +2,28 @@ package releasectl
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
-// restampTarget is a resource a newer revision of the release restamps
-// between a prune's or revert's lookup and its delete.
+// restampTarget is a resource another writer changes between a prune's or
+// revert's lookup and its delete.
 type restampTarget struct {
 	kind    types.ResourceType
 	create  func(t *testing.T, c *Controller, owner *types.OwnedBy)
 	restamp func(t *testing.T, cs *conflictStore, owner *types.OwnedBy)
-	exists  func(c *Controller) error
+	// beforeDelete runs f once, after the lookup and the pre-image capture,
+	// as the delete reaches the store.
+	beforeDelete func(cs *conflictStore, f func())
+	// exists is nil while the resource stands and is not being deleted.
+	exists func(c *Controller) error
 }
+
+func atDeleteFunc(cs *conflictStore, f func()) { cs.beforeDeleteFunc = f }
 
 func restampTargets() []restampTarget {
 	ctx := context.Background()
@@ -32,7 +40,8 @@ func restampTargets() []restampTarget {
 				cur.OwnedBy = owner
 				require.NoError(t, cs.BadgerStore.Update(ctx, types.ResourceTypeConfigmap, "default", "cfg", &cur))
 			},
-			exists: func(c *Controller) error { _, err := c.configs.Get(ctx, "default", "cfg"); return err },
+			beforeDelete: atDeleteFunc,
+			exists:       func(c *Controller) error { _, err := c.configs.Get(ctx, "default", "cfg"); return err },
 		},
 		{
 			kind: types.ResourceTypeSecret,
@@ -46,7 +55,8 @@ func restampTargets() []restampTarget {
 				cur.OwnedBy = owner
 				require.NoError(t, cs.BadgerStore.Update(ctx, types.ResourceTypeSecret, "default", "cfg", &cur))
 			},
-			exists: func(c *Controller) error { _, err := c.secrets.Get(ctx, "default", "cfg"); return err },
+			beforeDelete: atDeleteFunc,
+			exists:       func(c *Controller) error { _, err := c.secrets.Get(ctx, "default", "cfg"); return err },
 		},
 		{
 			kind: types.ResourceTypeVolume,
@@ -60,7 +70,38 @@ func restampTargets() []restampTarget {
 				cur.OwnedBy = owner
 				require.NoError(t, cs.BadgerStore.Update(ctx, types.ResourceTypeVolume, "default", "cfg", &cur))
 			},
-			exists: func(c *Controller) error { _, err := c.volumes.Get(ctx, "default", "cfg"); return err },
+			beforeDelete: atDeleteFunc,
+			exists:       func(c *Controller) error { _, err := c.volumes.Get(ctx, "default", "cfg"); return err },
+		},
+		{
+			// A service is deleted by tombstoning it, so the write lands inside
+			// the tombstone's UpdateFunc and makes it retry on a fresh read.
+			kind: types.ResourceTypeService,
+			create: func(t *testing.T, c *Controller, owner *types.OwnedBy) {
+				_ = c.orch.(*storeOrchestrator).st.Delete(ctx, types.ResourceTypeService, "default", "cfg")
+				require.NoError(t, c.orch.CreateService(ctx, &types.Service{ID: "cfg-id", Name: "cfg", Namespace: "default",
+					Image: "nginx:1", Scale: 1, Metadata: &types.ServiceMetadata{OwnedBy: owner}}))
+			},
+			restamp: func(t *testing.T, cs *conflictStore, owner *types.OwnedBy) {
+				var cur types.Service
+				require.NoError(t, cs.BadgerStore.Get(ctx, types.ResourceTypeService, "default", "cfg", &cur))
+				cur.Metadata.OwnedBy = owner
+				require.NoError(t, cs.BadgerStore.Update(ctx, types.ResourceTypeService, "default", "cfg", &cur))
+			},
+			beforeDelete: func(cs *conflictStore, f func()) {
+				cs.injectFor = types.ResourceTypeService
+				cs.inject = f
+			},
+			exists: func(c *Controller) error {
+				svc, err := c.orch.GetService(ctx, "default", "cfg")
+				if err != nil {
+					return err
+				}
+				if svc.Metadata != nil && svc.Metadata.DeletionTimestamp != nil {
+					return errors.New("being deleted")
+				}
+				return nil
+			},
 		},
 	}
 }
@@ -83,63 +124,13 @@ func TestApplier_KeepsWhatANewerRevisionRestampsBeforeTheDelete(t *testing.T) {
 			t.Run(string(tg.kind)+"/"+name, func(t *testing.T) {
 				c, cs := newConflictController(t)
 				tg.create(t, c, &older)
-				cs.beforeDeleteFunc = func() { tg.restamp(t, cs, &newer) }
+				tg.beforeDelete(cs, func() { tg.restamp(t, cs, &newer) })
 
 				require.NoError(t, step(&applier{c: c, stamp: older}))
 				require.NoError(t, tg.exists(c), "the newer revision's %s was deleted", tg.kind)
 			})
 		}
 	}
-}
-
-// The same race for a service: revision 2 restamps it after the lookup, and
-// the write that marks it for deletion must see that.
-func TestApplier_KeepsAServiceANewerRevisionRestampsBeforeTheDelete(t *testing.T) {
-	older, newer := appStamp, appStamp
-	older.Revision, newer.Revision = 1, 2
-	ref := svcRef("default", "web")
-	steps := map[string]func(a *applier) error{
-		"prune": func(a *applier) error { return a.Prune(context.Background(), ref) },
-		"revert": func(a *applier) error {
-			a.pre = map[string]preImage{ref.Key(): {Existed: false}}
-			return a.Revert(context.Background(), ref)
-		},
-	}
-	for name, step := range steps {
-		t.Run(name, func(t *testing.T) {
-			c, cs := newConflictController(t)
-			ctx := context.Background()
-			require.NoError(t, c.orch.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
-				Image: "nginx:1", Scale: 1, Metadata: &types.ServiceMetadata{OwnedBy: &older}}))
-			cs.injectFor = types.ResourceTypeService
-			cs.inject = func() {
-				var cur types.Service
-				require.NoError(t, cs.BadgerStore.Get(ctx, types.ResourceTypeService, "default", "web", &cur))
-				cur.Metadata.OwnedBy = &newer
-				require.NoError(t, cs.BadgerStore.Update(ctx, types.ResourceTypeService, "default", "web", &cur))
-			}
-
-			require.NoError(t, step(&applier{c: c, stamp: older}))
-			svc, err := c.orch.GetService(ctx, "default", "web")
-			require.NoError(t, err)
-			require.Nil(t, svc.Metadata.DeletionTimestamp, "the newer revision's service was marked for deletion")
-		})
-	}
-}
-
-func TestApplier_DeletesAServiceThatIsStillOurs(t *testing.T) {
-	older := appStamp
-	older.Revision = 1
-	ref := svcRef("default", "web")
-	c, _ := newConflictController(t)
-	ctx := context.Background()
-	require.NoError(t, c.orch.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default",
-		Image: "nginx:1", Scale: 1, Metadata: &types.ServiceMetadata{OwnedBy: &older}}))
-
-	require.NoError(t, (&applier{c: c, stamp: older}).Prune(ctx, ref))
-	svc, err := c.orch.GetService(ctx, "default", "web")
-	require.NoError(t, err)
-	require.NotNil(t, svc.Metadata.DeletionTimestamp, "prune left its own service")
 }
 
 // The control: with no restamp, the same calls do delete.
@@ -174,7 +165,7 @@ func TestApplier_ARollbackLeavesWhatAPruneKept(t *testing.T) {
 		t.Run(string(tg.kind)+"/adopted", func(t *testing.T) {
 			c, cs := newConflictController(t)
 			tg.create(t, c, &older)
-			cs.beforeDeleteFunc = func() { tg.restamp(t, cs, &newer) }
+			tg.beforeDelete(cs, func() { tg.restamp(t, cs, &newer) })
 			a := &applier{c: c, stamp: older}
 			require.NoError(t, a.Prune(context.Background(), ref))
 
@@ -183,7 +174,7 @@ func TestApplier_ARollbackLeavesWhatAPruneKept(t *testing.T) {
 		t.Run(string(tg.kind)+"/adopted-then-deleted", func(t *testing.T) {
 			c, cs := newConflictController(t)
 			tg.create(t, c, &older)
-			cs.beforeDeleteFunc = func() { tg.restamp(t, cs, &newer) }
+			tg.beforeDelete(cs, func() { tg.restamp(t, cs, &newer) })
 			a := &applier{c: c, stamp: older}
 			require.NoError(t, a.Prune(context.Background(), ref))
 			require.NoError(t, cs.BadgerStore.Delete(context.Background(), tg.kind, "default", "cfg"))
@@ -192,6 +183,57 @@ func TestApplier_ARollbackLeavesWhatAPruneKept(t *testing.T) {
 			require.Error(t, tg.exists(c), "the rollback recreated the %s the new owner deleted", tg.kind)
 		})
 	}
+}
+
+// Someone else deletes the resource after the prune captured it. The prune
+// has nothing left to do, and a rollback must not bring it back.
+func TestApplier_APruneOfWhatVanishedRestoresNothing(t *testing.T) {
+	older := appStamp
+	older.Revision = 1
+	for _, tg := range restampTargets() {
+		ref := types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"}
+		t.Run(string(tg.kind), func(t *testing.T) {
+			c, cs := newConflictController(t)
+			tg.create(t, c, &older)
+			tg.beforeDelete(cs, func() {
+				require.NoError(t, cs.BadgerStore.Delete(context.Background(), tg.kind, "default", "cfg"))
+			})
+			a := &applier{c: c, stamp: older}
+			require.NoError(t, a.Prune(context.Background(), ref))
+			require.NotContains(t, a.pre, ref.Key())
+
+			require.NoError(t, a.Revert(context.Background(), ref))
+			require.Error(t, tg.exists(c), "the rollback recreated the %s someone else deleted", tg.kind)
+		})
+	}
+}
+
+// Someone else starts deleting the service after the prune captured it. The
+// teardown is theirs, so a rollback must not lift it.
+func TestApplier_ARollbackLeavesATeardownStartedDuringThePrune(t *testing.T) {
+	older := appStamp
+	older.Revision = 1
+	tg := restampTargets()[3]
+	require.Equal(t, types.ResourceTypeService, tg.kind)
+	ref := types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"}
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	tg.create(t, c, &older)
+	tg.beforeDelete(cs, func() {
+		var cur types.Service
+		require.NoError(t, cs.BadgerStore.Get(ctx, types.ResourceTypeService, "default", "cfg", &cur))
+		now := time.Now()
+		cur.Metadata.DeletionTimestamp = &now
+		require.NoError(t, cs.BadgerStore.Update(ctx, types.ResourceTypeService, "default", "cfg", &cur))
+	})
+	a := &applier{c: c, stamp: older}
+	require.NoError(t, a.Prune(ctx, ref))
+	require.NotContains(t, a.pre, ref.Key(), "the prune kept a pre-image for a teardown it did not start")
+
+	require.NoError(t, a.Revert(ctx, ref))
+	svc, err := c.orch.GetService(ctx, "default", "cfg")
+	require.NoError(t, err)
+	require.NotNil(t, svc.Metadata.DeletionTimestamp, "the rollback lifted someone else's teardown")
 }
 
 // A refused prune drops only the pre-image it took itself. One an earlier
@@ -203,11 +245,28 @@ func TestApplier_ARefusedPruneKeepsAnEarlierPreImage(t *testing.T) {
 	tg := restampTargets()[0]
 	ref := types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"}
 	tg.create(t, c, &older)
-	cs.beforeDeleteFunc = func() { tg.restamp(t, cs, &newer) }
+	tg.beforeDelete(cs, func() { tg.restamp(t, cs, &newer) })
 	earlier := preImage{Existed: false}
 	a := &applier{c: c, stamp: older, pre: map[string]preImage{ref.Key(): earlier}}
 
 	require.NoError(t, a.Prune(context.Background(), ref))
 	require.Contains(t, a.pre, ref.Key())
 	require.Equal(t, earlier, a.pre[ref.Key()])
+}
+
+// A delete that fails is not a service that is gone, however the error is
+// worded: the prune must fail and keep its pre-image, so nothing is orphaned.
+func TestApplier_APruneWhoseDeleteFailsIsNotDone(t *testing.T) {
+	older := appStamp
+	older.Revision = 1
+	tg := restampTargets()[3]
+	ref := types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"}
+	c, _ := newConflictController(t)
+	tg.create(t, c, &older)
+	c.orch.(*storeOrchestrator).deleteErr = errors.New("service not found: failed to get resource: disk failed")
+
+	a := &applier{c: c, stamp: older}
+	require.Error(t, a.Prune(context.Background(), ref))
+	require.Contains(t, a.pre, ref.Key())
+	require.NoError(t, tg.exists(c))
 }

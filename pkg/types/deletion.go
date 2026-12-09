@@ -193,4 +193,8 @@ type DeletionResponse struct {
 
 	// Finalizers that will be executed
 	Finalizers []Finalizer `json:"finalizers,omitempty"`
+
+	// AlreadyDeleting reports that the service was already marked for
+	// deletion when this request reached it, so this request started nothing.
+	AlreadyDeleting bool `json:"already_deleting,omitempty"`
 }
