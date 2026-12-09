@@ -221,3 +221,22 @@ func (r *VolumeRepo) Delete(ctx context.Context, namespace, name string) error {
 	}
 	return r.base.Delete(ctx, namespace, name)
 }
+
+// DeleteIf deletes the volume row only if check accepts it as stored, checked
+// inside the delete's transaction; a check error aborts the delete.
+func (r *VolumeRepo) DeleteIf(ctx context.Context, namespace, name string, check func(current *types.Volume) error) error {
+	if namespace == "" || name == "" {
+		return fmt.Errorf("volume: namespace and name are required")
+	}
+	var stored types.Volume
+	var checkErr error
+	err := r.base.core.DeleteFunc(ctx, types.ResourceTypeVolume, namespace, name, &stored, func() error {
+		cur := stored
+		checkErr = check(&cur)
+		return checkErr
+	})
+	if err != nil && checkErr == nil && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}

@@ -128,15 +128,19 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	}
 
 	if opts.Purge {
-		// Still check-then-delete: the store has no conditional delete.
-		cur, err := c.releases.GetByName(ctx, namespace, name)
-		if err != nil {
-			return fmt.Errorf("look up release %s/%s before purge: %w", namespace, name, err)
+		err := c.releases.DeleteIf(ctx, namespace, name, func(cur *types.Release) error {
+			if cur.Operation != op {
+				return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
+			}
+			return nil
+		})
+		if errors.Is(err, repos.ErrNotFound) {
+			return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
 		}
-		if cur.Operation != op {
-			return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
+		if err != nil && !errors.Is(err, release.ErrReleaseConflict) {
+			return fmt.Errorf("purge release %s/%s: %w", namespace, name, err)
 		}
-		return c.releases.Delete(ctx, namespace, name)
+		return err
 	}
 
 	// Soft tombstone: clear the owned set (everything was pruned) and mark

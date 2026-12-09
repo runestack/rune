@@ -185,6 +185,26 @@ func (r *SecretRepo) Delete(ctx context.Context, namespace, name string) error {
 	return r.base.core.Delete(ctx, types.ResourceTypeSecret, namespace, name)
 }
 
+// DeleteIf deletes the secret only if check accepts it as stored, checked
+// inside the delete's transaction; a check error aborts the delete.
+func (r *SecretRepo) DeleteIf(ctx context.Context, namespace, name string, check func(current *types.Secret) error) error {
+	var stored types.StoredSecret
+	var checkErr error
+	err := r.base.core.DeleteFunc(ctx, types.ResourceTypeSecret, namespace, name, &stored, func() error {
+		cur, err := r.decryptSecret(stored)
+		if err != nil {
+			checkErr = err
+			return err
+		}
+		checkErr = check(cur)
+		return checkErr
+	})
+	if err != nil && checkErr == nil && store.IsNotFoundError(err) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}
+
 // ListVersions returns every historical version of a secret, decrypted, in
 // descending Version order. Useful for `rune secret versions`.
 //

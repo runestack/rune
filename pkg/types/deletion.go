@@ -165,6 +165,13 @@ type DeletionRequest struct {
 	// AbandonFinalizers clears the remaining finalizers of a service that is
 	// already being deleted. Rejected for a service that is not.
 	AbandonFinalizers bool `json:"abandon_finalizers,omitempty"`
+
+	// Precondition, when set, must accept the service as stored for it to be
+	// marked for deletion. It runs inside the write that marks it, so it also
+	// sees a change made since the caller read the service; its error aborts
+	// the delete and nothing is written. In-process callers only: the API
+	// never sets it.
+	Precondition func(*Service) error `json:"-"`
 }
 
 // DeletionResponse represents the response from a deletion request

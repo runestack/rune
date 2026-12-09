@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/runestack/rune/pkg/crypto"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator"
 	"github.com/runestack/rune/pkg/release"
@@ -25,8 +27,10 @@ type conflictStore struct {
 	// after injectSkip of them.
 	injectFor  types.ResourceType
 	injectSkip int
-	// onDelete, when set, runs once before the next Delete.
-	onDelete func()
+	// beforeDeleteFunc, when set, runs once before the next DeleteFunc, of
+	// type deleteFuncFor if that is set.
+	beforeDeleteFunc func()
+	deleteFuncFor    types.ResourceType
 	// volumeGetErr, when set, fails volume reads after the first
 	// volumeGetsOK of them.
 	volumeGetErr error
@@ -43,12 +47,12 @@ func (s *conflictStore) Get(ctx context.Context, rt types.ResourceType, ns, name
 	return s.BadgerStore.Get(ctx, rt, ns, name, target)
 }
 
-func (s *conflictStore) Delete(ctx context.Context, rt types.ResourceType, ns, name string) error {
-	if f := s.onDelete; f != nil {
-		s.onDelete = nil
+func (s *conflictStore) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error, opts ...store.UpdateOption) error {
+	if f := s.beforeDeleteFunc; f != nil && (s.deleteFuncFor == "" || s.deleteFuncFor == rt) {
+		s.beforeDeleteFunc = nil
 		f()
 	}
-	return s.BadgerStore.Delete(ctx, rt, ns, name)
+	return s.BadgerStore.DeleteFunc(ctx, rt, ns, name, target, check, opts...)
 }
 
 func (s *conflictStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
@@ -105,10 +109,42 @@ func (o *storeOrchestrator) UpdateServiceFunc(ctx context.Context, ns, name stri
 	return err
 }
 
+// DeleteService marks the service for deletion as the real orchestrator
+// does, with the precondition checked inside the write.
+func (o *storeOrchestrator) DeleteService(ctx context.Context, req *types.DeletionRequest) (*types.DeletionResponse, error) {
+	var fresh types.Service
+	var rejected error
+	err := o.st.UpdateFunc(ctx, types.ResourceTypeService, req.Namespace, req.Name, &fresh, func() error {
+		if fresh.Metadata == nil {
+			fresh.Metadata = &types.ServiceMetadata{}
+		}
+		if fresh.Metadata.DeletionTimestamp != nil {
+			return store.ErrSkipUpdate
+		}
+		if req.Precondition != nil {
+			if rejected = req.Precondition(&fresh); rejected != nil {
+				return rejected
+			}
+		}
+		now := time.Now()
+		fresh.Metadata.DeletionTimestamp = &now
+		return nil
+	})
+	if rejected != nil {
+		return nil, rejected
+	}
+	return &types.DeletionResponse{Status: "in_progress"}, err
+}
+
 func newConflictController(t *testing.T) (*Controller, *conflictStore) {
 	t.Helper()
+	kek, err := crypto.RandomBytes(32)
+	require.NoError(t, err)
 	bs := store.NewBadgerStoreWithOptions(log.NewTestLogger(), store.StoreOptions{
-		ConfigLimits: store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256},
+		ConfigLimits:            store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256},
+		SecretLimits:            store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256},
+		KEKBytes:                kek,
+		SecretEncryptionEnabled: true,
 	})
 	require.NoError(t, bs.Open(t.TempDir()))
 	t.Cleanup(func() { _ = bs.Close() })
