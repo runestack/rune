@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/api/authctx"
 	"github.com/runestack/rune/pkg/api/generated"
@@ -516,5 +517,159 @@ func TestVolumeServiceDetachRefusesARebind(t *testing.T) {
 	}
 	if v.BoundNode != "n2" || v.BoundClaim != "ns/api-1" {
 		t.Fatalf("the new binding was cleared: %+v", v)
+	}
+}
+
+// deleteFixture seeds volume ns/data bound to n1 for instance ns/api-0,
+// which is in userStatus.
+func deleteFixture(t *testing.T, userStatus types.InstanceStatus) *VolumeService {
+	t.Helper()
+	svc := newVolumeTestService(t)
+	seedRawVolume(t, svc, &types.Volume{
+		Name: "data", Namespace: "ns", StorageClassName: "local", Size: "1Gi", AccessMode: types.AccessModeRWO,
+		Status: types.VolumeStatusAvailable, BoundClaim: "ns/api-0", BoundNode: "n1", Handle: "/v",
+	})
+	in := &types.Instance{ID: "id-0", Name: "api-0", Namespace: "ns", NodeID: "n1", Status: userStatus}
+	if err := svc.store.Create(context.Background(), types.ResourceTypeInstance, "ns", in.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	return svc
+}
+
+// storedDeleteFixture returns ns/data as stored, and whether it exists.
+func storedDeleteFixture(t *testing.T, svc *VolumeService) (types.Volume, bool) {
+	t.Helper()
+	var v types.Volume
+	err := svc.store.Get(context.Background(), types.ResourceTypeVolume, "ns", "data", &v)
+	if err != nil && !store.IsNotFoundError(err) {
+		t.Fatal(err)
+	}
+	return v, err == nil
+}
+
+func wantCode(t *testing.T, err error, want codes.Code) {
+	t.Helper()
+	if st, ok := status.FromError(err); !ok || st.Code() != want {
+		t.Fatalf("expected %s, got %v", want, err)
+	}
+}
+
+func TestVolumeServiceDeleteRefusesWhileInUse(t *testing.T) {
+	svc := deleteFixture(t, types.InstanceStatusRunning)
+	_, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns"})
+	wantCode(t, err, codes.FailedPrecondition)
+	if !strings.Contains(err.Error(), "in use by instance ns/api-0 (Running) on node n1") {
+		t.Fatalf("unexpected message: %v", err)
+	}
+	v, ok := storedDeleteFixture(t, svc)
+	if !ok || v.Status != types.VolumeStatusAvailable {
+		t.Fatalf("a refused delete touched the volume: exists=%v %+v", ok, v)
+	}
+}
+
+func TestVolumeServiceDeleteAllowedWithNoUsers(t *testing.T) {
+	svc := deleteFixture(t, types.InstanceStatusStopped)
+	if _, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns"}); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, ok := storedDeleteFixture(t, svc); ok {
+		t.Fatal("volume still there")
+	}
+}
+
+func TestVolumeServiceDeleteForce(t *testing.T) {
+	for _, st := range []types.InstanceStatus{types.InstanceStatusRunning, types.InstanceStatusStopped} {
+		t.Run(string(st), func(t *testing.T) {
+			svc := deleteFixture(t, st)
+			if _, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns", Force: true}); err != nil {
+				t.Fatalf("force delete: %v", err)
+			}
+			if _, ok := storedDeleteFixture(t, svc); ok {
+				t.Fatal("volume still there")
+			}
+		})
+	}
+}
+
+// A bind that lands after the users check aborts the delete.
+func TestVolumeServiceDeleteRefusesARebind(t *testing.T) {
+	svc := deleteFixture(t, types.InstanceStatusStopped)
+	svc.store = &bindingRaceStore{Store: svc.store}
+	_, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns"})
+	wantCode(t, err, codes.Aborted)
+	v, ok := storedDeleteFixture(t, svc)
+	if !ok || v.BoundClaim != "ns/api-1" || v.Status != types.VolumeStatusAvailable {
+		t.Fatalf("the new binding was disturbed: exists=%v %+v", ok, v)
+	}
+}
+
+func TestVolumeServiceDeleteMissing(t *testing.T) {
+	svc := newVolumeTestService(t)
+	_, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "nope", Namespace: "ns"})
+	wantCode(t, err, codes.NotFound)
+}
+
+// touchRaceStore rewrites the volume, binding unchanged, just before the
+// delete's fence: a bind that keeps the binding as it is.
+type touchRaceStore struct {
+	store.Store
+	once sync.Once
+}
+
+func (s *touchRaceStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	if rt == types.ResourceTypeVolume {
+		s.once.Do(func() {
+			var v types.Volume
+			_ = s.Store.UpdateFunc(ctx, rt, ns, name, &v, func() error {
+				v.UpdatedAt = v.UpdatedAt.Add(time.Second)
+				return nil
+			})
+		})
+	}
+	return s.Store.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+func TestVolumeServiceDeleteRefusesABindThatKeepsTheBinding(t *testing.T) {
+	svc := deleteFixture(t, types.InstanceStatusStopped)
+	svc.store = &touchRaceStore{Store: svc.store}
+	_, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns"})
+	wantCode(t, err, codes.Aborted)
+	if v, ok := storedDeleteFixture(t, svc); !ok || v.Status != types.VolumeStatusAvailable {
+		t.Fatalf("the volume was disturbed: exists=%v %+v", ok, v)
+	}
+}
+
+// statusAtDeleteStore records the volume's status when it is deleted.
+type statusAtDeleteStore struct {
+	store.Store
+	seen types.VolumeStatus
+}
+
+func (s *statusAtDeleteStore) Delete(ctx context.Context, rt types.ResourceType, ns, name string) error {
+	if rt == types.ResourceTypeVolume {
+		var v types.Volume
+		if err := s.Store.Get(ctx, rt, ns, name, &v); err == nil {
+			s.seen = v.Status
+		}
+	}
+	return s.Store.Delete(ctx, rt, ns, name)
+}
+
+// A plain delete fences the volume before deleting it, so a bind that
+// comes after its check is refused.
+func TestVolumeServiceDeleteFencesFirst(t *testing.T) {
+	rec := &statusAtDeleteStore{Store: store.NewTestStoreWithOptions(store.StoreOptions{
+		ConfigLimits: store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256},
+	})}
+	svc := NewVolumeService(rec, log.GetDefaultLogger())
+	seedRawVolume(t, svc, &types.Volume{
+		Name: "data", Namespace: "ns", StorageClassName: "local", Size: "1Gi", AccessMode: types.AccessModeRWO,
+		Status: types.VolumeStatusAvailable, BoundClaim: "ns/api-0", BoundNode: "n1", Handle: "/v",
+	})
+	if _, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns"}); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if rec.seen != types.VolumeStatusReleased {
+		t.Fatalf("deleted while %q; want it fenced as Released first", rec.seen)
 	}
 }

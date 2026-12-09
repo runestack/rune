@@ -118,6 +118,7 @@ func newVolumeGetCmd() *cobra.Command {
 
 func newVolumeDeleteCmd() *cobra.Command {
 	var ns string
+	var force bool
 	cmd := &cobra.Command{
 		Use:     "delete <name>",
 		Aliases: []string{"remove", "rm"},
@@ -125,7 +126,10 @@ func newVolumeDeleteCmd() *cobra.Command {
 		Long: `Delete the named Volume row. The driver's reclaimPolicy then determines
 whether the underlying storage is destroyed (delete) or left in place
 (retain). Operator-owned volumes (no OwnerService) follow the row's own
-reclaimPolicy.`,
+reclaimPolicy.
+
+Deleting unmounts the volume, so it is refused while an instance that may
+be running uses it. Pass --force to delete it anyway (data-loss risk).`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ns = effectiveCmdNS(ns)
@@ -134,7 +138,7 @@ reclaimPolicy.`,
 				return err
 			}
 			defer api.Close()
-			if err := client.NewVolumeClient(api).DeleteVolume(ns, args[0]); err != nil {
+			if err := client.NewVolumeClient(api).DeleteVolume(ns, args[0], force); err != nil {
 				return err
 			}
 			fmt.Printf("Volume %s/%s deleted\n", ns, args[0])
@@ -142,6 +146,7 @@ reclaimPolicy.`,
 		},
 	}
 	cmd.Flags().StringVarP(&ns, "namespace", "n", "default", "Namespace")
+	cmd.Flags().BoolVar(&force, "force", false, "Delete even while an instance uses the volume (data-loss risk)")
 	return cmd
 }
 
@@ -152,12 +157,12 @@ func newVolumeDetachCmd() *cobra.Command {
 	var force bool
 	cmd := &cobra.Command{
 		Use:   "detach <name>",
-		Short: "Detach a Bound volume so a replacement instance can attach it",
+		Short: "Detach a volume so a replacement instance can attach it",
 		Long: `Detach clears bind state (BoundClaim/BoundNode) on a volume so a
-replacement instance may attach it. Without --force the server
-refuses to disturb a Bound volume; pass --force to override (caller
-assumes responsibility for any data-loss risk if the previous holder
-is still alive).`,
+replacement instance may attach it. Clearing it unmounts the volume on
+its node, so detach refuses while an instance on that node uses the
+volume. --force overrides the check, at the risk of losing data the
+holder is still writing; use it for a holder on a node that is gone.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ns = effectiveCmdNS(ns)
@@ -175,7 +180,7 @@ is still alive).`,
 		},
 	}
 	cmd.Flags().StringVarP(&ns, "namespace", "n", "default", "Namespace")
-	cmd.Flags().BoolVar(&force, "force", false, "Force detach even if the volume is currently Bound (data-loss risk)")
+	cmd.Flags().BoolVar(&force, "force", false, "Detach even while an instance uses the volume (data-loss risk)")
 	return cmd
 }
 

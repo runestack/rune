@@ -386,10 +386,13 @@ func (b *mountBinder) bindVolume(ctx context.Context, vol types.Volume, newClaim
 		if err != nil {
 			return vol, err
 		}
-		if shared || (vol.BoundNode == nodeID && vol.BoundClaim == newClaim) {
-			return vol, nil
+		node, claim := nodeID, newClaim
+		if shared {
+			node, claim = vol.BoundNode, vol.BoundClaim
 		}
-		bound, err := b.writeBinding(ctx, vol, nodeID, newClaim)
+		// Written even when the binding stays as it is: the write is what a
+		// delete racing this bind sees, and it refuses a volume being deleted.
+		bound, err := b.writeBinding(ctx, vol, node, claim)
 		if errors.Is(err, errClaimMoved) {
 			var fresh types.Volume
 			if err := b.store.Get(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &fresh); err != nil {
@@ -414,6 +417,10 @@ func (b *mountBinder) writeBinding(ctx context.Context, vol types.Volume, nodeID
 		wrote = false // UpdateFunc re-runs this on a conflict
 		if stored.BoundNode != vol.BoundNode || stored.BoundClaim != vol.BoundClaim {
 			return errClaimMoved
+		}
+		// A delete marks the volume Released once it has found no users.
+		if stored.Status != types.VolumeStatusAvailable && stored.Status != types.VolumeStatusBound {
+			return fmt.Errorf("volume %s/%s is not ready (status=%s, reason=%q)", stored.Namespace, stored.Name, stored.Status, stored.StatusReason)
 		}
 		stored.BoundNode = nodeID
 		stored.BoundClaim = newClaim
