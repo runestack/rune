@@ -581,11 +581,16 @@ func (s *Subsystem) initialReconcile(ctx context.Context) error {
 		return fmt.Errorf("list volumes: %w", err)
 	}
 	var firstErr error
+	listed := make(map[string]bool, len(vols))
 	for i := range vols {
 		v := vols[i]
+		listed[v.MountKey()] = true
 		if err := s.reconcile(ctx, &v); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if err := s.releaseOrphans(ctx, listed); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	return firstErr
 }
@@ -593,27 +598,57 @@ func (s *Subsystem) initialReconcile(ctx context.Context) error {
 func (s *Subsystem) handle(ctx context.Context, ev store.WatchEvent) error {
 	switch ev.Type {
 	case store.WatchEventCreated, store.WatchEventUpdated:
-		vol, ok := ev.Resource.(*types.Volume)
-		if !ok {
-			return fmt.Errorf("agent.volumes: expected *types.Volume, got %T", ev.Resource)
+		// Act on the volume as stored now, not on the event body. Events
+		// queue while the loop is busy, and the retry tick reconciles from
+		// a fresh listing in between, so an older event (one from before
+		// the volume was bound here, say) would otherwise undo what the
+		// tick just did: a teardown under a running container. The body is
+		// also the writer's own object, shared with other watchers.
+		var vol types.Volume
+		if err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &vol); err != nil {
+			if store.IsNotFoundError(err) {
+				return nil // deleted since; its delete event follows
+			}
+			return fmt.Errorf("agent.volumes: re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
-		return s.reconcile(ctx, vol)
+		return s.reconcile(ctx, &vol)
 	case store.WatchEventDeleted:
-		// Drop any mount tracked for this volume regardless of the
-		// event body shape — the volume row is gone, the operator
-		// (or VolumeController) is responsible for the backing-store
-		// reclaim, but the node-local mount must come down.
-		id := ""
-		if vol, ok := ev.Resource.(*types.Volume); ok {
-			id = vol.MountKey()
+		// A row re-created under the same name may share the mount key and,
+		// usually, the handle (Retain adopts the same disk), so neither the
+		// key nor the old body tells the two apart. Only the store does: if
+		// the row exists, this delete is old news and the live row decides.
+		var vol types.Volume
+		err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &vol)
+		if err != nil && !store.IsNotFoundError(err) {
+			// The retry tick's orphan sweep releases it later.
+			return fmt.Errorf("agent.volumes: re-read deleted volume %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
-		if id == "" {
-			// Some backends omit the body; fall back to looking up
-			// the tracked entry by ev.Name within ev.Namespace.
-			id = s.lookupTrackedID(ev.Namespace, ev.Name)
+		if err != nil {
+			// The row is gone: the node-local mount comes down; reclaiming
+			// the backing store is the volume controller's job.
+			return s.releaseStale(ctx, ev.Namespace, ev.Name, "")
 		}
-		if id == "" {
-			return nil
+		// A re-created row with a new ID has a new mount key; the old
+		// row's mount is tracked under the old one. The live row comes up
+		// first, so an old mount of the same disk is only unmounted, not
+		// detached and attached again.
+		err = s.reconcile(ctx, &vol)
+		if rerr := s.releaseStale(ctx, ev.Namespace, ev.Name, vol.MountKey()); rerr != nil && err == nil {
+			err = rerr
+		}
+		return err
+	default:
+		return nil
+	}
+}
+
+// releaseStale releases every mount tracked for namespace/name except the
+// one under keep: those belong to rows that no longer exist.
+func (s *Subsystem) releaseStale(ctx context.Context, namespace, name, keep string) error {
+	var firstErr error
+	for _, id := range s.trackedIDs(namespace, name) {
+		if id == keep {
+			continue
 		}
 		s.stateMu.Lock()
 		m, tracked := s.mounts[id]
@@ -622,12 +657,49 @@ func (s *Subsystem) handle(ctx context.Context, ev store.WatchEvent) error {
 		}
 		s.stateMu.Unlock()
 		if !tracked {
-			return nil
+			continue
 		}
-		return s.release(ctx, id, m)
-	default:
-		return nil
+		if err := s.release(ctx, id, m); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
+}
+
+// releaseOrphans releases mounts whose row is gone, which a lost or
+// failed delete event would otherwise leave up until runed restarts. listed
+// holds the mount keys of the rows just listed; anything else is checked
+// against the store row by row before it is released, so a short or
+// failed listing cannot tear down a live mount.
+func (s *Subsystem) releaseOrphans(ctx context.Context, listed map[string]bool) error {
+	type ref struct{ ns, name string }
+	var suspects []ref
+	s.stateMu.RLock()
+	for id, m := range s.mounts {
+		if !listed[id] {
+			suspects = append(suspects, ref{m.VolumeNS, m.VolumeName})
+		}
+	}
+	s.stateMu.RUnlock()
+	var firstErr error
+	for _, r := range suspects {
+		var vol types.Volume
+		err := s.cfg.Store.Get(ctx, types.ResourceTypeVolume, r.ns, r.name, &vol)
+		keep := ""
+		switch {
+		case err == nil:
+			keep = vol.MountKey()
+		case !store.IsNotFoundError(err):
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := s.releaseStale(ctx, r.ns, r.name, keep); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // reconcile owns the per-volume decision: should this node have it
@@ -1205,17 +1277,18 @@ func mergeParameters(class, vol map[string]string) map[string]string {
 	return out
 }
 
-// lookupTrackedID finds the in-memory tracking key for a (namespace,
-// name) pair when a delete event arrives without a body. Linear scan
-// is fine: the tracked map is bounded by the per-node binding count,
+// trackedIDs returns the tracking keys of every mount for (namespace,
+// name); more than one when a row was re-created with a new ID. Linear
+// scan is fine: the tracked map is bounded by the per-node binding count,
 // which is small.
-func (s *Subsystem) lookupTrackedID(namespace, name string) string {
+func (s *Subsystem) trackedIDs(namespace, name string) []string {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
+	var ids []string
 	for id, m := range s.mounts {
-		if m.VolumeNS == namespace && m.VolumeName == name {
-			return id
+		if types.NS(m.VolumeNS) == types.NS(namespace) && m.VolumeName == name {
+			ids = append(ids, id)
 		}
 	}
-	return ""
+	return ids
 }

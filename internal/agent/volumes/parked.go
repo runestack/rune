@@ -92,7 +92,14 @@ func (s *Subsystem) unpark(h driver.VolumeHandle) {
 }
 
 // release tears a volume down and parks its disk if it stays attached.
+// Callers drop id from the mount table first.
 func (s *Subsystem) release(ctx context.Context, id string, m trackedMount) error {
+	// Checked before the teardown without holding the lock: safe only
+	// because the run goroutine is the one writer to s.mounts while
+	// running (Stop empties it before draining).
+	if s.diskStillTracked(m.Handle) {
+		return s.unmountOnly(ctx, id, m)
+	}
 	detached, err := s.tearDown(ctx, id, m)
 	if !detached {
 		s.park(id, m, err)
@@ -299,4 +306,39 @@ func (s *Subsystem) loadParked() {
 		s.log.Info("Volume disks recorded by the previous run; adopting those still bound here, releasing the rest",
 			log.Int("disks", len(recs)))
 	}
+}
+
+// diskStillTracked reports whether another tracked mount uses disk h: a row
+// re-created with a new ID adopts its predecessor's disk and mounts it at
+// its own path.
+func (s *Subsystem) diskStillTracked(h driver.VolumeHandle) bool {
+	if h == "" {
+		return false
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	for _, other := range s.mounts {
+		if other.Handle == h {
+			return true
+		}
+	}
+	return false
+}
+
+// unmountOnly takes down this mount's path and nothing else. A full
+// teardown would unmount the disk at every path and detach it, under the
+// other mount that is still using it.
+func (s *Subsystem) unmountOnly(ctx context.Context, id string, m trackedMount) error {
+	if reason, _ := s.unmountBlocked(m.Device, string(m.Target)); reason != "" {
+		s.log.Warn("Not unmounting volume path",
+			log.Str("volume_id", id), log.Str("target", string(m.Target)), log.Str("reason", reason))
+		return nil
+	}
+	if err := m.Driver.Unmount(ctx, s.teardownOpContext(ctx, id, m), m.Target); err != nil {
+		return fmt.Errorf("agent.volumes: unmount %s: %w", id, err)
+	}
+	s.stateMu.Lock()
+	delete(s.lastErr, id)
+	s.stateMu.Unlock()
+	return nil
 }
