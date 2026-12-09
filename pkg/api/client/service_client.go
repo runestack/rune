@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -83,7 +84,7 @@ func (s *ServiceClient) GetService(namespace, name string) (*types.Service, erro
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("service not found: %s/%s", namespace, name)
+			return nil, fmt.Errorf("service %w: %s/%s", ErrNotFound, namespace, name)
 		}
 		s.logger.Error("Failed to get service", log.Err(err), log.Str("name", name))
 		return nil, convertGRPCError("get service", err)
@@ -126,7 +127,7 @@ func (s *ServiceClient) UpdateService(service *types.Service, force bool) error 
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return fmt.Errorf("service not found: %s/%s", service.Namespace, service.Name)
+			return fmt.Errorf("service %w: %s/%s", ErrNotFound, service.Namespace, service.Name)
 		}
 		s.logger.Error("Failed to update service", log.Err(err), log.Str("name", service.Name))
 		return convertGRPCError("update service", err)
@@ -174,7 +175,7 @@ func (s *ServiceClient) DeleteServiceWithRequest(req *generated.DeleteServiceReq
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("service not found: %s/%s", req.Namespace, req.Name)
+			return nil, fmt.Errorf("service %w: %s/%s", ErrNotFound, req.Namespace, req.Name)
 		}
 		s.logger.Error("Failed to delete service", log.Err(err), log.Str("name", req.Name))
 		return nil, convertGRPCError("delete service", err)
@@ -360,7 +361,7 @@ func (s *ServiceClient) RestartService(namespace, name string) (templateGenerati
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return 0, 0, fmt.Errorf("service not found: %s/%s", namespace, name)
+			return 0, 0, fmt.Errorf("service %w: %s/%s", ErrNotFound, namespace, name)
 		}
 		s.logger.Error("Failed to restart service", log.Err(err), log.Str("name", name))
 		return 0, 0, convertGRPCError("restart service", err)
@@ -385,7 +386,7 @@ func (s *ServiceClient) ScaleServiceWithRequest(req *generated.ScaleServiceReque
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("service not found: %s/%s", req.Namespace, req.Name)
+			return nil, fmt.Errorf("service %w: %s/%s", ErrNotFound, req.Namespace, req.Name)
 		}
 		s.logger.Error("Failed to scale service", log.Err(err), log.Str("name", req.Name))
 		return nil, convertGRPCError("scale service", err)
@@ -401,6 +402,10 @@ func (s *ServiceClient) ScaleServiceWithRequest(req *generated.ScaleServiceReque
 	return resp, nil
 }
 
+// ErrNotFound is wrapped by every error for a server NotFound answer. Match it
+// with errors.Is: other failures can carry "not found" in their text.
+var ErrNotFound = errors.New("not found")
+
 // convertGRPCError converts a gRPC error to a more user-friendly error message.
 func convertGRPCError(operation string, err error) error {
 	statusErr, ok := status.FromError(err)
@@ -411,7 +416,7 @@ func convertGRPCError(operation string, err error) error {
 
 	switch statusErr.Code() {
 	case codes.NotFound:
-		return fmt.Errorf("resource not found: %s", statusErr.Message())
+		return fmt.Errorf("resource %w: %s", ErrNotFound, statusErr.Message())
 	case codes.AlreadyExists:
 		return fmt.Errorf("resource already exists: %s", statusErr.Message())
 	case codes.InvalidArgument:

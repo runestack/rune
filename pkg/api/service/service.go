@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -658,6 +659,9 @@ func (s *ServiceService) DeleteService(ctx context.Context, req *generated.Delet
 	if types.IsValidationError(err) {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
+	if errors.Is(err, orchestrator.ErrServiceNotFound) {
+		return nil, status.Errorf(codes.NotFound, "service not found: %s/%s", namespace, req.Name)
+	}
 	if err != nil {
 		s.logger.Error("Failed to delete service", log.Err(err), log.Str("name", req.Name))
 		return nil, status.Errorf(codes.Internal, "failed to delete service: %v", err)
@@ -1020,13 +1024,11 @@ func (s *ServiceService) RestartService(ctx context.Context, req *generated.Rest
 	}, nil
 }
 
-// IsNotFound returns true if the error is a "not found" error.
+// IsNotFound reports a missing record. A store failure that merely says
+// "not found", as Badger's does for a missing value-log file, is not one, and
+// must not be answered as NotFound.
 func IsNotFound(err error) bool {
-	if err == nil {
-		return false
-	}
-	// Check if the error message contains "not found"
-	return strings.Contains(err.Error(), "not found")
+	return errors.Is(err, store.ErrNotFound)
 }
 
 // WatchServices watches services for changes.

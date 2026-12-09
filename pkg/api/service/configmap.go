@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -216,6 +217,9 @@ func (s *ConfigmapService) acquirePatchLock(namespace, name string) *sync.Mutex 
 
 func (s *ConfigmapService) DeleteConfigmap(ctx context.Context, req *generated.DeleteConfigmapRequest) (*generated.Status, error) {
 	if err := s.repo.Delete(ctx, req.Namespace, req.Name); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "configmap not found: %s/%s", req.Namespace, req.Name)
+		}
 		return nil, status.Errorf(codes.Internal, "delete: %v", err)
 	}
 	return &generated.Status{Code: int32(codes.OK)}, nil
