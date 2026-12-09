@@ -254,7 +254,7 @@ func (r *SecretRepo) GetVersionN(ctx context.Context, namespace, name string, ve
 			return s, nil
 		}
 	}
-	return nil, fmt.Errorf("version %d of secret %s/%s not found", version, namespace, name)
+	return nil, fmt.Errorf("version %d of secret %s/%s %w", version, namespace, name, store.ErrNotFound)
 }
 
 // Rollback rewrites the secret to the contents of a prior version, producing
