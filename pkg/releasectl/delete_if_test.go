@@ -3,6 +3,7 @@ package releasectl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -254,19 +255,43 @@ func TestApplier_ARefusedPruneKeepsAnEarlierPreImage(t *testing.T) {
 	require.Equal(t, earlier, a.pre[ref.Key()])
 }
 
-// A delete that fails is not a service that is gone, however the error is
+// A delete that fails is not a resource that is gone, however the error is
 // worded: the prune must fail and keep its pre-image, so nothing is orphaned.
+// Badger reports a missing value-log file as "file with ID: N not found".
 func TestApplier_APruneWhoseDeleteFailsIsNotDone(t *testing.T) {
 	older := appStamp
 	older.Revision = 1
-	tg := restampTargets()[3]
-	ref := types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"}
-	c, _ := newConflictController(t)
-	tg.create(t, c, &older)
-	c.orch.(*storeOrchestrator).deleteErr = errors.New("service not found: failed to get resource: disk failed")
+	failure := errors.New("file with ID: 3 not found")
+	for _, tg := range restampTargets() {
+		t.Run(string(tg.kind), func(t *testing.T) {
+			ref := types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"}
+			c, cs := newConflictController(t)
+			tg.create(t, c, &older)
+			if tg.kind == types.ResourceTypeService {
+				c.orch.(*storeOrchestrator).deleteErr = fmt.Errorf("read service default/cfg for deletion: %w", failure)
+			} else {
+				cs.deleteFuncErr = failure
+			}
 
-	a := &applier{c: c, stamp: older}
-	require.Error(t, a.Prune(context.Background(), ref))
-	require.Contains(t, a.pre, ref.Key())
-	require.NoError(t, tg.exists(c))
+			a := &applier{c: c, stamp: older}
+			require.Error(t, a.Prune(context.Background(), ref))
+			require.Contains(t, a.pre, ref.Key())
+			require.NoError(t, tg.exists(c))
+		})
+	}
+}
+
+// A read that fails is not a resource that is absent, however it is worded:
+// planning it as absent would create over whatever is really there.
+func TestLookup_AFailedReadIsNotAbsent(t *testing.T) {
+	for _, tg := range restampTargets() {
+		t.Run(string(tg.kind), func(t *testing.T) {
+			c, cs := newConflictController(t)
+			tg.create(t, c, &appStamp)
+			cs.getErr, cs.getErrFor = errors.New("file with ID: 3 not found"), tg.kind
+
+			_, err := (&liveLookup{c: c}).Lookup(types.OwnerRef{ResourceType: tg.kind, Namespace: "default", Name: "cfg"})
+			require.Error(t, err)
+		})
+	}
 }

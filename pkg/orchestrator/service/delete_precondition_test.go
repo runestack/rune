@@ -155,10 +155,12 @@ func TestDeleteService_ReportsATeardownAlreadyUnderWay(t *testing.T) {
 // the service being gone.
 func TestDeleteService_AFailedReadIsNotNotFound(t *testing.T) {
 	ctx, st, controller := setupPreconditionTest(t)
-	st.getErr = errors.New("failed to get resource: disk failed")
+	st.getErr = errors.New("file with ID: 3 not found") // Badger's missing value-log file
 
-	_, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc"})
-	require.Error(t, err)
-	assert.False(t, store.IsNotFoundError(err), "%v", err)
-	assert.ErrorIs(t, err, st.getErr)
+	for _, ignore := range []bool{false, true} {
+		_, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc", IgnoreNotFound: ignore})
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, store.ErrNotFound, "IgnoreNotFound=%v", ignore)
+		assert.ErrorIs(t, err, st.getErr, "IgnoreNotFound=%v", ignore)
+	}
 }

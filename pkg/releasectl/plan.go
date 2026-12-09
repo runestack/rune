@@ -69,7 +69,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 
 	rel, err := c.releases.GetByName(ctx, namespace, name)
 	if err != nil {
-		if store.IsNotFoundError(err) {
+		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("release %s/%s not found: %w", namespace, name, err)
 		}
 		// Not "not found": a store error worded as one reads as absence to
