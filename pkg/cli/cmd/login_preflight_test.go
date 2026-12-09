@@ -265,6 +265,30 @@ func TestLoginHintTokenFileBranch(t *testing.T) {
 	}
 }
 
+// The --token-stdin branch: the hint echoes --token-stdin, not the default
+// --token TOKEN. Guards the tokenStdin arm of the credFlags switch (changing
+// `case tokenStdin:` to `case false:` would otherwise pass).
+func TestLoginHintTokenStdinBranch(t *testing.T) {
+	ln := selfSignedTLSListener(t)
+	writeCLIConfig(t, "contexts: {}\n")
+	cmd := newLoginCmd()
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetIn(strings.NewReader("piped-token\n"))
+	cmd.SetArgs([]string{"prod", "--server", "grpcs://" + ln.Addr().String(), "--token-stdin"})
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected an untrusted-cert failure")
+	}
+	if !strings.Contains(err.Error(), "--token-stdin") {
+		t.Errorf("hint lacks the --token-stdin flag: %v", err)
+	}
+	if strings.Contains(err.Error(), "--token TOKEN") {
+		t.Errorf("hint shows the default token flag, not token-stdin: %v", err)
+	}
+}
+
 // The --enroll branch: the hint sets+pins with a literal placeholder token and
 // warns off pasting the real grant, and never offers --no-verify (the exchange
 // can't be skipped). Guards the enrollOrRefresh wiring and the wording.

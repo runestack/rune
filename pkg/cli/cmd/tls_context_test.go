@@ -343,6 +343,8 @@ func TestLoginDialOptions(t *testing.T) {
 	}{
 		{"same server keeps tls+pin", "prodhost:7863", tlsCtx, true, "sha256:abcd"},
 		{"server change forces tls, drops pin", "newhost:7863", tlsCtx, true, ""},
+		{"server change with only tls forces tls", "newhost:7863", Context{Server: "prodhost:7863", TLS: true}, true, ""},
+		{"server change with only caFile forces tls", "newhost:7863", Context{Server: "prodhost:7863", CAFile: "/ca.pem"}, true, ""},
 		{"server change on a plaintext context stays plaintext", "newhost:7863", Context{Server: "prodhost:7863"}, false, ""},
 		{"new context (no stored server) does not force tls", "newhost:7863", Context{}, false, ""},
 	}
@@ -465,5 +467,250 @@ contexts:
 	_ = cmd.Execute()
 	if !strings.Contains(errBuf.String(), "enrollment/refresh secret over plaintext gRPC to nonexistent.invalid:7863") {
 		t.Fatalf("expected an enroll secret warning for target context prod, got: %q", errBuf.String())
+	}
+}
+
+// A pin or CA file set on the context's own server implies TLS, even with
+// tls unset — otherwise the client would dial plaintext and ignore the pin.
+func TestPinImpliesTLS(t *testing.T) {
+	if useTLS, pin, _ := tlsDecision("h:7863", "h:7863", false, "sha256:abcd", ""); !useTLS || pin != "sha256:abcd" {
+		t.Errorf("caFingerprint without tls: useTLS=%v pin=%q, want true + pin carried", useTLS, pin)
+	}
+	if useTLS, _, caFile := tlsDecision("h:7863", "h:7863", false, "", "/ca.pem"); !useTLS || caFile != "/ca.pem" {
+		t.Errorf("caFile without tls: useTLS=%v caFile=%q, want true + caFile carried", useTLS, caFile)
+	}
+	// The implication is scoped to the context's own server: an override to a
+	// different host neither inherits the pin nor turns on TLS.
+	if useTLS, pin, _ := tlsDecision("other:7863", "h:7863", false, "sha256:abcd", ""); useTLS || pin != "" {
+		t.Errorf("pin leaked to a different host: useTLS=%v pin=%q", useTLS, pin)
+	}
+}
+
+// Setting caFingerprint by hand (no tls) must make the real dial use TLS with
+// the pin, not send credentials in clear.
+func TestContextPinWithoutTLSDialsTLS(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: 10.0.0.9:7863
+    token: t
+    caFingerprint: "sha256:abcd"
+`)
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	if err := loadCurrentContextIntoViper(); err != nil {
+		t.Fatal(err)
+	}
+	opts := buildClientOptions("")
+	if !opts.UseTLS {
+		t.Error("a pinned context with tls unset dialed plaintext")
+	}
+	if opts.TLSPinSHA256 != "sha256:abcd" {
+		t.Errorf("pin = %q, want it carried onto the dial", opts.TLSPinSHA256)
+	}
+}
+
+// `context set --server grpcs://h` stores a stripped host:port plus an explicit
+// tls: true, rather than dropping the scheme and the TLS intent with it.
+func TestContextSetGrpcsSchemeSetsTLS(t *testing.T) {
+	writeCLIConfig(t, "contexts: {}\n")
+	cmd := newContextSetCmd()
+	cmd.SetArgs([]string{"prod", "--server", "grpcs://h:7863", "--token", "t"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context set: %v", err)
+	}
+	cfg, err := loadContextConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfg.Contexts["prod"]
+	if ctx.Server != "h:7863" {
+		t.Errorf("server = %q, want the scheme stripped to h:7863", ctx.Server)
+	}
+	if !ctx.TLS {
+		t.Error("grpcs:// scheme did not set tls: true")
+	}
+}
+
+// `rune login --server grpcs://h` stores the same stripped host:port + tls:true
+// as `context set`, not the raw scheme.
+func TestLoginGrpcsSchemeStoresStrippedTLS(t *testing.T) {
+	writeCLIConfig(t, "contexts: {}\n")
+	cmd := newLoginCmd()
+	cmd.SetArgs([]string{"prod", "--server", "grpcs://h:7863", "--token", "t", "--no-verify"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	cfg, err := loadContextConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfg.Contexts["prod"]
+	if ctx.Server != "h:7863" || !ctx.TLS {
+		t.Fatalf("login stored server=%q tls=%v, want h:7863 + tls true", ctx.Server, ctx.TLS)
+	}
+}
+
+// Config files written by the old `login` still hold a raw "grpcs://h" server
+// with no tls field. The read path must keep dialing TLS with the pin — we do
+// not rewrite the file on read.
+func TestLegacyGrpcsConfigDialsTLS(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: grpcs://h:7863
+    token: t
+    caFingerprint: "sha256:abcd"
+`)
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	if err := loadCurrentContextIntoViper(); err != nil {
+		t.Fatal(err)
+	}
+	opts := buildClientOptions("")
+	if !opts.UseTLS || opts.TLSPinSHA256 != "sha256:abcd" {
+		t.Errorf("legacy grpcs:// context: useTLS=%v pin=%q, want TLS on with the pin", opts.UseTLS, opts.TLSPinSHA256)
+	}
+	if opts.Address != "h:7863" {
+		t.Errorf("dial address = %q, want the scheme stripped", opts.Address)
+	}
+}
+
+// Clearing a pin on a server change must keep TLS on — the pin was the
+// context's only TLS signal, so dropping it to plaintext would send the next
+// token in clear.
+func TestClearPinOnServerChangeKeepsTLS(t *testing.T) {
+	ctx := clearPinOnServerChange(Context{Server: "h:7863", CAFingerprint: "sha256:abcd"}, "h2:7863", "prod")
+	if ctx.CAFingerprint != "" {
+		t.Errorf("pin not cleared: %q", ctx.CAFingerprint)
+	}
+	if !ctx.TLS {
+		t.Error("TLS dropped to plaintext after clearing a pin on a server change")
+	}
+}
+
+// A pin-only context that changes server must still dial the new host over TLS
+// (unpinned) for the verify RPC, not plaintext.
+func TestLoginDialOptionsForcesTLSOnPinOnlyChange(t *testing.T) {
+	o := loginDialOptions("h2:7863", Context{Server: "h:7863", CAFingerprint: "sha256:abcd"}, "t")
+	if !o.UseTLS {
+		t.Error("pin-only context dialed a changed server in plaintext")
+	}
+	if o.TLSPinSHA256 != "" {
+		t.Errorf("stale pin applied to the new host: %q", o.TLSPinSHA256)
+	}
+}
+
+// Saving a pin-only context after a server change records tls: true.
+func TestLoginPinOnlyServerChangeSavesTLS(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: h:7863
+    token: old
+    caFingerprint: "sha256:abcd"
+`)
+	cmd := newLoginCmd()
+	cmd.SetArgs([]string{"prod", "--server", "h2:7863", "--token", "new", "--no-verify"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	cfg, err := loadContextConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfg.Contexts["prod"]
+	if !ctx.TLS || ctx.CAFingerprint != "" {
+		t.Fatalf("pin-only server change saved tls=%v pin=%q, want tls true + pin cleared", ctx.TLS, ctx.CAFingerprint)
+	}
+}
+
+// A stored grpcs:// server means TLS even with tls unset, so an --api-server
+// override to the same host (no scheme) must not downgrade to plaintext.
+func TestTLSDecisionLegacyGrpcsCtxServer(t *testing.T) {
+	useTLS, _, _ := tlsDecision("h:7863", "grpcs://h:7863", false, "", "")
+	if !useTLS {
+		t.Error("override to a legacy grpcs:// context's own host dialed plaintext")
+	}
+}
+
+// Re-running context set with a bare host on a legacy grpcs:// context must not
+// drop its TLS.
+func TestContextSetOnLegacyGrpcsKeepsTLS(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: grpcs://h:7863
+    token: t
+`)
+	cmd := newContextSetCmd()
+	cmd.SetArgs([]string{"prod", "--server", "h:7863", "--token", "t2"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context set: %v", err)
+	}
+	cfg, _ := loadContextConfig()
+	if !cfg.Contexts["prod"].TLS {
+		t.Error("re-running context set on a legacy grpcs:// context dropped TLS")
+	}
+}
+
+// Scheme detection is case-insensitive and covers https://; a bare host or a
+// plaintext scheme is not TLS.
+func TestSchemeIsTLS(t *testing.T) {
+	for _, s := range []string{"grpcs://h", "GRPCS://h", "https://h", "HTTPS://h:7863"} {
+		if !schemeIsTLS(s) {
+			t.Errorf("%q should be a TLS scheme", s)
+		}
+	}
+	for _, s := range []string{"h:7863", "grpc://h", "http://h", "localhost:7863"} {
+		if schemeIsTLS(s) {
+			t.Errorf("%q should not be a TLS scheme", s)
+		}
+	}
+}
+
+// `context set --server GRPCS://h` (upper-case scheme) still stores tls: true.
+func TestContextSetUpperCaseGrpcsSetsTLS(t *testing.T) {
+	writeCLIConfig(t, "contexts: {}\n")
+	cmd := newContextSetCmd()
+	cmd.SetArgs([]string{"prod", "--server", "GRPCS://h:7863", "--token", "t"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context set: %v", err)
+	}
+	cfg, _ := loadContextConfig()
+	ctx := cfg.Contexts["prod"]
+	if !ctx.TLS || ctx.Server != "h:7863" {
+		t.Fatalf("GRPCS:// stored server=%q tls=%v, want h:7863 + tls true", ctx.Server, ctx.TLS)
+	}
+}
+
+// A legacy grpcs:// context with no tls field must not drop to plaintext when
+// its server is moved to a different host — the scheme's TLS signal carries
+// over on save, just as an explicit tls: true would.
+func TestContextSetLegacyGrpcsServerChangeKeepsTLS(t *testing.T) {
+	writeCLIConfig(t, `current-context: prod
+contexts:
+  prod:
+    server: grpcs://h:7863
+    token: t
+`)
+	cmd := newContextSetCmd()
+	cmd.SetArgs([]string{"prod", "--server", "h2:7863", "--token", "t2"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context set: %v", err)
+	}
+	cfg, _ := loadContextConfig()
+	ctx := cfg.Contexts["prod"]
+	if !ctx.TLS || ctx.Server != "h2:7863" {
+		t.Fatalf("legacy grpcs:// host change saved server=%q tls=%v, want h2:7863 + tls true", ctx.Server, ctx.TLS)
+	}
+}
+
+// A legacy grpcs:// context whose server changes must still dial the new host
+// over TLS for the verify RPC, not send the token in clear.
+func TestLoginDialOptionsForcesTLSOnLegacyGrpcsServerChange(t *testing.T) {
+	o := loginDialOptions("h2:7863", Context{Server: "grpcs://h:7863"}, "t")
+	if !o.UseTLS {
+		t.Error("legacy grpcs:// context dialed a changed server in plaintext")
 	}
 }
