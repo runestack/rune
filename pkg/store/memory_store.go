@@ -270,9 +270,10 @@ func (m *MemoryStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 
 // DeleteFunc implements Store.DeleteFunc under the store's write lock, so
 // no retry is needed. Like the rest of this store it emits no events.
-func (m *MemoryStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace, name string, target interface{}, check func() error) error {
+func (m *MemoryStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace, name string, target interface{}, check func() error, opts ...UpdateOption) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	_ = ParseUpdateOptions(opts...)
 
 	nsMap, ok := m.data[resourceType]
 	if !ok {

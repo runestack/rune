@@ -88,3 +88,37 @@ func TestBind_WriterStillBindingDoesNotBlock(t *testing.T) {
 	require.NoError(t, bindData(ic, &types.Instance{ID: "id-new", Name: "api-new"}))
 	assert.Equal(t, "default/api-new", storedData(t, ts).BoundClaim)
 }
+
+// Only a writer that has not reached Running can still be binding: a
+// Running ReadWriteOnce writer without the claim is still a writer, and
+// another writer is refused.
+func TestBind_RunningWriterWithoutTheClaimBlocks(t *testing.T) {
+	running := mounting(types.Instance{ID: "id-r", Name: "api-r", NodeID: "node-b", Status: types.InstanceStatusRunning}, false)
+	ts, ic := claimFixture(t, types.AccessModeRWO, "node-b", "default/api-old", running)
+	require.Error(t, bindData(ic, &types.Instance{ID: "id-new", Name: "api-new"}))
+	assert.Equal(t, "default/api-old", storedData(t, ts).BoundClaim)
+}
+
+// The recorded list is replaced, not merged into: a volume dropped from
+// the service stops counting the instance as its user.
+func TestRecordIntendedMounts_DropsAMountNoLongerInTheSpec(t *testing.T) {
+	ts := store.NewTestStore()
+	ctx := context.Background()
+	in := &types.Instance{ID: "id-0", Name: "db-0", Namespace: "default", NodeID: "node-a", Status: types.InstanceStatusPending,
+		Metadata: &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{
+			{Name: "data", MountPath: "/data", VolumeName: "data", VolumeNamespace: "default"},
+			{Name: "old", MountPath: "/old", VolumeName: "old", VolumeNamespace: "default"},
+		}}}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeInstance, "default", in.ID, in))
+	svc := &types.Service{Name: "db", Namespace: "default", Volumes: []types.VolumeMount{
+		{Name: "data", MountPath: "/data", Claim: &types.VolumeClaim{Name: "data"}},
+	}}
+	require.NoError(t, (&mountBinder{store: ts}).recordIntendedMounts(ctx, svc, in))
+
+	var stored types.Instance
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeInstance, "default", in.ID, &stored))
+	require.Len(t, stored.Metadata.VolumeMounts, 1)
+	assert.Equal(t, "data", stored.Metadata.VolumeMounts[0].VolumeName)
+	old := types.Volume{Name: "old", Namespace: "default", BoundNode: "node-a", BoundClaim: "default/other-0"}
+	assert.Empty(t, types.VolumeUsers(old, []types.Instance{stored}, ""), "no longer a user of the dropped volume")
+}

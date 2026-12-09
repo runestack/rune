@@ -645,14 +645,14 @@ type statusAtDeleteStore struct {
 	seen types.VolumeStatus
 }
 
-func (s *statusAtDeleteStore) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error) error {
+func (s *statusAtDeleteStore) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error, opts ...store.UpdateOption) error {
 	if rt == types.ResourceTypeVolume {
 		var v types.Volume
 		if err := s.Store.Get(ctx, rt, ns, name, &v); err == nil {
 			s.seen = v.Status
 		}
 	}
-	return s.Store.DeleteFunc(ctx, rt, ns, name, target, check)
+	return s.Store.DeleteFunc(ctx, rt, ns, name, target, check, opts...)
 }
 
 // writeBeforeDeleteStore writes the volume once, just before deleting it.
@@ -660,7 +660,7 @@ type writeBeforeDeleteStore struct {
 	store.Store
 }
 
-func (s *writeBeforeDeleteStore) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error) error {
+func (s *writeBeforeDeleteStore) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error, opts ...store.UpdateOption) error {
 	var v types.Volume
 	if err := s.Store.UpdateFunc(ctx, rt, ns, name, &v, func() error {
 		v.UpdatedAt = v.UpdatedAt.Add(time.Second)
@@ -668,7 +668,7 @@ func (s *writeBeforeDeleteStore) DeleteFunc(ctx context.Context, rt types.Resour
 	}); err != nil {
 		return err
 	}
-	return s.Store.DeleteFunc(ctx, rt, ns, name, target, check)
+	return s.Store.DeleteFunc(ctx, rt, ns, name, target, check, opts...)
 }
 
 // The delete removes only the record it fenced: a write after the fence

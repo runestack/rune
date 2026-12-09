@@ -77,8 +77,9 @@ type Store interface {
 	// write that lands between the read and the delete makes the whole read
 	// and check run again, so check may run more than once and, as with
 	// mutate, must not read the store. The delete emits the event Delete
-	// emits. Returns a not-found error if the resource is absent.
-	DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error) error
+	// emits, with WithSource's source; a refused or skipped delete emits
+	// none. Returns a not-found error if the resource is absent.
+	DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error, opts ...UpdateOption) error
 
 	// Watch sets up a watch for changes to resources of a given type.
 	Watch(ctx context.Context, resourceType types.ResourceType, namespace string) (<-chan WatchEvent, error)

@@ -42,10 +42,36 @@ func exists(t *testing.T, s Store, name string) bool {
 	return err == nil
 }
 
+// watchDeletes collects the Deleted events s emits for services in ns;
+// call the returned func once the deletes are done.
+func watchDeletes(t *testing.T, s Store) func() map[string][]WatchEvent {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	events, err := s.Watch(ctx, types.ResourceTypeService, "ns")
+	require.NoError(t, err)
+	return func() map[string][]WatchEvent {
+		deleted := map[string][]WatchEvent{}
+		for {
+			select {
+			case ev := <-events:
+				if ev.Type == WatchEventDeleted {
+					deleted[ev.Name] = append(deleted[ev.Name], ev)
+				}
+			case <-time.After(300 * time.Millisecond):
+				return deleted
+			}
+		}
+	}
+}
+
+// A refused or skipped delete keeps the record and emits no Deleted event:
+// a watcher would act on storage that still exists.
 func TestDeleteFunc_CheckRefuses(t *testing.T) {
 	refused := errors.New("refused")
 	for name, s := range deleteFuncStores(t) {
 		t.Run(name, func(t *testing.T) {
+			deletes := watchDeletes(t, s)
 			seedService(t, s, "svc", 3)
 			var got types.Service
 			err := s.DeleteFunc(context.Background(), types.ResourceTypeService, "ns", "svc", &got, func() error {
@@ -59,6 +85,7 @@ func TestDeleteFunc_CheckRefuses(t *testing.T) {
 			})
 			assert.NoError(t, err)
 			assert.True(t, exists(t, s, "svc"), "a skipped delete keeps the record")
+			assert.Empty(t, deletes()["svc"], "a kept record emits no Deleted event")
 		})
 	}
 }
@@ -102,27 +129,22 @@ func TestDeleteFunc_NotFound(t *testing.T) {
 func TestDeleteFunc_EmitsWhatDeleteEmits(t *testing.T) {
 	for name, s := range deleteFuncStores(t) {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			events, err := s.Watch(ctx, types.ResourceTypeService, "ns")
-			require.NoError(t, err)
+			ctx := context.Background()
+			deletes := watchDeletes(t, s)
 			seedService(t, s, "plain", 4)
 			seedService(t, s, "checked", 4)
+			seedService(t, s, "sourced", 4)
 
 			require.NoError(t, s.Delete(ctx, types.ResourceTypeService, "ns", "plain"))
 			var got types.Service
 			require.NoError(t, s.DeleteFunc(ctx, types.ResourceTypeService, "ns", "checked", &got, func() error { return nil }))
+			require.NoError(t, s.DeleteFunc(ctx, types.ResourceTypeService, "ns", "sourced", &got, func() error { return nil },
+				WithSource(EventSourceAPI)))
 
-			deleted := map[string][]WatchEvent{}
-			for done := false; !done; {
-				select {
-				case ev := <-events:
-					if ev.Type == WatchEventDeleted {
-						deleted[ev.Name] = append(deleted[ev.Name], ev)
-					}
-				case <-time.After(300 * time.Millisecond):
-					done = true
-				}
+			deleted := deletes()
+			require.Len(t, deleted["sourced"], len(deleted["plain"]))
+			for _, ev := range deleted["sourced"] {
+				assert.Equal(t, EventSourceAPI, ev.Source, "the event carries WithSource's source")
 			}
 			if name != "memory" { // MemoryStore emits no events
 				require.Len(t, deleted["plain"], 1)
@@ -149,6 +171,7 @@ func TestDeleteFunc_BadgerRetriesTheCheckOnConflict(t *testing.T) {
 	s, _, cleanup := setupTestStore(t)
 	defer cleanup()
 	ctx := context.Background()
+	deletes := watchDeletes(t, s)
 	seedService(t, s, "svc", 1)
 
 	var got types.Service
@@ -182,4 +205,8 @@ func TestDeleteFunc_BadgerRetriesTheCheckOnConflict(t *testing.T) {
 	})
 	assert.EqualError(t, err, "changed")
 	assert.True(t, exists(t, s, "kept"))
+
+	deleted := deletes()
+	assert.Len(t, deleted["svc"], 1, "one event for the delete, none for the conflicted attempt")
+	assert.Empty(t, deleted["kept"], "a kept record emits no Deleted event")
 }

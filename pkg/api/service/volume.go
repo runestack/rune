@@ -217,7 +217,7 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, req *generated.DeleteV
 			return errDeleteRaced
 		}
 		return nil
-	})
+	}, store.WithSource(store.EventSourceAPI))
 	switch {
 	case err == nil:
 		return &generated.Status{Code: int32(codes.OK)}, nil

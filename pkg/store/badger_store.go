@@ -397,12 +397,13 @@ func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 }
 
 // DeleteFunc implements Store.DeleteFunc.
-func (s *BadgerStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error) error {
+func (s *BadgerStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error, opts ...UpdateOption) error {
+	options := ParseUpdateOptions(opts...)
 	key := MakeKey(resourceType, namespace, name)
 	for attempt := 0; ; attempt++ {
 		resource, err := s.deleteFuncAttempt(key, resourceType, namespace, name, target, check)
 		if err == nil {
-			s.emitWatchEvent(WatchEventDeleted, resourceType, namespace, name, resource, "")
+			s.emitWatchEvent(WatchEventDeleted, resourceType, namespace, name, resource, options.Source)
 			return nil
 		}
 		if errors.Is(err, ErrSkipUpdate) {

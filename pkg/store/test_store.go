@@ -396,9 +396,10 @@ func (s *TestStore) UpdateFunc(ctx context.Context, resourceType types.ResourceT
 
 // DeleteFunc implements Store.DeleteFunc. The write lock makes the read,
 // check and delete atomic, so no retry is needed.
-func (s *TestStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error) error {
+func (s *TestStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error, opts ...UpdateOption) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	options := ParseUpdateOptions(opts...)
 
 	if !s.opened {
 		return errors.New("store is not opened")
@@ -429,7 +430,7 @@ func (s *TestStore) DeleteFunc(ctx context.Context, resourceType types.ResourceT
 	}
 	eventCopy := s.deepCopy(stored)
 	delete(s.data[resourceType][namespace], name)
-	s.sendWatchEvent(resourceType, namespace, WatchEventDeleted, name, eventCopy)
+	s.sendWatchEventWithSource(resourceType, namespace, WatchEventDeleted, name, eventCopy, options.Source)
 	return nil
 }
 
