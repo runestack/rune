@@ -149,7 +149,7 @@ func (r *ConfigmapRepo) GetVersionN(ctx context.Context, namespace, name string,
 			return c, nil
 		}
 	}
-	return nil, fmt.Errorf("version %d of configmap %s/%s not found", version, namespace, name)
+	return nil, fmt.Errorf("version %d of configmap %s/%s %w", version, namespace, name, store.ErrNotFound)
 }
 
 // UpdateIf is Update with a precondition on the current configmap, checked

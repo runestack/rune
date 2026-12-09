@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -205,8 +206,10 @@ func runDelete(cmd *cobra.Command, args []string, opts *deleteOptions) error {
 		target := args[0]
 		// Try deleting as a service first
 		if err := runServiceDelete(cmd.Context(), target, opts); err != nil {
-			// Only fall back to secret/config/volume/storageclass when the service truly doesn't exist
-			if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			// Only fall back to secret/config/volume/storageclass when the
+			// server says the service doesn't exist: a failed read that merely
+			// says "not found" would otherwise delete another kind by this name.
+			if errors.Is(err, client.ErrNotFound) {
 				// Secret path
 				if err := runDeleteSecret(cmd.Context(), target, opts); err == nil {
 					return nil
@@ -462,7 +465,7 @@ func runServiceDelete(ctx context.Context, serviceName string, opts *deleteOptio
 	// Execute deletion
 	resp, err := serviceClient.DeleteServiceWithRequest(deleteReq)
 	if err != nil {
-		if opts.ignoreNotFound && strings.Contains(err.Error(), "not found") {
+		if opts.ignores(err) {
 			fmt.Printf("Service %s/%s not found (ignored)\n", opts.namespace, serviceName)
 			return nil
 		}
@@ -583,7 +586,7 @@ func handleDryRun(ctx context.Context, serviceClient *client.ServiceClient, serv
 	// Execute dry run deletion
 	resp, err := serviceClient.DeleteServiceWithRequest(deleteReq)
 	if err != nil {
-		if opts.ignoreNotFound && strings.Contains(err.Error(), "not found") {
+		if opts.ignores(err) {
 			notFoundResp := map[string]string{
 				"status":  "not_found",
 				"message": fmt.Sprintf("Service %s/%s not found (would be ignored)", opts.namespace, serviceName),
@@ -741,7 +744,7 @@ func monitorDeletion(ctx context.Context, serviceClient *client.ServiceClient, n
 	service, err := serviceClient.GetService(namespace, serviceName)
 	if err != nil {
 		// Service not found - deletion already completed
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, client.ErrNotFound) {
 			fmt.Println("✓ Service already deleted")
 			return nil
 		}
@@ -968,6 +971,12 @@ func runDeleteSecret(ctx context.Context, name string, opts *deleteOptions) erro
 	return nil
 }
 
+// ignores reports an error that --ignore-not-found lets pass: only the
+// server's NotFound, never a failure whose text happens to say "not found".
+func (o *deleteOptions) ignores(err error) bool {
+	return o.ignoreNotFound && errors.Is(err, client.ErrNotFound)
+}
+
 // runDeleteConfigmap deletes a config by name using the ConfigClient
 func runDeleteConfigmap(ctx context.Context, name string, opts *deleteOptions) error {
 	apiClient, err := createAPIClient(&opts.cmdOptions)
@@ -977,7 +986,7 @@ func runDeleteConfigmap(ctx context.Context, name string, opts *deleteOptions) e
 	defer apiClient.Close()
 	cc := client.NewConfigmapClient(apiClient)
 	if err := cc.DeleteConfigmap(opts.namespace, name); err != nil {
-		if opts.ignoreNotFound && strings.Contains(err.Error(), "not found") {
+		if opts.ignores(err) {
 			fmt.Printf("Config %s/%s not found (ignored)\n", opts.namespace, name)
 			return nil
 		}

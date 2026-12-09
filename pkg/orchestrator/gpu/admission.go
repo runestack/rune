@@ -2,6 +2,7 @@ package gpu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -343,7 +344,7 @@ func (a *Admitter) mutate(ctx context.Context, nodeID string, fn func(*types.Nod
 		ledger.UpdatedAt = time.Now().UTC()
 		return nil
 	})
-	if err != nil && store.IsNotFoundError(err) {
+	if err != nil && errors.Is(err, store.ErrNotFound) {
 		return nil // no ledger, nothing held, nothing to release
 	}
 	return err

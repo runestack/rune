@@ -309,7 +309,7 @@ func (c *volumeController) handle(ctx context.Context, ev store.WatchEvent) erro
 		// snapshot would provision the volume a second time.
 		var live types.Volume
 		if err := c.store.Get(ctx, types.ResourceTypeVolume, ev.Namespace, ev.Name, &live); err != nil {
-			if store.IsNotFoundError(err) {
+			if errors.Is(err, store.ErrNotFound) {
 				return nil // deleted since; its delete event follows
 			}
 			return fmt.Errorf("re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)

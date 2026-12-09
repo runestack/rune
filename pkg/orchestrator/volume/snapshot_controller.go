@@ -132,7 +132,7 @@ func (c *snapshotController) handle(ctx context.Context, ev store.WatchEvent) er
 		// that may already have moved on.
 		var live types.Snapshot
 		if err := c.store.Get(ctx, types.ResourceTypeSnapshot, ev.Namespace, ev.Name, &live); err != nil {
-			if store.IsNotFoundError(err) {
+			if errors.Is(err, store.ErrNotFound) {
 				return nil
 			}
 			return fmt.Errorf("re-read snapshot %s/%s: %w", ev.Namespace, ev.Name, err)

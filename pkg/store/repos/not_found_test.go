@@ -72,3 +72,19 @@ func TestConditionalWrites_OnlyAMissingRecordIsNotFound(t *testing.T) {
 		assert.NotErrorIs(t, err, ErrNotFound, "%s: a store failure is not a missing record", name)
 	}
 }
+
+// A version that does not exist is a missing record.
+func TestGetVersionN_AMissingVersionIsNotFound(t *testing.T) {
+	ctx := context.Background()
+	limits := store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256}
+	st := store.NewTestStoreWithOptions(store.StoreOptions{ConfigLimits: limits})
+	secrets := NewSecretRepo(st, WithKEKBytes(make([]byte, 32)), WithSecretLimits(limits))
+	configs := NewConfigRepo(st)
+	assert.NoError(t, secrets.Create(ctx, &types.Secret{Name: "s", Namespace: "default", Type: "static"}))
+	assert.NoError(t, configs.Create(ctx, "configmap:c.default.rune", &types.Configmap{Name: "c", Namespace: "default"}))
+
+	_, err := secrets.GetVersionN(ctx, "default", "s", 99)
+	assert.ErrorIs(t, err, store.ErrNotFound, "secret")
+	_, err = configs.GetVersionN(ctx, "default", "c", 99)
+	assert.ErrorIs(t, err, store.ErrNotFound, "configmap")
+}
