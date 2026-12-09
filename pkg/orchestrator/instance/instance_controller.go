@@ -205,6 +205,13 @@ func (c *Controller) SetEndpointPublisher(publisher EndpointPublisher, nodeID st
 	c.epBinding.Store(&endpointBinding{publisher: publisher, nodeID: nodeID})
 }
 
+// BindsVolumes reports whether this controller binds the volumes its
+// instances mount; without a node identity it leaves them unbound.
+func (c *Controller) BindsVolumes() bool {
+	_, nodeID := c.endpointBinding()
+	return nodeID != ""
+}
+
 // SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)
 // into the controller. LATE-BOUND: runed seeds a not-ready stub at
 // construction and swaps the real subsystem in on a live controller

@@ -461,48 +461,11 @@ func (b *mountBinder) checkVolumeUsers(ctx context.Context, vol types.Volume, in
 		return false, fmt.Errorf("volume %s/%s: check which instances use it (will retry): %w", vol.Namespace, vol.Name, err)
 	}
 	users := types.VolumeUsers(vol, instances, instance.ID)
-	if len(users) == 0 {
-		return false, nil
+	if holder := types.VolumeHolder(vol, users, nodeID, readOnly); holder != nil {
+		return false, types.VolumeInUseError(vol, *holder, nodeID)
 	}
-	if vol.BoundNode != nodeID {
-		return false, inUseError(vol, users[0], nodeID)
-	}
-	if !readOnly && vol.AccessMode != types.AccessModeRWX && vol.AccessMode != types.AccessModeROX {
-		for _, u := range users {
-			if writesVolume(u, vol) {
-				return false, inUseError(vol, u, nodeID)
-			}
-		}
-		return false, nil
-	}
-	return true, nil
-}
-
-// writesVolume reports whether in may write vol. An instance whose mounts
-// are not recorded yet counts as a writer.
-func writesVolume(in types.Instance, vol types.Volume) bool {
-	readOnly, found := types.VolumeMountOf(in, vol)
-	return !found || !readOnly
-}
-
-// inUseError explains a refused bind and what the operator can do.
-func inUseError(vol types.Volume, user types.Instance, nodeID string) error {
-	mode := vol.AccessMode
-	if mode == "" {
-		mode = types.AccessModeRWO
-	}
-	node := vol.BoundNode
-	msg := fmt.Sprintf("volume %s/%s is in use by instance %s/%s (%s) on node %s",
-		vol.Namespace, vol.Name, types.NS(user.Namespace), user.Name, user.Status, node)
-	if node == nodeID {
-		return fmt.Errorf("%s: the volume is %s, so only one instance may write it", msg, mode)
-	}
-	if mode == types.AccessModeRWX || mode == types.AccessModeROX {
-		msg += fmt.Sprintf(": a %s volume is shared only on the node it is bound to", mode)
-	} else {
-		msg += fmt.Sprintf(": the volume is %s", mode)
-	}
-	return fmt.Errorf("%s. If node %s is lost, run `rune volume detach %s -n %s --force` once that node is gone, "+
-		"then `rune restart` this service if its instance has stalled",
-		msg, node, vol.Name, vol.Namespace)
+	// A writer of a ReadWriteOnce volume takes the claim even when no one
+	// else writes; everyone else shares.
+	rwo := vol.AccessMode != types.AccessModeRWX && vol.AccessMode != types.AccessModeROX
+	return len(users) > 0 && (readOnly || !rwo), nil
 }

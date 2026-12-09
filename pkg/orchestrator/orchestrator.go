@@ -95,6 +95,11 @@ type Orchestrator interface {
 	// run (the instance controller swaps the pair atomically).
 	SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string)
 
+	// BindsVolumes reports whether instance creates bind the volumes they
+	// mount to this node, which they do once SetEndpointPublisher has
+	// given them a node identity.
+	BindsVolumes() bool
+
 	// SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)
 	// into the instance controller. Optional; nil-safe. LATE-BOUND: a
 	// not-ready stub is wired at construction and runed swaps in the
@@ -121,6 +126,7 @@ type instanceOps interface {
 	RestartInstance(ctx context.Context, instance *types.Instance, reason instancectl.RestartReason) error
 	StopInstance(ctx context.Context, instance *types.Instance) error
 	SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string)
+	BindsVolumes() bool
 	SetMountResolver(resolver wiring.MountResolver)
 }
 
@@ -736,6 +742,11 @@ func (o *orchestrator) GetActiveScalingOperation(ctx context.Context, namespace,
 // to the underlying instance controller.
 func (o *orchestrator) SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string) {
 	o.instanceController.SetEndpointPublisher(publisher, nodeID)
+}
+
+// BindsVolumes reports whether the instance controller binds volumes.
+func (o *orchestrator) BindsVolumes() bool {
+	return o.instanceController.BindsVolumes()
 }
 
 // SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)

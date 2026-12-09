@@ -499,6 +499,8 @@ func (fo *FakeOrchestrator) GetActiveScalingOperation(ctx context.Context, names
 // SetEndpointPublisher implements Orchestrator interface; no-op for the fake.
 func (fo *FakeOrchestrator) SetEndpointPublisher(_ wiring.EndpointPublisher, _ string) {}
 
+func (fo *FakeOrchestrator) BindsVolumes() bool { return false }
+
 // SetMountResolver implements Orchestrator interface; no-op for the fake.
 func (fo *FakeOrchestrator) SetMountResolver(_ wiring.MountResolver) {}
 
