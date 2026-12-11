@@ -91,9 +91,8 @@ func (s *BadgerCertStore) Set(ctx context.Context, host string, cert, key []byte
 	})
 }
 
-// Get returns (nil, nil, nil) when no cert exists for host. Callers
-// (the orchestrator's check-before-issue gate) rely on the (nil, nil)
-// sentinel rather than an error to keep the happy path clean.
+// Get returns (nil, nil, nil) when no cert exists for host, and an error
+// wrapping ErrEmptyCertRecord for a record missing its cert or key.
 func (s *BadgerCertStore) Get(ctx context.Context, host string) ([]byte, []byte, error) {
 	if host == "" {
 		return nil, nil, errors.New("acme: Get: empty host")
@@ -108,7 +107,7 @@ func (s *BadgerCertStore) Get(ctx context.Context, host string) ([]byte, []byte,
 	cert := []byte(sec.Data[certDataCert])
 	key := []byte(sec.Data[certDataKey])
 	if len(cert) == 0 || len(key) == 0 {
-		return nil, nil, nil
+		return nil, nil, fmt.Errorf("acme: cert for %q: %w", host, ErrEmptyCertRecord)
 	}
 	return cert, key, nil
 }

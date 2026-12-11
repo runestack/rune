@@ -2,6 +2,7 @@ package acme
 
 import (
 	"context"
+	"fmt"
 	"sync"
 )
 
@@ -37,6 +38,9 @@ func (s *MemCertStore) Get(_ context.Context, host string) ([]byte, []byte, erro
 	s.mu.RUnlock()
 	if !ok {
 		return nil, nil, nil
+	}
+	if len(v.cert) == 0 || len(v.key) == 0 {
+		return nil, nil, fmt.Errorf("acme: cert for %q: %w", host, ErrEmptyCertRecord)
 	}
 	return append([]byte(nil), v.cert...), append([]byte(nil), v.key...), nil
 }

@@ -64,7 +64,7 @@ func (l *CertLoader) Reload(ctx context.Context, host string) error {
 		return errors.New("ingress: Reload: empty host")
 	}
 	cert, key, err := l.store.Get(ctx, host)
-	if err != nil {
+	if err != nil && !errors.Is(err, acme.ErrEmptyCertRecord) {
 		return fmt.Errorf("ingress: load cert for %q: %w", host, err)
 	}
 	if cert == nil || key == nil {
