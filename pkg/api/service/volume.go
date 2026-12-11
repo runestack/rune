@@ -198,7 +198,7 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, req *generated.DeleteV
 	}
 	if req.Force {
 		if err := s.repo.Delete(ctx, types.NS(req.Namespace), req.Name); err != nil {
-			if store.IsNotFoundError(err) {
+			if errors.Is(err, store.ErrNotFound) {
 				return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
 			}
 			return nil, status.Errorf(codes.Internal, "delete: %v", err)
@@ -221,7 +221,7 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, req *generated.DeleteV
 	switch {
 	case err == nil:
 		return &generated.Status{Code: int32(codes.OK)}, nil
-	case store.IsNotFoundError(err):
+	case errors.Is(err, store.ErrNotFound):
 		return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
 	case errors.Is(err, errDeleteRaced):
 		return nil, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; it is marked Released, run the delete again",
@@ -417,7 +417,7 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name string) (time.Time, error) {
 	v, err := s.repo.Get(ctx, namespace, name)
 	if err != nil {
-		if store.IsNotFoundError(err) {
+		if errors.Is(err, store.ErrNotFound) {
 			return time.Time{}, status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
 		}
 		return time.Time{}, status.Errorf(codes.Internal, "get: %v", err)
@@ -448,7 +448,7 @@ func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name s
 	switch {
 	case errors.Is(err, errDeleteRaced):
 		return time.Time{}, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; retry", v.Namespace, v.Name)
-	case store.IsNotFoundError(err):
+	case errors.Is(err, store.ErrNotFound):
 		return time.Time{}, status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
 	case err != nil:
 		return time.Time{}, status.Errorf(codes.Internal, "delete: %v", err)
