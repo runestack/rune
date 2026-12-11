@@ -13,41 +13,132 @@ import (
 
 var garbageCert = []byte("-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydA==\n-----END CERTIFICATE-----\n")
 
-// A cert that cannot be parsed is stored and the request fails, so neither
-// a retry nor a restart orders another: a cert the parser rejects would be
-// rejected again on every issuance, each one spending the ACME rate limit.
-func TestOrchestrator_AnUnparseableIssuedCertIsIssuedOnceAcrossRestarts(t *testing.T) {
-	now := time.Now()
-	clock := func() time.Time { return now }
-	const host = "api.example.com"
-	certs := NewMemCertStore()
+func garbageIssuer(t *testing.T, n int) *fakeIssuer {
 	iss := &fakeIssuer{}
-	for i := 0; i < 10; i++ {
+	for i := 0; i < n; i++ {
 		iss.push(fakeScript{cert: garbageCert, key: makeKey(t)})
 	}
-	req := Request{Namespace: "prod", Name: "api", Host: host}
+	return iss
+}
 
-	for restart := 0; restart < 4; restart++ {
-		o := newOrch(t, iss, certs, newFakeStatus(), clock)
+// runRestarts runs n restarts of the orchestrator over certs, each
+// submitting req and ticking past several backoffs.
+func runRestarts(t *testing.T, n int, iss Issuer, certs CertStore, req Request, now *time.Time) types.IngressCertStatus {
+	t.Helper()
+	var got types.IngressCertStatus
+	for restart := 0; restart < n; restart++ {
+		o := newOrch(t, iss, certs, newFakeStatus(), func() time.Time { return *now })
 		o.Submit(req)
 		for i := 0; i < 3; i++ {
 			tick(o)
-			if restart == 0 && i == 0 {
-				got, _ := o.Status(req)
-				assert.Contains(t, got.LastError, "issued cert for "+host+" cannot be parsed")
-			}
-			now = now.Add(time.Hour) // past any backoff
+			*now = now.Add(time.Hour) // past any backoff
 		}
-		got, _ := o.Status(req)
-		assert.Equal(t, types.IngressCertFailed, got.State, "restart %d", restart)
-		assert.Contains(t, got.LastError, "stored cert for "+host+" cannot be parsed", "restart %d", restart)
-		assert.Contains(t, got.LastError, "rune delete secret "+certNameFor(host)+" -n system", "restart %d", restart)
-		assert.Nil(t, got.ExpiresAt, "restart %d", restart)
+		got, _ = o.Status(req)
 	}
-	assert.EqualValues(t, 1, iss.calls.Load(), "issued again over a cert that cannot be parsed")
+	return got
 }
 
-// Removing an unparseable stored cert lets issuance go ahead.
+// A CA returning certs the parser rejects gets one issuance however often
+// runed restarts: the refusal is recorded beside the cert, and every
+// restart reads it before issuing.
+func TestOrchestrator_ACrashLoopWithAGarbageCAIssuesOnce(t *testing.T) {
+	const host = "api.example.com"
+	req := Request{Namespace: "prod", Name: "api", Host: host}
+	t.Run("first issuance", func(t *testing.T) {
+		now := time.Now()
+		iss := garbageIssuer(t, 10)
+		certs := NewMemCertStore()
+		got := runRestarts(t, 5, iss, certs, req, &now)
+		assert.EqualValues(t, 1, iss.calls.Load())
+		assert.Equal(t, types.IngressCertFailed, got.State)
+		assert.Contains(t, got.LastError, "issued cert for "+host+" cannot be parsed")
+		assert.Contains(t, got.LastError, "rune delete secret "+certNameFor(host)+" -n system")
+		assert.Contains(t, got.LastError, "also deletes the cert stored for "+host)
+		_, _, err := certs.Get(context.Background(), host)
+		assert.ErrorIs(t, err, ErrEmptyCertRecord, "a refused cert was stored")
+	})
+	t.Run("renewal", func(t *testing.T) {
+		now := time.Now()
+		old := makeCert(t, now.Add(20*24*time.Hour)) // inside the renewal window
+		certs := NewMemCertStore()
+		require.NoError(t, certs.Set(context.Background(), host, old, makeKey(t)))
+		iss := garbageIssuer(t, 10)
+		runRestarts(t, 5, iss, certs, req, &now)
+		assert.EqualValues(t, 1, iss.calls.Load())
+		stored, _, err := certs.Get(context.Background(), host)
+		require.NoError(t, err)
+		assert.Equal(t, old, stored, "the refused cert replaced the one being served")
+	})
+}
+
+// The recovery the reason gives, deleting the record, leads to exactly one
+// issuance.
+func TestOrchestrator_TheRecoveryCommandIssuesOnce(t *testing.T) {
+	now := time.Now()
+	ctx := context.Background()
+	const host = "api.example.com"
+	req := Request{Namespace: "prod", Name: "api", Host: host}
+	certs := NewMemCertStore()
+	iss := garbageIssuer(t, 1)
+	fresh := makeCert(t, now.Add(90*24*time.Hour))
+	iss.push(fakeScript{cert: fresh, key: makeKey(t)})
+	iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: makeKey(t)})
+	runRestarts(t, 2, iss, certs, req, &now)
+	require.EqualValues(t, 1, iss.calls.Load())
+
+	require.NoError(t, certs.Delete(ctx, host))
+	got := runRestarts(t, 2, iss, certs, req, &now)
+	assert.EqualValues(t, 2, iss.calls.Load())
+	assert.Equal(t, types.IngressCertIssued, got.State)
+	stored, _, err := certs.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, fresh, stored)
+	reason, err := certs.Rejection(ctx, host)
+	require.NoError(t, err)
+	assert.Empty(t, reason, "a stored cert leaves no refusal behind")
+}
+
+// unrecordableCerts fails Reject while failing is set.
+type unrecordableCerts struct {
+	CertStore
+	failing bool
+}
+
+func (c *unrecordableCerts) Reject(ctx context.Context, host, reason string) error {
+	if c.failing {
+		return errors.New("disk full")
+	}
+	return c.CertStore.Reject(ctx, host, reason)
+}
+
+// A refusal the store could not record still blocks issuance, and is
+// recorded once the store accepts it.
+func TestOrchestrator_AnUnrecordedRefusalStillBlocksIssuance(t *testing.T) {
+	now := time.Now()
+	clock := func() time.Time { return now }
+	const host = "api.example.com"
+	certs := &unrecordableCerts{CertStore: NewMemCertStore(), failing: true}
+	iss := garbageIssuer(t, 5)
+	o := newOrch(t, iss, certs, newFakeStatus(), clock)
+	req := Request{Namespace: "prod", Name: "api", Host: host}
+
+	o.Submit(req)
+	for i := 0; i < 3; i++ {
+		tick(o)
+		now = now.Add(time.Hour)
+	}
+	assert.EqualValues(t, 1, iss.calls.Load())
+
+	certs.failing = false
+	tick(o)
+	reason, err := certs.Rejection(context.Background(), host)
+	require.NoError(t, err)
+	assert.Contains(t, reason, "cannot be parsed")
+	assert.EqualValues(t, 1, iss.calls.Load())
+}
+
+// A stored cert that cannot be parsed, written by something other than the
+// orchestrator, is not issued over until removed.
 func TestOrchestrator_AnUnparseableStoredCertBlocksIssuanceUntilRemoved(t *testing.T) {
 	now := time.Now()
 	clock := func() time.Time { return now }
@@ -56,8 +147,7 @@ func TestOrchestrator_AnUnparseableStoredCertBlocksIssuanceUntilRemoved(t *testi
 	certs := NewMemCertStore()
 	require.NoError(t, certs.Set(ctx, host, garbageCert, makeKey(t)))
 	iss := &fakeIssuer{}
-	fresh := makeCert(t, now.Add(90*24*time.Hour))
-	iss.push(fakeScript{cert: fresh, key: makeKey(t)})
+	iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: makeKey(t)})
 	o := newOrch(t, iss, certs, newFakeStatus(), clock)
 	req := Request{Namespace: "prod", Name: "api", Host: host}
 
@@ -76,6 +166,30 @@ func TestOrchestrator_AnUnparseableStoredCertBlocksIssuanceUntilRemoved(t *testi
 	assert.EqualValues(t, 1, iss.calls.Load())
 	got, _ = o.Status(req)
 	assert.Equal(t, types.IngressCertIssued, got.State)
+}
+
+// A held cert that cannot be parsed is not written back: the next attempt
+// issues afresh.
+func TestOrchestrator_AnUnparseableHeldCertIsDropped(t *testing.T) {
+	now := time.Now()
+	clock := func() time.Time { return now }
+	const host = "api.example.com"
+	iss := &fakeIssuer{}
+	fresh := makeCert(t, now.Add(90*24*time.Hour))
+	iss.push(fakeScript{cert: fresh, key: makeKey(t)})
+	certs := NewMemCertStore()
+	o := newOrch(t, iss, certs, newFakeStatus(), clock)
+	req := Request{Namespace: "prod", Name: "api", Host: host}
+	o.Submit(req)
+	o.mu.Lock()
+	s := o.requests[req.Key()]
+	s.unstoredCert, s.unstoredKey = garbageCert, makeKey(t)
+	o.mu.Unlock()
+
+	tick(o)
+	stored, _, err := certs.Get(context.Background(), host)
+	require.NoError(t, err)
+	assert.Equal(t, fresh, stored, "wrote the held cert that cannot be parsed")
 }
 
 // A record missing its cert or key is replaced by one issuance.
@@ -116,78 +230,12 @@ func TestOrchestrator_AnEmptyRecordIsReplacedOnce(t *testing.T) {
 	}
 }
 
-func TestBadgerCertStore_AnEmptyRecordIsAnError(t *testing.T) {
-	ctx := context.Background()
-	certs, _ := newFailingCertStore(t)
-	const host = "api.example.com"
-	require.NoError(t, certs.Set(ctx, host, makeCert(t, time.Now().Add(time.Hour)), nil))
-	_, _, err := certs.Get(ctx, host)
-	assert.ErrorIs(t, err, ErrEmptyCertRecord)
-}
-
-// writeThenFailCerts writes on Set but reports failure, as the node's shim
-// does when the ingress cannot load the cert it just stored.
-type writeThenFailCerts struct{ CertStore }
-
-func (c writeThenFailCerts) Set(ctx context.Context, host string, cert, key []byte) error {
-	if err := c.CertStore.Set(ctx, host, cert, key); err != nil {
-		return err
-	}
-	if _, err := certNotAfter(cert); err != nil {
-		return errors.New("ingress: parse cert: " + err.Error())
-	}
-	return nil
-}
-
-// Through the node's shim an unparseable cert is stored but reported as a
-// failed write, so the orchestrator holds it. The recovery the failure
-// reason gives must still work: once the record is removed, the next retry
-// issues afresh instead of writing the held cert back.
-func TestOrchestrator_RemovingAnUnparseableRecordIssuesAfreshThroughTheShim(t *testing.T) {
-	now := time.Now()
-	clock := func() time.Time { return now }
-	ctx := context.Background()
-	const host = "api.example.com"
-	mem := NewMemCertStore()
-	fresh := makeCert(t, now.Add(90*24*time.Hour))
-	iss := &fakeIssuer{}
-	iss.push(fakeScript{cert: garbageCert, key: makeKey(t)})
-	iss.push(fakeScript{cert: fresh, key: makeKey(t)})
-	iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: makeKey(t)})
-	o := newOrch(t, iss, writeThenFailCerts{mem}, newFakeStatus(), clock)
-	req := Request{Namespace: "prod", Name: "api", Host: host}
-
-	o.Submit(req)
-	for i := 0; i < 3; i++ {
-		tick(o)
-		now = now.Add(time.Hour)
-	}
-	require.EqualValues(t, 1, iss.calls.Load())
-	got, _ := o.Status(req)
-	require.Equal(t, types.IngressCertFailed, got.State)
-
-	require.NoError(t, mem.Delete(ctx, host))
-	for i := 0; i < 3; i++ {
-		tick(o)
-		now = now.Add(time.Hour)
-	}
-	assert.EqualValues(t, 2, iss.calls.Load(), "the held unparseable cert was written back instead")
-	got, _ = o.Status(req)
-	assert.Equal(t, types.IngressCertIssued, got.State)
-	stored, _, err := mem.Get(ctx, host)
-	require.NoError(t, err)
-	assert.Equal(t, fresh, stored)
-}
-
-// A tick between Submit's read and its use may issue a cert that cannot be
-// parsed. Submit's older read of "no cert" must not then clear the probe
-// that keeps the next retry from issuing again.
+// A tick between Submit's read and its use may refuse a cert. Submit's
+// older read must not then reopen issuance.
 func TestOrchestrator_AStaleSubmitReadDoesNotReopenIssuance(t *testing.T) {
 	now := time.Now()
 	clock := func() time.Time { return now }
-	iss := &fakeIssuer{}
-	iss.push(fakeScript{cert: garbageCert, key: makeKey(t)})
-	iss.push(fakeScript{cert: garbageCert, key: makeKey(t)})
+	iss := garbageIssuer(t, 2)
 	o := newOrch(t, iss, NewMemCertStore(), newFakeStatus(), clock)
 	o.afterSubmitRead = func() { tick(o) }
 	req := Request{Namespace: "prod", Name: "api", Host: "api.example.com"}
@@ -199,4 +247,52 @@ func TestOrchestrator_AStaleSubmitReadDoesNotReopenIssuance(t *testing.T) {
 		tick(o)
 	}
 	assert.EqualValues(t, 1, iss.calls.Load(), "issued again after Submit applied its stale read")
+}
+
+func TestBadgerCertStore_AnEmptyRecordIsAnError(t *testing.T) {
+	ctx := context.Background()
+	certs, _ := newFailingCertStore(t)
+	const host = "api.example.com"
+	require.NoError(t, certs.Set(ctx, host, makeCert(t, time.Now().Add(time.Hour)), nil))
+	_, _, err := certs.Get(ctx, host)
+	assert.ErrorIs(t, err, ErrEmptyCertRecord)
+}
+
+// A refusal is recorded beside the stored cert without changing it; a
+// later Set clears it, and so does Delete.
+func TestBadgerCertStore_ARefusalLeavesTheCert(t *testing.T) {
+	ctx := context.Background()
+	certs, _ := newFailingCertStore(t)
+	const host = "api.example.com"
+	cert, key := makeCert(t, time.Now().Add(time.Hour)), makeKey(t)
+
+	reason, err := certs.Rejection(ctx, host)
+	require.NoError(t, err)
+	assert.Empty(t, reason)
+
+	require.NoError(t, certs.Set(ctx, host, cert, key))
+	require.NoError(t, certs.Reject(ctx, host, "issued cert cannot be parsed"))
+	gotCert, gotKey, err := certs.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, cert, gotCert)
+	assert.Equal(t, key, gotKey)
+	reason, err = certs.Rejection(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, "issued cert cannot be parsed", reason)
+
+	require.NoError(t, certs.Set(ctx, host, cert, key))
+	reason, err = certs.Rejection(ctx, host)
+	require.NoError(t, err)
+	assert.Empty(t, reason, "Set left the refusal")
+
+	require.NoError(t, certs.Reject(ctx, host, "again"))
+	require.NoError(t, certs.Delete(ctx, host))
+	reason, err = certs.Rejection(ctx, host)
+	require.NoError(t, err)
+	assert.Empty(t, reason, "Delete left the refusal")
+
+	// With no cert stored, a refusal reads as an empty record.
+	require.NoError(t, certs.Reject(ctx, "other.example.com", "refused"))
+	_, _, err = certs.Get(ctx, "other.example.com")
+	assert.ErrorIs(t, err, ErrEmptyCertRecord)
 }

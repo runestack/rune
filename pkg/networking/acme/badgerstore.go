@@ -29,6 +29,9 @@ const certNamePrefix = "acme-cert-"
 const (
 	certDataCert = "tls.crt"
 	certDataKey  = "tls.key"
+	// certDataRejected records why an issued cert was refused. It is not
+	// read by anything that serves the cert.
+	certDataRejected = "acme.rejected"
 )
 
 // BadgerCertStore persists ACME-issued certs through the existing
@@ -89,6 +92,46 @@ func (s *BadgerCertStore) Set(ctx context.Context, host string, cert, key []byte
 		Type:      "static",
 		Data:      data,
 	})
+}
+
+// Reject records reason beside any cert stored for host, leaving the cert
+// as it is.
+func (s *BadgerCertStore) Reject(ctx context.Context, host, reason string) error {
+	if host == "" {
+		return errors.New("acme: Reject: empty host")
+	}
+	name := certNameFor(host)
+	existing, err := s.repo.Get(ctx, CertNamespace, name)
+	if err == nil && existing != nil {
+		data := make(map[string]string, len(existing.Data)+1)
+		for k, v := range existing.Data {
+			data[k] = v
+		}
+		data[certDataRejected] = reason
+		existing.Data = data
+		return s.repo.Update(ctx, CertNamespace, name, existing)
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("acme: load cert for %q: %w", host, err)
+	}
+	return s.repo.Create(ctx, &types.Secret{
+		Name:      name,
+		Namespace: CertNamespace,
+		Type:      "static",
+		Data:      map[string]string{certDataRejected: reason},
+	})
+}
+
+// Rejection returns the reason Reject recorded for host, or "".
+func (s *BadgerCertStore) Rejection(ctx context.Context, host string) (string, error) {
+	sec, err := s.repo.Get(ctx, CertNamespace, certNameFor(host))
+	if errors.Is(err, store.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("acme: load cert for %q: %w", host, err)
+	}
+	return sec.Data[certDataRejected], nil
 }
 
 // Get returns (nil, nil, nil) when no cert exists for host, and an error

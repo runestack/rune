@@ -14,8 +14,9 @@ type MemCertStore struct {
 }
 
 type memCert struct {
-	cert []byte
-	key  []byte
+	cert     []byte
+	key      []byte
+	rejected string
 }
 
 // NewMemCertStore returns an empty MemCertStore.
@@ -43,6 +44,23 @@ func (s *MemCertStore) Get(_ context.Context, host string) ([]byte, []byte, erro
 		return nil, nil, fmt.Errorf("acme: cert for %q: %w", host, ErrEmptyCertRecord)
 	}
 	return append([]byte(nil), v.cert...), append([]byte(nil), v.key...), nil
+}
+
+// Reject records reason beside any cert stored for host.
+func (s *MemCertStore) Reject(_ context.Context, host, reason string) error {
+	s.mu.Lock()
+	v := s.m[host]
+	v.rejected = reason
+	s.m[host] = v
+	s.mu.Unlock()
+	return nil
+}
+
+// Rejection returns the reason Reject recorded for host, or "".
+func (s *MemCertStore) Rejection(_ context.Context, host string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.m[host].rejected, nil
 }
 
 // Delete removes the cert for host.

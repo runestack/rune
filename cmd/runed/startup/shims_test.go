@@ -11,11 +11,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/runestack/rune/pkg/log"
 	acmesvc "github.com/runestack/rune/pkg/networking/acme"
 	"github.com/runestack/rune/pkg/networking/ingress"
+	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,4 +81,67 @@ func TestCertStoreWithReload_AFailedReloadDropsTheCachedCert(t *testing.T) {
 	served, err = loader.GetCertificate(hello)
 	require.NoError(t, err)
 	assert.NotEqual(t, oldLeaf, served.Certificate[0], "still serving the old cert")
+}
+
+// countingIssuer returns the same cert on every Issue and counts calls.
+type countingIssuer struct {
+	cert, key []byte
+	calls     atomic.Int32
+}
+
+func (i *countingIssuer) Issue(context.Context, string) ([]byte, []byte, error) {
+	i.calls.Add(1)
+	return i.cert, i.key, nil
+}
+
+type nopStatus struct{}
+
+func (nopStatus) UpdateIngressCert(context.Context, string, string, types.IngressCertStatus) error {
+	return nil
+}
+
+// A renewal that returns a cert the parser rejects must leave the old cert
+// stored and served, and must not be retried, not even by a restart.
+func TestCertStoreWithReload_AGarbageRenewalKeepsTheOldCertServed(t *testing.T) {
+	ctx := context.Background()
+	const host = "api.example.com"
+	store := acmesvc.NewMemCertStore()
+	loader := ingress.NewCertLoader(store)
+	w := acmeCertStoreWithReload{store: store, loader: loader}
+	hello := &tls.ClientHelloInfo{ServerName: host}
+
+	oldCert, oldKey := selfSigned(t, host, 1) // 90 days: inside a 100-day renewal window
+	require.NoError(t, w.Set(ctx, host, oldCert, oldKey))
+	served, err := loader.GetCertificate(hello)
+	require.NoError(t, err)
+	oldLeaf := served.Certificate[0]
+
+	_, garbageKey := selfSigned(t, host, 2)
+	iss := &countingIssuer{
+		cert: []byte("-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydA==\n-----END CERTIFICATE-----\n"),
+		key:  garbageKey,
+	}
+	for restart := 0; restart < 3; restart++ {
+		o := acmesvc.New(acmesvc.Config{
+			Issuer: iss, Certs: w, Status: nopStatus{},
+			Logger:      log.GetDefaultLogger(),
+			RenewBefore: 100 * 24 * time.Hour,
+			Retry:       acmesvc.RetryPolicy{Initial: 5 * time.Millisecond, Max: 20 * time.Millisecond, Multiplier: 2},
+		})
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { _ = o.Run(runCtx); close(done) }()
+		o.Submit(acmesvc.Request{Namespace: "prod", Name: "api", Host: host})
+		time.Sleep(200 * time.Millisecond) // many retries
+		cancel()
+		<-done
+	}
+	assert.EqualValues(t, 1, iss.calls.Load(), "a refused renewal was issued again")
+
+	stored, _, err := store.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, oldCert, stored, "the refused cert replaced the stored one")
+	served, err = loader.GetCertificate(hello)
+	require.NoError(t, err)
+	assert.Equal(t, oldLeaf, served.Certificate[0], "no longer serving the old cert")
 }
