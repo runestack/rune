@@ -204,38 +204,45 @@ func runDelete(cmd *cobra.Command, args []string, opts *deleteOptions) error {
 	// If no subcommand is specified and a target is provided, treat it as shorthand
 	if len(args) > 0 {
 		target := args[0]
-		// Try deleting as a service first
-		if err := runServiceDelete(cmd.Context(), target, opts); err != nil {
-			// Only fall back to secret/config/volume/storageclass when the
-			// server says the service doesn't exist: a failed read that merely
-			// says "not found" would otherwise delete another kind by this name.
-			if errors.Is(err, client.ErrNotFound) {
-				// Secret path
-				if err := runDeleteSecret(cmd.Context(), target, opts); err == nil {
-					return nil
-				}
-				// Config path
-				if err := runDeleteConfigmap(cmd.Context(), target, opts); err == nil {
-					return nil
-				}
-				// Volume path (namespaced). --force here skips a confirmation
-				// prompt; it never deletes a volume that is in use. Its
-				// refusals are reported rather than read as not-found.
-				if err := runDeleteVolume(cmd.Context(), target, opts, false); err == nil {
-					return nil
-				} else if isVolumeDeleteRefusal(err) {
-					return err
-				}
-				// StorageClass path (cluster-scoped)
-				if err := runDeleteStorageClass(cmd.Context(), target, opts); err == nil {
-					return nil
-				}
-				return fmt.Errorf("failed to delete resource '%s' in namespace %s (not found)", target, opts.namespace)
+		each := *opts
+		each.ignoreNotFound = false
+		// Only a service delete has a dry run; the other kinds would
+		// really be deleted.
+		if opts.dryRun {
+			err := runServiceDelete(cmd.Context(), target, &each)
+			if !errors.Is(err, client.ErrNotFound) {
+				return err
 			}
-			// For any other error (e.g., dependents exist), return immediately
-			return err
+			if opts.ignoreNotFound {
+				fmt.Printf("%s/%s is not a service; --dry-run covers services only (ignored)\n", opts.namespace, target)
+				return nil
+			}
+			return fmt.Errorf("--dry-run covers services only, and %s/%s is not a service: %w", opts.namespace, target, err)
 		}
-		return nil
+		// Each kind is tried with --ignore-not-found off, so a missing
+		// service moves on to the next kind instead of ending the search.
+		// Only the server's NotFound moves on: any other failure, such as a
+		// read that merely says "not found", is reported, so it never
+		// deletes another kind by this name.
+		ctx := cmd.Context()
+		steps := []func() error{
+			func() error { return runServiceDelete(ctx, target, &each) },
+			func() error { return runDeleteSecret(ctx, target, &each) },
+			func() error { return runDeleteConfigmap(ctx, target, &each) },
+			// Never forced: a volume in use is refused, not deleted.
+			func() error { return runDeleteVolume(ctx, target, &each, false) },
+			func() error { return runDeleteStorageClass(ctx, target, &each) },
+		}
+		for _, step := range steps {
+			if err := step(); !errors.Is(err, client.ErrNotFound) {
+				return err
+			}
+		}
+		if opts.ignoreNotFound {
+			fmt.Printf("%s not found in namespace %s (ignored)\n", target, opts.namespace)
+			return nil
+		}
+		return fmt.Errorf("failed to delete resource '%s' in namespace %s: %w", target, opts.namespace, client.ErrNotFound)
 	}
 
 	// If no args provided, show help
@@ -965,6 +972,10 @@ func runDeleteSecret(ctx context.Context, name string, opts *deleteOptions) erro
 	defer apiClient.Close()
 	sc := client.NewSecretClient(apiClient)
 	if err := sc.DeleteSecret(opts.namespace, name); err != nil {
+		if opts.ignores(err) {
+			fmt.Printf("Secret %s/%s not found (ignored)\n", opts.namespace, name)
+			return nil
+		}
 		return err
 	}
 	fmt.Printf("Secret %s/%s deleted\n", opts.namespace, name)
@@ -996,15 +1007,6 @@ func runDeleteConfigmap(ctx context.Context, name string, opts *deleteOptions) e
 	return nil
 }
 
-// isVolumeDeleteRefusal reports a volume delete that found the volume but
-// would not, or did not finish, deleting it.
-func isVolumeDeleteRefusal(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, "is in use by instance") ||
-		strings.Contains(msg, "changed while deleting") ||
-		strings.Contains(msg, "is marked Released")
-}
-
 // runDeleteVolume deletes a volume by name using the VolumeClient.
 // Honours the volume's reclaimPolicy (driver decides whether the
 // underlying storage is destroyed); used by the `rune delete <name>`
@@ -1017,6 +1019,10 @@ func runDeleteVolume(ctx context.Context, name string, opts *deleteOptions, forc
 	defer apiClient.Close()
 	vc := client.NewVolumeClient(apiClient)
 	if err := vc.DeleteVolume(opts.namespace, name, force); err != nil {
+		if opts.ignores(err) {
+			fmt.Printf("Volume %s/%s not found (ignored)\n", opts.namespace, name)
+			return nil
+		}
 		return err
 	}
 	fmt.Printf("Volume %s/%s deleted\n", opts.namespace, name)
@@ -1038,6 +1044,10 @@ func runDeleteStorageClass(ctx context.Context, name string, opts *deleteOptions
 	// StorageClass cascade flag so the shorthand stays consistent with
 	// the `rune storageclass delete --cascade` form.
 	if err := scc.DeleteStorageClass(name, opts.force); err != nil {
+		if opts.ignores(err) {
+			fmt.Printf("StorageClass %s not found (ignored)\n", name)
+			return nil
+		}
 		return err
 	}
 	fmt.Printf("StorageClass %s deleted\n", name)

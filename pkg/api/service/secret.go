@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -272,6 +273,9 @@ func (s *SecretService) acquirePatchLock(namespace, name string) *sync.Mutex {
 func (s *SecretService) DeleteSecret(ctx context.Context, req *generated.DeleteSecretRequest) (*generated.Status, error) {
 	if err := s.repo.Delete(ctx, req.Namespace, req.Name); err != nil {
 		s.emitAudit(ctx, "delete", types.NS(req.Namespace), req.Name, types.AuditOutcomeError, err.Error(), nil)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "secret not found: %s/%s", req.Namespace, req.Name)
+		}
 		return nil, status.Errorf(codes.Internal, "delete: %v", err)
 	}
 	s.emitAudit(ctx, "delete", types.NS(req.Namespace), req.Name, types.AuditOutcomeSuccess, "", nil)
