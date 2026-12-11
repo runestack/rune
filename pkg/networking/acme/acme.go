@@ -28,6 +28,7 @@ package acme
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"sync"
@@ -223,6 +224,10 @@ type requestState struct {
 	// pendingRejection is a refusal the store did not record. Issuance
 	// stays refused, and each retry tries to record it again.
 	pendingRejection string
+	// pendingOverRecord is whether the store held a record for the host
+	// when the pending refusal was made. If it has since gone, the
+	// operator deleted it to issue again.
+	pendingOverRecord bool
 }
 
 // New constructs an Orchestrator. Issuer, Certs, and Status are
@@ -350,9 +355,21 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 	pending := s.pendingRejection
 	o.mu.Unlock()
 	if pending != "" {
-		o.recordRejection(ctx, s, host, pending)
-		o.refuse(ctx, s, host, ns, name, pending, now)
-		return false
+		o.mu.Lock()
+		overRecord := s.pendingOverRecord
+		o.mu.Unlock()
+		if overRecord && !o.recordPresent(ctx, host) {
+			// Deleted since: recording the refusal now would undo the
+			// operator's delete.
+			o.cfg.Logger.Warn("acme refused cert's record was deleted; issuing again", log.Str("host", host))
+			o.mu.Lock()
+			s.pendingRejection, s.pendingOverRecord = "", false
+			o.mu.Unlock()
+		} else {
+			o.recordRejection(ctx, s, host, pending)
+			o.refuse(ctx, s, host, ns, name, pending, now)
+			return false
+		}
 	}
 	reason, err := o.cfg.Certs.Rejection(ctx, host)
 	if err == nil && reason != "" {
@@ -402,15 +419,32 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 func (o *Orchestrator) recordRejection(ctx context.Context, s *requestState, host, reason string) {
 	err := o.cfg.Certs.Reject(ctx, host, reason)
 	o.mu.Lock()
+	first := s.pendingRejection == ""
+	o.mu.Unlock()
+	overRecord := false
+	if err != nil && first {
+		overRecord = o.recordPresent(ctx, host)
+	}
+	o.mu.Lock()
 	if err != nil {
+		if first {
+			s.pendingOverRecord = overRecord
+		}
 		s.pendingRejection = reason
 	} else {
-		s.pendingRejection = ""
+		s.pendingRejection, s.pendingOverRecord = "", false
 	}
 	o.mu.Unlock()
 	if err != nil {
 		o.cfg.Logger.Warn("acme could not record a refused cert; retrying", log.Str("host", host), log.Err(err))
 	}
+}
+
+// recordPresent reports whether the store holds a record for host. A read
+// that fails counts as present, so a pending refusal is kept.
+func (o *Orchestrator) recordPresent(ctx context.Context, host string) bool {
+	cert, _, err := o.cfg.Certs.Get(ctx, host)
+	return err != nil || cert != nil
 }
 
 // refuse records that issuance for host is refused, and keeps s unprobed so
@@ -630,10 +664,15 @@ func (o *Orchestrator) issue(ctx context.Context, s *requestState, host, ns, nam
 // s, so the retry writes them again instead of issuing.
 func (o *Orchestrator) store(ctx context.Context, s *requestState, host, ns, name string, cert, key []byte, now time.Time) {
 	expiry, parseErr := certNotAfter(cert)
+	if parseErr == nil {
+		// The pair must load as the ingress will load it: a cert whose
+		// key doesn't match would otherwise replace a working one.
+		_, parseErr = tls.X509KeyPair(cert, key)
+	}
 	if parseErr != nil {
 		// Never written, so a cert still served for host keeps serving.
 		// The refusal is recorded instead, so a restart refuses too.
-		reason := fmt.Sprintf("issued cert for %s cannot be parsed (%v)", host, parseErr)
+		reason := fmt.Sprintf("issued cert for %s cannot be used (%v)", host, parseErr)
 		o.recordRejection(ctx, s, host, reason)
 		o.refuse(ctx, s, host, ns, name, reason, now)
 		return

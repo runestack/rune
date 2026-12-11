@@ -70,9 +70,19 @@ func (f *fakeStatus) UpdateIngressCert(_ context.Context, ns, name string, st ty
 }
 
 // makeCert returns a self-signed PEM cert valid until notAfter.
+// testPriv signs every test cert and is every test key, so any cert and
+// key the tests pair load together as the ingress loads them.
+var testPriv = func() *ecdsa.PrivateKey {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	return priv
+}()
+
 func makeCert(t *testing.T, notAfter time.Time) []byte {
 	t.Helper()
-	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv := testPriv
 	tmpl := x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      pkix.Name{CommonName: "test"},
@@ -88,8 +98,7 @@ func makeCert(t *testing.T, notAfter time.Time) []byte {
 
 func makeKey(t *testing.T) []byte {
 	t.Helper()
-	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	der, _ := x509.MarshalPKCS8PrivateKey(priv)
+	der, _ := x509.MarshalPKCS8PrivateKey(testPriv)
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 }
 

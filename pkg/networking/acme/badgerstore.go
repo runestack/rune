@@ -101,18 +101,25 @@ func (s *BadgerCertStore) Reject(ctx context.Context, host, reason string) error
 		return errors.New("acme: Reject: empty host")
 	}
 	name := certNameFor(host)
-	existing, err := s.repo.Get(ctx, CertNamespace, name)
-	if err == nil && existing != nil {
-		data := make(map[string]string, len(existing.Data)+1)
-		for k, v := range existing.Data {
+	// The marker is added to the secret as it stands inside the update's
+	// transaction, so a Set racing it is never overwritten. UpdateIf writes
+	// next after check returns, so check fills it in.
+	next := &types.Secret{Name: name, Namespace: CertNamespace}
+	err := s.repo.UpdateIf(ctx, CertNamespace, name, next, func(cur *types.Secret) error {
+		data := make(map[string]string, len(cur.Data)+1)
+		for k, v := range cur.Data {
 			data[k] = v
 		}
 		data[certDataRejected] = reason
-		existing.Data = data
-		return s.repo.Update(ctx, CertNamespace, name, existing)
+		*next = *cur
+		next.Data = data
+		return nil
+	})
+	if err == nil {
+		return nil
 	}
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return fmt.Errorf("acme: load cert for %q: %w", host, err)
+	if !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("acme: record refusal for %q: %w", host, err)
 	}
 	return s.repo.Create(ctx, &types.Secret{
 		Name:      name,

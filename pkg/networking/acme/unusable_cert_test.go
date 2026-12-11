@@ -2,6 +2,11 @@ package acme
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"testing"
 	"time"
@@ -51,7 +56,7 @@ func TestOrchestrator_ACrashLoopWithAGarbageCAIssuesOnce(t *testing.T) {
 		got := runRestarts(t, 5, iss, certs, req, &now)
 		assert.EqualValues(t, 1, iss.calls.Load())
 		assert.Equal(t, types.IngressCertFailed, got.State)
-		assert.Contains(t, got.LastError, "issued cert for "+host+" cannot be parsed")
+		assert.Contains(t, got.LastError, "issued cert for "+host+" cannot be used")
 		assert.Contains(t, got.LastError, "rune delete secret "+certNameFor(host)+" -n system")
 		assert.Contains(t, got.LastError, "also deletes the cert stored for "+host)
 		_, _, err := certs.Get(context.Background(), host)
@@ -133,7 +138,7 @@ func TestOrchestrator_AnUnrecordedRefusalStillBlocksIssuance(t *testing.T) {
 	tick(o)
 	reason, err := certs.Rejection(context.Background(), host)
 	require.NoError(t, err)
-	assert.Contains(t, reason, "cannot be parsed")
+	assert.Contains(t, reason, "cannot be used")
 	assert.EqualValues(t, 1, iss.calls.Load())
 }
 
@@ -295,4 +300,71 @@ func TestBadgerCertStore_ARefusalLeavesTheCert(t *testing.T) {
 	require.NoError(t, certs.Reject(ctx, "other.example.com", "refused"))
 	_, _, err = certs.Get(ctx, "other.example.com")
 	assert.ErrorIs(t, err, ErrEmptyCertRecord)
+}
+
+// If the refusal could not be recorded and the operator then deletes the
+// record, the retry must not recreate it: one new issuance follows.
+func TestOrchestrator_ADeleteAfterAnUnrecordedRefusalIssuesOnce(t *testing.T) {
+	now := time.Now()
+	clock := func() time.Time { return now }
+	ctx := context.Background()
+	const host = "api.example.com"
+	mem := NewMemCertStore()
+	require.NoError(t, mem.Set(ctx, host, makeCert(t, now.Add(20*24*time.Hour)), makeKey(t))) // renewal due
+	certs := &unrecordableCerts{CertStore: mem, failing: true}
+	iss := garbageIssuer(t, 1)
+	fresh := makeCert(t, now.Add(90*24*time.Hour))
+	iss.push(fakeScript{cert: fresh, key: makeKey(t)})
+	iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: makeKey(t)})
+	o := newOrch(t, iss, certs, newFakeStatus(), clock)
+	req := Request{Namespace: "prod", Name: "api", Host: host}
+
+	o.Submit(req)
+	for i := 0; i < 3; i++ {
+		tick(o)
+		now = now.Add(time.Hour)
+	}
+	require.EqualValues(t, 1, iss.calls.Load())
+
+	certs.failing = false
+	require.NoError(t, mem.Delete(ctx, host))
+	for i := 0; i < 3; i++ {
+		tick(o)
+		now = now.Add(time.Hour)
+	}
+	assert.EqualValues(t, 2, iss.calls.Load())
+	got, _ := o.Status(req)
+	assert.Equal(t, types.IngressCertIssued, got.State)
+	stored, _, err := mem.Get(ctx, host)
+	require.NoError(t, err, "the retry recreated a refusal-only record over the delete")
+	assert.Equal(t, fresh, stored)
+}
+
+// A cert that parses but does not match its key would fail to load in the
+// ingress; it is refused like an unparseable one, and the old cert stays.
+func TestOrchestrator_ACertThatDoesNotMatchItsKeyIsRefused(t *testing.T) {
+	now := time.Now()
+	ctx := context.Background()
+	const host = "api.example.com"
+	certs := NewMemCertStore()
+	old := makeCert(t, now.Add(20*24*time.Hour)) // renewal due
+	require.NoError(t, certs.Set(ctx, host, old, makeKey(t)))
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(other)
+	require.NoError(t, err)
+	wrongKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	iss := &fakeIssuer{}
+	for i := 0; i < 5; i++ {
+		iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: wrongKey})
+	}
+	req := Request{Namespace: "prod", Name: "api", Host: host}
+
+	got := runRestarts(t, 3, iss, certs, req, &now)
+	assert.EqualValues(t, 1, iss.calls.Load())
+	assert.Equal(t, types.IngressCertFailed, got.State)
+	assert.Contains(t, got.LastError, "cannot be used")
+	stored, _, err := certs.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, old, stored, "a cert that does not match its key replaced the old one")
 }
