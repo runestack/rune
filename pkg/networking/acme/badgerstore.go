@@ -79,7 +79,7 @@ func (s *BadgerCertStore) Set(ctx context.Context, host string, cert, key []byte
 	if existing, err := s.repo.Get(ctx, CertNamespace, name); err == nil && existing != nil {
 		existing.Data = data
 		return s.repo.Update(ctx, CertNamespace, name, existing)
-	} else if err != nil && !store.IsNotFoundError(err) {
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("acme: load existing cert for %q: %w", host, err)
 	}
 
@@ -100,7 +100,7 @@ func (s *BadgerCertStore) Get(ctx context.Context, host string) ([]byte, []byte,
 	}
 	sec, err := s.repo.Get(ctx, CertNamespace, certNameFor(host))
 	if err != nil {
-		if store.IsNotFoundError(err) {
+		if errors.Is(err, store.ErrNotFound) {
 			return nil, nil, nil
 		}
 		return nil, nil, fmt.Errorf("acme: load cert for %q: %w", host, err)
@@ -120,7 +120,7 @@ func (s *BadgerCertStore) Delete(ctx context.Context, host string) error {
 		return errors.New("acme: Delete: empty host")
 	}
 	err := s.repo.Delete(ctx, CertNamespace, certNameFor(host))
-	if err != nil && !store.IsNotFoundError(err) {
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
 	return nil

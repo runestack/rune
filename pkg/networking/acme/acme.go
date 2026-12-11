@@ -192,6 +192,10 @@ type Orchestrator struct {
 	mu       sync.Mutex
 	requests map[string]*requestState // keyed by Request.Key()
 	wakeCh   chan struct{}            // signals the run loop
+
+	// afterSubmitRead, when set, runs between Submit's store read and its
+	// use, where a tick can interleave. Tests only.
+	afterSubmitRead func()
 }
 
 type requestState struct {
@@ -199,6 +203,12 @@ type requestState struct {
 	status      types.IngressCertStatus
 	failedCount int       // consecutive failures
 	nextAction  time.Time // earliest time to attempt next state transition
+	// unprobed is set until a store read for an existing cert succeeds:
+	// from Submit, which reads outside the mutex while a tick may already
+	// be due, and after a failed write, which may have stored the cert.
+	// Issuing then could replace a live cert and spend the ACME rate
+	// limit, so issuance waits for a read that succeeds.
+	unprobed bool
 }
 
 // New constructs an Orchestrator. Issuer, Certs, and Status are
@@ -251,6 +261,7 @@ func (o *Orchestrator) Submit(req Request) {
 			State: types.IngressCertPending,
 		},
 		nextAction: now,
+		unprobed:   true,
 	}
 	o.requests[req.Key()] = state
 	o.mu.Unlock()
@@ -259,26 +270,78 @@ func (o *Orchestrator) Submit(req Request) {
 	// orchestrator mutex (Get may touch disk / a transactional store).
 	// A missing cert (nil / nil) or a parse failure falls through to
 	// the existing Pending → attemptIssue path. A live, non-expired
-	// cert short-circuits straight to Issued.
-	if cert, _, err := o.cfg.Certs.Get(context.Background(), req.Host); err == nil && len(cert) > 0 {
-		if expiry, perr := certNotAfter(cert); perr == nil && expiry.After(now.Add(o.cfg.RenewBefore)) {
-			o.mu.Lock()
-			state.status.State = types.IngressCertIssued
-			state.status.IssuedAt = nil // we don't know when LE issued it; leave nil
-			state.status.ExpiresAt = &expiry
-			state.status.LastError = ""
-			state.status.NextRetry = nil
-			state.nextAction = expiry.Add(-o.cfg.RenewBefore)
-			o.mu.Unlock()
-			o.cfg.Logger.Info("acme cert reused from persistent store",
-				log.Str("host", req.Host),
-				log.Str("namespace", req.Namespace),
-				log.Str("name", req.Name),
-				log.Time("expiresAt", expiry))
-			_ = o.cfg.Status.UpdateIngressCert(context.Background(), req.Namespace, req.Name, snapshotStatus(state, &o.mu))
-		}
+	// cert short-circuits straight to Issued. A failed read leaves the
+	// request unprobed, so process reads again before issuing.
+	cert, _, err := o.cfg.Certs.Get(context.Background(), req.Host)
+	if f := o.afterSubmitRead; f != nil {
+		f()
+	}
+	if err == nil {
+		o.reuse(context.Background(), state, cert, now)
 	}
 	o.wake()
+}
+
+// reuse records a successful store read of cert for s: s is probed, and
+// moves straight to Issued when cert is live and well away from expiry. It
+// reports whether it did. Both happen in one critical section, so a tick
+// never sees s probed but still Pending over a live cert.
+func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert []byte, now time.Time) bool {
+	live := false
+	var expiry time.Time
+	if len(cert) > 0 {
+		var perr error
+		expiry, perr = certNotAfter(cert)
+		live = perr == nil && expiry.After(now.Add(o.cfg.RenewBefore))
+	}
+	o.mu.Lock()
+	s.unprobed = false
+	if !live {
+		o.mu.Unlock()
+		return false
+	}
+	s.status.State = types.IngressCertIssued
+	s.status.IssuedAt = nil // we don't know when LE issued it; leave nil
+	s.status.ExpiresAt = &expiry
+	s.status.LastError = ""
+	s.status.NextRetry = nil
+	s.failedCount = 0
+	s.nextAction = expiry.Add(-o.cfg.RenewBefore)
+	o.mu.Unlock()
+	o.cfg.Logger.Info("acme cert reused from persistent store",
+		log.Str("host", s.req.Host),
+		log.Str("namespace", s.req.Namespace),
+		log.Str("name", s.req.Name),
+		log.Time("expiresAt", expiry))
+	_ = o.cfg.Status.UpdateIngressCert(ctx, s.req.Namespace, s.req.Name, snapshotStatus(s, &o.mu))
+	return true
+}
+
+// probe reads the store again for a request whose first read failed. It
+// reports whether issuance may go ahead: not when the read fails again,
+// which is recorded as a failure and retried with backoff, nor when the
+// read finds a live cert to reuse.
+func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, name string) bool {
+	cert, _, err := o.cfg.Certs.Get(ctx, host)
+	now := o.cfg.Now()
+	if err != nil {
+		o.mu.Lock()
+		s.failedCount++
+		delay := o.cfg.Retry.nextDelay(s.failedCount)
+		next := now.Add(delay)
+		s.status.State = types.IngressCertFailed
+		s.status.LastError = "load cert: " + err.Error()
+		s.status.NextRetry = &next
+		s.nextAction = next
+		o.mu.Unlock()
+		o.cfg.Logger.Warn("acme cert store read failed; not issuing",
+			log.Str("host", host),
+			log.Duration("retryIn", delay),
+			log.Err(err))
+		_ = o.cfg.Status.UpdateIngressCert(ctx, ns, name, snapshotStatus(s, &o.mu))
+		return false
+	}
+	return !o.reuse(ctx, s, cert, now)
 }
 
 // Forget removes a request. Existing cert in the CertStore is left
@@ -395,10 +458,14 @@ func (o *Orchestrator) process(ctx context.Context, s *requestState) {
 	state := s.status.State
 	host := s.req.Host
 	ns, name := s.req.Namespace, s.req.Name
+	unprobed := s.unprobed
 	o.mu.Unlock()
 
 	switch state {
 	case types.IngressCertPending, types.IngressCertFailed:
+		if unprobed && !o.probe(ctx, s, host, ns, name) {
+			return
+		}
 		o.attemptIssue(ctx, s, host, ns, name)
 	case types.IngressCertIssued:
 		o.maybeRenew(s, host)
@@ -443,6 +510,7 @@ func (o *Orchestrator) attemptIssue(ctx context.Context, s *requestState, host, 
 		s.status.LastError = "store cert: " + err.Error()
 		s.status.NextRetry = &next
 		s.nextAction = next
+		s.unprobed = true // the write may have landed; read before issuing again
 		o.mu.Unlock()
 		o.cfg.Logger.Warn("acme cert store failed",
 			log.Str("host", host),
