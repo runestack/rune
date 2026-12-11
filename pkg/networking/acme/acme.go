@@ -455,6 +455,9 @@ func (o *Orchestrator) tick(ctx context.Context) time.Time {
 	return soonest
 }
 
+// minRenewalDelay is the soonest a stored cert is renewed.
+const minRenewalDelay = time.Hour
+
 // process performs one state transition for s. It deliberately does
 // not hold the orchestrator mutex while calling the Issuer (network
 // I/O) or the StatusSink.
@@ -489,8 +492,10 @@ func (o *Orchestrator) attemptIssue(ctx context.Context, s *requestState, host, 
 	o.mu.Unlock()
 	now := o.cfg.Now()
 	if cert != nil {
-		if expiry, perr := certNotAfter(cert); perr == nil && !now.Before(expiry) {
-			cert, key = nil, nil // expired while the store was failing
+		if expiry, perr := certNotAfter(cert); perr == nil && !expiry.After(now.Add(minRenewalDelay)) {
+			// Too close to expiry: written now, it would be served expired
+			// before the earliest renewal.
+			cert, key = nil, nil
 		} else {
 			o.cfg.Logger.Info("acme retrying store of issued cert", log.Str("host", host))
 		}
@@ -563,8 +568,8 @@ func (o *Orchestrator) store(ctx context.Context, s *requestState, host, ns, nam
 		s.status.ExpiresAt = &expiry
 		// Schedule renewal RenewBefore prior to expiry.
 		renewAt := expiry.Add(-o.cfg.RenewBefore)
-		if renewAt.Before(now.Add(time.Hour)) {
-			renewAt = now.Add(time.Hour) // never tighter than 1h after issue
+		if renewAt.Before(now.Add(minRenewalDelay)) {
+			renewAt = now.Add(minRenewalDelay)
 		}
 		s.nextAction = renewAt
 	} else {

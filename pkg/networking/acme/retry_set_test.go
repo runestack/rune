@@ -190,3 +190,30 @@ func TestOrchestrator_AFailedReadKeepsTheHeldCert(t *testing.T) {
 	assert.Equal(t, issued, stored)
 	assert.EqualValues(t, 1, iss.calls.Load())
 }
+
+// A held cert within the renewal floor of its expiry is not written: renewal
+// could not come before it expired, so it would be served expired.
+func TestOrchestrator_ANearlyExpiredUnstoredCertIsIssuedAgain(t *testing.T) {
+	now := time.Now()
+	clock := func() time.Time { return now }
+	ctx := context.Background()
+	const host = "api.example.com"
+	fresh := makeCert(t, now.Add(90*24*time.Hour))
+	iss := &fakeIssuer{}
+	iss.push(fakeScript{cert: makeCert(t, now.Add(3*time.Hour)), key: makeKey(t)})
+	iss.push(fakeScript{cert: fresh, key: makeKey(t)})
+	certs := &unwritableCerts{CertStore: NewMemCertStore(), setErr: errors.New("disk full")}
+	o := newOrch(t, iss, certs, newFakeStatus(), clock)
+
+	o.Submit(Request{Namespace: "prod", Name: "api", Host: host})
+	tick(o)
+	require.EqualValues(t, 1, iss.calls.Load())
+
+	certs.setErr = nil
+	now = now.Add(150 * time.Minute) // 30 minutes left on the held cert
+	tick(o)
+	assert.EqualValues(t, 2, iss.calls.Load(), "wrote a cert that expires before it can be renewed")
+	stored, _, err := certs.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, fresh, stored)
+}
