@@ -164,7 +164,7 @@ func TestOrchestrator_AnUnparseableStoredCertBlocksIssuanceUntilRemoved(t *testi
 	assert.Zero(t, iss.calls.Load(), "issued over a cert that cannot be parsed")
 	got, _ := o.Status(req)
 	assert.Equal(t, types.IngressCertFailed, got.State)
-	assert.Contains(t, got.LastError, "stored cert for "+host+" cannot be parsed")
+	assert.Contains(t, got.LastError, "stored cert for "+host+" cannot be used")
 
 	require.NoError(t, certs.Delete(ctx, host))
 	tick(o)
@@ -340,6 +340,16 @@ func TestOrchestrator_ADeleteAfterAnUnrecordedRefusalIssuesOnce(t *testing.T) {
 	assert.Equal(t, fresh, stored)
 }
 
+// otherKey returns a key that matches no makeCert cert.
+func otherKey(t *testing.T) []byte {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+}
+
 // A cert that parses but does not match its key would fail to load in the
 // ingress; it is refused like an unparseable one, and the old cert stays.
 func TestOrchestrator_ACertThatDoesNotMatchItsKeyIsRefused(t *testing.T) {
@@ -349,11 +359,7 @@ func TestOrchestrator_ACertThatDoesNotMatchItsKeyIsRefused(t *testing.T) {
 	certs := NewMemCertStore()
 	old := makeCert(t, now.Add(20*24*time.Hour)) // renewal due
 	require.NoError(t, certs.Set(ctx, host, old, makeKey(t)))
-	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	der, err := x509.MarshalPKCS8PrivateKey(other)
-	require.NoError(t, err)
-	wrongKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	wrongKey := otherKey(t)
 	iss := &fakeIssuer{}
 	for i := 0; i < 5; i++ {
 		iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: wrongKey})
@@ -367,4 +373,38 @@ func TestOrchestrator_ACertThatDoesNotMatchItsKeyIsRefused(t *testing.T) {
 	stored, _, err := certs.Get(ctx, host)
 	require.NoError(t, err)
 	assert.Equal(t, old, stored, "a cert that does not match its key replaced the old one")
+}
+
+// A stored cert that does not match its key cannot be served. It is neither
+// reused as Issued nor issued over, across restarts, until it is deleted.
+func TestOrchestrator_AStoredCertThatDoesNotMatchItsKeyIsRefused(t *testing.T) {
+	for name, left := range map[string]time.Duration{
+		"live":        80 * 24 * time.Hour,
+		"renewal due": 20 * 24 * time.Hour,
+		"expired":     -24 * time.Hour,
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			ctx := context.Background()
+			const host = "api.example.com"
+			certs := NewMemCertStore()
+			require.NoError(t, certs.Set(ctx, host, makeCert(t, now.Add(left)), otherKey(t)))
+			iss := &fakeIssuer{}
+			for i := 0; i < 3; i++ {
+				iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: makeKey(t)})
+			}
+			req := Request{Namespace: "prod", Name: "api", Host: host}
+
+			got := runRestarts(t, 3, iss, certs, req, &now)
+			assert.Zero(t, iss.calls.Load(), "issued over a stored cert that does not match its key")
+			assert.Equal(t, types.IngressCertFailed, got.State)
+			assert.Contains(t, got.LastError, "stored cert for "+host+" cannot be used")
+			assert.Contains(t, got.LastError, "rune delete secret "+certNameFor(host)+" -n "+CertNamespace)
+
+			require.NoError(t, certs.Delete(ctx, host))
+			got = runRestarts(t, 3, iss, certs, req, &now)
+			assert.EqualValues(t, 1, iss.calls.Load())
+			assert.Equal(t, types.IngressCertIssued, got.State)
+		})
+	}
 }
