@@ -418,6 +418,40 @@ func TestServiceDeleteEvent_AfterTheRecreateIsIgnored(t *testing.T) {
 	}
 }
 
+// Removing a service's last port closes its listener but keeps its policy,
+// which still applies to connections it makes. Adding the port back reopens
+// the listener.
+func TestServiceReconcile_RemovingEveryPortClosesItsListeners(t *testing.T) {
+	dp := startDataplane(t)
+	svc := metricsService("id-a", "api", "prod", mustFreePort(t), 1234, "127.0.0.0/8")
+	update := func(ports []types.ServicePort) {
+		next := *svc
+		next.Ports = ports
+		dp.handleServiceWatchEvent(context.Background(), store.WatchEvent{Type: store.WatchEventUpdated, Resource: &next})
+	}
+	addr := net.JoinHostPort("127.0.0.1", itoa(svc.Ports[0].Port))
+
+	update(svc.Ports)
+	_ = dialPort(t, svc.Ports[0].Port)
+
+	update(nil)
+	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		_ = conn.Close()
+		t.Error("the removed port still accepts connections")
+	}
+	if _, ok := dp.svcRegistered["id-a"]; ok {
+		t.Error("the service still holds its VIP on this node")
+	}
+	if dp.PolicyFor("id-a") == nil {
+		t.Error("the service lost its policy")
+	}
+	wantSeries(t, scrape(t, dp), apiListeners, "0")
+
+	update(svc.Ports)
+	_ = dialPort(t, svc.Ports[0].Port)
+	wantSeries(t, scrape(t, dp), apiListeners, "1")
+}
+
 func untypedRecord(t *testing.T, svc *types.Service) interface{} {
 	t.Helper()
 	b, err := json.Marshal(svc)
