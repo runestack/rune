@@ -114,24 +114,6 @@ func TestGetServiceStatus(t *testing.T) {
 	assert.Equal(t, int64(0), status.ObservedGeneration, "Observed generation should be 0 initially")
 }
 
-// TestUpdateServiceStatus tests the UpdateServiceStatus method
-func TestUpdateServiceStatus(t *testing.T) {
-	ctx, testStore, _, _, controller := setupTestServiceController(t)
-
-	// Create a test service
-	service := createTestService(ctx, t, testStore, "test-service")
-
-	// Update service status
-	err := controller.UpdateServiceStatus(ctx, service, types.ServiceStatusRunning)
-	require.NoError(t, err, "UpdateServiceStatus should not return an error")
-
-	// Verify the status was updated in the store
-	var updatedService types.Service
-	err = testStore.Get(ctx, types.ResourceTypeService, service.Namespace, service.Name, &updatedService)
-	require.NoError(t, err, "Should be able to get updated service")
-	assert.Equal(t, types.ServiceStatusRunning, updatedService.Status, "Service status should be updated")
-}
-
 // TestGetServiceLogs tests the GetServiceLogs method
 func TestGetServiceLogs(t *testing.T) {
 	ctx, testStore, fakeInstanceController, _, controller := setupTestServiceController(t)

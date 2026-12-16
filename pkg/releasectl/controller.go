@@ -800,6 +800,10 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 // looked up.
 var errNotOurs = errors.New("not this release's resource")
 
+// errBeingDeleted aborts a rollback's write over a service that someone else
+// is deleting.
+var errBeingDeleted = errors.New("service is being deleted")
+
 // deleteOutcome is what deleteIfOurs did with a resource.
 type deleteOutcome int
 
@@ -1030,6 +1034,12 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			if err := a.stillOurs(ref, owner); err != nil {
 				return err
 			}
+			// Someone else is deleting it. A rollback must not undo that, and
+			// must not write over it either: a status other than Deleted has
+			// the dataplane register the service again.
+			if !pi.Pruned && cur.Metadata != nil && cur.Metadata.DeletionTimestamp != nil {
+				return errBeingDeleted
+			}
 			vip := ""
 			if cur.Discovery != nil {
 				vip = cur.Discovery.VIP
@@ -1045,17 +1055,13 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			// the pre-image replaces rather than merges. Only the VIP is kept,
 			// since it is the control plane's and not the spec's.
 			next.Discovery = restoreDiscovery(restored, vip)
-			// Lift only a teardown this release started. An operator deleting
-			// the service during the release's verify window is their decision,
-			// not state for a rollback to undo.
-			if pi.Pruned {
-				next.Metadata.DeletionTimestamp = nil
-				next.Metadata.Finalizers = nil
-			}
+			// Any teardown still here is the one this release's prune started.
+			next.Metadata.DeletionTimestamp = nil
+			next.Metadata.Finalizers = nil
 			*cur = *next
 			return nil
 		})
-		if err == nil {
+		if err == nil || errors.Is(err, errBeingDeleted) {
 			return nil
 		}
 		if !errors.Is(err, orchestrator.ErrServiceNotFound) {
