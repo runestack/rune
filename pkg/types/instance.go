@@ -191,6 +191,17 @@ func (i *Instance) IsReady() bool {
 	return i.ReadyChangedAt == nil || i.Ready
 }
 
+// CountsTowardScale reports whether the instance fills one of its service's
+// slots. Deleted instances don't, nor do failed ones kept for postmortem,
+// which FailedAt marks. A failed instance without it is one the reconciler
+// still has to replace.
+func (i *Instance) CountsTowardScale() bool {
+	if i.Status == InstanceStatusDeleted {
+		return false
+	}
+	return i.Status != InstanceStatusFailed || i.FailedAt == nil
+}
+
 func (i *Instance) GetResourceType() ResourceType {
 	return ResourceTypeInstance
 }

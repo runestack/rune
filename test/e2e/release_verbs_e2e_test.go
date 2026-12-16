@@ -35,8 +35,9 @@ services:
     image: nginx:alpine
     scale: 0
 `)
-	// Adoption is an update, which the cast role holds.
-	if res := cli.Run(t, "cast", both, "--detach", "--adopt", "--release", "takeover"); !res.Succeeded() {
+	// Adoption is an update, which the cast role holds. Not --detach: the
+	// next cast is refused while this one is still running.
+	if res := cli.Run(t, "cast", both, "--yes", "--adopt", "--release", "takeover"); !res.Succeeded() {
 		t.Fatalf("cast-scoped adopt: %s", res)
 	}
 
