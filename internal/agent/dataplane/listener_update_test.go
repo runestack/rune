@@ -50,7 +50,8 @@ func askPort(t *testing.T, proto string, port int) string {
 	t.Helper()
 	conn, err := net.Dial(proto, net.JoinHostPort("127.0.0.1", itoa(port)))
 	if err != nil {
-		t.Fatal(err)
+		t.Error(err)
+		return ""
 	}
 	defer conn.Close()
 	_, _ = conn.Write([]byte("?"))
@@ -141,5 +142,35 @@ func TestRegister_FirstOfTwoPortsWithOneNumber(t *testing.T) {
 		if got := dp.proxy.Snapshot(); len(got) != 1 || got[0].TargetPort != 1111 {
 			t.Errorf("listeners %+v, want one for port 1111", got)
 		}
+	}
+}
+
+// Run with -race: connections choose their endpoints at the same time.
+func TestListener_ConcurrentConnectionsShareTheEndpoints(t *testing.T) {
+	a, b := startReplier(t, "a"), startReplier(t, "b")
+	dp := startDataplane(t)
+	port := mustFreePort(t)
+	if err := dp.RegisterService(&types.Service{
+		ID: "id-a", Name: "api", Namespace: "prod",
+		Ports:     []types.ServicePort{{Name: "p", Port: port}},
+		Discovery: &types.ServiceDiscovery{VIP: "ignored"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := func(target int) types.Endpoint {
+		return types.Endpoint{IP: "127.0.0.1", Healthy: true, Ports: []types.ServicePort{{Name: "p", Port: port, TargetPort: target}}}
+	}
+	dp.cache.Set("id-a", []types.Endpoint{endpoint(a), endpoint(b)})
+
+	replies := make(chan string, 60)
+	for range cap(replies) {
+		go func() { replies <- askPort(t, "tcp", port) }()
+	}
+	got := map[string]int{}
+	for range cap(replies) {
+		got[<-replies]++
+	}
+	if got["a"] == 0 || got["b"] == 0 || got["a"]+got["b"] != cap(replies) {
+		t.Errorf("replies %v, want %d split between a and b", got, cap(replies))
 	}
 }
