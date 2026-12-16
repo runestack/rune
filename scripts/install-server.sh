@@ -180,11 +180,11 @@ resolve_latest() {
 }
 
 install_from_release() {
-  local tmp
-  tmp=$(mktemp -d)
-  fetch_release "$tmp"
-  tar -C /usr/local/bin -xzf "$tmp/rune.tgz" rune runed
-  rm -rf "$tmp"
+  TMP=$(mktemp -d)
+  trap 'rm -rf "$TMP"' EXIT
+  fetch_release "$TMP"
+  tar -C /usr/local/bin -xzf "$TMP/rune.tgz" rune runed
+  rm -rf "$TMP"
   log "Installed Rune binaries from release ${RUNE_VERSION}"
 }
 
@@ -296,6 +296,20 @@ setup_cli_access() {
 # >>> runed checks: identical in install-server.sh and
 # upgrade-server.sh, which are each fetched on their own.
 # scripts/test_install.sh fails if they differ.
+
+# set_file_caps gives the runed binary $1 a file capability for ports below 1024
+# (its DNS, and the ingress) only under a unit without AmbientCapabilities. Under
+# any other unit a file capability makes the kernel drop the ambient ones, and
+# runed can no longer create service VIPs.
+set_file_caps() {
+  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
+  if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
+    setcap -r "$1" 2>/dev/null || true
+  else
+    setcap 'cap_net_bind_service=+ep' "$1" ||
+      log "⚠️  runed can't use ports below 1024. Install setcap (libcap2-bin, or libcap on RHEL) and run this again."
+  fi
+}
 
 # fetch_release downloads this host's release tarball to $1/rune.tgz, and dies
 # unless it matches the release's checksums.txt. That catches a damaged or
@@ -489,21 +503,10 @@ EOF
   log "Wrote $RUNEFILE (role=$role, cluster_cidr=$CLUSTER_CIDR${ACME_EMAIL:+, acme_email=$ACME_EMAIL})"
 }
 
-# set_file_caps gives runed a file capability for ports below 1024 (its DNS, and
-# the ingress) only under a unit without AmbientCapabilities. Under any other
-# unit a file capability makes the kernel drop the ambient ones, and runed can
-# no longer create service VIPs.
-set_file_caps() {
-  command -v setcap >/dev/null 2>&1 || return 0
-  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
-  if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
-    setcap -r /usr/local/bin/runed 2>/dev/null || true
-    systemctl show -p AmbientCapabilities runed | grep cap_net_admin >/dev/null ||
-      log "⚠️  Your runed unit doesn't grant CAP_NET_ADMIN, so service VIPs won't work. 'runed print-systemd' prints the current unit."
-  else
-    setcap 'cap_net_bind_service=+ep' /usr/local/bin/runed
-    log "⚠️  Your runed unit has no AmbientCapabilities, so service VIPs won't work. 'runed print-systemd' prints the current unit."
-  fi
+warn_if_no_vips() {
+  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac
+  systemctl show -p AmbientCapabilities runed | grep cap_net_admin >/dev/null ||
+    log "⚠️  Your runed unit doesn't grant CAP_NET_ADMIN, so service VIPs won't work. 'runed print-systemd' prints the current unit."
 }
 
 # ours_without_caps: the unit is, byte for byte, one an installer wrote before
@@ -568,7 +571,8 @@ UNIT
 
 
   systemctl daemon-reload
-  set_file_caps
+  set_file_caps /usr/local/bin/runed
+  warn_if_no_vips
   systemctl enable runed
   # restart, not "enable --now", which leaves an already running runed on the
   # old binary. require_runed_up reports a failed start.

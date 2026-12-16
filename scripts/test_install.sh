@@ -223,9 +223,10 @@ check "exits zero" test "$rc" -eq 0
 check "runed can create service VIPs" has_net_admin
 
 echo "--- a corrupt download installs nothing"
-wipe; cp "$rel/checksums.txt" "$work/good"; sed -i 's/^[0-9a-f]\{8\}/00000000/' "$rel/checksums.txt"; run install-server.sh
+wipe; cp "$rel/checksums.txt" "$work/good"; sed -i 's/^[0-9a-f]\{8\}/00000000/' "$rel/checksums.txt"; mkdir "$work/tmp"; TMPDIR=$work/tmp run install-server.sh
 check "exits non-zero" test "$rc" -ne 0
 check "says why" said "checksum mismatch"
+check "left no download behind" test -z "$(ls "$work/tmp")"
 check "installed nothing" not test -e /usr/local/bin/runed
 cp "$work/good" "$rel/checksums.txt"
 
@@ -336,6 +337,16 @@ setcap cap_net_bind_service=+ep /usr/local/bin/runed; systemctl start runed
 run upgrade-server.sh --refresh-unit
 check "exits zero" test "$rc" -eq 0
 check "runed can create service VIPs" has_net_admin
+
+echo "--- upgrade-server.sh gives runed a lost file capability back"
+wipe; run install-server.sh; systemctl stop runed
+sed -i '/Capabilit.*=/d' /etc/systemd/system/runed.service; systemctl daemon-reload
+for use in "$version" "$broken"; do # also when it rolls back
+  setcap -r /usr/local/bin/runed 2>/dev/null; run upgrade-server.sh
+  check "$use: runed has it" quiet sh -c 'getcap /usr/local/bin/runed | grep cap_net_bind_service'
+  check "$use: runed stays up" stays_up
+done
+unset use
 
 echo "--- upgrade-server.sh --refresh-unit keeps a runefile.yaml host working"
 wipe; run install-server.sh

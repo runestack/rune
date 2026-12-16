@@ -34,7 +34,6 @@ TMP_DIR=""
 BACKUP_RUNE=""
 BACKUP_RUNED=""
 BACKUP_UNIT=""
-HAD_CAPS=false
 UNIT_REFRESHED=false
 RUNEFILE=""
 
@@ -53,9 +52,9 @@ Options:
   --bin-dir DIR         Where rune/runed are installed (default: /usr/local/bin)
   --skip-restart        Replace the binaries but don't restart $SERVICE_NAME
                         (useful if you're scripting a maintenance window)
-  --skip-caps           Don't re-apply cap_net_bind_service even if the
-                        current runed has it. Use if you've moved low-port
-                        binding to systemd AmbientCapabilities exclusively.
+  --skip-caps           Don't set or remove cap_net_bind_service on runed.
+                        By default it is set only if the unit has no
+                        AmbientCapabilities.
   --no-keep-backup      Remove the backup binaries after a successful
                         upgrade. Default keeps them at \$BIN_DIR/.{rune,runed}.bak
                         so you can rollback by hand.
@@ -75,13 +74,11 @@ Behaviour:
   1. Downloads rune_linux_<arch>.tar.gz from the GitHub release and checks
      it against the release's checksums.txt. If it can't be verified, the
      upgrade stops there, with the server still running as it was.
-  2. Notes whether the current runed has cap_net_bind_service set
-     (so we know to re-apply it after replacement; setcap doesn't
-     survive 'cp' / 'mv' on the binary).
-  3. Stops $SERVICE_NAME, swaps the binaries, re-applies caps if needed.
-  4. With --refresh-unit: writes \`runed print-unit\` from the NEW
+  2. Stops $SERVICE_NAME and swaps the binaries.
+  3. With --refresh-unit: writes \`runed print-unit\` from the NEW
      binary to $UNIT_PATH (backing up the previous unit) and runs
      \`systemctl daemon-reload\` before restart.
+  4. Gives runed cap_net_bind_service if its unit doesn't grant it.
   5. Starts $SERVICE_NAME and waits up to 60s for it to stay up with its
      gRPC port listening.
   6. On verification failure: restores the backup binaries and (if
@@ -120,9 +117,6 @@ cleanup() {
     log "Upgrade failed; restoring previous binaries from backup"
     [ -f "$BACKUP_RUNE" ] && cp -p "$BACKUP_RUNE" "$BIN_DIR/rune" || true
     cp -p "$BACKUP_RUNED" "$BIN_DIR/runed" || true
-    if [ "$HAD_CAPS" = true ] && command -v setcap >/dev/null 2>&1; then
-      setcap 'cap_net_bind_service=+ep' "$BIN_DIR/runed" || true
-    fi
     # Restore the previous unit if --refresh-unit had already swapped
     # it. Skip if we never got that far. daemon-reload is cheap to call
     # again even when the unit didn't actually change.
@@ -131,6 +125,7 @@ cleanup() {
       systemctl daemon-reload || true
       log "Restored previous systemd unit from $BACKUP_UNIT"
     fi
+    if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
     if [ "$SKIP_RESTART" != true ]; then
       systemctl restart "$SERVICE_NAME" || true
     fi
@@ -143,6 +138,20 @@ trap cleanup EXIT
 # >>> runed checks: identical in install-server.sh and
 # upgrade-server.sh, which are each fetched on their own.
 # scripts/test_install.sh fails if they differ.
+
+# set_file_caps gives the runed binary $1 a file capability for ports below 1024
+# (its DNS, and the ingress) only under a unit without AmbientCapabilities. Under
+# any other unit a file capability makes the kernel drop the ambient ones, and
+# runed can no longer create service VIPs.
+set_file_caps() {
+  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
+  if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
+    setcap -r "$1" 2>/dev/null || true
+  else
+    setcap 'cap_net_bind_service=+ep' "$1" ||
+      log "⚠️  runed can't use ports below 1024. Install setcap (libcap2-bin, or libcap on RHEL) and run this again."
+  fi
+}
 
 # fetch_release downloads this host's release tarball to $1/rune.tgz, and dies
 # unless it matches the release's checksums.txt. That catches a damaged or
@@ -308,25 +317,6 @@ download_release() {
   log "Fetched and verified ${RUNE_VERSION}"
 }
 
-detect_caps() {
-  if [ "$SKIP_CAPS" = true ]; then
-    HAD_CAPS=false
-    return
-  fi
-  if ! command -v getcap >/dev/null 2>&1; then
-    log "getcap not found; assuming no file capabilities on current runed"
-    HAD_CAPS=false
-    return
-  fi
-  if getcap "$BIN_DIR/runed" 2>/dev/null | grep -q 'cap_net_bind_service'; then
-    HAD_CAPS=true
-    log "Detected cap_net_bind_service on current runed; will re-apply after replacement"
-  else
-    HAD_CAPS=false
-    log "No file capabilities on current runed; nothing to re-apply"
-  fi
-}
-
 backup_binaries() {
   BACKUP_RUNE="$BIN_DIR/.rune.bak"
   BACKUP_RUNED="$BIN_DIR/.runed.bak"
@@ -361,33 +351,6 @@ swap_binaries() {
   install -m 0755 "$TMP_DIR/rune"  "$BIN_DIR/rune"
   install -m 0755 "$TMP_DIR/runed" "$BIN_DIR/runed"
   log "Installed new binaries to $BIN_DIR"
-}
-
-reapply_caps() {
-  if [ "$HAD_CAPS" != true ]; then
-    return
-  fi
-  # If the on-disk unit already declares AmbientCapabilities=, those
-  # are the source of truth — file caps on the binary actively HURT in
-  # that case because the kernel's file-caps-precedence path on exec
-  # zeros CapAmb, suppressing the ambient caps the unit asked for.
-  # Strip the file caps instead of re-applying them.
-  local unit
-  for unit in /etc/systemd/system/runed.service /lib/systemd/system/runed.service; do
-    if [ -f "$unit" ] && grep -q '^AmbientCapabilities=' "$unit"; then
-      if command -v setcap >/dev/null 2>&1; then
-        setcap -r "$BIN_DIR/runed" 2>/dev/null || true
-        log "Removed file caps from $BIN_DIR/runed (unit declares AmbientCapabilities — file caps would suppress them)"
-      fi
-      return
-    fi
-  done
-  if ! command -v setcap >/dev/null 2>&1; then
-    log "⚠️  setcap not found; cannot re-apply cap_net_bind_service. Install libcap2-bin (Debian/Ubuntu) or libcap (RHEL)."
-    return
-  fi
-  setcap 'cap_net_bind_service=+ep' "$BIN_DIR/runed"
-  log "Re-applied cap_net_bind_service to $BIN_DIR/runed"
 }
 
 warn_if_unit_missing_ambient() {
@@ -530,13 +493,12 @@ main() {
 
   log "Upgrading Rune server to $RUNE_VERSION"
   download_release
-  detect_caps
   backup_binaries
   stop_service
   swap_binaries
   # The unit first: whether runed needs a file capability depends on it.
   refresh_unit
-  reapply_caps
+  if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed"; fi
   warn_if_unit_missing_ambient
   start_service
   verify
