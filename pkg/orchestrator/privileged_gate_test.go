@@ -79,7 +79,8 @@ func TestUpdateService_DeniesPrivilegedWithoutVerb(t *testing.T) {
 	}
 	o.SetAdmission(authz.NewGate(denyAll{}))
 
-	if err := o.UpdateService(ctx, privileged("api")); !authz.IsDenied(err) {
+	merge := func(_, _ *types.Service) error { return nil }
+	if err := o.UpdateService(ctx, privileged("api"), merge); !authz.IsDenied(err) {
 		t.Fatalf("expected denial on update, got %v", err)
 	}
 }

@@ -361,7 +361,9 @@ func matchSelectors(service *types.Service, labels map[string]string, fields map
 	return true
 }
 
-// UpdateService updates an existing service.
+// UpdateService updates an existing service. What the client does not own is
+// taken from the stored record inside the write, so a delete, scale or
+// restart landing at any point is kept. A service being deleted is refused.
 func (s *ServiceService) UpdateService(ctx context.Context, req *generated.UpdateServiceRequest) (*generated.ServiceResponse, error) {
 	s.logger.Debug("UpdateService called")
 
@@ -369,13 +371,7 @@ func (s *ServiceService) UpdateService(ctx context.Context, req *generated.Updat
 		return nil, status.Error(codes.InvalidArgument, "service is required")
 	}
 
-	namespace := req.Service.Namespace
-	if namespace == "" {
-		namespace = DefaultNamespace
-	}
-
-	// Get the existing service from orchestrator
-	existingService, err := s.orchestrator.GetService(ctx, namespace, req.Service.Name)
+	existing, err := s.orchestrator.GetService(ctx, types.NS(req.Service.Namespace), req.Service.Name)
 	if err != nil {
 		if IsNotFound(err) {
 			return nil, status.Errorf(codes.NotFound, "service not found: %s", req.Service.Name)
@@ -385,152 +381,140 @@ func (s *ServiceService) UpdateService(ctx context.Context, req *generated.Updat
 	}
 
 	// Convert protobuf message to domain model
-	updatedService, err := client.ProtoToService(req.Service)
+	desired, err := client.ProtoToService(req.Service)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
 	}
-	if err := types.CheckReservedLabels(existingService.Labels, updatedService.Labels); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	if err := types.CheckClientProcess(updatedService); err != nil {
+	desired.Namespace = types.NS(desired.Namespace)
+	if err := types.CheckClientProcess(desired); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	// Preserve the ID, creation time, and other fields that shouldn't change.
+	// Validate global dependency cycles including the updated service
+	if err := s.validateGlobalDependencyCycles(ctx, desired); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "dependency validation failed: %v", err)
+	}
+
 	// A record stored before IDs were required gets one minted, never the
-	// client's.
-	updatedService.ID = existingService.ID
-	if updatedService.ID == "" {
-		updatedService.ID = uuid.New().String()
+	// client's. Its VIP is allocated here because the write below must not
+	// call back into the store; the write keeps the stored one if it has one.
+	identity := &types.Service{ID: existing.ID, Namespace: desired.Namespace, Name: desired.Name,
+		Discovery: types.MergeServiceDiscovery(existing.Discovery, nil)}
+	if identity.ID == "" {
+		identity.ID = uuid.New().String()
 	}
-	if existingService.Metadata == nil {
-		existingService.Metadata = &types.ServiceMetadata{}
-	}
-	updatedService.Metadata = existingService.Metadata
-	updatedService.Metadata.UpdatedAt = time.Now()
-	// Observed state is the server's too; a client's copy of it is ignored.
-	updatedService.Instances = existingService.Instances
-	updatedService.Update = existingService.Update
-	updatedService.StatusReason, updatedService.StatusMessage = existingService.StatusReason, existingService.StatusMessage
-
-	// Cast/update payloads never carry VIP; merge operator discovery
-	// fields with the persisted control-plane VIP.
-	updatedService.Discovery = types.MergeServiceDiscovery(existingService.Discovery, updatedService.Discovery)
-	if err := s.ensureServiceDiscoveryVIP(ctx, updatedService); err != nil {
+	if err := s.ensureServiceDiscoveryVIP(ctx, identity); err != nil {
 		s.logger.Error("Failed to ensure service VIP", log.Err(err))
 		return nil, status.Errorf(codes.Internal, "failed to ensure service VIP: %v", err)
 	}
 
-	// Determine if we need to increment the generation.
-	//
-	// Two hashes, two counters (RUNE-042 §5.6):
-	//   - the FULL hash drives Generation — "the desired state changed, go
-	//     reconcile", which includes scale and the update knobs;
-	//   - the TEMPLATE hash drives TemplateGeneration — "what a container
-	//     looks like changed, so existing instances must be replaced".
-	// Before this split, cast stamped TemplateGeneration on any full-hash
-	// change, and the full hash includes scale — so a cast that changed only
-	// the replica count marked every surviving instance stale. That was
-	// invisible under recreate-everything semantics; with rolling updates it
-	// would roll the whole service for a scale edit.
-	needsGenUpdate := req.Force // Force flag forces generation update
-	// A forced cast is an explicit "replace everything", so it is a template
-	// change by definition.
-	needsTemplateUpdate := req.Force
-
-	if !needsGenUpdate {
-		// Calculate service hash to determine if anything meaningful changed
-		oldHash := existingService.CalculateHash()
-		newHash := updatedService.CalculateHash()
-		needsTemplateUpdate = existingService.CalculateTemplateHash() != updatedService.CalculateTemplateHash()
-
-		if oldHash != newHash {
-			// Service has changed, increment generation
-			needsGenUpdate = true
-			s.logger.Debug("Service hash changed, incrementing generation",
-				log.Str("service", updatedService.Name),
-				log.Str("namespace", updatedService.Namespace),
-				log.Str("old_hash", oldHash[:8]),
-				log.Str("new_hash", newHash[:8]),
-				log.Int64("from_generation", existingService.Metadata.Generation),
-				log.Int64("to_generation", existingService.Metadata.Generation+1))
-		} else {
-			// No changes detected, keep existing generation
-			s.logger.Debug("Service unchanged, keeping generation",
-				log.Str("service", updatedService.Name),
-				log.Str("namespace", updatedService.Namespace),
-				log.Str("hash", oldHash[:8]),
-				log.Int64("generation", existingService.Metadata.Generation))
+	var updated *types.Service
+	var refused error
+	err = s.orchestrator.UpdateService(ctx, desired, func(stored, next *types.Service) error {
+		if refused = carryStoredState(stored, next, existing.ID, identity); refused != nil {
+			return refused
 		}
-	} else {
-		s.logger.Info("Force flag set, incrementing generation",
-			log.Str("service", updatedService.Name),
-			log.Str("namespace", updatedService.Namespace),
-			log.Int64("from_generation", existingService.Metadata.Generation),
-			log.Int64("to_generation", existingService.Metadata.Generation+1))
-	}
-
-	// Validate global dependency cycles including the updated service
-	if err := s.validateGlobalDependencyCycles(ctx, updatedService); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "dependency validation failed: %v", err)
-	}
-
-	if needsGenUpdate {
-		// Increment generation to trigger reconciliation
-		if updatedService.Metadata == nil {
-			updatedService.Metadata = &types.ServiceMetadata{}
-		}
-		updatedService.Metadata.Generation = existingService.Metadata.Generation + 1
-		// Stamp TemplateGeneration only when the TEMPLATE actually changed,
-		// so existing instances (which recorded an older value) are
-		// recreated. A scale-only or updateStrategy-only cast bumps
-		// Generation alone and leaves survivors untouched — the same
-		// property the scaling controller already had (issue #142), now
-		// extended to the cast path (RUNE-042).
-		if needsTemplateUpdate {
-			updatedService.Metadata.TemplateGeneration = updatedService.Metadata.Generation
-		} else {
-			updatedService.Metadata.TemplateGeneration = existingService.Metadata.TemplateGeneration
-		}
-		updatedService.Status = types.ServiceStatusDeploying
-	} else {
-		// Keep existing generation and status
-		if updatedService.Metadata == nil {
-			updatedService.Metadata = &types.ServiceMetadata{}
-		}
-		updatedService.Metadata.Generation = existingService.Metadata.Generation
-		updatedService.Metadata.TemplateGeneration = existingService.Metadata.TemplateGeneration
-		updatedService.Status = existingService.Status
-	}
-
-	// ObservedGeneration is reconciler-owned observed state; this spec-write path
-	// must carry it forward (the incoming proto has no such field, so
-	// updatedService.Metadata carries 0). Dropping it would make an unchanged
-	// re-cast look unreconciled — ObservedGeneration(0) != Generation — and
-	// trigger a spurious reconcile (RFC #129 Phase 2).
-	updatedService.Metadata.ObservedGeneration = existingService.Metadata.ObservedGeneration
-	// Same for the restart-restore hint: LastNonZeroScale is orchestrator-owned
-	// bookkeeping the proto doesn't carry — dropping it on every re-cast made
-	// `rune restart` of a stopped service fall back to scale 1.
-	updatedService.Metadata.LastNonZeroScale = existingService.Metadata.LastNonZeroScale
-
-	// Use orchestrator to update the service
-	if err := s.orchestrator.UpdateService(ctx, updatedService); err != nil {
-		if authz.IsDenied(err) {
-			return nil, status.Error(codes.PermissionDenied, err.Error())
-		}
+		s.stampUpdate(stored, next, req.Force)
+		updated = next
+		return nil
+	})
+	switch {
+	case err == nil:
+	case refused != nil:
+		return nil, refused
+	case errors.Is(err, orchestrator.ErrServiceBeingDeleted):
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"service %s/%s is being deleted; create it again once the delete has finished", desired.Namespace, desired.Name)
+	case errors.Is(err, orchestrator.ErrServiceNotFound):
+		return nil, status.Errorf(codes.NotFound, "service not found: %s", desired.Name)
+	case authz.IsDenied(err):
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	default:
 		s.logger.Error("Failed to update service", log.Err(err))
 		return nil, status.Errorf(codes.Internal, "failed to update service: %v", err)
 	}
 
 	// Convert back to protobuf message
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(updatedService),
+		Service: client.ServiceToProto(updated),
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
 			Message: "Service updated successfully",
 		},
 	}, nil
+}
+
+// carryStoredState puts the server's own state from stored onto next, which
+// holds only what the client sent. readID is the ID the update was prepared
+// against, and identity holds the ID and VIP to use where stored has none.
+func carryStoredState(stored, next *types.Service, readID string, identity *types.Service) error {
+	if stored.ID != readID {
+		// Deleted and created again since: the prepared VIP is the old one's.
+		return status.Errorf(codes.Aborted, "service %s/%s was replaced while it was being updated; try again",
+			stored.Namespace, stored.Name)
+	}
+	if err := types.CheckReservedLabels(stored.Labels, next.Labels); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	next.ID = identity.ID
+
+	// Every metadata field is the server's, including the ones the proto has
+	// no room for, so copy it whole.
+	next.Metadata = &types.ServiceMetadata{}
+	if stored.Metadata != nil {
+		*next.Metadata = *stored.Metadata
+	}
+	next.Metadata.UpdatedAt = time.Now()
+
+	// Observed state is the server's too; a client's copy of it is ignored.
+	next.Instances = stored.Instances
+	next.Update = stored.Update
+	next.Status, next.StatusReason, next.StatusMessage = stored.Status, stored.StatusReason, stored.StatusMessage
+
+	// Cast/update payloads never carry VIP; merge operator discovery
+	// fields with the persisted control-plane VIP.
+	next.Discovery = types.MergeServiceDiscovery(stored.Discovery, next.Discovery)
+	if identity.Discovery != nil && (next.Discovery == nil || next.Discovery.VIP == "") {
+		if next.Discovery == nil {
+			next.Discovery = &types.ServiceDiscovery{}
+		}
+		next.Discovery.VIP = identity.Discovery.VIP
+	}
+	return nil
+}
+
+// stampUpdate moves next's counters past stored's if the update changed
+// anything, or if force asks for it.
+//
+// Two hashes, two counters (RUNE-042 §5.6):
+//   - the FULL hash drives Generation — "the desired state changed, go
+//     reconcile", which includes scale and the update knobs;
+//   - the TEMPLATE hash drives TemplateGeneration — "what a container
+//     looks like changed, so existing instances must be replaced".
+//
+// One counter for both would roll the whole service for a scale edit. A
+// forced update is an explicit "replace everything", so it is a template
+// change by definition.
+func (s *ServiceService) stampUpdate(stored, next *types.Service, force bool) {
+	if !force && stored.CalculateHash() == next.CalculateHash() {
+		s.logger.Debug("Service unchanged, keeping generation",
+			log.Str("service", next.Name),
+			log.Str("namespace", next.Namespace),
+			log.Int64("generation", next.Metadata.Generation))
+		return
+	}
+	from := next.Metadata.Generation
+	next.Metadata.Generation++
+	if force || stored.CalculateTemplateHash() != next.CalculateTemplateHash() {
+		next.Metadata.TemplateGeneration = next.Metadata.Generation
+	}
+	next.Status = types.ServiceStatusDeploying
+	s.logger.Debug("Service changed, incrementing generation",
+		log.Str("service", next.Name),
+		log.Str("namespace", next.Namespace),
+		log.Bool("force", force),
+		log.Int64("from_generation", from),
+		log.Int64("to_generation", next.Metadata.Generation))
 }
 
 // validateGlobalDependencyCycles ensures that adding/updating the provided service

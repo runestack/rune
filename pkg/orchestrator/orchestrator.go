@@ -32,12 +32,17 @@ type Orchestrator interface {
 
 	// Service operations
 	CreateService(ctx context.Context, service *types.Service) error
-	UpdateService(ctx context.Context, service *types.Service) error
+
+	// UpdateService writes desired over the stored service of the same name in
+	// one transaction. merge carries what desired does not own from stored onto
+	// next, a copy of desired; it runs under UpdateServiceFunc's rules for
+	// mutate. Returns ErrServiceBeingDeleted for a service being deleted.
+	UpdateService(ctx context.Context, desired *types.Service, merge func(stored, next *types.Service) error) error
 
 	// UpdateServiceFunc reads the stored service, runs mutate on it and writes
 	// it back atomically. Anything whose result depends on what was read — a
 	// counter derived from the stored value, a guard on a field — must use this
-	// rather than GetService followed by UpdateService, which silently discards
+	// rather than GetService followed by a write, which silently discards
 	// whatever another writer changed in between. mutate may run more than once,
 	// on a target re-read each time, and must not call back into the store.
 	// Returns ErrServiceNotFound, and only that, when the service is absent.
@@ -518,30 +523,51 @@ func (o *orchestrator) UpdateServiceFunc(ctx context.Context, namespace, name st
 // in for anything else.
 var ErrServiceNotFound = errors.New("service not found")
 
+// ErrServiceBeingDeleted refuses an update to a service marked for deletion.
+// Writing over it would cancel the delete, or have the dataplane serve a
+// service that is about to go.
+var ErrServiceBeingDeleted = errors.New("service is being deleted")
+
 type mutateRejected struct{ err error }
 
 func (e mutateRejected) Error() string { return e.err.Error() }
 func (e mutateRejected) Unwrap() error { return e.err }
 
-func (o *orchestrator) UpdateService(ctx context.Context, service *types.Service) error {
+func (o *orchestrator) UpdateService(ctx context.Context, desired *types.Service, merge func(stored, next *types.Service) error) error {
 	o.logger.Info("Updating service",
-		log.Str("name", service.Name),
-		log.Str("namespace", service.Namespace))
+		log.Str("name", desired.Name),
+		log.Str("namespace", desired.Namespace))
 
 	// See CreateService: the shared choke point, not the interceptor table.
-	if err := o.admission.AdmitService(ctx, service); err != nil {
+	if err := o.admission.AdmitService(ctx, desired); err != nil {
 		return err
 	}
 
-	// Update the service in store - service controller watcher will pick this up
-	if err := o.store.Update(ctx, types.ResourceTypeService, service.Namespace, service.Name, service); err != nil {
-		return fmt.Errorf("failed to update service in store: %w", err)
+	// The service controller's watcher picks the write up.
+	if err := o.UpdateServiceFunc(ctx, desired.Namespace, desired.Name, replaceWith(desired, merge)); err != nil {
+		return err
 	}
 
 	o.logger.Info("Service updated successfully",
-		log.Str("name", service.Name),
-		log.Str("namespace", service.Namespace))
+		log.Str("name", desired.Name),
+		log.Str("namespace", desired.Namespace))
 	return nil
+}
+
+// replaceWith is UpdateService's mutation: refuse a service being deleted,
+// otherwise replace it with desired as merge completes it.
+func replaceWith(desired *types.Service, merge func(stored, next *types.Service) error) func(*types.Service) error {
+	return func(stored *types.Service) error {
+		if stored.Metadata != nil && stored.Metadata.DeletionTimestamp != nil {
+			return fmt.Errorf("%w: %s/%s", ErrServiceBeingDeleted, stored.Namespace, stored.Name)
+		}
+		next := *desired
+		if err := merge(stored, &next); err != nil {
+			return err
+		}
+		*stored = next
+		return nil
+	}
 }
 
 func (o *orchestrator) DeleteService(ctx context.Context, request *types.DeletionRequest) (*types.DeletionResponse, error) {

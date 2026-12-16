@@ -13,6 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// putService replaces the stored service outright, as if another writer had.
+func putService(t *testing.T, c *Controller, svc *types.Service) {
+	t.Helper()
+	require.NoError(t, c.orch.UpdateServiceFunc(context.Background(), svc.Namespace, svc.Name, func(stored *types.Service) error {
+		*stored = *svc
+		return nil
+	}))
+}
+
 // storeLegacyService stores a service whose metadata counters are all zero,
 // which is what older records on disk look like.
 func storeLegacyService(t *testing.T, ctx context.Context, c *Controller, svc *types.Service) {
@@ -21,7 +30,7 @@ func storeLegacyService(t *testing.T, ctx context.Context, c *Controller, svc *t
 	zeroed := *svc
 	// Zeroed counters, but stamped: a release has always stamped what it owns.
 	zeroed.Metadata = &types.ServiceMetadata{OwnedBy: svc.Metadata.OwnedBy}
-	require.NoError(t, c.orch.UpdateService(ctx, &zeroed))
+	putService(t, c, &zeroed)
 }
 
 // appStamp is what release "app" in namespace "default" writes on what it owns.
@@ -308,8 +317,9 @@ func TestRevert_LeavesATeardownItDidNotStart(t *testing.T) {
 	require.NoError(t, err)
 	now := time.Now()
 	deleted.Metadata.DeletionTimestamp = &now
+	deleted.Status = types.ServiceStatusDeleted
 	deleted.Metadata.Finalizers = []types.FinalizerType{types.FinalizerTypeInstanceCleanup}
-	require.NoError(t, c.orch.UpdateService(ctx, deleted))
+	putService(t, c, deleted)
 
 	require.NoError(t, a.Revert(ctx, ref))
 
@@ -317,6 +327,8 @@ func TestRevert_LeavesATeardownItDidNotStart(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, after.Metadata.DeletionTimestamp, "the delete must still be in flight")
 	assert.Equal(t, []types.FinalizerType{types.FinalizerTypeInstanceCleanup}, after.Metadata.Finalizers)
+	assert.Equal(t, types.ServiceStatusDeleted, after.Status,
+		"any other status makes the dataplane register a service that is going away")
 }
 
 // If the record vanished between apply and revert, there is nothing live to
@@ -427,7 +439,7 @@ func TestRevert_KeepsAVIPAllocatedAfterThePreImage(t *testing.T) {
 	allocated, err := c.orch.GetService(ctx, "default", "web")
 	require.NoError(t, err)
 	allocated.Discovery.VIP = "10.42.0.9"
-	require.NoError(t, c.orch.UpdateService(ctx, allocated))
+	putService(t, c, allocated)
 
 	require.NoError(t, a.Revert(ctx, ref))
 
