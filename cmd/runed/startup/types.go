@@ -4,7 +4,9 @@ import (
 	"context"
 
 	"github.com/runestack/rune/internal/agent"
+	"github.com/runestack/rune/internal/agent/dataplane"
 	dnssub "github.com/runestack/rune/internal/agent/dns"
+	volsub "github.com/runestack/rune/internal/agent/volumes"
 	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/api/server"
 	"github.com/runestack/rune/pkg/events"
@@ -21,9 +23,9 @@ import (
 // compile-time ordering guarantee: every phase lives in this package, so a
 // nil *node compiles fine. Moving out of package main did not change that —
 // unexported fields only constrain callers outside the package, and every
-// phase is inside it. Ordering is protected by node.started (checked in
-// wireNodeEndpoints), by the single ordered registration list in
-// startup_node.go, and by the ordering test in cmd/runed.
+// phase is inside it. What containers need is ordered by types, though: the
+// orchestrator starts only with a wiring.Node, which is read off a built
+// node. Subsystem order is the subsystems list in node.go.
 
 // boot is what every later phase needs: cancellable context, logger, the
 // resolved runefile path, and the teardown stack.
@@ -39,10 +41,8 @@ type boot struct {
 	// identity is the persisted node identity. It is loaded up front
 	// rather than alongside the agent because everything keyed by node —
 	// Instance.NodeID, Volume.BoundNode, the node inventory record — must
-	// agree on ONE ID, and the orchestrator starts reconciling (and so
-	// stamping instances) before the agent exists. Reading
-	// node-identity.json is a pure file operation, so nothing forces it
-	// later and every consumer is handed the same value.
+	// agree on ONE ID. Reading node-identity.json is a pure file operation,
+	// so nothing forces it later and every consumer is handed the same value.
 	identity agent.Identity
 }
 
@@ -72,14 +72,8 @@ type controlPlane struct {
 // into the control plane. dns is legitimately nil when nothing bindable was
 // found (dev mode on some hosts), so every reader must nil-check it.
 type node struct {
-	agent *agent.Agent
-	stop  func()
-	dns   *dnssub.Subsystem
-
-	// started records that agent.Start has returned. wireNodeEndpoints
-	// requires it: the endpoint publisher needs node identity, and reading
-	// it before Start would be the ordering bug this design exists to
-	// prevent. A runtime check, because package-main types cannot express
-	// this at compile time.
-	started bool
+	agent     *agent.Agent
+	dataplane *dataplane.Subsystem
+	dns       *dnssub.Subsystem
+	volumes   *volsub.Subsystem
 }

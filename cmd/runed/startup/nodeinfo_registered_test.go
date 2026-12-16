@@ -8,64 +8,36 @@ import (
 	"testing"
 )
 
-// The node inventory subsystem is wired by a single call in the
-// registration closure, and nothing downstream fails if that call goes
-// away: `runed` boots fine, every command works, and the only symptom is
-// that `rune describe node` says the node does not exist and `rune status`
-// silently loses its probe line. An absent wiring call is not a compile
-// error, no test that does not look for it will notice, and the same
-// shape once shipped a release whose storage-driver registry was empty
-// because a refactor dropped the blank imports that populated it.
-//
-// Asserted at the AST level for the same reason the mount-resolver guard
-// is: file membership cannot see WHERE a call sits, and this one has to
-// be inside the closure startAgent invokes.
+// Nothing downstream fails if the node inventory is never registered:
+// `runed` boots fine, every command works, and the only symptom is that
+// `rune describe node` says the node does not exist and `rune status`
+// silently loses its probe line. TestSubsystemOrder keeps registerNodeInfo
+// in the list; this checks that it registers what it builds.
 func TestNodeInfoSubsystemRegistered(t *testing.T) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "node.go", nil, 0)
+	file, err := parser.ParseFile(token.NewFileSet(), "node.go", nil, 0)
 	if err != nil {
 		t.Fatalf("parse node.go: %v", err)
 	}
-
-	var regClosure *ast.FuncLit
-	ast.Inspect(file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+	var register *ast.FuncDecl
+	for _, d := range file.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "registerNodeInfo" {
+			register = fn
 		}
-		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "startAgent" {
-			return true
-		}
-		for _, arg := range call.Args {
-			if lit, ok := arg.(*ast.FuncLit); ok {
-				regClosure = lit
-			}
-		}
-		return false
-	})
-	if regClosure == nil {
-		t.Fatal("could not find the registration closure passed to startAgent in node.go; " +
+	}
+	if register == nil {
+		t.Fatal("could not find registerNodeInfo in node.go; " +
 			"if the shape changed, rewrite this guard rather than deleting it")
 	}
 
-	// nodeinfo.New(...) constructs it, and we remember what it was
-	// assigned to so the Register check below can be specific.
-	constructedAs := assignedFromCall(regClosure, "nodeinfo", "New")
+	constructedAs := assignedFromCall(register, "nodeinfo", "New")
 	if constructedAs == "" {
-		t.Fatal("nodeinfo.New must be called inside the registration closure and its result " +
-			"assigned: without it no node record is ever written, and `rune describe node` " +
-			"reports the node as absent on a perfectly healthy box")
+		t.Fatal("registerNodeInfo must call nodeinfo.New and assign the result: without it no " +
+			"node record is ever written, and `rune describe node` reports the node as absent " +
+			"on a perfectly healthy box")
 	}
-
-	// ... and a.Register(<that value>) hands it to the agent. Matched on
-	// the identifier nodeinfo.New was assigned to, NOT counted: there are
-	// half a dozen other Register calls in this closure, so a count can
-	// never drop below one and would pass with the inventory
-	// registration deleted — the exact failure this guard exists for.
-	if !registersIdent(regClosure, constructedAs) {
-		t.Errorf("the value from nodeinfo.New (%q) must be passed to agent.Register inside "+
-			"the registration closure; constructing a subsystem and not registering it is a "+
-			"silent no-op", constructedAs)
+	if !registersIdent(register, constructedAs) {
+		t.Errorf("the value from nodeinfo.New (%q) must be passed to agent.Register; constructing "+
+			"a subsystem and not registering it is a silent no-op", constructedAs)
 	}
 }
 
@@ -107,7 +79,7 @@ func TestGPUProviderComesFromTheFlag(t *testing.T) {
 // assignedFromCall returns the name the result of pkg.Fn(...) was assigned
 // to inside fn, or "" when there is no such call. Only the first result is
 // considered; a second (an error) is ignored.
-func assignedFromCall(fn *ast.FuncLit, pkg, name string) string {
+func assignedFromCall(fn *ast.FuncDecl, pkg, name string) string {
 	var found string
 	ast.Inspect(fn, func(n ast.Node) bool {
 		assign, ok := n.(*ast.AssignStmt)
@@ -134,7 +106,7 @@ func assignedFromCall(fn *ast.FuncLit, pkg, name string) string {
 }
 
 // registersIdent reports whether fn contains a call to .Register(ident).
-func registersIdent(fn *ast.FuncLit, ident string) bool {
+func registersIdent(fn *ast.FuncDecl, ident string) bool {
 	var found bool
 	ast.Inspect(fn, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)

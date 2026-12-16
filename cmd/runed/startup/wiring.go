@@ -7,62 +7,41 @@ import (
 	dnssub "github.com/runestack/rune/internal/agent/dns"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/orchestrator/wiring"
 )
 
-// wireNodeEndpoints runs startup phase 8 (RUNE-313): the two bindings that
-// genuinely cannot happen before the agent is running.
-//
-// It carries the endpoint publisher (needs node identity) and container DNS
-// injection (needs the DNS subsystem's bound addresses). It deliberately does
-// NOT carry the mount resolver — that one must precede agent.Start and lives
-// in the volumes registration in startup_node.go. An earlier draft of
-// RUNE-313 moved it here; review caught that it would widen the very
-// not-yet-mounted window the design exists to protect.
-func wireNodeEndpoints(b *boot, cp *controlPlane, n *node) {
-	if n == nil || !n.started {
-		// Package-main types cannot express "after mustStartNode", so this
-		// is the guard that actually enforces it. Panics rather than
-		// mis-wires: reading node identity before agent.Start is the
-		// ordering bug this phase exists to make impossible.
-		panic("wireNodeEndpoints called before the agent started (RUNE-313 ordering constraint)")
-	}
-
+// nodeWiring collects what creating an instance needs from the node. Every part is known once the subsystems are
+// registered, so this needs the node built, not running.
+func nodeWiring(b *boot, cp *controlPlane, n *node) wiring.Node {
 	logger := b.logger
-	olog := cp.olog
-	apiServer := cp.api
-	agentInst := n.agent
-	dnsSub := n.dns
-
-	// Wire the orchestrator's instance controller to the OrderedLog-
-	// backed networking publishers (RUNE-063). Best-effort: if either
-	// op-kind has already been registered (dnsSub.New just did so via
-	// the agent.Register path), Register is idempotent.
-	if pub, perr := dnssub.NewEndpointPublisher(olog, logger.WithComponent("endpoint-publisher")); perr != nil {
-		logger.Warn("Endpoint publisher disabled", log.Err(perr))
-	} else {
-		apiServer.GetOrchestrator().SetEndpointPublisher(pub, agentInst.Identity().NodeID)
+	w := wiring.Node{ID: b.identity.NodeID}
+	if n.volumes != nil {
+		w.Mounts = n.volumes
 	}
 
-	// Tell the docker runner to inject Rune's embedded DNS server
-	// into every subsequently-created container (RUNE-063). Without
-	// this call, containers inherit the host's /etc/resolv.conf and
-	// cannot resolve `<service>.<namespace>.rune` — every
-	// cross-service hostname returns NXDOMAIN from upstream DNS.
-	// We strip the :port suffix because docker's --dns expects
-	// addresses only (it always queries on UDP/TCP 53), and the
-	// search domain ensures bare service names ("mongo") resolve
-	// inside the same namespace.
-	if dnsSub != nil {
-		dnsIPs := dnsServerIPs(dnsSub.BindAddrs())
-		if len(dnsIPs) > 0 {
-			apiServer.GetRunnerManager().SetDNSInjection(dnsIPs, []string{"rune."})
+	// Endpoints go to the OrderedLog, where the dataplane reads them when it
+	// starts, so publishing before then loses nothing.
+	if pub, err := dnssub.NewEndpointPublisher(cp.olog, logger.WithComponent("endpoint-publisher")); err != nil {
+		logger.Warn("Endpoint publisher disabled", log.Err(err))
+	} else {
+		w.Publisher = pub
+	}
+
+	// The addresses Rune's DNS server binds, without which a container
+	// inherits the host's /etc/resolv.conf and cannot resolve
+	// `<service>.<namespace>.rune`. The search domain makes bare
+	// service names ("mongo") resolve inside the same namespace.
+	if n.dns != nil {
+		w.DNSServers = dnsServerIPs(n.dns.BindAddrs())
+		w.DNSSearch = []string{"rune."}
+		if len(w.DNSServers) > 0 {
 			logger.Info("Container DNS injection enabled",
-				log.Str("servers", strings.Join(dnsIPs, ",")))
+				log.Str("servers", strings.Join(w.DNSServers, ",")))
 		} else {
 			logger.Warn("DNS subsystem has no bind addresses; container DNS injection skipped")
 		}
 	}
-
+	return w
 }
 
 // dnsServerIPs strips the :port suffix from each "host:port" bind

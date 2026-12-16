@@ -130,7 +130,7 @@ func (fo *FakeOrchestrator) WatchServices(ctx context.Context, namespace string)
 }
 
 // Start implements Orchestrator interface
-func (fo *FakeOrchestrator) Start(ctx context.Context) error {
+func (fo *FakeOrchestrator) Start(_ context.Context, _ wiring.Node) error {
 	fo.mu.Lock()
 	defer fo.mu.Unlock()
 	fo.started = true
@@ -499,13 +499,7 @@ func (fo *FakeOrchestrator) GetActiveScalingOperation(ctx context.Context, names
 	return nil, nil
 }
 
-// SetEndpointPublisher implements Orchestrator interface; no-op for the fake.
-func (fo *FakeOrchestrator) SetEndpointPublisher(_ wiring.EndpointPublisher, _ string) {}
-
 func (fo *FakeOrchestrator) BindsVolumes() bool { return false }
-
-// SetMountResolver implements Orchestrator interface; no-op for the fake.
-func (fo *FakeOrchestrator) SetMountResolver(_ wiring.MountResolver) {}
 
 // fakeExecStream implements types.ExecStream for testing
 type fakeExecStream struct {

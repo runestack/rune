@@ -62,23 +62,6 @@ func (w acmeCertStoreWithReload) Rejection(ctx context.Context, host string) (st
 	return w.store.Rejection(ctx, host)
 }
 
-// notReadyMountResolver is the pre-agent MountResolver the orchestrator
-// is seeded with at startup. Every lookup returns ("", false) so the
-// instance controller treats every volume as "not yet mounted" and
-// retries on the next reconcile tick — the documented transient
-// condition. When the agent volumes subsystem comes up it calls
-// SetMountResolver again with its real implementation, replacing this
-// stub. Without it, the few seconds between apiServer.Start and the
-// agent's Subsystem registration race: the controller sees a nil
-// resolver, falls through to using Volume.Handle as the bind source,
-// and cloud-driver volumes (where Handle is a UUID, not a path) fail
-// with "invalid mount path". RUNE-BUG-DOVOLUME-ATTACH-NOOP-AND-MOUNT-PERMS.
-type notReadyMountResolver struct{}
-
-func (notReadyMountResolver) MountTargetFor(string) (string, bool) {
-	return "", false
-}
-
 // acmeNoopStatus discards status updates. Until the service-watch
 // wiring lands, there is no Service object to mutate; the orchestrator
 // still records state in its in-memory tracker which is enough for
