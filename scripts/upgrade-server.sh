@@ -116,8 +116,8 @@ cleanup() {
 
   if [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -f "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
-    [ -f "$BACKUP_RUNE" ] && cp -p "$BACKUP_RUNE" "$BIN_DIR/rune" || true
-    cp -p "$BACKUP_RUNED" "$BIN_DIR/runed" || true
+    [ -f "$BACKUP_RUNE" ] && install -p -o 0 -g 0 -m 0755 "$BACKUP_RUNE" "$BIN_DIR/rune" || true
+    install -p -o 0 -g 0 -m 0755 "$BACKUP_RUNED" "$BIN_DIR/runed" || true
     if [ "$HAD_CAPS" = true ] && command -v setcap >/dev/null 2>&1; then
       setcap 'cap_net_bind_service=+ep' "$BIN_DIR/runed" || true
     fi
@@ -318,11 +318,14 @@ detect_caps() {
 backup_binaries() {
   BACKUP_RUNE="$BIN_DIR/.rune.bak"
   BACKUP_RUNED="$BIN_DIR/.runed.bak"
+  # root owns the backups.
   if [ -f "$BIN_DIR/rune" ]; then
-    cp -p "$BIN_DIR/rune" "$BACKUP_RUNE"
+    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/rune" "$BACKUP_RUNE"
+  elif [ -f "$BACKUP_RUNE" ]; then
+    chown 0:0 "$BACKUP_RUNE"; chmod 0755 "$BACKUP_RUNE"
   fi
   if [ -f "$BIN_DIR/runed" ]; then
-    cp -p "$BIN_DIR/runed" "$BACKUP_RUNED"
+    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/runed" "$BACKUP_RUNED"
   else
     die "$BIN_DIR/runed not found — is rune installed on this host?"
   fi

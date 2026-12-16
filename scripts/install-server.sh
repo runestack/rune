@@ -175,6 +175,16 @@ resolve_latest() {
   echo "$tag"
 }
 
+# place_binaries installs rune and runed from directory $1. root owns them, and
+# the backups upgrade-server.sh keeps beside them.
+place_binaries() {
+  local bak
+  install -o 0 -g 0 -m 0755 "$1/rune" "$1/runed" /usr/local/bin/
+  for bak in /usr/local/bin/.rune.bak /usr/local/bin/.runed.bak; do
+    if [ -f "$bak" ]; then chown 0:0 "$bak"; chmod 0755 "$bak"; fi
+  done
+}
+
 install_from_release() {
   local arch asset base tmp want have
   arch=$(arch_normalize)
@@ -189,7 +199,8 @@ install_from_release() {
   [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
   [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
 
-  tar -C /usr/local/bin -xzf "$tmp/rune.tgz" rune runed
+  tar -C "$tmp" -xzf "$tmp/rune.tgz" rune runed
+  place_binaries "$tmp"
   rm -rf "$tmp"
   log "Installed Rune binaries from release ${RUNE_VERSION}"
 }
@@ -212,8 +223,7 @@ install_from_source() {
   local src=/opt/rune
   rm -rf "$src" && git clone --branch "$BRANCH" --single-branch https://github.com/runestack/rune.git "$src"
   (cd "$src" && make build)
-  install -m 0755 "$src/bin/rune" /usr/local/bin/rune
-  install -m 0755 "$src/bin/runed" /usr/local/bin/runed
+  place_binaries "$src/bin"
   rm -rf "$src"
   log "Built and installed Rune binaries from source"
 }
