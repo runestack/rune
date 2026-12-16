@@ -32,8 +32,9 @@ jobs:
           check-latest: true
           cache: true
 
-      # Rune asks the registry each time it starts a container, and Docker Hub
-      # refuses GitHub's runners when they ask too often.
+      # Hub rate-limits shared runners, and runed asks the registry each
+      # time it starts an instance, even for images pulled below. The last line
+      # fails the job if the mirror isn't in use.
       - name: Pull Docker Hub images through a mirror
         run: |
           [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json
@@ -42,7 +43,8 @@ jobs:
           sudo systemctl restart docker
           docker info --format '{{.RegistryConfig.Mirrors}}' | grep mirror.gcr.io
 
-      # Before the tests, so that a slow or failed pull doesn't read as a Rune bug.
+      # Pre-pull the image the dataplane tests cast, so a Docker Hub
+      # rate-limit or slow pull mid-test doesn't read as a Rune bug.
       - name: Pre-pull test images
         run: |
           docker pull nginx:alpine
