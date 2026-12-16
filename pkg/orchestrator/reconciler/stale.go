@@ -10,39 +10,39 @@ import (
 )
 
 // takeStale picks the stale instance this pass may replace, nil for none,
-// and marks every stale one OK for whatever the caller does next.
+// and marks every stale one OK for whatever the caller does next. The caller
+// replaces it only if the pass changed nothing else.
 //
 // They are replaced outside the update planner because this is not an
 // update: nobody asked for it, and the service runs the same version
 // throughout. So one goes at a time, whatever the update strategy, and only
-// while the service is at its scale with nothing else changing and every
-// instance that isn't stale serving. A replacement that does not come up
-// then costs one instance and stops the rest from following.
+// while every instance that isn't stale is up to date and serving. A
+// replacement that does not come up then costs one instance and stops the
+// rest from following.
 //
-// Unready ones go first, and wait only for the others to be running. The
-// stale setting may be why they are unready, and in a cluster whose members
-// cannot look each other up, the first replacement may not become ready
-// until the rest are replaced too.
-func takeStale(views []instanceView, scale int) *instanceView {
+// Unready ones go first, and wait only for the others to have started. The
+// stale setting may be why they are unready, and others may be waiting for
+// them: the rest of a cluster whose members look each other up, or the old
+// instances of an update.
+func takeStale(views []instanceView) *instanceView {
 	var pick *instanceView
-	running, serving := len(views) == scale, true
+	started, serving := true, true
 	for i := range views {
 		v := &views[i]
-		if v.Class == instancectl.CompatStale && !v.Terminating {
+		stale := v.Class == instancectl.CompatStale
+		if stale {
+			v.Class = instancectl.CompatOK
+		}
+		if stale && !v.Terminating {
 			if pick == nil || (pick.Ready && !v.Ready) {
 				pick = v
 			}
 			continue
 		}
-		running = running && v.Class == instancectl.CompatOK && v.routed()
-		serving = serving && v.serving()
+		started = started && v.Started
+		serving = serving && v.Class == instancectl.CompatOK && v.serving()
 	}
-	for i := range views {
-		if views[i].Class == instancectl.CompatStale {
-			views[i].Class = instancectl.CompatOK
-		}
-	}
-	if pick == nil || !running || (pick.Ready && !serving) {
+	if pick == nil || !started || (pick.Ready && !serving) {
 		return nil
 	}
 	return pick
@@ -59,12 +59,14 @@ func (r *Reconciler) replaceStale(ctx context.Context, service *types.Service, v
 		log.Str("service", service.Name),
 		log.Str("instance", inst.Name),
 		log.Str("reason", v.Reason))
-	r.emitService(ctx, service, types.EventLevelInfo, eventInstanceRetired,
-		fmt.Sprintf("retired %s: %s", inst.Name, v.Reason))
 	r.healthController.RemoveInstance(inst.ID)
 	if err := r.instanceController.DeleteInstance(ctx, inst); err != nil {
-		return fmt.Errorf("failed to retire instance %s: %w", inst.Name, err)
+		// Its record is marked deleted all the same, so the slot is free.
+		r.logger.Error("Failed to retire instance",
+			log.Str("instance", inst.ID), log.Err(err))
 	}
+	r.emitService(ctx, service, types.EventLevelInfo, eventInstanceRetired,
+		fmt.Sprintf("retired %s: %s", inst.Name, v.Reason))
 	local := *service
 	if local.ImagePull != types.ImagePullNever {
 		local.ImagePull = types.ImagePullMissing

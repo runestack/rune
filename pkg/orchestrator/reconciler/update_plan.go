@@ -26,10 +26,14 @@ import (
 type instanceView struct {
 	Instance *types.Instance
 
-	// Class is the broken/outdated/OK verdict (Phase 2), and Reason why it
-	// is not OK. The planner decides on Class alone.
+	// Class is the broken/outdated/OK verdict, and Reason why it is not OK.
+	// The planner decides on Class alone, and never sees a stale instance:
+	// takeStale turns those into OK.
 	Class  instancectl.CompatClass
 	Reason string
+
+	// Started is Running, or still waiting for a first readiness pass.
+	Started bool
 
 	// Running is Status == Running: the instance is in the endpoint set,
 	// whether or not its readiness probe currently lets it take traffic.
@@ -102,6 +106,7 @@ func newInstanceView(inst *types.Instance, class instancectl.CompatClass, minRea
 	return instanceView{
 		Instance:    inst,
 		Class:       class,
+		Started:     running || inst.Status == types.InstanceStatusStarting,
 		Running:     running,
 		Ready:       ready,
 		Available:   available,

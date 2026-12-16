@@ -433,11 +433,8 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 	// the recreation error for outdated ones would destroy them through this
 	// path regardless of any budget — the budget would govern nothing.
 	//
-	// This is behaviour-preserving today: the reconciler's ensure* loops
-	// still delete outdated instances themselves (they act on the boolean
-	// view before ever calling here), so the leave-alone branch only absorbs
-	// the mid-reconcile race this used to recreate on. Phase 4 moves that
-	// decision into the planner and this branch becomes load-bearing.
+	// A STALE one is left to the reconciler for the same reason, and gets
+	// its in-place updates until then.
 	verdict := c.ClassifyInstance(ctx, instance, service)
 	switch verdict.Class {
 	case CompatBroken:

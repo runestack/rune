@@ -29,6 +29,8 @@ func TestClassifyInstance_StaleSettings(t *testing.T) {
 		volumes  bool
 		mounts   *fakeMountResolver
 		volume   types.VolumeStatus
+		restart  types.RestartPolicy
+		unbound  bool // the instance's record names no volumes
 		want     CompatClass
 	}{
 		{name: "running", runner: types.InstanceStatusRunning, want: CompatStale},
@@ -41,6 +43,9 @@ func TestClassifyInstance_StaleSettings(t *testing.T) {
 			volume: types.VolumeStatusFailed, want: CompatOK},
 		{name: "its volume is gone", runner: types.InstanceStatusRunning, volumes: true, mounts: mounted,
 			volume: "gone", want: CompatOK},
+		{name: "which volume it uses was not recorded", runner: types.InstanceStatusRunning, volumes: true, mounts: mounted,
+			unbound: true, want: CompatOK},
+		{name: "only an operator may restart it", runner: types.InstanceStatusRunning, restart: types.RestartPolicyNever, want: CompatOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := store.NewTestStore()
@@ -52,7 +57,7 @@ func TestClassifyInstance_StaleSettings(t *testing.T) {
 				c.SetMountResolver(tc.mounts)
 			}
 			svc := &types.Service{ID: "db", Name: "db", Namespace: "default", Scale: 1, Runtime: types.RuntimeTypeContainer,
-				Metadata: &types.ServiceMetadata{TemplateGeneration: max(tc.template, 1)}}
+				RestartPolicy: tc.restart, Metadata: &types.ServiceMetadata{TemplateGeneration: max(tc.template, 1)}}
 			if tc.volumes {
 				svc.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{}}}
 				vol := &types.Volume{ID: "data-db-0", Name: "data-db-0", Namespace: "default", Status: types.VolumeStatusBound}
@@ -67,7 +72,7 @@ func TestClassifyInstance_StaleSettings(t *testing.T) {
 			inst := &types.Instance{ID: "db-0", Name: "db-0", Namespace: "default", ServiceID: "db", ServiceName: "db",
 				Runner: types.RunnerTypeDocker, Status: types.InstanceStatusRunning, ContainerID: "c",
 				Metadata: &types.InstanceMetadata{ServiceGeneration: 1}}
-			if tc.volumes {
+			if tc.volumes && !tc.unbound {
 				inst.Metadata.VolumeMounts = []types.ResolvedVolumeMount{{Name: "data", VolumeName: "data-db-0", VolumeNamespace: "default"}}
 			}
 			tr.StatusResults[inst.ID] = tc.runner

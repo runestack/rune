@@ -75,7 +75,7 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 // is the StatefulSet-style model where the name *is* the slot key.
 func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) error {
 	views := r.classifyInstances(ctx, service, instanceData)
-	stale := takeStale(views, service.Scale)
+	stale := takeStale(views)
 
 	for i := 0; i < service.Scale; i++ {
 		// Generate instance name
@@ -118,6 +118,7 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 			continue
 		}
 
+		stale = nil // one change at a time
 		r.logger.Info("creating new instance", log.Json("instanceName", instanceName))
 		// Create a new instance — i is the per-replica slot ordinal.
 		if err := r.createNewInstance(ctx, service, instanceName, i); err != nil {
@@ -152,7 +153,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	r.reapStuckTerminating(ctx, service, instanceData)
 
 	views := r.classifyInstances(ctx, service, instanceData)
-	stale := takeStale(views, service.Scale)
+	stale := takeStale(views)
 	plan := planUpdate(updateInput{
 		Scale:          service.Scale,
 		Params:         service.ResolveUpdateParams(),
@@ -248,7 +249,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		}
 	}
 
-	if stale != nil && !createsBlocked {
+	if stale != nil && !createsBlocked && total+len(plan.Retire) == 0 {
 		return r.replaceStale(ctx, service, stale, generateHashInstanceName(service, taken), stale.Instance.Ordinal)
 	}
 	return nil

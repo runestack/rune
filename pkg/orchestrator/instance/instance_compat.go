@@ -275,11 +275,32 @@ func (c *Controller) ClassifyInstance(ctx context.Context, instance *types.Insta
 	}
 	obs := c.observeInstance(ctx, instance)
 	v := classifyObserved(instance, service, obs, c.logger)
-	// A replacement could not start without its volumes, and the instance is
-	// already running with them: while runed starts, or while a cloud API
-	// rejects its token, they may not be mounted as far as the agent knows.
-	if v.Class == CompatStale && !c.mounts.volumesMounted(ctx, service, instance) {
+	if v.Class == CompatStale && !c.canRecreate(ctx, service, instance) {
 		return CompatVerdict{CompatOK, ""}
 	}
 	return v
+}
+
+// canRecreate reports whether a replacement for a running instance would get
+// everything it needs to start. The instance already has it all, so its
+// secret or config can have been deleted since, and its volumes may not be
+// mounted as far as the agent knows: while runed starts, or while a cloud
+// API rejects its token.
+func (c *Controller) canRecreate(ctx context.Context, service *types.Service, instance *types.Instance) bool {
+	if service.RestartPolicy == types.RestartPolicyNever {
+		return false
+	}
+	_, err := c.prepareEnvVars(ctx, service, instance)
+	if err == nil {
+		// Resolving a volume binds it, so leave those to volumesMounted.
+		files := *service
+		files.Volumes = nil
+		err = c.resolveMounts(ctx, &files, &types.Instance{Namespace: instance.Namespace})
+	}
+	if err != nil {
+		c.logger.Debug("Keeping an instance with stale settings; a new one could not start",
+			log.Str("instance", instance.Name), log.Err(err))
+		return false
+	}
+	return c.mounts.volumesMounted(ctx, service, instance)
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/orchestrator/health"
 	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
@@ -116,6 +117,7 @@ func TestReconcile_ReplacesStaleInstancesOneAtATime(t *testing.T) {
 			require.NoError(t, r.reconcileService(ctx, svc))
 			assert.ElementsMatch(t, instanceIDs(before), instanceIDs(liveInstances(t, ctx, st)))
 			assert.Equal(t, 3, events.countOf(eventInstanceRetired))
+			assert.Len(t, r.healthController.(*health.FakeController).RemovedInstanceIDs(), 3)
 			assert.Contains(t, events.messageFor(eventInstanceRetired), "no DNS")
 			for _, inst := range before {
 				assert.Equal(t, types.ImagePullMissing, inst.Metadata.ImagePull, "a repair must not need the registry")
@@ -159,33 +161,29 @@ func TestReconcile_AFailedSettingsCheckReplacesNothing(t *testing.T) {
 }
 
 func TestTakeStale(t *testing.T) {
-	const ok, stale, outdated, broken = instancectl.CompatOK, instancectl.CompatStale, instancectl.CompatOutdated, instancectl.CompatBroken
+	const ok, stale, outdated = instancectl.CompatOK, instancectl.CompatStale, instancectl.CompatOutdated
 	up := func(c instancectl.CompatClass) instanceView {
-		return instanceView{Class: c, Running: true, Ready: true, Available: true}
+		return instanceView{Class: c, Started: true, Running: true, Ready: true, Available: true}
 	}
-	down := func(c instancectl.CompatClass) instanceView { return instanceView{Class: c, Running: true} }
-	leaving := instanceView{Class: stale, Terminating: true}
+	starting := func(c instancectl.CompatClass) instanceView { return instanceView{Class: c, Started: true} }
 	for _, tc := range []struct {
 		name  string
-		scale int
 		views []instanceView
 		pick  int // -1 for none
 	}{
-		{"all stale", 3, []instanceView{up(stale), up(stale), up(stale)}, 0},
-		{"none stale", 1, []instanceView{up(ok)}, -1},
-		{"one not serving goes first", 3, []instanceView{up(stale), up(stale), down(stale)}, 2},
-		{"several not serving don't block each other", 3, []instanceView{up(stale), down(stale), down(stale)}, 1},
-		{"a replacement isn't ready", 3, []instanceView{down(ok), up(stale), up(stale)}, -1},
-		{"a replacement may be waiting for an unready one", 3, []instanceView{down(ok), up(stale), down(stale)}, 2},
-		{"a replacement isn't running", 3, []instanceView{{Class: ok}, up(stale), down(stale)}, -1},
-		{"one is missing", 3, []instanceView{up(stale), up(stale)}, -1},
-		{"one too many", 1, []instanceView{up(stale), up(stale)}, -1},
-		{"one is leaving", 2, []instanceView{up(stale), leaving}, -1},
-		{"an update is under way", 2, []instanceView{up(stale), up(outdated)}, -1},
-		{"a repair is under way", 2, []instanceView{up(stale), up(broken)}, -1},
+		{"all stale", []instanceView{up(stale), up(stale), up(stale)}, 0},
+		{"none stale", []instanceView{up(ok)}, -1},
+		{"an unready one goes first", []instanceView{up(stale), up(stale), starting(stale)}, 2},
+		{"unready ones don't block each other", []instanceView{up(stale), starting(stale), starting(stale)}, 1},
+		{"a replacement isn't ready", []instanceView{starting(ok), up(stale), up(stale)}, -1},
+		{"a replacement may be waiting for an unready one", []instanceView{starting(ok), up(stale), starting(stale)}, 2},
+		{"a replacement did not start", []instanceView{{Class: ok}, up(stale), starting(stale)}, -1},
+		{"one is leaving", []instanceView{up(stale), {Class: stale, Terminating: true}}, -1},
+		{"an update is under way", []instanceView{up(stale), up(outdated)}, -1},
+		{"an update may be waiting for an unready one", []instanceView{starting(stale), up(outdated)}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := takeStale(tc.views, tc.scale)
+			got := takeStale(tc.views)
 			if tc.pick < 0 {
 				assert.Nil(t, got)
 			} else {
@@ -198,17 +196,75 @@ func TestTakeStale(t *testing.T) {
 	}
 }
 
-// A repair is not an update: it must not report progress, let alone a stall.
-func TestComputeUpdateStatus_IgnoresStaleInstances(t *testing.T) {
-	ctx, st, tr, r := updateFixture(t)
-	useRunner(r, st, &staleRunner{TestRunner: tr, stale: map[string]string{"api-a": "no DNS"}})
-	svc := updateSvc(t, ctx, st, 1, 1)
-	inst := seedInstance(t, ctx, st, tr, svc, "api-a", 1, time.Minute)
-	svc.Update = &types.UpdateStatus{TemplateGeneration: 1, StartedAt: time.Now().Add(-time.Hour), LastProgressAt: time.Now().Add(-time.Hour)}
+// The members of a cluster may all be unready because they cannot look each
+// other up. The first replacement then waits for the others to be replaced.
+func TestReconcile_ReplacesStaleInstancesThatWaitForEachOther(t *testing.T) {
+	for _, stateful := range []bool{false, true} {
+		ctx, st, sr, r, svc := repairFixture(t, stateful)
+		svc.Health = &types.HealthCheck{Readiness: &types.Probe{Type: "http", Path: "/", Port: 8080}}
+		require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+		for _, inst := range liveInstances(t, ctx, st) {
+			inst.Status = types.InstanceStatusStarting
+			require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, &inst))
+		}
+		for left := 2; left >= 0; left-- {
+			require.NoError(t, r.reconcileService(ctx, svc))
+			assert.Equal(t, left, staleLeft(t, ctx, st, sr), "stateful=%v", stateful)
+		}
+	}
+}
 
-	upd, stalled := r.computeUpdateStatus(ctx, svc, &ServiceInstanceData{Instances: []types.Instance{*inst}})
-	assert.Nil(t, upd)
-	assert.False(t, stalled)
+// One that could not be created again keeps running.
+func TestReconcile_KeepsAStaleInstanceWhoseSecretIsGone(t *testing.T) {
+	for name, use := range map[string]func(*types.Service){
+		"envFrom": func(s *types.Service) { s.EnvFrom = []types.EnvFromSource{{SecretName: "gone", Namespace: "default"}} },
+		"mount":   func(s *types.Service) { s.SecretMounts = []types.SecretMount{{Name: "gone", MountPath: "/s"}} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, st, sr, r, svc := repairFixture(t, false)
+			use(svc)
+			require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+			require.NoError(t, r.reconcileService(ctx, svc))
+			assert.Equal(t, 3, staleLeft(t, ctx, st, sr))
+		})
+	}
+}
+
+// A pass that creates an instance replaces none as well: that would be two
+// missing at once.
+func TestReconcile_ScaleDownAndRepairTakeTurns(t *testing.T) {
+	ctx, st, sr, r, svc := repairFixture(t, true)
+	first, err := st.GetInstanceByID(ctx, "default", "api-0")
+	require.NoError(t, err)
+	// Scaling down removes the oldest, so slot 0 is created again.
+	first.CreatedAt = first.CreatedAt.Add(-time.Hour)
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", first.ID, first))
+	svc.Scale = 2
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Equal(t, 2, staleLeft(t, ctx, st, sr))
+}
+
+func TestReconcile_FillsAMissingInstanceBeforeRepairing(t *testing.T) {
+	ctx, st, sr, r, svc := repairFixture(t, false)
+	gone, err := st.GetInstanceByID(ctx, "default", "api-0")
+	require.NoError(t, err)
+	gone.Status = types.InstanceStatusDeleted
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", gone.ID, gone))
+
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Len(t, liveInstances(t, ctx, st), 3)
+	assert.Equal(t, 2, staleLeft(t, ctx, st, sr))
+}
+
+func TestReconcile_ARepairKeepsImagePullNever(t *testing.T) {
+	ctx, st, sr, r, svc := repairFixture(t, false)
+	svc.ImagePull = types.ImagePullNever
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+	require.NoError(t, r.reconcileService(ctx, svc))
+	require.Len(t, sr.CreatedInstances, 4)
+	assert.Equal(t, types.ImagePullNever, sr.CreatedInstances[3].Metadata.ImagePull)
 }
 
 // During an update a stale instance already runs the new template, so it
@@ -224,4 +280,7 @@ func TestComputeUpdateStatus_CountsStaleAsUpdated(t *testing.T) {
 	require.NotNil(t, upd)
 	assert.Equal(t, 1, upd.Updated)
 	assert.Equal(t, 1, upd.Outdated)
+	assert.Equal(t, planUpdate(updateInput{Scale: 2, Params: svc.ResolveUpdateParams(), Now: time.Now(), Instances: []instanceView{
+		newInstanceView(fresh, instancectl.CompatOK, 0, time.Now()), newInstanceView(old, instancectl.CompatOutdated, 0, time.Now()),
+	}}).Reason, upd.Message, "must describe what the reconciler does")
 }

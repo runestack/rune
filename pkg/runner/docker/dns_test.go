@@ -22,6 +22,10 @@ func dnsRunner(t *testing.T, host *container.HostConfig) (r *DockerRunner, inspe
 	t.Helper()
 	inspects = new(int)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if !strings.HasSuffix(req.URL.Path, "/containers/c1/json") {
 			http.NotFound(w, req)
 			return
@@ -101,7 +105,7 @@ func TestStaleSettings_LooksAgain(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, reason)
 
-	r.forgetDNS("c1")
+	require.NoError(t, r.Remove(ctx, inst, true))
 	_, err = r.StaleSettings(ctx, inst)
 	require.NoError(t, err)
 	assert.Equal(t, 2, *inspects)
