@@ -13,8 +13,8 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// The VIP listens on the service's port, and the container on targetPort. A
-// port the ingress owns has no VIP listener, so the container is dialled.
+// The VIP listens on the service's port, and the container on targetPort. If
+// the ingress owns either one, the container is dialled.
 func TestExposedPortReachesTheService(t *testing.T) {
 	const vip, container = "10.96.0.14", "172.17.0.3"
 	admin := types.ServicePort{Name: "admin", Port: 8181, TargetPort: 9181}
@@ -30,7 +30,11 @@ func TestExposedPortReachesTheService(t *testing.T) {
 		{name: "no targetPort", expose: "http", ports: []types.ServicePort{{Name: "http", Port: 3000}}, want: vip + ":3000"},
 		{name: "reserved port", expose: "http", ports: []types.ServicePort{{Name: "http", Port: 80, TargetPort: 3000}}, want: container + ":3000"},
 		{name: "reserved port, no targetPort", expose: "http", ports: []types.ServicePort{{Name: "http", Port: 443}}, want: container + ":443"},
-		{name: "reserved targetPort", expose: "http", ports: []types.ServicePort{{Name: "http", Port: 8080, TargetPort: 80}}, want: vip + ":8080"},
+		{name: "reserved targetPort", expose: "http", ports: []types.ServicePort{{Name: "http", Port: 8080, TargetPort: 80}}, want: container + ":80"},
+		{name: "reserved targetPort, 443", expose: "http", ports: []types.ServicePort{{Name: "http", Port: 8443, TargetPort: 443}}, want: container + ":443"},
+		{name: "both reserved", expose: "http", ports: []types.ServicePort{{Name: "http", Port: 80, TargetPort: 80}}, want: container + ":80"},
+		{name: "second port, reserved targetPort", expose: "http", ports: []types.ServicePort{admin, {Name: "http", Port: 8080, TargetPort: 80}}, want: container + ":80"},
+		{name: "reserved targetPort on a port not exposed", expose: "http", ports: []types.ServicePort{{Name: "admin", Port: 8181, TargetPort: 80}, {Name: "http", Port: 8080, TargetPort: 3000}}, want: vip + ":8080"},
 		{name: "second port by name", expose: "http", ports: []types.ServicePort{admin, {Name: "http", Port: 8080, TargetPort: 3000}}, want: vip + ":8080"},
 		{name: "second port by number", expose: "8080", ports: []types.ServicePort{admin, {Name: "http", Port: 8080, TargetPort: 3000}}, want: vip + ":8080"},
 		{name: "second port, reserved", expose: "http", ports: []types.ServicePort{admin, {Name: "http", Port: 80, TargetPort: 3000}}, want: container + ":3000"},

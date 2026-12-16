@@ -148,7 +148,10 @@ func New(cfg Config) *Controller {
 // healthy cached endpoint for that ID.
 //
 // port is the service's port. The VIP listens on it; a container listens on
-// its targetPort.
+// its targetPort. If the ingress owns either, the container is dialled: a
+// reserved port has no VIP listener, and a network policy can't name the
+// ingress, so sending a reserved targetPort through the VIP could cut off a
+// service that works.
 func (c *Controller) Resolve(namespace, service string, port int) (string, bool) {
 	if service == "" || port == 0 {
 		return "", false
@@ -163,7 +166,13 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	// already open — at worst there's a brief connection-refused
 	// window right after startup until the dataplane binds it, which
 	// is self-correcting on the client retry.
-	if vip := serviceVIP(svc); vip != "" && !dataplane.PortReserved(c.cfg.ReservedHostPorts, port) {
+	targetPort := port
+	if p := tcpPort(svc, port); p != nil && p.TargetPort != 0 {
+		targetPort = p.TargetPort
+	}
+	direct := dataplane.PortReserved(c.cfg.ReservedHostPorts, port) ||
+		dataplane.PortReserved(c.cfg.ReservedHostPorts, targetPort)
+	if vip := serviceVIP(svc); vip != "" && !direct {
 		return net.JoinHostPort(vip, strconv.Itoa(port)), true
 	}
 	if c.cfg.Cache == nil || svc.ID == "" {
@@ -174,17 +183,10 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 		return "", false
 	}
 	ep := eps[0]
-	dialPort := ep.Port
-	if p := tcpPort(svc, port); p != nil {
-		dialPort = p.TargetPort
-	}
-	if dialPort == 0 {
-		dialPort = port
-	}
-	if ep.IP == "" || dialPort == 0 {
+	if ep.IP == "" {
 		return "", false
 	}
-	return net.JoinHostPort(ep.IP, strconv.Itoa(dialPort)), true
+	return net.JoinHostPort(ep.IP, strconv.Itoa(targetPort)), true
 }
 
 // lookupService resolves a service by namespace+name. It serves the
