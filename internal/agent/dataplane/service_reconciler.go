@@ -25,6 +25,9 @@ func (s *Subsystem) reconcileServicesFromStore(ctx context.Context) error {
 	}
 	for i := range services {
 		svc := services[i]
+		if svc.Status == types.ServiceStatusDeleted {
+			continue // still being torn down
+		}
 		if err := s.reconcileOneService(ctx, &svc, false); err != nil {
 			s.log.Warn("Initial service dataplane reconcile failed",
 				log.Str("namespace", svc.Namespace),
@@ -89,12 +92,10 @@ func (s *Subsystem) watchServicesWithBackoff(ctx context.Context) (<-chan store.
 func (s *Subsystem) handleServiceWatchEvent(ctx context.Context, ev store.WatchEvent) {
 	switch ev.Type {
 	case store.WatchEventDeleted:
-		svc, ok := ev.Resource.(*types.Service)
-		if !ok || svc == nil {
-			return
-		}
-		s.unregisterServiceDataplane(svc)
-		return
+		// The update that set ServiceStatusDeleted already unregistered it.
+		// Acting here could take down its replacement: the store emits after
+		// it commits, so a fast recreate's event can arrive before this one,
+		// and a rollback recreates a service with its old ID.
 	case store.WatchEventCreated, store.WatchEventUpdated:
 		svc, ok := ev.Resource.(*types.Service)
 		if !ok || svc == nil {
