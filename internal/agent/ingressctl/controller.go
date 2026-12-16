@@ -87,9 +87,9 @@ type Controller struct {
 	// each other's cert every pass.
 	manualPairs map[string]map[string]manualPair
 
-	// clientCAPushed is manualPairs' counterpart for client-CA pools: the
-	// (host, caSecret-version) last pushed to the ClientCAs registry,
-	// so a CA rotation re-pushes but steady state skips the PEM parse.
+	// clientCAPushed is the (host, caSecret-version) last pushed to the
+	// ClientCAs registry, so a CA rotation re-pushes but steady state
+	// skips the PEM parse.
 	clientCAPushed map[string]int
 
 	// clientCAHosts is the set of hosts that had a clientCert in the
@@ -300,10 +300,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 }
 
 // applyManualTLS loads the Secret referenced by Expose.TLS.Secret and
-// pushes its tls.crt / tls.key into the cert store. Idempotent per
-// (host, secret-version): subsequent reconcile ticks where the
-// underlying Secret hasn't changed skip the parse + push so we're
-// not re-doing PEM work every 2 s in the steady state.
+// pushes its tls.crt / tls.key into the cert store. A secret already handled
+// for the host is skipped until it changes, so the steady state does no PEM
+// work or writes every 2 s.
 //
 // Expose.TLS.Secret accepts the three canonical resource-ref shapes
 // (see types.ParseResourceRefWithDefaults): bare name, ns/name
@@ -396,9 +395,11 @@ func (c *Controller) applyManualTLS(ctx context.Context, s *types.Service) {
 			log.Str("namespace", s.Namespace),
 			log.Str("secret", ref.Namespace+"/"+ref.Name),
 			log.Err(err))
-		// Forget the secret so the next tick retries.
+		// Forget the version so the next tick retries, but not that the host
+		// uses this secret: its earlier cert may be the one stored, which
+		// pruneManualPairs must know if the service goes away.
 		c.mu.Lock()
-		delete(c.manualPairs[host], source)
+		c.manualPairs[host][source] = manualPair{}
 		c.mu.Unlock()
 		return
 	}

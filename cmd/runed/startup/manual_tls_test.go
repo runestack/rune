@@ -383,3 +383,30 @@ func TestManualTLS_ServicesSharingAHostSettle(t *testing.T) {
 		})
 	}
 }
+
+// A service goes away after its secret's new cert could not be stored. The
+// cert it stored earlier is still in place, so the other service's must be
+// stored over it.
+func TestManualTLS_AServiceGoneAfterAFailedWriteGivesTheHostBack(t *testing.T) {
+	web, webKey := selfSigned(t, manualHost, 1)
+	api, apiKey := selfSigned(t, manualHost, 2)
+	rotated, rotatedKey := selfSigned(t, manualHost, 3)
+	h := newManualTLS(t, nil,
+		exposed("web", "/", manualMode("web-tls")),
+		exposed("api", "/api", manualMode("api-tls")))
+	h.put("web-tls", web, webKey)
+	h.wait(1)
+	h.put("api-tls", api, apiKey)
+	h.wait(1)
+	h.served(api, "stored last")
+
+	h.certs.failing.Store(true)
+	h.put("api-tls", rotated, rotatedKey)
+	h.wait(1)
+	require.NotEmpty(t, h.logs.matching("cert store Set failed"))
+	require.NoError(t, h.st.Delete(context.Background(), types.ResourceTypeService, "prod", "api"))
+	h.wait(1)
+	h.certs.failing.Store(false)
+	h.wait(1)
+	h.served(web, "once the other service is gone")
+}
