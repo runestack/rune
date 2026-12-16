@@ -271,8 +271,9 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 			// (runed killed mid-teardown) is reaped by reapStuckTerminating
 			// instead.
 			next.Outdated++
-		} else if verdict.Class == instancectl.CompatOK {
-			// "Updated" counts instances at the current template. A repaired
+		} else if verdict.Class == instancectl.CompatOK || verdict.Class == instancectl.CompatStale {
+			// "Updated" counts instances at the current template, which a
+			// stale one is: replacing it is not an update. A repaired
 			// instance lands there too — CreateInstance stamps the current
 			// TemplateGeneration — so converging through crash-replacements
 			// registers as progress rather than reading as a permanent stall

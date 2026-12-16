@@ -1,0 +1,77 @@
+package instance
+
+import (
+	"context"
+	"testing"
+
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/runner"
+	"github.com/runestack/rune/pkg/runner/manager"
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type staleSettingsRunner struct{ *runner.TestRunner }
+
+func (staleSettingsRunner) StaleSettings(context.Context, *types.Instance) (string, error) {
+	return "no DNS", nil
+}
+
+func TestClassifyInstance_StaleSettings(t *testing.T) {
+	ctx := context.Background()
+	mounted := &fakeMountResolver{targets: map[string]string{"default/data-db-0": "/mnt/x"}}
+	for _, tc := range []struct {
+		name     string
+		template int64
+		runner   types.InstanceStatus
+		volumes  bool
+		mounts   *fakeMountResolver
+		volume   types.VolumeStatus
+		want     CompatClass
+	}{
+		{name: "running", runner: types.InstanceStatusRunning, want: CompatStale},
+		{name: "a template change is an update", template: 2, runner: types.InstanceStatusRunning, want: CompatOutdated},
+		{name: "not running in the runner", runner: types.InstanceStatusStarting, want: CompatOK},
+		{name: "its volume is mounted", runner: types.InstanceStatusRunning, volumes: true, mounts: mounted, want: CompatStale},
+		{name: "its volume is not mounted yet", runner: types.InstanceStatusRunning, volumes: true,
+			mounts: &fakeMountResolver{}, want: CompatOK},
+		{name: "its volume could not be mounted again", runner: types.InstanceStatusRunning, volumes: true, mounts: mounted,
+			volume: types.VolumeStatusFailed, want: CompatOK},
+		{name: "its volume is gone", runner: types.InstanceStatusRunning, volumes: true, mounts: mounted,
+			volume: "gone", want: CompatOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewTestStore()
+			tr := runner.NewTestRunner()
+			mgr := manager.NewTestRunnerManager(nil)
+			mgr.SetDockerRunner(staleSettingsRunner{tr})
+			c := NewController(st, mgr, log.NewTestLogger())
+			if tc.mounts != nil {
+				c.SetMountResolver(tc.mounts)
+			}
+			svc := &types.Service{ID: "db", Name: "db", Namespace: "default", Scale: 1, Runtime: types.RuntimeTypeContainer,
+				Metadata: &types.ServiceMetadata{TemplateGeneration: max(tc.template, 1)}}
+			if tc.volumes {
+				svc.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{}}}
+				vol := &types.Volume{ID: "data-db-0", Name: "data-db-0", Namespace: "default", Status: types.VolumeStatusBound}
+				require.Equal(t, "default/data-db-0", vol.MountKey())
+				if tc.volume != "" {
+					vol.Status = tc.volume
+				}
+				if tc.volume != "gone" {
+					require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", vol.Name, vol))
+				}
+			}
+			inst := &types.Instance{ID: "db-0", Name: "db-0", Namespace: "default", ServiceID: "db", ServiceName: "db",
+				Runner: types.RunnerTypeDocker, Status: types.InstanceStatusRunning, ContainerID: "c",
+				Metadata: &types.InstanceMetadata{ServiceGeneration: 1}}
+			if tc.volumes {
+				inst.Metadata.VolumeMounts = []types.ResolvedVolumeMount{{Name: "data", VolumeName: "data-db-0", VolumeNamespace: "default"}}
+			}
+			tr.StatusResults[inst.ID] = tc.runner
+			assert.Equal(t, tc.want, c.ClassifyInstance(ctx, inst, svc).Class)
+		})
+	}
+}

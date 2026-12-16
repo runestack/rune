@@ -26,8 +26,10 @@ import (
 type instanceView struct {
 	Instance *types.Instance
 
-	// Class is the broken/outdated/OK verdict (Phase 2).
-	Class instancectl.CompatClass
+	// Class is the broken/outdated/OK verdict (Phase 2), and Reason why it
+	// is not OK. The planner decides on Class alone.
+	Class  instancectl.CompatClass
+	Reason string
 
 	// Running is Status == Running: the instance is in the endpoint set,
 	// whether or not its readiness probe currently lets it take traffic.

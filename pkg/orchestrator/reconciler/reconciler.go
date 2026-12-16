@@ -40,7 +40,6 @@ type InstanceOps interface {
 	RepublishService(ctx context.Context, service *types.Service)
 	ClassifyInstance(ctx context.Context, instance *types.Instance, service *types.Service) instancectl.CompatVerdict
 	CollectRunningInstances(ctx context.Context) (map[string]*instancectl.RunningInstance, error)
-	IsInstanceCompatibleWithService(ctx context.Context, instance *types.Instance, service *types.Service) (bool, string)
 }
 
 // Reconciler ensures the actual state of instances matches the desired state
