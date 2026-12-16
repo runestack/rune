@@ -126,18 +126,7 @@ func (r *Reconciler) getServiceInstances(ctx context.Context, service *types.Ser
 		if instance.ServiceName != service.Name {
 			continue
 		}
-		// Skip Deleted instances and Failed *tombstones*. Tombstones
-		// are preserved containers from a previous restart cycle kept
-		// around for postmortem; the retention GC reclaims them
-		// separately and they don't count against the desired scale.
-		// Failed instances without a FailedAt timestamp are *not*
-		// tombstones — they're transient Failed states from create/start
-		// errors that the reconciler still needs to act on (replace,
-		// surface in service status, etc.).
-		if instance.Status == types.InstanceStatusDeleted {
-			continue
-		}
-		if instance.Status == types.InstanceStatusFailed && instance.FailedAt != nil {
+		if !instance.CountsTowardScale() {
 			continue
 		}
 		serviceInstances = append(serviceInstances, instance)

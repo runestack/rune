@@ -248,19 +248,19 @@ func (sc *serviceController) GetServiceStatus(ctx context.Context, namespace, na
 		return nil, fmt.Errorf("failed to list instances: %w", err)
 	}
 
-	var observedGeneration int64
-	if service.Metadata != nil {
-		observedGeneration = service.Metadata.ObservedGeneration
-	}
-
 	status := &types.ServiceStatusInfo{
-		Status:             service.Status,
-		DesiredInstances:   service.Scale,
-		ObservedGeneration: observedGeneration,
+		Status:           service.Status,
+		DesiredInstances: service.Scale,
+	}
+	if service.Metadata != nil {
+		status.Generation = service.Metadata.Generation
+		status.ObservedGeneration = service.Metadata.ObservedGeneration
 	}
 
-	// Count ready instances
 	for _, instance := range instances {
+		if instance.CountsTowardScale() {
+			status.LiveInstances++
+		}
 		if instance.Status == types.InstanceStatusRunning {
 			status.RunningInstances++
 		}
