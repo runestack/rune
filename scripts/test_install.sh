@@ -195,6 +195,7 @@ echo "--- install.sh passes its flags on"
 wipe; run install.sh --edge --acme-email ops@example.com --grpc-port 7873
 check "exits zero" test "$rc" -eq 0
 check "role is edge" grep -q '^role = "edge"' "$runefile"
+check "email is written" grep -q '^email = "ops@example.com"' "$runefile"
 check "checked the requested port" said "gRPC port 7873"
 check "runed can create service VIPs" has_net_admin
 
@@ -217,6 +218,31 @@ run install-cli.sh --install-dir "$work/cli"
 check "exits zero" test "$rc" -eq 0
 check "verified the checksum" said "checksum verified"
 check "installed a working CLI" quiet "$work/cli/rune" --help
+printf old > "$work/cli/rune"; run install-cli.sh --install-dir "$work/cli"
+check "replaces an existing binary" quiet "$work/cli/rune" --help
+
+echo "--- install-cli.sh won't install what it can't verify"
+mv "$rel/checksums.txt" "$work/good"; run install-cli.sh --install-dir "$work/cli2"
+check "exits non-zero with no checksums.txt" test "$rc" -ne 0
+grep -v rune-cli "$work/good" > "$rel/checksums.txt"; run install-cli.sh --install-dir "$work/cli2"
+check "exits non-zero if it isn't listed" test "$rc" -ne 0
+check "installed nothing" not test -e "$work/cli2/rune"
+mv "$work/good" "$rel/checksums.txt"
+
+echo "--- --from-source leaves the user's Go alone"
+mkdir -p "$work/stubs" /usr/local/go/bin; echo mine > /usr/local/go/test-marker
+[ -x /usr/local/go/bin/go ] || ln -s /bin/true /usr/local/go/bin/go
+printf '#!/bin/sh\nfor d; do :; done; mkdir -p "$d"\n' > "$work/stubs/git"
+printf '#!/bin/sh\nmkdir -p bin && cp %s/rune %s/runed bin/\n' "$bins" "$bins" > "$work/stubs/make"
+chmod +x "$work/stubs"/*
+path=$PATH; PATH=$work/stubs:/usr/sbin:/usr/bin:/sbin:/bin
+run install-cli.sh --from-source --install-dir "$work/cli3"
+check "install-cli.sh exits zero" test "$rc" -eq 0
+check "install-cli.sh kept it" grep -q mine /usr/local/go/test-marker
+PATH=/usr/local/bin:$PATH run install-server.sh --from-source
+check "install-server.sh exits zero" test "$rc" -eq 0
+check "install-server.sh kept it" grep -q mine /usr/local/go/test-marker
+PATH=$path; rm -f /usr/local/go/test-marker
 
 echo "--- upgrade-server.sh on a healthy host"
 wipe; run install-server.sh; printf x >> /usr/local/bin/runed # an older build

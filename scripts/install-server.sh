@@ -189,6 +189,10 @@ install_from_release() {
 }
 
 install_from_source() {
+  # sudo's PATH usually leaves out /usr/local/go, so look before installing.
+  if ! command -v go >/dev/null 2>&1 && [ -x /usr/local/go/bin/go ]; then
+    export PATH="/usr/local/go/bin:$PATH"
+  fi
   if ! command -v go >/dev/null 2>&1; then
     install_go
   fi
@@ -235,7 +239,7 @@ install_go() {
   fi
   
   # Extract to /usr/local
-  rm -rf /usr/local/go && tar -C /usr/local -xzf "$tmp/go.tgz"
+  tar -C /usr/local -xzf "$tmp/go.tgz"
   
   # Add Go to PATH for current session
   export PATH="/usr/local/go/bin:$PATH"
