@@ -72,7 +72,9 @@ Options:
   -h, --help            Show help
 
 Behaviour:
-  1. Downloads rune_linux_<arch>.tar.gz from the GitHub release.
+  1. Downloads rune_linux_<arch>.tar.gz from the GitHub release and checks
+     it against the release's checksums.txt. If it can't be verified, the
+     upgrade stops there, with the server still running as it was.
   2. Notes whether the current runed has cap_net_bind_service set
      (so we know to re-apply it after replacement; setcap doesn't
      survive 'cp' / 'mv' on the binary).
@@ -141,6 +143,23 @@ trap cleanup EXIT
 # >>> runed checks: identical in install-server.sh and
 # upgrade-server.sh, which are each fetched on their own.
 # scripts/test_install.sh fails if they differ.
+
+# fetch_release downloads this host's release tarball to $1/rune.tgz, and dies
+# unless it matches the release's checksums.txt. That catches a damaged or
+# incomplete download, not a malicious release: both files come from one place.
+fetch_release() {
+  local asset base want have
+  asset="rune_linux_$(arch_normalize).tar.gz"
+  base="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}"
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is needed to verify the download"
+  log "Downloading $base/$asset"
+  curl -fsSL -o "$1/rune.tgz" "$base/$asset" || die "Failed to download $base/$asset"
+  curl -fsSL -o "$1/checksums.txt" "$base/checksums.txt" || die "Failed to download $base/checksums.txt, so $asset can't be verified"
+  want=$(awk -v asset="$asset" '$2 ~ ("(^|/|[*])" asset "$") { print $1; exit }' "$1/checksums.txt")
+  have=$(sha256sum "$1/rune.tgz" | awk '{ print $1 }')
+  [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
+  [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
+}
 
 # runed_pid prints the PID of the runed the unit is running, which is not the
 # unit's main process if a wrapper started it.
@@ -276,19 +295,11 @@ check_runefile() {
 }
 
 download_release() {
-  local arch url
-  arch=$(arch_normalize)
   TMP_DIR=$(mktemp -d)
-  url="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}/rune_linux_${arch}.tar.gz"
-  log "Downloading $url"
-
-  if ! curl -fsSL -o "$TMP_DIR/rune.tgz" "$url"; then
-    die "Failed to download release from $url"
-  fi
-
+  fetch_release "$TMP_DIR"
   tar -C "$TMP_DIR" -xzf "$TMP_DIR/rune.tgz" rune runed
   chmod 0755 "$TMP_DIR/rune" "$TMP_DIR/runed"
-  log "Fetched ${RUNE_VERSION} for linux/${arch}"
+  log "Fetched and verified ${RUNE_VERSION}"
 }
 
 detect_caps() {

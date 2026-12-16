@@ -244,8 +244,31 @@ check "install-server.sh exits zero" test "$rc" -eq 0
 check "install-server.sh kept it" grep -q mine /usr/local/go/test-marker
 PATH=$path; rm -f /usr/local/go/test-marker
 
+echo "--- upgrade-server.sh changes nothing if it can't verify the download"
+wipe; run install-server.sh; systemctl stop runed # a running binary can't be written to
+printf x >> /usr/local/bin/runed; systemctl start runed; sleep 3 # an older build
+before=$(pid) bin=$(sum /usr/local/bin/runed)
+check "this host runs an older build" test "$bin" != "$(sum "$bins/runed")"
+untouched() {
+  [ "$before" != 0 ] && [ "$(pid)" = "$before" ] && [ "$(sum /usr/local/bin/runed)" = "$bin" ] &&
+    [ ! -e /usr/local/bin/.runed.bak ]
+}
+refuses() { # refuses <case> <message> [PATH for the script]
+  PATH=${3:-$PATH} run upgrade-server.sh
+  check "$1: exits non-zero" test "$rc" -ne 0
+  check "$1: says why" said "$2"
+  check "$1: the old version is still running" untouched
+}
+cp "$rel/checksums.txt" "$work/good"; cp "$rel/rune_linux_$arch.tar.gz" "$work/good.tgz"
+truncate -s -1000 "$rel/rune_linux_$arch.tar.gz"; refuses "truncated tarball" "checksum mismatch"
+mv "$work/good.tgz" "$rel/rune_linux_$arch.tar.gz"
+rm "$rel/checksums.txt"; refuses "no checksums.txt" "can't be verified"
+grep -v "rune_linux_$arch" "$work/good" > "$rel/checksums.txt"; refuses "not listed" "does not list"
+mv "$work/good" "$rel/checksums.txt"
+mkdir "$work/nosum"; ln -sf /usr/sbin/* /usr/bin/* "$work/nosum/"; rm "$work/nosum/sha256sum"
+refuses "no sha256sum" "sha256sum is needed" "$work/nosum"
+
 echo "--- upgrade-server.sh on a healthy host"
-wipe; run install-server.sh; printf x >> /usr/local/bin/runed # an older build
 run upgrade-server.sh --refresh-unit
 check "exits zero" test "$rc" -eq 0
 check "installed the new build" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"

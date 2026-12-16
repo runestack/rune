@@ -170,19 +170,9 @@ resolve_latest() {
 }
 
 install_from_release() {
-  local arch asset base tmp want have
-  arch=$(arch_normalize)
-  asset="rune_linux_${arch}.tar.gz"
-  base="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}"
+  local tmp
   tmp=$(mktemp -d)
-  log "Downloading $base/$asset"
-  curl -fsSL -o "$tmp/rune.tgz" "$base/$asset" || die "Failed to download $base/$asset"
-  curl -fsSL -o "$tmp/checksums.txt" "$base/checksums.txt" || die "Failed to download $base/checksums.txt"
-  want=$(awk -v asset="$asset" '$2 ~ ("(^|/|[*])" asset "$") { print $1; exit }' "$tmp/checksums.txt")
-  have=$(sha256sum "$tmp/rune.tgz" | awk '{ print $1 }')
-  [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
-  [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
-
+  fetch_release "$tmp"
   tar -C /usr/local/bin -xzf "$tmp/rune.tgz" rune runed
   rm -rf "$tmp"
   log "Installed Rune binaries from release ${RUNE_VERSION}"
@@ -296,6 +286,23 @@ setup_cli_access() {
 # >>> runed checks: identical in install-server.sh and
 # upgrade-server.sh, which are each fetched on their own.
 # scripts/test_install.sh fails if they differ.
+
+# fetch_release downloads this host's release tarball to $1/rune.tgz, and dies
+# unless it matches the release's checksums.txt. That catches a damaged or
+# incomplete download, not a malicious release: both files come from one place.
+fetch_release() {
+  local asset base want have
+  asset="rune_linux_$(arch_normalize).tar.gz"
+  base="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}"
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is needed to verify the download"
+  log "Downloading $base/$asset"
+  curl -fsSL -o "$1/rune.tgz" "$base/$asset" || die "Failed to download $base/$asset"
+  curl -fsSL -o "$1/checksums.txt" "$base/checksums.txt" || die "Failed to download $base/checksums.txt, so $asset can't be verified"
+  want=$(awk -v asset="$asset" '$2 ~ ("(^|/|[*])" asset "$") { print $1; exit }' "$1/checksums.txt")
+  have=$(sha256sum "$1/rune.tgz" | awk '{ print $1 }')
+  [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
+  [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
+}
 
 # runed_pid prints the PID of the runed the unit is running, which is not the
 # unit's main process if a wrapper started it.
