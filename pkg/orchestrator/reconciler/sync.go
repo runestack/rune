@@ -192,10 +192,8 @@ func (r *Reconciler) scaleDownService(ctx context.Context, service *types.Servic
 		return a.Name < b.Name
 	})
 
-	// For now we'll use a simple approach removing from the end
-	for i := service.Scale; i < len(instanceData.Instances); i++ {
-		instance := instanceData.Instances[i]
-
+	excess := len(instanceData.Instances) - service.Scale
+	for _, instance := range outsideSlots(service, instanceData.Instances)[:excess] {
 		r.logger.Info("Removing excess instance",
 			log.Str("service", service.Name),
 			log.Str("instance", instance.ID))
@@ -213,6 +211,26 @@ func (r *Reconciler) scaleDownService(ctx context.Context, service *types.Servic
 	}
 
 	return nil
+}
+
+// outsideSlots returns the instances that do not hold one of the service's
+// slots, keeping their order. Age must not decide: the oldest replica is
+// usually the first slot's, and removing it only gets it created again. If two
+// hold the same slot, the first one given keeps it.
+func outsideSlots(service *types.Service, instances []types.Instance) []types.Instance {
+	free := make(map[string]bool, service.Scale)
+	for i := range service.Scale {
+		free[generateInstanceName(service, i)] = true
+	}
+	var outside []types.Instance
+	for _, inst := range instances {
+		if free[inst.Name] {
+			free[inst.Name] = false
+			continue
+		}
+		outside = append(outside, inst)
+	}
+	return outside
 }
 
 // reconcileExistingInstance updates an existing instance, recreating it if necessary
