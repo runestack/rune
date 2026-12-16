@@ -436,7 +436,6 @@ func TestPolicyEgress_UnregisterClearsSourcePolicy(t *testing.T) {
 		t.Fatalf("listener teardown must not open an enforcement hole, got %v/%s", res.Decision, res.Reason)
 	}
 
-	// Deleting the service is the one thing that drops its policy.
 	dp.dropPolicy("web-id3")
 	res = dp.evaluatePolicy("api-id3", src, dst, 8080, "tcp")
 	if res.Decision == policy.DecisionDeny {

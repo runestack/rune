@@ -19,8 +19,8 @@ type vipHost interface {
 }
 
 // reconcileServicesFromStore registers VIP listeners for every
-// non-deleted service in the store. Called at dataplane start and on
-// each service watch event.
+// non-deleted service in the store, and the policy alone for one still
+// being torn down. Called at dataplane start.
 func (s *Subsystem) reconcileServicesFromStore(ctx context.Context) error {
 	if s.cfg.Store == nil {
 		return nil
@@ -32,7 +32,8 @@ func (s *Subsystem) reconcileServicesFromStore(ctx context.Context) error {
 	for i := range services {
 		svc := services[i]
 		if svc.Status == types.ServiceStatusDeleted {
-			continue // still being torn down
+			s.unregisterServiceDataplane(&svc)
+			continue
 		}
 		if err := s.reconcileOneService(ctx, &svc, false); err != nil {
 			s.log.Warn("Initial service dataplane reconcile failed",
@@ -293,9 +294,7 @@ func (s *Subsystem) unregisterServiceDataplane(svc *types.Service) {
 		return
 	}
 	s.closeServiceVIP(svc.ID)
-	// The service is actually going away (not just being rebuilt), so
-	// this is the one place policy state should be dropped.
-	s.dropPolicy(svc.ID)
+	s.retirePolicy(svc)
 }
 
 // closeServiceVIP closes the service's listeners and takes its VIP off this
