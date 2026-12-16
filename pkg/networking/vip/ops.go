@@ -36,10 +36,10 @@ func unmarshalAllocate(b []byte) (orderedlog.Op, error) {
 	return o, nil
 }
 
-// releaseOp returns a single IP to the free list and clears the
-// owning service's allocation.
+// releaseOp clears a service's allocation and returns its IP to the free
+// list.
 type releaseOp struct {
-	IP string `json:"ip"`
+	ServiceID string `json:"serviceID"`
 }
 
 func (o *releaseOp) OpType() string           { return OpTypeReleaseVIP }
