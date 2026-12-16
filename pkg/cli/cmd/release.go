@@ -226,17 +226,20 @@ func newReleaseRollbackCmd() *cobra.Command {
 	var yes bool
 	cmd := &cobra.Command{
 		Use:   "rollback <name>",
-		Short: "Roll a release forward to a prior revision",
-		Long: `Rollback re-applies a prior revision's rendered set as a new revision
-(forward-rolling, never mutating history).
+		Short: "Cast an earlier revision of a release again",
+		Long: `Rollback casts an earlier revision of a release again, as a new revision.
 
-It re-renders the target revision's stored source + values and casts it forward
-through the same plan→apply→verify→prune pipeline as a normal cast. This works
-for reproducible sources (tgz, github, url). A revision whose source was a local
-directory is no longer reproducible and fails with a clear error — re-cast from
-the runeset source instead.
+Without --to it picks the last revision deployed before the current one. If the
+current revision repeats an earlier one's contents, as a rollback does, it counts
+back from that one.
 
-  --to <rev>   target revision (0 = the immediately-preceding revision)`,
+It fetches the revision's package again and renders it with the values recorded
+at the time. If the result isn't exactly what that revision deployed, for example
+because the package was rebuilt at the same path, it refuses and changes nothing.
+Revisions cast from a directory or loose files can't be rolled back to. In both
+cases, cast the old version again instead.
+
+It shows the plan, and asks first if that would prune anything.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := &castOptions{yes: yes}
@@ -248,8 +251,8 @@ the runeset source instead.
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
-	cmd.Flags().IntVar(&revision, "to", 0, "Target revision to roll back to (0 = previous revision)")
-	cmd.Flags().BoolVar(&yes, "yes", false, "Skip the confirmation prompt for plans that prune or adopt")
+	cmd.Flags().IntVar(&revision, "to", 0, "Revision to roll back to (default: the last one deployed before the current one)")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Skip the confirmation prompt for plans that prune")
 	return cmd
 }
 

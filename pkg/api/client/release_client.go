@@ -156,11 +156,44 @@ func (c *ReleaseClient) RevealValues(namespace, name string, revision int) (map[
 	if vj == "" {
 		return nil, nil
 	}
+	return decodeValues(vj)
+}
+
+// decodeValues keeps whole numbers as integers. As floats, large ones would
+// render in a template as 1e+06, not as they did when the revision was cast.
+func decodeValues(valuesJSON string) (map[string]interface{}, error) {
+	dec := json.NewDecoder(strings.NewReader(valuesJSON))
+	dec.UseNumber()
 	var values map[string]interface{}
-	if err := json.Unmarshal([]byte(vj), &values); err != nil {
+	if err := dec.Decode(&values); err != nil {
 		return nil, fmt.Errorf("decode release values: %w", err)
 	}
+	for k, v := range values {
+		values[k] = plainNumbers(v)
+	}
 	return values, nil
+}
+
+func plainNumbers(v interface{}) interface{} {
+	switch t := v.(type) {
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return i
+		}
+		if f, err := t.Float64(); err == nil {
+			return f
+		}
+		return t.String()
+	case map[string]interface{}:
+		for k, e := range t {
+			t[k] = plainNumbers(e)
+		}
+	case []interface{}:
+		for i, e := range t {
+			t[i] = plainNumbers(e)
+		}
+	}
+	return v
 }
 
 // Diff computes the reconcile plan for a release without applying it. Today the

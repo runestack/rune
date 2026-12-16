@@ -1,0 +1,247 @@
+//go:build e2e
+// +build e2e
+
+package e2e
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/runestack/rune/test/e2e/harness"
+)
+
+// The service is named after the release, not the runeset, so rendering with
+// the wrong name would replace it.
+const rollbackWeb = `service:
+  name: "{{ context:releaseName }}-web"
+  image: "{{ values:image }}"
+  scale: {{ values:scale }}
+  env:
+    VERSION: "{{ values:ver }}"
+    LIMIT: "{{ values:limit }}"
+`
+
+const rollbackDB = `volume:
+  name: "{{ context:releaseName }}-data"
+  size: 1Gi
+  storageClassName: local
+  accessMode: ReadWriteOnce
+service:
+  name: "{{ context:releaseName }}-db"
+  image: nginx:alpine
+  scale: 0
+  volumes:
+    - name: data
+      mountPath: /data
+      claim:
+        name: "{{ context:releaseName }}-data"
+`
+
+// rollbackPackage writes a runeset package to path, with ver as the default
+// version and any extra casts.
+func rollbackPackage(t *testing.T, path, ver string, extra ...string) string {
+	t.Helper()
+	root := t.TempDir()
+	files := map[string]string{
+		"runeset.yaml": "name: app\nversion: 0.1.0\ndefaults:\n  image: nginx:alpine\n  scale: 0\n" +
+			"  limit: 10485760\n  ver: " + ver + "\n",
+		"casts/web.yaml": rollbackWeb,
+	}
+	for _, body := range extra {
+		files["casts/extra.yaml"] = body
+	}
+	for name, body := range files {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("tar", "-czf", path, "-C", root, "runeset.yaml", "casts")
+	// macOS tar adds ._ files otherwise.
+	cmd.Env = append(os.Environ(), "COPYFILE_DISABLE=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("tar: %v: %s", err, out)
+	}
+	return path
+}
+
+type rollbackCase struct {
+	*testing.T
+	cli     *harness.CLI
+	release string
+	dir     string
+}
+
+func (c rollbackCase) pkg(file, ver string, extra ...string) string {
+	return rollbackPackage(c.T, filepath.Join(c.dir, file+".runeset.tgz"), ver, extra...)
+}
+
+func (c rollbackCase) cast(pkg string, args ...string) {
+	c.Helper()
+	c.cli.MustRun(c.T, append([]string{"cast", pkg, "--release", c.release, "--yes"}, args...)...)
+}
+
+func (c rollbackCase) rollback(args ...string) {
+	c.Helper()
+	c.cli.MustRun(c.T, append([]string{"release", "rollback", c.release}, args...)...)
+}
+
+// refused runs a rollback that must fail, saying want, without a new revision.
+func (c rollbackCase) refused(want string, args ...string) {
+	c.Helper()
+	before := c.history()
+	res := c.cli.Run(c.T, append([]string{"release", "rollback", c.release}, args...)...)
+	if res.ExitCode == 0 {
+		c.Fatalf("rollback %v succeeded, want it refused:\n%s", args, res.Stdout)
+	}
+	if !strings.Contains(res.Stdout+res.Stderr, want) {
+		c.Errorf("rollback %v said:\n%s\nwant it to say %q", args, res.Stdout+res.Stderr, want)
+	}
+	if after := c.history(); after != before {
+		c.Errorf("a refused rollback changed the history from\n%s\nto\n%s", before, after)
+	}
+}
+
+func (c rollbackCase) history() string {
+	c.Helper()
+	return c.cli.MustRun(c.T, "release", "history", c.release).Stdout
+}
+
+// live asserts the service the release owns runs with VERSION=ver.
+func (c rollbackCase) live(ver string) {
+	c.Helper()
+	out := c.cli.MustRun(c.T, "get", "service", c.release+"-web", "-o", "yaml").Stdout
+	if !strings.Contains(out, "VERSION: "+ver+"\n") {
+		c.Errorf("%s-web is not at version %s:\n%s", c.release, ver, out)
+	}
+	if !strings.Contains(out, `LIMIT: "10485760"`) {
+		c.Errorf("%s-web has the wrong LIMIT:\n%s", c.release, out)
+	}
+}
+
+func TestReleaseRollback(t *testing.T) {
+	ctx := harness.New(t)
+	for name, run := range map[string]func(rollbackCase){
+		"default":   rollbackDefault,
+		"values":    rollbackKeepsValues,
+		"rebuilt":   rollbackRefusesRebuiltPackage,
+		"atomic":    rollbackAfterFailedAtomic,
+		"prune":     rollbackAsksBeforePruning,
+		"first":     rollbackRefusesFirstRevision,
+		"directory": rollbackRefusesDirectory,
+		"reinstall": rollbackAfterDelete,
+		"purged":    rollbackIgnoresPurgedHistory,
+		"failed":    rollbackAfterFailedCast,
+	} {
+		t.Run(name, func(t *testing.T) {
+			run(rollbackCase{T: t, cli: ctx.CLI, release: name, dir: t.TempDir()})
+		})
+	}
+}
+
+func rollbackDefault(c rollbackCase) {
+	for _, ver := range []string{"one", "two", "three"} {
+		c.cast(c.pkg(ver, ver))
+	}
+	c.rollback()
+	c.live("two")
+	// Not three, the version the first rollback left.
+	c.rollback()
+	c.live("one")
+	c.refused("nothing was deployed before revision 1, whose contents revision 5 repeats")
+	c.rollback("--to", "3")
+	c.live("three")
+}
+
+func rollbackKeepsValues(c rollbackCase) {
+	pkg := c.pkg("app", "default")
+	c.cast(pkg, "--set", "ver=one")
+	c.cast(pkg, "--set", "ver=two")
+	c.rollback()
+	c.live("one")
+}
+
+func rollbackRefusesRebuiltPackage(c rollbackCase) {
+	c.cast(c.pkg("app", "one"))
+	c.cast(c.pkg("app", "two"))
+	// Only a default changed, and the recorded values still have the old one.
+	c.rollback()
+	c.live("one")
+
+	c.cast(c.pkg("app", "three", "configmap:\n  name: rebuilt\n  data:\n    - key: k\n      value: v\n"))
+	c.refused("no longer gives what the revision deployed")
+	c.refused("cast the old version again", "--to", "2")
+	c.live("three")
+}
+
+func rollbackAfterFailedAtomic(c rollbackCase) {
+	c.cast(c.pkg("one", "one"))
+	c.cast(c.pkg("two", "two"))
+	res := c.cli.Run(c.T, "cast", c.pkg("bad", "bad"), "--release", c.release, "--yes", "--atomic",
+		"--set", "scale=1", "--set", "image=127.0.0.1:1/none:1")
+	if res.ExitCode == 0 {
+		c.Fatalf("cast of an image that can't be pulled succeeded:\n%s", res.Stdout)
+	}
+	c.rollback()
+	c.live("two")
+}
+
+func rollbackAsksBeforePruning(c rollbackCase) {
+	c.cast(c.pkg("one", "one"))
+	c.cast(c.pkg("two", "two", rollbackDB))
+	c.refused("requires confirmation")
+	c.live("two")
+	c.cli.MustRun(c.T, "get", "service", c.release+"-db")
+	c.cli.MustRun(c.T, "get", "volume", c.release+"-data")
+
+	c.rollback("--yes")
+	c.live("one")
+	if res := c.cli.Run(c.T, "get", "service", c.release+"-db"); res.ExitCode == 0 {
+		c.Errorf("%s-db is still there:\n%s", c.release, res.Stdout)
+	}
+}
+
+func rollbackRefusesFirstRevision(c rollbackCase) {
+	c.cast(c.pkg("one", "one"))
+	c.refused("nothing was deployed before revision 1")
+	c.refused("revision 9 is not in its history", "--to", "9")
+	c.live("one")
+}
+
+func rollbackRefusesDirectory(c rollbackCase) {
+	file := writeManifest(c.T, "configmap:\n  name: loose\n  data:\n    - key: k\n      value: one\n")
+	c.cast(file)
+	c.cast(file)
+	c.refused("cast from local files", "--to", "1")
+}
+
+func rollbackAfterDelete(c rollbackCase) {
+	c.cast(c.pkg("one", "one"))
+	c.cli.MustRun(c.T, "release", "delete", c.release, "--yes")
+	c.refused("pass --to with the revision to install again")
+	c.rollback("--to", "1")
+	c.live("one")
+}
+
+func rollbackIgnoresPurgedHistory(c rollbackCase) {
+	c.cast(c.pkg("old", "old"))
+	c.cast(c.pkg("older", "older"))
+	c.cli.MustRun(c.T, "release", "delete", c.release, "--yes", "--purge")
+	c.cast(c.pkg("one", "one"))
+	c.refused("nothing was deployed before revision 1")
+	c.live("one")
+}
+
+func rollbackAfterFailedCast(c rollbackCase) {
+	c.cast(c.pkg("one", "one"))
+	c.cli.Run(c.T, "cast", c.pkg("bad", "bad"), "--release", c.release, "--yes",
+		"--set", "scale=1", "--set", "image=127.0.0.1:1/none:1")
+	c.rollback()
+	c.live("one")
+}
