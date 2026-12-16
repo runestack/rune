@@ -59,7 +59,9 @@ func putApplier(tx orderedlog.Txn, op orderedlog.Op) ([]orderedlog.Mutation, err
 	}}, nil
 }
 
-func newOlog(t *testing.T) *orderedlog.BadgerBackend {
+func newOlog(t *testing.T) *orderedlog.BadgerBackend { return newOlogBuffering(t, 0) }
+
+func newOlogBuffering(t *testing.T, events int) *orderedlog.BadgerBackend {
 	t.Helper()
 	dir := t.TempDir()
 	db, err := badger.Open(badger.DefaultOptions(filepath.Join(dir, "olog")).WithLogger(nil))
@@ -68,7 +70,8 @@ func newOlog(t *testing.T) *orderedlog.BadgerBackend {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	be := orderedlog.NewBadgerBackend(db, orderedlog.BackendOptions{
-		Logger: log.GetDefaultLogger().WithComponent("test.olog"),
+		Logger:      log.GetDefaultLogger().WithComponent("test.olog"),
+		WatchBuffer: events,
 	})
 	if err := be.Open(); err != nil {
 		t.Fatalf("olog open: %v", err)
@@ -374,5 +377,35 @@ func TestClient_FatalHandlerErrorTerminates(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return")
+	}
+}
+
+// History longer than the server's buffer takes many streams. Each made
+// progress, so the waits between them must not grow.
+func TestClient_LongHistoryDoesNotBackOff(t *testing.T) {
+	const total = 100
+	be := newOlogBuffering(t, 4)
+	for range total {
+		if _, err := be.Propose(t.Context(), &putOp{Key: []byte("k"), Val: []byte{1}}); err != nil {
+			t.Fatalf("propose: %v", err)
+		}
+	}
+	conn, _ := newServer(t, be)
+	done := make(chan struct{})
+	next := uint64(1)
+	cli := NewClient(conn, 0, func(_ context.Context, ev orderedlog.Event) error {
+		if ev.Seq != next {
+			t.Errorf("got seq %d, want %d", ev.Seq, next)
+		}
+		if next++; ev.Seq == total {
+			close(done)
+		}
+		return nil
+	}, nil, ClientOptions{ClientID: "t", InitialBackoff: time.Millisecond, MaxBackoff: time.Hour})
+	go func() { _ = cli.Run(t.Context()) }()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("still catching up")
 	}
 }

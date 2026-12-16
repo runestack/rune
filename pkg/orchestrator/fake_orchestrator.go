@@ -452,9 +452,13 @@ func (fo *FakeOrchestrator) GetServiceStatus(ctx context.Context, namespace, ser
 	if st == types.ServiceStatusPending {
 		st = types.ServiceStatusRunning
 	}
-	info := &types.ServiceStatusInfo{Status: st}
+	info := &types.ServiceStatusInfo{Status: st, DesiredInstances: svc.Scale}
 	if svc.Metadata != nil {
+		info.Generation = svc.Metadata.Generation
 		info.ObservedGeneration = svc.Metadata.ObservedGeneration
+		if svc.Status == types.ServiceStatusPending {
+			info.ObservedGeneration = info.Generation
+		}
 	}
 	return info, nil
 }

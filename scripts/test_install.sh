@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Runs the real server installers and the upgrade script under systemd, against
+# binaries built from this tree.
+#
+#   sudo RUNE_INSTALL_TEST=1 scripts/test_install.sh <dir with rune and runed>
+#
+# It wipes /etc/rune, /var/lib/rune and the runed unit, so it only runs on a
+# disposable host (a CI runner) and only with RUNE_INSTALL_TEST=1. The release
+# download is the one thing faked: its URL points at a local tarball.
+set -uo pipefail
+
+[ "${RUNE_INSTALL_TEST:-}" = 1 ] || { echo "refusing: this wipes the host's Rune install; set RUNE_INSTALL_TEST=1" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
+
+here=$(cd "$(dirname "$0")" && pwd)
+bins=$(cd "$1" && pwd)
+version=v0.0.1-dev.900
+work=$(mktemp -d)
+out=$work/out
+runefile=/etc/rune/runefile.toml
+
+case $(uname -m) in x86_64) arch=amd64 ;; *) arch=arm64 ;; esac
+broken=v0.0.1-dev.901 # a release whose runed exits
+release() { # release <version> <dir with rune and runed>
+  mkdir -p "$work/rel/$1"
+  tar -C "$2" -czf "$work/rel/$1/rune_linux_$arch.tar.gz" rune runed
+  tar -C "$2" -czf "$work/rel/$1/rune-cli_linux_$arch.tar.gz" rune
+  (cd "$work/rel/$1" && sha256sum -- *.tar.gz | sed 's#  #  dist/#' > checksums.txt) # release.yml writes dist/ too
+}
+release "$version" "$bins"
+mkdir "$work/brokenbins" && cp "$bins/rune" "$work/brokenbins/"
+printf '#!/bin/sh\necho "ERR this build is broken" >&2; sleep 2; exit 1\n' > "$work/brokenbins/runed"
+chmod +x "$work/brokenbins/runed"
+release "$broken" "$work/brokenbins"
+rel=$work/rel/$version
+# Docker lowers this inside containers, which hides a runed without
+# CAP_NET_BIND_SERVICE. Real hosts have 1024.
+sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
+for s in install-server.sh install.sh install-cli.sh upgrade-server.sh; do
+  sed -E -e "s#https://github.com/(runestack/rune|\\$\{REPO\})/releases/download/#file://$work/rel/#" \
+    -e "s#https://raw.githubusercontent.com/runestack/rune/dev/scripts/#file://$work/#" "$here/$s" > "$work/$s"
+  grep -q "file://$work/" "$work/$s" || { echo "$s: download URL not found; the test would hit GitHub" >&2; exit 2; }
+done
+
+pass=0 fail=0
+check() { # check <name> <command...>
+  local name=$1; shift
+  if "$@"; then echo "  ok   $name"; pass=$((pass + 1)); return; fi
+  echo "  FAIL $name"; fail=$((fail + 1))
+  sed 's/^/       | /' "$out" 2>/dev/null | tail -15
+}
+not() { ! "$@"; }
+quiet() { "$@" > /dev/null 2>&1; }
+said() { grep -qF -- "$1" "$out"; }
+
+sum() { sha256sum "$1" | cut -d' ' -f1; }
+follow_advice() { grep '^    ' "$out" | sh; }
+
+wipe() {
+  rm -rf /opt/elsewhere
+  systemctl disable --now runed >/dev/null 2>&1
+  systemctl reset-failed runed 2>/dev/null
+  rm -rf /etc/rune /var/lib/rune /etc/systemd/system/runed.service* /usr/local/bin/rune /usr/local/bin/runed /usr/local/bin/.rune*.bak
+  systemctl daemon-reload
+}
+run() { # run <script> [args...]; sets rc
+  local script=$work/$1; shift
+  if head -n 1 "$script" | grep -q '^#!/bin/sh'; then
+    # As users run it: piped, into the shell Debian and Ubuntu call sh.
+    cat "$script" | dash -s -- --version "${use:-$version}" "$@" > "$out" 2>&1
+  else
+    bash "$script" --version "${use:-$version}" "$@" > "$out" 2>&1
+  fi
+  rc=$?
+}
+has_net_admin() { # what runed needs to create service VIPs
+  local eff; eff=$(awk '/^CapEff/ { print $2 }' "/proc/$(pid)/status")
+  [ $((0x$eff >> 12 & 1)) -eq 1 ]
+}
+pid() { pgrep -x runed || echo 0; }
+lints() { /usr/local/bin/rune lint "$1" > "$out" 2>&1; }
+stays_up() { # the same process for longer than RestartSec
+  local before; before=$(pid)
+  sleep 7
+  [ "$before" != 0 ] && [ "$(pid)" = "$before" ] && systemctl is-active --quiet runed
+}
+
+echo "--- the shared checks are identical in both scripts"
+for s in install-server.sh upgrade-server.sh; do
+  sed -n '/^# >>> runed checks/,/^# <<< runed checks/p' "$here/$s" > "$work/$s.block"
+done
+check "upgrade-server.sh matches" cmp -s "$work/install-server.sh.block" "$work/upgrade-server.sh.block"
+check "the block is not empty" test -s "$work/install-server.sh.block"
+
+echo "--- install-server.sh with no flags leaves a running server"
+wipe; run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "wrote $runefile" test -s "$runefile"
+check "this build knows every key and value" lints "$runefile"
+check "role is worker" grep -q '^role = "worker"' "$runefile"
+check "runed stays up" stays_up
+check "runed can create service VIPs" has_net_admin
+
+echo "--- install-server.sh re-run keeps the runefile and restarts runed"
+echo '# operator edit' >> "$runefile"
+data=/var/lib/rune
+mkdir -p "$data/volumes/default/db" "$data/mounts/default/v1"; touch "$data/volumes/default/db/PG_VERSION" "$data/mounts/default/v1/f"
+chown -R 999:999 "$data/volumes" "$data/mounts"
+install -m 0600 /dev/null "$data/kek.b64" # there only if secrets use a key file
+systemctl stop runed; chown -R root:root "$data/store" "$data/node-identity.json" # as if once run by root
+systemctl start runed; sleep 2
+check "runed can't start on root's files" not stays_up
+before=$(pid); run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "gave runed its own files back" test -z "$(find "$data/store" "$data/kek.b64" "$data/node-identity.json" ! -user rune)"
+check "left volumes to their owner" test -z "$(find "$data/volumes" "$data/mounts" ! -user 999)"
+before=$(pid); run install-server.sh
+check "runefile untouched" grep -q '^# operator edit' "$runefile"
+check "runed restarted" test "$(pid)" != "$before"
+run install-server.sh --edge
+check "says which flags it ignored" said "only shape a new runefile: --edge."
+
+echo "--- install-server.sh fails when runed cannot start"
+wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "prints the error" said "Failed to read runefile"
+check "does not claim success" not said "completed successfully"
+
+echo "--- install-server.sh uses an existing runefile.yaml"
+wipe; mkdir -p /etc/rune
+printf 'data_dir: /var/lib/rune\nserver:\n  grpc_address: ":7963"\n  http_address: ":7961"\n' > /etc/rune/runefile.yaml
+run install-server.sh
+check "exits zero, on that runefile's port" test "$rc" -eq 0
+check "found the port" said "gRPC port 7963"
+check "wrote no runefile.toml beside it" not test -e "$runefile"
+
+echo "--- install-server.sh refuses a runefile runed would not read"
+wipe; mkdir -p /var/lib/rune; echo 'data_dir: /var/lib/rune' > /var/lib/rune/runefile.yaml; run install-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "names the file" said "/var/lib/rune/runefile.yaml exists"
+check "installed nothing" not test -e /usr/local/bin/runed
+follow_advice; run install-server.sh
+check "works after following its advice" test "$rc" -eq 0
+check "kept that runefile" not test -e "$runefile"
+
+echo "--- install-server.sh under a strict umask"
+wipe; (umask 077; run install-server.sh; exit "$rc")
+check "exits zero" test $? -eq 0
+
+echo "--- install.sh, piped into dash, does the same"
+wipe; run install.sh
+check "exits zero" test "$rc" -eq 0
+check "wrote $runefile" test -s "$runefile"
+check "runed stays up" stays_up
+check "runed can create service VIPs" has_net_admin
+
+echo "--- install.sh repairs a host the old install.sh left crash-looping"
+wipe; useradd --system rune 2>/dev/null
+cat > "$work/old.service" <<'UNIT'
+[Unit]
+Description=Rune Server
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rune
+Group=rune
+ExecStart=/usr/local/bin/runed
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+cp "$work/old.service" /etc/systemd/system/runed.service
+run install.sh
+check "exits zero" test "$rc" -eq 0
+check "runed can create service VIPs" has_net_admin
+
+echo "--- install-server.sh keeps that old unit if a drop-in made it work"
+cp "$work/old.service" /etc/systemd/system/runed.service; mkdir -p /etc/systemd/system/runed.service.d
+printf '[Service]\nUser=root\nGroup=root\n' > /etc/systemd/system/runed.service.d/root.conf
+systemctl daemon-reload; run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "kept the unit" cmp -s "$work/old.service" /etc/systemd/system/runed.service
+check "doesn't warn about a root unit" not said "AmbientCapabilities"
+rm -r /etc/systemd/system/runed.service.d; systemctl daemon-reload; run install-server.sh # replaces it
+
+echo "--- install-server.sh keeps an edited unit, and gets runed up under it"
+systemctl stop runed; sed -i -e '/Capabilit.*=/d' -e 's/^RestartSec=.*/RestartSec=4/' /etc/systemd/system/runed.service
+run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "kept the edit" grep -q '^RestartSec=4' /etc/systemd/system/runed.service
+check "says VIPs won't work" said "service VIPs won't work"
+
+echo "--- install.sh fails when install-server.sh does"
+wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install.sh
+check "exits non-zero" test "$rc" -ne 0
+check "prints the error" said "Failed to read runefile"
+check "does not claim success" not said "completed successfully"
+
+echo "--- install.sh passes its flags on"
+wipe; run install.sh --edge --acme-email ops@example.com --grpc-port 7873
+check "exits zero" test "$rc" -eq 0
+check "role is edge" grep -q '^role = "edge"' "$runefile"
+check "checked the requested port" said "gRPC port 7873"
+check "runed can create service VIPs" has_net_admin
+
+echo "--- re-install strips a file capability left by an older installer"
+setcap cap_net_bind_service=+ep /usr/local/bin/runed; systemctl restart runed; sleep 1
+check "it did cost runed its capabilities" not has_net_admin
+run install-server.sh --edge
+check "exits zero" test "$rc" -eq 0
+check "runed can create service VIPs" has_net_admin
+
+echo "--- a corrupt download installs nothing"
+wipe; cp "$rel/checksums.txt" "$work/good"; sed -i 's/^[0-9a-f]\{8\}/00000000/' "$rel/checksums.txt"; run install-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "says why" said "checksum mismatch"
+check "installed nothing" not test -e /usr/local/bin/runed
+cp "$work/good" "$rel/checksums.txt"
+
+echo "--- install-cli.sh, piped into dash"
+run install-cli.sh --install-dir "$work/cli"
+check "exits zero" test "$rc" -eq 0
+check "verified the checksum" said "checksum verified"
+check "installed a working CLI" quiet "$work/cli/rune" --help
+
+echo "--- upgrade-server.sh on a healthy host"
+wipe; run install-server.sh; printf x >> /usr/local/bin/runed # an older build
+run upgrade-server.sh --refresh-unit
+check "exits zero" test "$rc" -eq 0
+check "installed the new build" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
+check "runed stays up" stays_up
+
+echo "--- upgrade-server.sh on a Terraform-style unit: env file, root, no --config"
+systemctl stop runed; echo 'RUNE_SERVER_GRPC_ADDRESS=:7999' > /etc/rune/runed.env
+printf '[Service]\nEnvironmentFile=-/etc/rune/runed.env\nExecStart=/usr/local/bin/runed\nRestart=on-failure\nRestartSec=5s\n' > /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
+check "checked the env file's port" said "gRPC port 7999"
+
+echo "--- upgrade-server.sh on a unit that wraps runed and uses a variable"
+systemctl stop runed; sed -i 's#^ExecStart=.*#Environment=F=/etc/rune/runefile.toml\nExecStart=/bin/sh -c "/usr/local/bin/runed --config ${F} 2>\&1 | cat"#' /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; sleep 3; run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
+
+echo "--- upgrade-server.sh finds a runefile passed as -config"
+systemctl stop runed; mkdir -p /opt/elsewhere; mv "$runefile" /opt/elsewhere/r.toml
+sed -i 's#^ExecStart=.*#ExecStart=/usr/local/bin/runed -config /opt/elsewhere/r.toml#' /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
+
+echo "--- both scripts find the runefile when a script starts runed"
+wipe; run install-server.sh; rm "$runefile"; mkdir /opt/elsewhere
+printf 'data_dir = "/var/lib/rune"\n[server]\ngrpc_address = ":7963"\n' > /opt/elsewhere/r.toml; chmod 644 /opt/elsewhere/r.toml
+printf '#!/bin/sh\nexec /usr/local/bin/runed --config /opt/elsewhere/r.toml\n' > /opt/elsewhere/start; chmod 755 /opt/elsewhere/start
+systemctl stop runed; sed -i 's#^ExecStart=.*#ExecStart=/opt/elsewhere/start#' /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; sleep 3
+for s in upgrade-server.sh install-server.sh; do
+  run $s
+  check "$s exits zero" test "$rc" -eq 0
+  check "$s checked that runefile's port" said "gRPC port 7963"
+done
+check "wrote no second runefile" not test -e "$runefile"
+
+echo "--- both scripts warn about a unit that can't create service VIPs"
+wipe; run install-server.sh; sed -i 's/ CAP_NET_ADMIN//' /etc/systemd/system/runed.service; systemctl daemon-reload
+for s in upgrade-server.sh install-server.sh; do
+  run $s
+  check "$s exits zero" test "$rc" -eq 0
+  check "$s warns" said "VIPs won't work"
+done
+
+echo "--- upgrade-server.sh --refresh-unit on a unit from before AmbientCapabilities"
+wipe; run install-server.sh; systemctl stop runed
+sed -i '/Capabilit.*=/d' /etc/systemd/system/runed.service; systemctl daemon-reload
+setcap cap_net_bind_service=+ep /usr/local/bin/runed; systemctl start runed
+run upgrade-server.sh --refresh-unit
+check "exits zero" test "$rc" -eq 0
+check "runed can create service VIPs" has_net_admin
+
+echo "--- upgrade-server.sh --refresh-unit keeps a runefile.yaml host working"
+wipe; run install-server.sh
+systemctl stop runed; rm "$runefile"
+printf 'data_dir: /var/lib/rune\nserver:\n  grpc_address: ":7863"\n  http_address: ":7861"\n' > /etc/rune/runefile.yaml
+sed -i 's/ --config .*//' /etc/systemd/system/runed.service; systemctl daemon-reload; systemctl start runed
+run upgrade-server.sh --refresh-unit
+check "exits zero" test "$rc" -eq 0
+check "unit points at runefile.yaml" grep -q -- '--config /etc/rune/runefile.yaml' /etc/systemd/system/runed.service
+
+echo "--- upgrade-server.sh on a host whose runefile runed would not read"
+mv /etc/rune/runefile.yaml /var/lib/rune/; before=$(pid); bin=$(sum /usr/local/bin/runed); run upgrade-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "left runed running" test "$(pid)" = "$before"
+# As an old install-server.sh left it, its --config in a drop-in, and running.
+wipe; run install-server.sh; mkdir -p /etc/systemd/system/runed.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml\n' > /etc/systemd/system/runed.service.d/config.conf
+systemctl daemon-reload; systemctl restart runed; sleep 1; rm "$runefile"
+printf 'data_dir: /var/lib/rune\nserver:\n  grpc_address: ":7863"\n' > /var/lib/rune/runefile.yaml; chown rune /var/lib/rune/runefile.yaml
+run upgrade-server.sh; follow_advice; run upgrade-server.sh
+check "works after following its advice" test "$rc" -eq 0
+
+echo "--- upgrade-server.sh on a host with no runefile"
+rm /etc/rune/runefile.*; before=$(pid); run upgrade-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "says nothing was changed" said "Nothing was changed"
+check "left runed running" test "$(pid)" = "$before"
+
+echo "--- upgrade-server.sh rolls back a build that crash-loops"
+wipe; run install-server.sh; use=$broken run upgrade-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "shows the build's error" said "ERR this build is broken"
+check "does not claim success" not grep -q 'Upgrade to .* complete' "$out"
+check "put the old build back" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
+check "runed stays up" stays_up
+
+wipe; rm -rf "$work"
+echo "=== $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
