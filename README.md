@@ -34,26 +34,24 @@ Name the version: the live installer scripts don't resolve the latest release
 yet (without `--version` the CLI script builds `master` from source), and they
 are bash scripts, so pipe them into `bash` (Ubuntu's `sh` is dash). Find the
 latest tag on the [releases page](https://github.com/runestack/rune/releases);
-the examples use `v0.0.1-dev.151`.
+the examples use `v0.0.1-dev.152`.
 
 ```bash
 # CLI (your machine); as root it goes in /usr/local/bin
-curl -fsSL https://get.runestack.io | sudo bash -s -- --version v0.0.1-dev.151
+curl -fsSL https://get.runestack.io | sudo bash -s -- --version v0.0.1-dev.152
 
 # Without root, install somewhere you own (the directory must exist)
 mkdir -p ~/.local/bin
-curl -fsSL https://get.runestack.io | bash -s -- --version v0.0.1-dev.151 --install-dir ~/.local/bin
+curl -fsSL https://get.runestack.io | bash -s -- --version v0.0.1-dev.152 --install-dir ~/.local/bin
 
-# Server (a node): Docker + runed + systemd, requires root. Through
-# v0.0.1-dev.151, --acme-email makes the installer write the runefile runed
-# needs (the shorter install.runestack.io one-liner doesn't; see #407).
-curl -fsSL https://raw.githubusercontent.com/runestack/rune/v0.0.1-dev.151/scripts/install-server.sh \
-  | sudo bash -s -- --version v0.0.1-dev.151 --acme-email you@example.com
+# Server (a node): Docker + runed + systemd, requires root
+curl -fsSL https://raw.githubusercontent.com/runestack/rune/v0.0.1-dev.152/scripts/install-server.sh \
+  | sudo bash -s -- --version v0.0.1-dev.152
 ```
 
-For an edge node also pass `--edge`, then, through v0.0.1-dev.151, run
-`sudo setcap -r /usr/local/bin/runed; sudo systemctl restart runed` (#419).
-Other server options (e.g. `--http-port 7861`) go after `-s --`.
+For an edge node also pass `--edge`, and `--acme-email you@example.com` for your
+Let's Encrypt contact. Other server options (e.g. `--http-port 7861`) go after
+`-s --`.
 
 > `get.runestack.io` / `install.runestack.io` front `scripts/install-cli.sh` and
 > `scripts/install.sh` on the `master` branch, which differ from the ones on
@@ -81,14 +79,14 @@ rune version
 ```bash
 # Swaps the binaries, restarts runed, and rolls back if it doesn't stay up.
 # Keeps config and data.
-VER=v0.0.1-dev.151
+VER=v0.0.1-dev.152
 curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/upgrade-server.sh" \
 | sudo bash -s -- --version "$VER"
 ```
 
 #### Manual binary swap
 ```bash
-VER=v0.0.1-dev.151
+VER=v0.0.1-dev.152
 ARCH=$(uname -m); case "$ARCH" in x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) echo "Unsupported arch"; exit 1 ;; esac
 
 sudo systemctl stop runed
