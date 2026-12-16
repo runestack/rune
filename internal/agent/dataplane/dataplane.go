@@ -480,7 +480,6 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	s.teardownServiceVIPs()
 	s.proxy.Shutdown(ctx)
 	s.nfm.Close()
 
@@ -494,6 +493,9 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	case <-done:
 	case <-ctx.Done():
 	}
+	// Last, because the connections being drained need their VIP to finish,
+	// and a service event still being handled can add one.
+	s.teardownServiceVIPs()
 	s.log.Info("dataplane stopped")
 	return nil
 }
