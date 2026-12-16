@@ -289,28 +289,28 @@ func (o *Orchestrator) Submit(req Request) {
 	// short-circuits straight to Issued. Anything else leaves the request
 	// unprobed, so process reads again, refusal marker included, before
 	// issuing.
-	cert, _, err := o.cfg.Certs.Get(context.Background(), req.Host)
+	cert, key, err := o.cfg.Certs.Get(context.Background(), req.Host)
 	if f := o.afterSubmitRead; f != nil {
 		f()
 	}
 	if err == nil {
-		o.reuse(context.Background(), state, cert, now, true)
+		o.reuse(context.Background(), state, cert, key, now, true)
 	}
 	o.wake()
 }
 
-// reuse records a successful store read of cert for s: s is probed, and
+// reuse records a successful store read of cert and key for s: s is probed, and
 // moves straight to Issued when cert is live and well away from expiry. It
 // reports whether it did. Both happen in one critical section, so a tick
 // never sees s probed but still Pending over a live cert. Submit uses its
 // read only for a live cert: anything else is left to probe, which also
 // checks for a refused issuance.
-func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert []byte, now time.Time, fromSubmit bool) bool {
+func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert, key []byte, now time.Time, fromSubmit bool) bool {
 	live := false
 	var expiry time.Time
 	if len(cert) > 0 {
 		var perr error
-		expiry, perr = certNotAfter(cert)
+		expiry, perr = usableUntil(cert, key)
 		if perr != nil {
 			return false // left unprobed: probe refuses it
 		}
@@ -347,7 +347,7 @@ func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert []byte, 
 // probe reads the store before issuing. It reports whether issuance may go
 // ahead: yes over no cert, an expiring one, or an empty record. Not when an
 // earlier issuance was refused, when the read fails, or over a stored cert
-// that cannot be parsed, all recorded as failures and read again with
+// that cannot be used, all recorded as failures and read again with
 // backoff. Not when the read finds a live cert to reuse.
 func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, name string) bool {
 	now := o.cfg.Now()
@@ -376,9 +376,9 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 		o.refuse(ctx, s, host, ns, name, reason, now)
 		return false
 	}
-	var cert []byte
+	var cert, key []byte
 	if err == nil {
-		cert, _, err = o.cfg.Certs.Get(ctx, host)
+		cert, key, err = o.cfg.Certs.Get(ctx, host)
 	}
 	if errors.Is(err, ErrEmptyCertRecord) {
 		// Waiting won't fill it in, and one issuance replaces it.
@@ -406,12 +406,12 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 		return false
 	}
 	if len(cert) > 0 {
-		if _, perr := certNotAfter(cert); perr != nil {
-			o.refuse(ctx, s, host, ns, name, fmt.Sprintf("stored cert for %s cannot be parsed (%v)", host, perr), now)
+		if _, perr := usableUntil(cert, key); perr != nil {
+			o.refuse(ctx, s, host, ns, name, fmt.Sprintf("stored cert for %s cannot be used (%v)", host, perr), now)
 			return false
 		}
 	}
-	return !o.reuse(ctx, s, cert, now, false)
+	return !o.reuse(ctx, s, cert, key, now, false)
 }
 
 // recordRejection records reason in the store, so a restart refuses too, or
@@ -449,8 +449,9 @@ func (o *Orchestrator) recordPresent(ctx context.Context, host string) bool {
 
 // refuse records that issuance for host is refused, and keeps s unprobed so
 // each retry reads the store again rather than issuing. A cert that cannot
-// be parsed is not a transient failure: the CA would most likely return
-// another the parser rejects, each issuance spending the ACME rate limit.
+// be used is not a transient failure. An issued one would most likely be
+// followed by another like it, each spending the ACME rate limit; a stored
+// one was written by something else, and is the operator's to remove.
 func (o *Orchestrator) refuse(ctx context.Context, s *requestState, host, ns, name, reason string, now time.Time) {
 	recovery := fmt.Sprintf("rune delete secret %s -n %s", certNameFor(host), CertNamespace)
 	o.mu.Lock()
@@ -663,16 +664,11 @@ func (o *Orchestrator) issue(ctx context.Context, s *requestState, host, ns, nam
 // store writes an issued cert and key for host. On failure it keeps them on
 // s, so the retry writes them again instead of issuing.
 func (o *Orchestrator) store(ctx context.Context, s *requestState, host, ns, name string, cert, key []byte, now time.Time) {
-	expiry, parseErr := certNotAfter(cert)
-	if parseErr == nil {
-		// The pair must load as the ingress will load it: a cert whose
-		// key doesn't match would otherwise replace a working one.
-		_, parseErr = tls.X509KeyPair(cert, key)
-	}
-	if parseErr != nil {
+	expiry, useErr := usableUntil(cert, key)
+	if useErr != nil {
 		// Never written, so a cert still served for host keeps serving.
 		// The refusal is recorded instead, so a restart refuses too.
-		reason := fmt.Sprintf("issued cert for %s cannot be used (%v)", host, parseErr)
+		reason := fmt.Sprintf("issued cert for %s cannot be used (%v)", host, useErr)
 		o.recordRejection(ctx, s, host, reason)
 		o.refuse(ctx, s, host, ns, name, reason, now)
 		return
@@ -746,6 +742,19 @@ func snapshotStatus(s *requestState, mu *sync.Mutex) types.IngressCertStatus {
 	mu.Lock()
 	defer mu.Unlock()
 	return s.status
+}
+
+// usableUntil returns when cert expires, or an error if cert and key do not
+// load as a pair, which is how the ingress loads them to serve.
+func usableUntil(cert, key []byte) (time.Time, error) {
+	expiry, err := certNotAfter(cert)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if _, err := tls.X509KeyPair(cert, key); err != nil {
+		return time.Time{}, err
+	}
+	return expiry, nil
 }
 
 // certNotAfter parses the first certificate from a PEM bundle and
