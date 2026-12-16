@@ -369,7 +369,7 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 		// Recorded beside that one, the refusal would block its renewal.
 		cert, key, err := o.cfg.Certs.Get(ctx, host)
 		if err != nil && !errors.Is(err, ErrEmptyCertRecord) {
-			o.refuse(ctx, s, host, ns, name, pending, now) // still pending
+			o.readFailed(ctx, s, host, ns, name, err, now) // the refusal stays pending
 			return false
 		}
 		if err == nil && o.live(cert, key, now) {
@@ -412,20 +412,7 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 		return true
 	}
 	if err != nil {
-		o.mu.Lock()
-		s.failedCount++
-		delay := o.cfg.Retry.nextDelay(s.failedCount)
-		next := now.Add(delay)
-		s.status.State = types.IngressCertFailed
-		s.status.LastError = "load cert: " + err.Error()
-		s.status.NextRetry = &next
-		s.nextAction = next
-		o.mu.Unlock()
-		o.cfg.Logger.Warn("acme cert store read failed; not issuing",
-			log.Str("host", host),
-			log.Duration("retryIn", delay),
-			log.Err(err))
-		_ = o.cfg.Status.UpdateIngressCert(ctx, ns, name, snapshotStatus(s, &o.mu))
+		o.readFailed(ctx, s, host, ns, name, err, now)
 		return false
 	}
 	if len(cert) > 0 {
@@ -461,6 +448,24 @@ func (o *Orchestrator) recordRejection(ctx context.Context, s *requestState, hos
 	if err != nil {
 		o.cfg.Logger.Warn("acme could not record a refused cert; retrying", log.Str("host", host), log.Err(err))
 	}
+}
+
+// readFailed records a failed store read and schedules another.
+func (o *Orchestrator) readFailed(ctx context.Context, s *requestState, host, ns, name string, err error, now time.Time) {
+	o.mu.Lock()
+	s.failedCount++
+	delay := o.cfg.Retry.nextDelay(s.failedCount)
+	next := now.Add(delay)
+	s.status.State = types.IngressCertFailed
+	s.status.LastError = "load cert: " + err.Error()
+	s.status.NextRetry = &next
+	s.nextAction = next
+	o.mu.Unlock()
+	o.cfg.Logger.Warn("acme cert store read failed; not issuing",
+		log.Str("host", host),
+		log.Duration("retryIn", delay),
+		log.Err(err))
+	_ = o.cfg.Status.UpdateIngressCert(ctx, ns, name, snapshotStatus(s, &o.mu))
 }
 
 // live reports whether cert and key can be served and are not yet due for

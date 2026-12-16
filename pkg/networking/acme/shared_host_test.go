@@ -176,6 +176,61 @@ func TestOrchestrator_AMismatchedPairDoesNotLiftAPendingRefusal(t *testing.T) {
 	assertAll(t, o, reqs, types.IngressCertFailed)
 }
 
+// A refusal not recorded yet survives a failed store read, which is what the
+// status then shows.
+func TestOrchestrator_AFailedReadKeepsARefusalPending(t *testing.T) {
+	now := time.Now()
+	mem := NewMemCertStore()
+	certs := &refusalStore{CertStore: mem, failReject: true}
+	iss := garbageIssuer(t, 5)
+	o := newOrch(t, iss, certs, newFakeStatus(), func() time.Time { return now })
+	reqs := shareHost(o, 1)
+	tick(o)
+	require.EqualValues(t, 1, iss.calls.Load())
+
+	certs.failReject, certs.failGet = false, true
+	now = now.Add(time.Minute)
+	tick(o)
+	got, _ := o.Status(reqs[0])
+	assert.Equal(t, types.IngressCertFailed, got.State)
+	assert.Contains(t, got.LastError, "disk error")
+
+	certs.failGet = false
+	now = now.Add(time.Minute)
+	settle(o, &now)
+	assert.EqualValues(t, 1, iss.calls.Load(), "issued again after a refusal")
+	reason, err := mem.Rejection(context.Background(), sharedHost)
+	require.NoError(t, err)
+	assert.NotEmpty(t, reason, "the refusal was never recorded")
+}
+
+// An empty record does not keep a refusal pending. Left pending, it would
+// be recorded again after the operator deleted the record.
+func TestOrchestrator_ARefusalIsRecordedOverAnEmptyRecord(t *testing.T) {
+	now := time.Now()
+	ctx := context.Background()
+	mem := NewMemCertStore()
+	certs := &refusalStore{CertStore: mem, failReject: true}
+	iss := garbageIssuer(t, 1)
+	iss.push(fakeScript{cert: makeCert(t, now.Add(90*24*time.Hour)), key: makeKey(t)})
+	o := newOrch(t, iss, certs, newFakeStatus(), func() time.Time { return now })
+	reqs := shareHost(o, 1)
+	tick(o)
+	certs.failReject = false
+	require.NoError(t, mem.Reject(ctx, sharedHost, "refused for another service"))
+	_, _, err := mem.Get(ctx, sharedHost)
+	require.ErrorIs(t, err, ErrEmptyCertRecord)
+	now = now.Add(time.Minute)
+	settle(o, &now)
+	require.EqualValues(t, 1, iss.calls.Load())
+
+	require.NoError(t, mem.Delete(ctx, sharedHost))
+	now = now.Add(time.Minute)
+	settle(o, &now)
+	assert.EqualValues(t, 2, iss.calls.Load())
+	assertAll(t, o, reqs, types.IngressCertIssued)
+}
+
 // Issuance that failed for every service on a host succeeds once, not once
 // each: a retry finds the cert the first of them got.
 func TestOrchestrator_ServicesSharingAHostRetryAFailedIssuanceOnce(t *testing.T) {
