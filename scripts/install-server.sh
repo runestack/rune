@@ -151,7 +151,13 @@ ensure_user() {
   fi
   
   mkdir -p "$DATA_DIR"
-  chown -R "$RUNE_USER":"$RUNE_GROUP" "$DATA_DIR" || chown -R "$RUNE_USER":"$RUNE_USER" "$DATA_DIR" || true
+  # runed's own files, by name: the rest are volumes, which belong to the
+  # services using them. A live runed may remove one meanwhile, hence "|| true".
+  chown "$RUNE_USER:" "$DATA_DIR"
+  local own
+  for own in store kek.b64 tls node-identity.json observe observe-spool.jsonl .rune; do
+    if [ -e "$DATA_DIR/$own" ]; then chown -Rh "$RUNE_USER:" "$DATA_DIR/$own" || true; fi
+  done
   
   # Add rune user to docker group if Docker is installed
   if command -v docker >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then
@@ -322,6 +328,11 @@ find_runefile() {
     cwd=$(readlink "/proc/$pid/cwd") || true
     # Only to resolve a variable: the unit is what the next start uses.
     case "$expected" in *\$*) expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true ;; esac
+    # Or if the unit starts a script, which may pass its own.
+    if [ -z "$expected" ] && ! systemctl show -p ExecStart runed | grep 'path=[^ ]*/runed ' >/dev/null; then
+      expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true
+      [ -f "$expected" ] || expected=""
+    fi
   fi
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
@@ -471,6 +482,8 @@ set_file_caps() {
   case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
   if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
     setcap -r /usr/local/bin/runed 2>/dev/null || true
+    systemctl show -p AmbientCapabilities runed | grep cap_net_admin >/dev/null ||
+      log "⚠️  Your runed unit doesn't grant CAP_NET_ADMIN, so service VIPs won't work. 'runed print-systemd' prints the current unit."
   else
     setcap 'cap_net_bind_service=+ep' /usr/local/bin/runed
     log "⚠️  Your runed unit has no AmbientCapabilities, so service VIPs won't work. 'runed print-systemd' prints the current unit."
@@ -483,8 +496,8 @@ set_file_caps() {
 ours_without_caps() {
   [ -z "$(systemctl show -p DropInPaths runed | cut -d= -f2)" ] || return 1
   case "$(sha256sum "$1" | cut -c 1-12)" in
-    410380b78b02) ;; # install.sh, until it became a wrapper
-    c040e05fa768) ;; # install-server.sh, until 2026-05
+    410380b78b02) ;; # from install.sh
+    c040e05fa768) ;; # from install-server.sh
     *) return 1 ;;
   esac
 }
