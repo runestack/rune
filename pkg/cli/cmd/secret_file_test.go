@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -95,9 +96,8 @@ func TestOutFileIsOpenedBeforeTheTokenIsIssued(t *testing.T) {
 				out := filepath.Join(dir, "new", "token")
 				require.NoError(t, run(out))
 				requireFile(t, out, "new-token")
-				fi, err := os.Stat(out)
-				require.NoError(t, err)
-				require.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+				requireMode(t, out, 0o600)
+				requireMode(t, filepath.Dir(out), 0o700)
 			})
 
 			t.Run("asks the server for nothing if it can't write", func(t *testing.T) {
@@ -141,6 +141,61 @@ func TestSecretFilePrintsTheSecretItCannotWrite(t *testing.T) {
 	require.Equal(t, "new-token\n", printed.String())
 	out.discard()
 	require.NoFileExists(t, path)
+}
+
+func TestSecretFileIsPrivateEvenIfItExisted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.Chmod(path, 0o644))
+
+	out, err := openSecretFile(path)
+	require.NoError(t, err)
+	defer out.discard()
+	requireMode(t, path, 0o600)
+}
+
+func TestSecretFileExpandsHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(t.TempDir())
+
+	out, err := openSecretFile("~/.rune/token")
+	require.NoError(t, err)
+	require.NoError(t, out.save("new-token", &bytes.Buffer{}))
+	requireFile(t, filepath.Join(home, ".rune", "token"), "new-token")
+
+	for _, path := range []string{"~", "~someone/token"} {
+		_, err = openSecretFile(path)
+		require.Error(t, err, path)
+	}
+	left, err := os.ReadDir(".")
+	require.NoError(t, err)
+	require.Empty(t, left, "nothing named ~ may be created")
+}
+
+// A pipe can't be truncated, and its mode isn't ours to change.
+func TestSecretFileWritesToAPipe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipe")
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
+	require.NoError(t, os.Chmod(path, 0o640))
+	read := make(chan string, 1)
+	go func() {
+		b, _ := os.ReadFile(path)
+		read <- string(b)
+	}()
+
+	out, err := openSecretFile(path)
+	require.NoError(t, err)
+	require.NoError(t, out.save("new-token", &bytes.Buffer{}))
+	require.Equal(t, "new-token", <-read)
+	requireMode(t, path, 0o640)
+}
+
+func requireMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	fi, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, want, fi.Mode().Perm())
 }
 
 func requireFile(t *testing.T, path, want string) {
