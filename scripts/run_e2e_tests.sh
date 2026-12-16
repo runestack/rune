@@ -10,4 +10,6 @@ cd "$ROOT_DIR"
 export RUNE_E2E_HEALTH_TIMEOUT_SECONDS=${RUNE_E2E_HEALTH_TIMEOUT_SECONDS:-60}
 
 echo "[E2E] Running tests with -tags=e2e (real runed server)"
-go test ./test/e2e/... -tags=e2e -v -timeout 20m "$@"
+# One package at a time: every runed in dev mode wants the same DNS address, so
+# two starting together can clash.
+go test ./test/e2e/... -p 1 -tags=e2e -v -timeout 20m "$@"

@@ -25,7 +25,7 @@ func TestLaunchServer_RetriesWhenAPortIsTaken(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			attempts := 0
-			s, err := launchServer(t, Options{}, func(t *testing.T) serverAddrs {
+			_, err := launchServer(t, Options{}, func(t *testing.T) serverAddrs {
 				attempts++
 				addrs := pickServerAddrs(t)
 				if attempts == 1 {
@@ -33,7 +33,6 @@ func TestLaunchServer_RetriesWhenAPortIsTaken(t *testing.T) {
 				}
 				return addrs
 			})
-			defer s.Stop()
 			if err != nil {
 				t.Fatalf("server did not start: %v", err)
 			}
@@ -41,6 +40,28 @@ func TestLaunchServer_RetriesWhenAPortIsTaken(t *testing.T) {
 				t.Errorf("started runed %d times, want 2", attempts)
 			}
 		})
+	}
+}
+
+// The other runed answers health checks on the first attempt's gRPC port, so
+// the health check alone can't tell that our own runed exited.
+func TestLaunchServer_IsNotFooledByAnotherRuned(t *testing.T) {
+	other := startServer(t, Options{})
+
+	attempts := 0
+	s, err := launchServer(t, Options{}, func(t *testing.T) serverAddrs {
+		attempts++
+		addrs := pickServerAddrs(t)
+		if attempts == 1 {
+			addrs.grpc = other.GRPCAddr
+		}
+		return addrs
+	})
+	if err != nil {
+		t.Fatalf("server did not start: %v", err)
+	}
+	if attempts != 2 || s.GRPCAddr == other.GRPCAddr {
+		t.Errorf("started runed %d times and got %s, want 2 and not %s", attempts, s.GRPCAddr, other.GRPCAddr)
 	}
 }
 
@@ -52,13 +73,12 @@ func TestLaunchServer_GivesUpWhenPortsStayTaken(t *testing.T) {
 	defer taken.Close()
 
 	attempts := 0
-	s, err := launchServer(t, Options{}, func(t *testing.T) serverAddrs {
+	_, err = launchServer(t, Options{}, func(t *testing.T) serverAddrs {
 		attempts++
 		addrs := pickServerAddrs(t)
 		addrs.ingressHTTPS = taken.Addr().String()
 		return addrs
 	})
-	defer s.Stop()
 	if !errors.Is(err, errExitedEarly) || attempts != maxStartAttempts {
 		t.Fatalf("err = %v after %d attempts, want %v after %d", err, attempts, errExitedEarly, maxStartAttempts)
 	}
@@ -66,11 +86,10 @@ func TestLaunchServer_GivesUpWhenPortsStayTaken(t *testing.T) {
 
 func TestLaunchServer_DoesNotRetryOtherFailures(t *testing.T) {
 	attempts := 0
-	s, err := launchServer(t, Options{RunefileExtra: "not toml"}, func(t *testing.T) serverAddrs {
+	_, err := launchServer(t, Options{RunefileExtra: "not toml"}, func(t *testing.T) serverAddrs {
 		attempts++
 		return pickServerAddrs(t)
 	})
-	defer s.Stop()
 	if !errors.Is(err, errExitedEarly) || attempts != 1 {
 		t.Fatalf("err = %v after %d attempts, want %v after 1", err, attempts, errExitedEarly)
 	}
