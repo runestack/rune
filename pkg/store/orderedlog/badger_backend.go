@@ -122,9 +122,39 @@ type BadgerBackend struct {
 
 // subscription is a single Watch.
 type subscription struct {
-	ch     chan Event
-	from   uint64 // last delivered seq; next event must be from+1
 	cancel context.CancelFunc
+
+	// mu orders sends against the close. Both can come at once: publish
+	// drops a watcher that fell behind while that watcher disconnects.
+	mu     sync.Mutex
+	ch     chan Event
+	closed bool
+}
+
+// deliver attempts a non-blocking send. It returns false if the channel is
+// full. A closed subscription takes nothing and is not behind.
+func (s *subscription) deliver(ev Event) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return true
+	}
+	select {
+	case s.ch <- ev:
+		return true
+	default:
+		return false
+	}
+}
+
+// close ends the subscription. Repeated calls do nothing.
+func (s *subscription) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		close(s.ch)
+	}
 }
 
 // NewBadgerBackend constructs a BadgerBackend bound to db. Call Open
@@ -317,7 +347,6 @@ func (b *BadgerBackend) Watch(ctx context.Context, fromSeq uint64) (<-chan Event
 	subCtx, cancel := context.WithCancel(ctx)
 	sub := &subscription{
 		ch:     make(chan Event, b.opts.WatchBuffer),
-		from:   fromSeq,
 		cancel: cancel,
 	}
 
@@ -327,10 +356,18 @@ func (b *BadgerBackend) Watch(ctx context.Context, fromSeq uint64) (<-chan Event
 	// committed between "scan up to head" and "register live", so we
 	// neither lose nor duplicate.
 	b.proposeMu.Lock()
-	if err := b.backfill(sub); err != nil {
+	complete, err := b.backfill(sub, fromSeq)
+	if err != nil || !complete {
 		b.proposeMu.Unlock()
 		cancel()
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		// More history than the buffer holds. Going live now would skip the
+		// rest without the watcher knowing, so end the watch after what fits:
+		// it reads that, sees the close, and resumes from the last event.
+		sub.close()
+		return sub.ch, nil
 	}
 	b.subsMu.Lock()
 	if b.subs == nil {
@@ -338,7 +375,6 @@ func (b *BadgerBackend) Watch(ctx context.Context, fromSeq uint64) (<-chan Event
 		b.subsMu.Unlock()
 		b.proposeMu.Unlock()
 		cancel()
-		close(sub.ch)
 		return nil, ErrClosed
 	}
 	b.subs[sub] = struct{}{}
@@ -365,27 +401,23 @@ func (b *BadgerBackend) removeSub(s *subscription) {
 	if b.subs != nil {
 		delete(b.subs, s)
 	}
-	// Always close the channel — including when b.subs has already
-	// been nilled by a concurrent Close(). Each subscription has
-	// exactly one goroutine that calls removeSub exactly once, so
-	// this never double-closes. The old behaviour skipped the close
-	// when b.subs == nil, which left every Watch consumer ranging
-	// over a channel that never closed — they hung forever on
-	// backend shutdown instead of seeing the watch end and reacting.
-	close(s.ch)
+	// Also when a concurrent Close() has already nilled b.subs: a watcher
+	// ranging over a channel that never closes would hang on shutdown.
+	s.close()
 }
 
-// backfill drains events strictly greater than sub.from up to the
-// current head into sub.ch. Caller MUST hold b.proposeMu.
-func (b *BadgerBackend) backfill(sub *subscription) error {
-	head := b.lastSeq.Load()
-	if sub.from >= head {
-		return nil
+// backfill drains events strictly greater than from up to the current head
+// into sub. It reports false when they did not all fit. Caller MUST hold
+// b.proposeMu.
+func (b *BadgerBackend) backfill(sub *subscription, from uint64) (complete bool, err error) {
+	if from >= b.lastSeq.Load() {
+		return true, nil
 	}
-	return b.db.View(func(txn *badger.Txn) error {
+	complete = true
+	err = b.db.View(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
 		defer it.Close()
-		start := eventKey(sub.from + 1)
+		start := eventKey(from + 1)
 		for it.Seek(start); it.ValidForPrefix([]byte(eventKeyPrefix)); it.Next() {
 			item := it.Item()
 			var ev Event
@@ -394,16 +426,14 @@ func (b *BadgerBackend) backfill(sub *subscription) error {
 			}); err != nil {
 				return fmt.Errorf("orderedlog: decode backfill event: %w", err)
 			}
-			if !b.deliver(sub, ev) {
-				// Subscriber buffer full during backfill; treat as
-				// slow consumer and drop. Caller will see a closed
-				// channel and must reconnect from a snapshot.
+			if !sub.deliver(ev) {
+				complete = false
 				return nil
 			}
-			sub.from = ev.Seq
 		}
 		return nil
 	})
+	return complete, err
 }
 
 // publish fans an event out to all live subscriptions. Slow consumers
@@ -422,21 +452,9 @@ func (b *BadgerBackend) publish(ev Event) {
 	b.subsMu.Unlock()
 
 	for _, s := range subs {
-		if !b.deliver(s, ev) {
+		if !s.deliver(ev) {
 			b.removeSub(s)
 		}
-	}
-}
-
-// deliver attempts a non-blocking send to s. Returns false if the
-// channel is full.
-func (b *BadgerBackend) deliver(s *subscription, ev Event) bool {
-	select {
-	case s.ch <- ev:
-		s.from = ev.Seq
-		return true
-	default:
-		return false
 	}
 }
 

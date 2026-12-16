@@ -217,10 +217,18 @@ func TestWatch_NoLostOrReorderedUnderConcurrency(t *testing.T) {
 		w := w
 		go func() {
 			results[w] = make([]uint64, 0, total)
-			for ev := range ch {
-				results[w] = append(results[w], ev.Seq)
-				if len(results[w]) == total {
-					doneAll <- struct{}{}
+			for {
+				for ev := range ch {
+					results[w] = append(results[w], ev.Seq)
+					if len(results[w]) == total {
+						doneAll <- struct{}{}
+						return
+					}
+				}
+				// On a loaded machine a watcher can fall behind and be
+				// dropped. It resumes where it left off, as clients do.
+				var err error
+				if ch, err = be.Watch(ctx, uint64(len(results[w]))); err != nil {
 					return
 				}
 			}
@@ -446,3 +454,62 @@ func TestPropose_BoundedLatency(t *testing.T) {
 
 // silence unused import / atomic warnings on platforms that strip them.
 var _ = atomic.LoadUint64
+
+// A watcher that falls behind is dropped, and its context ends some time
+// later. Both close its channel.
+func TestWatch_DroppedThenCancelled(t *testing.T) {
+	be, _ := newTestBackend(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := be.Watch(ctx, 0)
+	require.NoError(t, err)
+	for range be.opts.WatchBuffer + 1 {
+		_, err := be.Propose(context.Background(), &putOp{Key: "k", Value: "v"})
+		require.NoError(t, err)
+	}
+	for range ch {
+	}
+	cancel()
+	require.NoError(t, be.Close()) // waits for the watch's goroutine
+}
+
+// The same two, and a send, in every order the scheduler finds.
+func TestSubscription_SendAndCloseTogether(t *testing.T) {
+	for range 2000 {
+		s := &subscription{ch: make(chan Event, 1)}
+		var wg sync.WaitGroup
+		for _, f := range []func(){s.close, s.close, func() { s.deliver(Event{Seq: 1}) }} {
+			wg.Add(1)
+			go func() { defer wg.Done(); f() }()
+		}
+		wg.Wait()
+	}
+}
+
+// With more history than the buffer holds, the watch ends instead of going
+// live with a hole in it, and resuming gets every event.
+func TestWatch_LongHistoryHasNoGap(t *testing.T) {
+	be, _ := newTestBackend(t)
+	total := uint64(be.opts.WatchBuffer*2 + 10)
+	propose := func() {
+		_, err := be.Propose(context.Background(), &putOp{Key: "k", Value: "v"})
+		require.NoError(t, err)
+	}
+	for range total {
+		propose()
+	}
+	last := uint64(0)
+	for last < total {
+		ch, err := be.Watch(t.Context(), last)
+		require.NoError(t, err)
+		propose() // published while this watch may be incomplete
+		total++
+		for last < total {
+			ev, ok := <-ch
+			if !ok {
+				break
+			}
+			require.Equal(t, last+1, ev.Seq)
+			last = ev.Seq
+		}
+	}
+}
