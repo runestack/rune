@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +56,8 @@ type ProxyManager struct {
 	stopped   bool
 	listeners map[listenerKey]*listener
 	services  map[string]*types.Service // serviceID -> last-known spec
+
+	handoffs handoffs
 }
 
 func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges, fresh freshFn, eval policyEvalFn) *ProxyManager {
@@ -100,18 +103,21 @@ func (pm *ProxyManager) Register(svc *types.Service) error {
 	if err != nil {
 		return err
 	}
+	before := pm.services[svc.ID]
 	pm.services[svc.ID] = svc
 
 	wantKeys := map[listenerKey]struct{}{}
 	for _, p := range svc.Ports {
-		// Skip ports the ingress owns on an edge node — a <vip>:80
-		// listener collides with the ingress 0.0.0.0:80 wildcard bind.
-		if PortReserved(pm.cfg.ReservedHostPorts, p.Port) {
-			pm.cfg.Logger.Debug("dataplane: skipping VIP listener on ingress-reserved port",
-				log.Str("service", svc.Name), log.Int("port", p.Port))
+		proto := normalizeProtocol(p.Protocol)
+		// In dev mode every service and the ingress share 127.0.0.1, so the
+		// ingress can't tell whose connection it received.
+		if pm.cfg.Mode == ModeDev && pm.ingressListens(proto, p.Port) {
+			if !hasPort(before, p.Port) {
+				pm.cfg.Logger.Warn("the ingress uses this port in dev mode, so the service can't be reached on it from other services; give it another port",
+					log.Str("namespace", svc.Namespace), log.Str("service", svc.Name), log.Int("port", p.Port))
+			}
 			continue
 		}
-		proto := normalizeProtocol(p.Protocol)
 		key := listenerKey{serviceID: svc.ID, port: p.Port, protocol: proto}
 		if _, repeated := wantKeys[key]; repeated {
 			continue // the first port with this number wins
@@ -229,6 +235,16 @@ func (pm *ProxyManager) bindIPFor(svc *types.Service) (net.IP, error) {
 	return ip, nil
 }
 
+// ingressListens reports whether the ingress listens on this port on every
+// address of the node. It only uses TCP.
+func (pm *ProxyManager) ingressListens(proto string, port int) bool {
+	return proto == "tcp" && PortReserved(pm.cfg.ReservedHostPorts, port)
+}
+
+func hasPort(svc *types.Service, port int) bool {
+	return svc != nil && slices.ContainsFunc(svc.Ports, func(p types.ServicePort) bool { return p.Port == port })
+}
+
 // openListener binds the socket and starts the accept goroutine.
 func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, proto string, bindIP net.IP) (*listener, error) {
 	addr := net.JoinHostPort(bindIP.String(), strconv.Itoa(p.Port))
@@ -263,7 +279,13 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		l.wg.Add(1)
 		go l.serveUDP()
 	} else {
-		nl, err := net.Listen("tcp", addr)
+		var nl net.Listener
+		var err error
+		if pm.ingressListens(proto, p.Port) {
+			nl, err = pm.handoffs.listen(bindIP, p.Port)
+		} else {
+			nl, err = net.Listen("tcp", addr)
+		}
 		if err != nil {
 			return nil, err
 		}

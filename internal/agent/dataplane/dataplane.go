@@ -115,11 +115,10 @@ type Config struct {
 	// and listens on 127.0.0.1 instead of the real VIP.
 	Mode Mode
 
-	// ReservedHostPorts are host ports the dataplane must NOT open VIP
-	// listeners on. On an edge node the ingress owns :80/:443 with a
-	// 0.0.0.0 wildcard bind; a <vip>:80 listener collides with it and
-	// fails the whole ingress subsystem. Services exposed on these
-	// ports are reached via the ingress, not the VIP.
+	// ReservedHostPorts are the TCP ports the ingress listens on on every
+	// address of this node, VIPs included (80 and 443 on an edge node).
+	// The dataplane can't bind them, so the ingress passes it the VIPs'
+	// connections through TakeConn.
 	ReservedHostPorts []int
 
 	// Logger; defaults to the global logger with component "dataplane".
@@ -290,6 +289,12 @@ func (s *Subsystem) syncPolicy(svc *types.Service) {
 		rules = compiled.IngressRuleCount() + compiled.EgressRuleCount()
 	}
 	s.gauges.register(svc.ID, meta.ident, rules)
+}
+
+// TakeConn takes over a connection the ingress accepted if it was made to a
+// service's VIP, and reports whether it did.
+func (s *Subsystem) TakeConn(conn net.Conn) bool {
+	return s.proxy.handoffs.deliver(conn)
 }
 
 // UnregisterService closes listeners for serviceID. Connections drain

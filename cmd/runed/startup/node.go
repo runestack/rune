@@ -119,12 +119,9 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		if b.flags.DevMode {
 			dpMode = dataplane.ModeDev
 		}
-		// On an edge node the ingress owns :80/:443; the dataplane must
-		// not open VIP listeners there or it collides with the ingress
-		// wildcard bind and fails the whole ingress subsystem.
 		var reservedPorts []int
 		if types.IsEdgeNode(a.Identity().Labels) {
-			reservedPorts = ingressReservedPorts(b.flags.IngressHTTP, b.flags.IngressHTTPS, b.flags.DevMode)
+			reservedPorts = ingressWildcardPorts(b.flags.IngressHTTP, b.flags.IngressHTTPS, b.flags.DevMode)
 		}
 		dp, derr := dataplane.New(dataplane.Config{
 			OrderedLog:        olog,
@@ -333,6 +330,7 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 				HTTPAddr:         httpAddr,
 				HTTPSAddr:        httpsAddr,
 				UpstreamResolver: ictl,
+				TakeConn:         dpRef.TakeConn,
 				Logger:           logger.WithComponent("ingress"),
 			})
 			if ierr != nil {
@@ -537,8 +535,7 @@ func dnsBridgeBindAddrs(logger log.Logger) []string {
 }
 
 // ingressReservedPorts returns the host ports the edge ingress binds
-// (HTTP + HTTPS). The dataplane must not open VIP listeners on them —
-// see dataplane.Config.ReservedHostPorts.
+// (HTTP + HTTPS).
 func ingressReservedPorts(httpAddr, httpsAddr string, dev bool) []int {
 	httpDefault, httpsDefault := 80, 443
 	if dev {
@@ -548,6 +545,20 @@ func ingressReservedPorts(httpAddr, httpsAddr string, dev bool) []int {
 		addrPortOr(httpAddr, httpDefault),
 		addrPortOr(httpsAddr, httpsDefault),
 	}
+}
+
+// ingressWildcardPorts returns those of the ingress's ports that it binds on
+// every address, where no VIP can be bound as well.
+func ingressWildcardPorts(httpAddr, httpsAddr string, dev bool) []int {
+	ports := ingressReservedPorts(httpAddr, httpsAddr, dev)
+	var out []int
+	for i, addr := range []string{httpAddr, httpsAddr} {
+		host, _, err := net.SplitHostPort(addr)
+		if ip := net.ParseIP(host); err != nil || host == "" || (ip != nil && ip.IsUnspecified()) {
+			out = append(out, ports[i])
+		}
+	}
+	return out
 }
 
 // addrPortOr extracts the port from a "host:port" bind address,

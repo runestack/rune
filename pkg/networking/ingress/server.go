@@ -53,6 +53,12 @@ type Config struct {
 	// VIP (RUNE-041); a stub returning vip:port is fine.
 	UpstreamResolver UpstreamResolver
 
+	// TakeConn is offered each connection before it is read, and returns
+	// true if it has taken it over. The listeners receive connections to
+	// every address of the node, including service VIPs, which aren't the
+	// ingress's to answer. Optional.
+	TakeConn func(net.Conn) bool
+
 	// Logger is the structured logger. Defaults to "ingress".
 	Logger log.Logger
 
@@ -154,6 +160,7 @@ func (s *Subsystem) Start(ctx context.Context) error {
 		cancel()
 		return fmt.Errorf("ingress: bind http: %w", err)
 	}
+	httpLn = s.withoutTaken(httpLn)
 	s.httpLn = httpLn
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -176,6 +183,7 @@ func (s *Subsystem) Start(ctx context.Context) error {
 			cancel()
 			return fmt.Errorf("ingress: bind https: %w", err)
 		}
+		httpsLn = s.withoutTaken(httpsLn)
 		s.httpsLn = httpsLn
 		tlsCfg := &tls.Config{
 			GetCertificate: s.cfg.Certs.GetCertificate,
@@ -224,6 +232,28 @@ func (s *Subsystem) Start(ctx context.Context) error {
 
 	close(s.readyCh)
 	return nil
+}
+
+// withoutTaken returns ln without the connections Config.TakeConn takes.
+func (s *Subsystem) withoutTaken(ln net.Listener) net.Listener {
+	if s.cfg.TakeConn == nil {
+		return ln
+	}
+	return &untakenListener{Listener: ln, take: s.cfg.TakeConn}
+}
+
+type untakenListener struct {
+	net.Listener
+	take func(net.Conn) bool
+}
+
+func (l *untakenListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil || !l.take(conn) {
+			return conn, err
+		}
+	}
 }
 
 // Stop closes the listeners and waits for handlers to drain. Always
