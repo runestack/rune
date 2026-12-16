@@ -57,7 +57,8 @@ type Release struct {
 	// baseline for drift detection.
 	RenderedDigest string `json:"renderedDigest,omitempty" yaml:"renderedDigest,omitempty"`
 
-	// Owns is the authoritative set of resources this revision owns.
+	// Owns is the authoritative set of resources this release must clean up:
+	// this revision's, plus, until it is deployed, what it still has to prune.
 	Owns []OwnerRef `json:"owns,omitempty" yaml:"owns,omitempty"`
 
 	// References records shared/cluster-scoped resources this release depends on

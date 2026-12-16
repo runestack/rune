@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/require"
 )
 
 func secretRef(ns, name string) types.OwnerRef {
@@ -535,5 +536,51 @@ func TestExecute_CleanupEndsAfterTheCastsDeadline(t *testing.T) {
 	}
 	if len(applier.reverted) != 0 {
 		t.Errorf("nothing may be reverted past the cleanup window, got %v", applier.reverted)
+	}
+}
+
+// A cast that stops before finishing its prunes still owns what it was going
+// to prune. Left out of the record, those resources would keep running with
+// no later cast or uninstall to remove them.
+func TestReconcile_AnUnfinishedCastStillOwnsWhatItHadToPrune(t *testing.T) {
+	a, b, c := svcRef("default", "a"), svcRef("default", "b"), svcRef("default", "c")
+	for _, tc := range []struct {
+		name    string
+		atomic  bool
+		crash   bool
+		applier fakeApplier
+	}{
+		{name: "apply fails", applier: fakeApplier{failApplyKey: a.Key()}},
+		{name: "verify fails", applier: fakeApplier{failVerify: true}},
+		{name: "a prune fails", applier: fakeApplier{failPruneKey: b.Key()}},
+		{name: "rollback incomplete", atomic: true, applier: fakeApplier{failVerify: true, failRevertKey: a.Key()}},
+		{name: "rollback of a prune incomplete", atomic: true, applier: fakeApplier{failPruneKey: c.Key(), failRevertKey: b.Key()}},
+		{name: "runed dies after planning", crash: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			recs := newFakeRecords()
+			recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 1,
+				Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b, c}}
+			ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default"}}
+			live := fakeLive{a.Key(): ours, b.Key(): ours, c.Key(): ours}
+			spec := ReleaseSpec{Name: "rel", Namespace: "default", Resources: desired(a), Atomic: tc.atomic}
+
+			prep, err := Prepare(ctx, spec, recs, live, nil)
+			require.NoError(t, err)
+			if !tc.crash {
+				_, err = prep.Execute(ctx, &tc.applier)
+				require.Error(t, err)
+			}
+			require.ElementsMatch(t, []types.OwnerRef{a, b, c}, recs.rels["default/rel"].Owns)
+
+			// The next cast finishes the prunes, and only then lets go.
+			spec.Atomic = false
+			next := &fakeApplier{}
+			rel, _, err := Reconcile(ctx, spec, recs, live, next, nil)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []types.OwnerRef{b, c}, next.pruned)
+			require.Equal(t, []types.OwnerRef{a}, rel.Owns)
+		})
 	}
 }

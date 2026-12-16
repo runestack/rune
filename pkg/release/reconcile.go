@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -148,6 +149,15 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		operation = uuid.New().String()
 	}
 
+	applies, prunes := splitForExecution(plan)
+	// What is to be pruned stays owned until every prune has run. A cast that
+	// stops before then would otherwise leave it running with no release that
+	// remembers to remove it.
+	tracked := slices.Clone(owns)
+	for _, c := range prunes {
+		tracked = append(tracked, c.Ref)
+	}
+
 	// Record intent up front so a crash — or the async detach handoff — is
 	// recoverable.
 	rel := &types.Release{
@@ -160,7 +170,7 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		Manifest:       spec.Manifest,
 		Values:         spec.Values,
 		RenderedDigest: spec.RenderedDigest,
-		Owns:           owns,
+		Owns:           tracked,
 		References:     refs,
 	}
 	if found && current.ID != "" {
@@ -169,8 +179,6 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	if err := recs.Save(ctx, rel, expect); err != nil {
 		return &PreparedCast{Plan: plan}, err
 	}
-
-	applies, prunes := splitForExecution(plan)
 
 	exec := &execution{
 		spec: spec, recs: recs, rel: rel, prev: prev, owns: owns,
@@ -215,6 +223,7 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 			return e.fail(ctx, applier, done, err)
 		}
 	}
+	e.rel.Owns = e.owns
 	e.rel.Status = types.ReleaseStatusDeployed
 	if err := e.recs.Save(ctx, e.rel, e.rel.Revision); err != nil {
 		return e.rel, err
