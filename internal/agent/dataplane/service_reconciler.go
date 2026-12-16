@@ -234,10 +234,7 @@ func (s *Subsystem) registerServiceDataplane(svc *types.Service) error {
 	oldVIP, wasRegistered := s.svcRegistered[svc.ID]
 	if wasRegistered && oldVIP != newVIP {
 		s.svcRegMu.Unlock()
-		s.UnregisterService(svc.ID)
-		if oldVIP != "" && s.cfg.Mode == ModeProduction {
-			s.vipHost.remove(net.ParseIP(oldVIP))
-		}
+		s.closeListeners(svc.ID, oldVIP)
 		s.svcRegMu.Lock()
 		delete(s.svcRegistered, svc.ID)
 	}
@@ -306,8 +303,15 @@ func (s *Subsystem) closeServiceVIP(serviceID string) {
 	delete(s.svcRegistered, serviceID)
 	s.svcRegMu.Unlock()
 
-	s.UnregisterService(serviceID)
-	if vip != "" && s.cfg.Mode == ModeProduction {
-		s.vipHost.remove(net.ParseIP(vip))
-	}
+	s.closeListeners(serviceID, vip)
+}
+
+// closeListeners closes the service's listeners, and takes its VIP off this
+// node once their connections have drained.
+func (s *Subsystem) closeListeners(serviceID, vip string) {
+	s.proxy.Unregister(serviceID, func() {
+		if vip != "" && s.cfg.Mode == ModeProduction {
+			s.vipHost.remove(net.ParseIP(vip))
+		}
+	})
 }
