@@ -12,6 +12,12 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
+// vipHost puts service VIPs on this node's loopback.
+type vipHost interface {
+	add(net.IP) error
+	remove(net.IP)
+}
+
 // reconcileServicesFromStore registers VIP listeners for every
 // non-deleted service in the store. Called at dataplane start and on
 // each service watch event.

@@ -172,7 +172,7 @@ type Subsystem struct {
 	lastEvent   time.Time
 
 	// Service VIP listener bookkeeping (production mode).
-	vipHost       *localVIPHost
+	vipHost       vipHost
 	svcRegMu      sync.Mutex
 	svcRegistered map[string]string // serviceID -> VIP
 	svcWg         sync.WaitGroup
