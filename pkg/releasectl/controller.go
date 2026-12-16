@@ -1150,6 +1150,16 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 	}
 }
 
+// verified reports whether a service has reached what the release asked for.
+// A service at scale 0 never becomes Running: it is done once its latest
+// generation has been reconciled and its last instance is gone.
+func verified(st *types.ServiceStatusInfo) bool {
+	if st.DesiredInstances == 0 {
+		return st.ObservedGeneration == st.Generation && st.LiveInstances == 0
+	}
+	return st.Status == types.ServiceStatusRunning
+}
+
 func (a *applier) Verify(ctx context.Context, refs []types.OwnerRef) error {
 	// Only services have a readiness notion to wait on; other kinds are durable
 	// the moment they're written.
@@ -1176,10 +1186,11 @@ func (a *applier) Verify(ctx context.Context, refs []types.OwnerRef) error {
 				allReady = false
 				break
 			}
-			if st.Status == types.ServiceStatusFailed {
+			// At scale 0 it can only be about instances on their way out.
+			if st.Status == types.ServiceStatusFailed && st.DesiredInstances > 0 {
 				return fmt.Errorf("service %s entered Failed during release verify", r.Key())
 			}
-			if st.Status != types.ServiceStatusRunning {
+			if !verified(st) {
 				allReady = false
 			}
 		}

@@ -641,3 +641,52 @@ func TestVerify_WaitsWhileAServiceIsStillDeploying(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out", "it waited rather than reporting success")
 }
+
+func TestVerified(t *testing.T) {
+	for name, tc := range map[string]struct {
+		st   types.ServiceStatusInfo
+		want bool
+	}{
+		"running": {types.ServiceStatusInfo{Status: types.ServiceStatusRunning, DesiredInstances: 1}, true},
+		"not running yet": {types.ServiceStatusInfo{Status: types.ServiceStatusPending, DesiredInstances: 1,
+			Generation: 2, ObservedGeneration: 2}, false},
+		"scale 0, settled": {types.ServiceStatusInfo{Status: types.ServiceStatusPending,
+			Generation: 2, ObservedGeneration: 2}, true},
+		"scale 0, not reconciled yet": {types.ServiceStatusInfo{Status: types.ServiceStatusPending,
+			Generation: 2, ObservedGeneration: 1}, false},
+		"scale 0, still draining": {types.ServiceStatusInfo{Status: types.ServiceStatusStopping,
+			Generation: 2, ObservedGeneration: 2, LiveInstances: 1}, false},
+		"scale 0, status from before the cast": {types.ServiceStatusInfo{Status: types.ServiceStatusRunning,
+			Generation: 2, ObservedGeneration: 1, LiveInstances: 1}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, verified(&tc.st))
+		})
+	}
+}
+
+// A service at scale 0 neither holds up the release nor hides another that
+// isn't ready.
+func TestVerify_MixesScaleZeroAndRunningServices(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	idle := stateService("IDLE-ID", "nginx:1", 0)
+	// Failed, as while a broken instance is torn down. The fake reports
+	// Pending as Running, which would pass at any scale.
+	idle.Name, idle.Status = "idle", types.ServiceStatusFailed
+	idle.Metadata.Generation, idle.Metadata.ObservedGeneration = 2, 2
+	require.NoError(t, c.orch.CreateService(ctx, idle))
+	web := stateService("WEB-ID", "nginx:1", 1)
+	web.Status = types.ServiceStatusRunning
+	require.NoError(t, c.orch.CreateService(ctx, web))
+
+	a := &applier{c: c}
+	refs := []types.OwnerRef{svcRef("default", "idle"), svcRef("default", "web")}
+	require.NoError(t, a.Verify(ctx, refs))
+
+	slow := stateService("SLOW-ID", "nginx:1", 1)
+	slow.Name, slow.Status = "slow", types.ServiceStatusDeploying
+	require.NoError(t, c.orch.CreateService(ctx, slow))
+	err := a.Verify(ctx, append(refs, svcRef("default", "slow")))
+	require.ErrorContains(t, err, "timed out")
+}
