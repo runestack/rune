@@ -64,3 +64,56 @@ func TestServer_TakeConn(t *testing.T) {
 		}
 	}
 }
+
+// A connection is offered before the client sends anything, and one that was
+// taken doesn't hold up the ingress's shutdown.
+func TestServer_TakeConnWithoutData(t *testing.T) {
+	taken := make(chan net.Conn, 2)
+	sub, err := New(Config{
+		Router:           NewRouter(),
+		Challenges:       NewMemChallengeStore(),
+		Certs:            NewCertLoader(acme.NewMemCertStore()),
+		HTTPAddr:         "127.0.0.1:0",
+		HTTPSAddr:        "127.0.0.1:0",
+		UpstreamResolver: FuncResolver(func(string, string, int) (string, bool) { return "", false }),
+		TakeConn:         func(conn net.Conn) bool { taken <- conn; return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var clients []net.Conn
+	for _, ln := range []net.Listener{sub.httpLn, sub.httpsLn} {
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		clients = append(clients, client)
+	}
+	var conns []net.Conn
+	for range clients {
+		select {
+		case conn := <-taken:
+			defer conn.Close()
+			conns = append(conns, conn)
+		case <-time.After(2 * time.Second):
+			t.Fatal("a silent connection was not offered")
+		}
+	}
+
+	start := time.Now()
+	if err := sub.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("shutdown took %v", took)
+	}
+	for _, conn := range conns {
+		if _, err := conn.Write([]byte("x")); err != nil {
+			t.Errorf("shutdown closed a connection that isn't the ingress's: %v", err)
+		}
+	}
+}

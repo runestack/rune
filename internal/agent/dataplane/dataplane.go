@@ -121,6 +121,10 @@ type Config struct {
 	// connections through TakeConn.
 	ReservedHostPorts []int
 
+	// ServiceRange holds every VIP, including ones no service has now.
+	// TakeConn keeps all of it away from the ingress.
+	ServiceRange *net.IPNet
+
 	// Logger; defaults to the global logger with component "dataplane".
 	Logger log.Logger
 
@@ -292,9 +296,17 @@ func (s *Subsystem) syncPolicy(svc *types.Service) {
 }
 
 // TakeConn takes over a connection the ingress accepted if it was made to a
-// service's VIP, and reports whether it did.
+// service address, and reports whether it did. If no service listens there, it
+// closes the connection: a retired VIP must not serve the ingress's routes.
 func (s *Subsystem) TakeConn(conn net.Conn) bool {
-	return s.proxy.handoffs.deliver(conn)
+	if s.proxy.handoffs.deliver(conn) {
+		return true
+	}
+	if s.cfg.ServiceRange == nil || !s.cfg.ServiceRange.Contains(remoteIP(conn.LocalAddr())) {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // UnregisterService closes listeners for serviceID. Connections drain

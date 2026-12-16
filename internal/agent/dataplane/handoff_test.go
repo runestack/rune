@@ -2,8 +2,10 @@ package dataplane
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,9 +37,15 @@ func ingressStub(t *testing.T, take func(net.Conn) bool) (port int) {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
+// reservedPortDataplane shares a port with an ingressStub. 127.0.0.1 stands
+// for the service range, and ::1 for the node's own addresses.
 func reservedPortDataplane(t *testing.T, mode Mode) (dp *Subsystem, port int) {
 	t.Helper()
-	dp, err := New(Config{OrderedLog: newTestOlog(t), Mode: mode, Node: StaticNodeID("nodeA")})
+	cfg := Config{OrderedLog: newTestOlog(t), Mode: mode, Node: StaticNodeID("nodeA")}
+	if mode == ModeProduction {
+		_, cfg.ServiceRange, _ = net.ParseCIDR("127.0.0.0/8")
+	}
+	dp, err := New(cfg)
 	require.NoError(t, err)
 	dp.markFresh()
 	t.Cleanup(func() {
@@ -66,28 +74,147 @@ func TestReservedPort_VIPReachesItsService(t *testing.T) {
 	svc := vipService(port, target, "")
 	dp.cache.Set("id-a", []types.Endpoint{{IP: "127.0.0.1", Port: target, Healthy: true}})
 
-	assert.Equal(t, "ingress", askPort(t, "tcp", port), "before the service registers")
+	assert.Empty(t, askPort(t, "tcp", port), "before the service registers")
 	require.NoError(t, dp.RegisterService(svc))
 	assert.Equal(t, "service", askPort(t, "tcp", port))
+	// Binding the VIP as well fails on Linux, but not everywhere.
+	assert.Len(t, dp.proxy.handoffs.listeners, 1, "the dataplane bound a socket of its own")
 
 	svc.NetworkPolicy = &types.ServiceNetworkPolicy{Ingress: []types.IngressRule{{From: []types.NetworkPolicyPeer{{CIDR: "10.0.0.0/8"}}}}}
 	require.NoError(t, dp.RegisterService(svc))
 	assert.Empty(t, askPort(t, "tcp", port), "the service's policy was not applied")
 
 	dp.UnregisterService("id-a")
-	assert.Equal(t, "ingress", askPort(t, "tcp", port), "after the service is gone")
+	assert.Empty(t, askPort(t, "tcp", port), "after the service is gone")
 	svc.NetworkPolicy = nil
 	require.NoError(t, dp.RegisterService(svc))
 	assert.Equal(t, "service", askPort(t, "tcp", port), "registered again")
 }
 
-// Only the VIP's own connections are the dataplane's to take.
-func TestReservedPort_OtherAddressesStayWithTheIngress(t *testing.T) {
+func TestTakeConn_ByAddress(t *testing.T) {
+	_, services, err := net.ParseCIDR("10.96.0.0/16")
+	require.NoError(t, err)
+	dp, err := New(Config{OrderedLog: newTestOlog(t), Mode: ModeProduction, ServiceRange: services})
+	require.NoError(t, err)
+	ln, err := dp.proxy.handoffs.listen(net.IPv4(10, 96, 0, 2).To4(), 80)
+	require.NoError(t, err)
+	defer ln.Close()
+	accepted := make(chan struct{}, 8)
+	go func() {
+		for {
+			if _, err := ln.Accept(); err != nil {
+				return
+			}
+			accepted <- struct{}{}
+		}
+	}()
+
+	for _, tc := range []struct {
+		name, ip         string
+		port             int
+		toService, taken bool
+	}{
+		{name: "a service", ip: "10.96.0.2", port: 80, toService: true, taken: true},
+		{name: "a service without this port", ip: "10.96.0.2", port: 443, taken: true},
+		{name: "a VIP no service has", ip: "10.96.0.3", port: 80, taken: true},
+		{name: "the node's public address", ip: "203.0.113.7", port: 80},
+		{name: "the node's IPv6 address", ip: "2001:db8::1", port: 80},
+	} {
+		// A socket on every address reports IPv4 ones in their IPv6 form.
+		for form, ip := range map[string]net.IP{"4 bytes": net.ParseIP(tc.ip).To4(), "16 bytes": net.ParseIP(tc.ip)} {
+			if ip == nil {
+				continue
+			}
+			t.Run(tc.name+"/"+form, func(t *testing.T) {
+				conn := &addrConn{local: &net.TCPAddr{IP: ip, Port: tc.port}}
+				assert.Equal(t, tc.taken, dp.TakeConn(conn))
+				assert.Equal(t, tc.taken && !tc.toService, conn.closed.Load(), "closed")
+				if tc.toService {
+					<-accepted
+				}
+				assert.Empty(t, accepted)
+			})
+		}
+	}
+}
+
+// A service that takes connections and never answers must not hold up the
+// ingress, which accepts for both.
+func TestReservedPort_StuckServiceDoesNotHoldUpTheIngress(t *testing.T) {
 	dp, port := reservedPortDataplane(t, ModeProduction)
-	svc := vipService(port, 1234, "")
-	svc.Discovery.VIP = "127.0.0.2"
+	dp.proxy.cfg.DrainTimeout = 20 * time.Millisecond
+	stuck, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer stuck.Close()
+	target := stuck.Addr().(*net.TCPAddr).Port
+	require.NoError(t, dp.RegisterService(vipService(port, target, "")))
+	dp.cache.Set("id-a", []types.Endpoint{{IP: "127.0.0.1", Port: target, Healthy: true}})
+
+	for range 50 {
+		conn := dialPort(t, port)
+		defer conn.Close()
+	}
+	start := time.Now()
+	conn, err := net.Dial("tcp", net.JoinHostPort("::1", itoa(port)))
+	require.NoError(t, err)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	n, _ := conn.Read(buf)
+	assert.Equal(t, "ingress", string(buf[:n]))
+	assert.Less(t, time.Since(start), time.Second)
+}
+
+// A connection handed over belongs to the service: it is counted once, and
+// removing the service waits for it.
+func TestReservedPort_DrainsAndCountsLikeItsOwn(t *testing.T) {
+	dp, port := reservedPortDataplane(t, ModeProduction)
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer echo.Close()
+	go func() {
+		for {
+			conn, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(conn, conn); _ = conn.Close() }()
+		}
+	}()
+	target := echo.Addr().(*net.TCPAddr).Port
+	svc := vipService(port, target, "")
 	require.NoError(t, dp.RegisterService(svc))
-	assert.Equal(t, "ingress", askPort(t, "tcp", port))
+	dp.cache.Set("id-a", []types.Endpoint{{IP: "127.0.0.1", Port: target, Healthy: true}})
+
+	conn := dialPort(t, port)
+	defer conn.Close()
+	ping := func() {
+		_, err := conn.Write([]byte("x"))
+		require.NoError(t, err)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = conn.Read(make([]byte, 1))
+		require.NoError(t, err)
+	}
+	ping()
+	got := scrape(t, dp)
+	wantSeries(t, got, apiTotalOK, "1")
+	wantSeries(t, got, apiActive, "1")
+
+	removed := make(chan struct{})
+	go func() { dp.UnregisterService("id-a"); close(removed) }()
+	eventually(t, "new connections are refused", func() bool { return askPort(t, "tcp", port) == "" })
+	ping()
+	select {
+	case <-removed:
+		t.Error("removed while a connection was still open")
+	default:
+	}
+	_ = conn.Close()
+	select {
+	case <-removed:
+	case <-time.After(5 * time.Second):
+		t.Error("the closed connection still holds up the removal")
+	}
 }
 
 // The ingress only listens on TCP, so UDP gets a socket of its own.
@@ -132,7 +259,7 @@ func TestHandoff_CloseWhileDelivering(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
-			for h.deliver(addrConn{addr}) {
+			for h.deliver(&addrConn{local: addr}) {
 				taken++
 			}
 		})
@@ -143,13 +270,11 @@ func TestHandoff_CloseWhileDelivering(t *testing.T) {
 	}
 }
 
-type addrConn struct{ local *net.TCPAddr }
+type addrConn struct {
+	net.Conn
+	local  *net.TCPAddr
+	closed atomic.Bool
+}
 
-func (c addrConn) LocalAddr() net.Addr            { return c.local }
-func (addrConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
-func (addrConn) Read([]byte) (int, error)         { return 0, net.ErrClosed }
-func (addrConn) Write([]byte) (int, error)        { return 0, net.ErrClosed }
-func (addrConn) Close() error                     { return nil }
-func (addrConn) SetDeadline(time.Time) error      { return nil }
-func (addrConn) SetReadDeadline(time.Time) error  { return nil }
-func (addrConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *addrConn) LocalAddr() net.Addr { return c.local }
+func (c *addrConn) Close() error        { c.closed.Store(true); return nil }

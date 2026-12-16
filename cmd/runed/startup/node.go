@@ -123,6 +123,11 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		if types.IsEdgeNode(a.Identity().Labels) {
 			reservedPorts = ingressWildcardPorts(b.flags.IngressHTTP, b.flags.IngressHTTPS, b.flags.DevMode)
 		}
+		network, _ := vipAllocator.Status()
+		_, serviceRange, rerr := net.ParseCIDR(network.CIDR)
+		if rerr != nil {
+			return fmt.Errorf("dataplane: service range: %w", rerr)
+		}
 		dp, derr := dataplane.New(dataplane.Config{
 			OrderedLog:        olog,
 			Store:             stateStore,
@@ -130,6 +135,7 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 			Node:              dataplane.StaticNodeID(a.Identity().NodeID),
 			Mode:              dpMode,
 			ReservedHostPorts: reservedPorts,
+			ServiceRange:      serviceRange,
 			Logger:            logger,
 		})
 		if derr != nil {
