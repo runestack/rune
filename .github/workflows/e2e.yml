@@ -1,12 +1,26 @@
-name: E2E Tests (Manual)
+name: E2E Tests
 
 on:
+  # Every commit on dev gets its own run, because a release needs a green one on
+  # the exact commit it tags.
+  push:
+    branches: [ dev ]
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  # A new push to a PR replaces its running tests; runs on dev always finish.
+  group: e2e-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   e2e:
     name: Run E2E Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -18,13 +32,18 @@ jobs:
           check-latest: true
           cache: true
 
-      # Pre-pull the image the dataplane tests cast, so a Docker Hub
-      # rate-limit or slow pull mid-test doesn't read as a Rune bug.
+      # Pulled before the tests, so that a slow or refused pull doesn't read as a
+      # Rune bug. Docker Hub limits anonymous pulls from shared runners; the ECR
+      # mirror of its official images doesn't.
       - name: Pre-pull test images
         run: |
-          docker pull nginx:alpine
-          docker pull nginx:1.27-alpine
-          docker pull nginx:1.28-alpine
+          for image in nginx:alpine nginx:1.27-alpine nginx:1.28-alpine; do
+            if docker pull "public.ecr.aws/docker/library/$image"; then
+              docker tag "public.ecr.aws/docker/library/$image" "$image"
+            else
+              docker pull "$image"
+            fi
+          done
 
       - name: Run E2E tests
         run: make test-e2e
