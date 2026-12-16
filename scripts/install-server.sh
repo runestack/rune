@@ -293,39 +293,57 @@ setup_cli_access() {
 # upgrade-server.sh, which are each fetched on their own.
 # scripts/test_install.sh fails if they differ.
 
-# unit_config prints the --config path the installed unit passes, if any.
-unit_config() {
-  systemctl show -p ExecStart runed 2>/dev/null | sed -n 's/.* --\{0,1\}config[= ]\([^ ;]*\).*/\1/p' | head -n 1 || true
+# runed_pid prints the PID of the runed the unit is running, which is not the
+# unit's main process if a wrapper started it.
+runed_pid() {
+  local group pid
+  group=$(systemctl show -p ControlGroup runed | cut -d= -f2)
+  [ -n "$group" ] || return 0
+  for pid in $(cat "/sys/fs/cgroup$group/cgroup.procs" "/sys/fs/cgroup/systemd$group/cgroup.procs" 2>/dev/null); do
+    case "$(readlink "/proc/$pid/exe")" in
+      */runed|*/runed\ \(deleted\)) echo "$pid"; return 0 ;;
+    esac
+  done
 }
 
-# find_runefile sets RUNEFILE to the runefile runed will load: the unit's
-# --config path, else the first one in /etc/rune. Empty means there is none.
-# It dies if there is one, but where runed won't look: that is the operator's
-# config, and carrying on would drop it or crash-loop.
+# flag_of prints the value of flag $1 in the command line on stdin.
+flag_of() { sed -n "s/.* --\{0,1\}$1[= ]\([^ ;]*\).*/\1/p" | head -n 1; }
+
+# find_runefile sets RUNEFILE to the runefile runed loads: its --config path,
+# else the first one in its working directory or /etc/rune. Empty means there
+# is none. It dies if there is one, but where runed won't look: that is the
+# operator's config, and carrying on would drop it or crash-loop.
 find_runefile() {
-  local expected dir ext found=""
+  local pid expected="" cwd="" dir ext found="" unit
   systemctl daemon-reload
-  expected=$(unit_config)
+  pid=$(runed_pid)
+  if [ -n "$pid" ]; then # it knows best: the unit may use variables
+    expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config)
+    cwd=$(readlink "/proc/$pid/cwd")
+  else
+    expected=$(systemctl show -p ExecStart runed 2>/dev/null | flag_of config) || true
+  fi
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
     return
   fi
-  for dir in /etc/rune /var/lib/rune; do
+  for dir in ${cwd:+"$cwd"} /etc/rune /var/lib/rune; do
     for ext in toml yaml yml; do
       if [ -z "$found" ] && [ -f "$dir/runefile.$ext" ]; then found=$dir/runefile.$ext; fi
     done
   done
-  if [ -z "$expected" ] && [ "${found%/*}" = /etc/rune ]; then
+  if [ -z "$expected" ] && { [ "${found%/*}" = /etc/rune ] || [ "${found%/*}" = "$cwd" ]; }; then
     RUNEFILE=$found
     return
   fi
   if [ -n "$found" ]; then
-    echo "$found exists, but runed will not read it. To use it:" >&2
-    if [ "${found%/*}" != /etc/rune ]; then echo "    mkdir -p /etc/rune && mv $found /etc/rune/" >&2; fi
+    echo "$found exists, but runed will not read it. To use it, run:" >&2
+    if [ "${found%/*}" != /etc/rune ]; then echo "    install -d -m 0755 /etc/rune && mv $found /etc/rune/" >&2; fi
     if [ -n "$expected" ] && [ "$expected" != "/etc/rune/${found##*/}" ]; then
-      echo "    sed -i 's#$expected#/etc/rune/${found##*/}#' $(systemctl show -p FragmentPath runed | cut -d= -f2)" >&2
+      unit=$(systemctl show -p FragmentPath -p DropInPaths runed | cut -d= -f2 | tr '\n' ' ')
+      echo "    sed -i 's#$expected#/etc/rune/${found##*/}#' $unit" >&2
     fi
-    die "nothing was changed. Run the above, or delete $found to start from defaults, then run this again."
+    die "nothing was changed. Run the above, then run this again."
   fi
   if [ -n "$expected" ] && [ "$expected" != /etc/rune/runefile.toml ]; then
     die "the runed unit passes --config $expected, which does not exist. Nothing was changed. Restore that file or fix the unit, then run this again."
@@ -338,7 +356,7 @@ find_runefile() {
 # tell, say from an inline table.
 grpc_port() {
   local addr
-  addr=$(tr '\0' ' ' < "/proc/$1/cmdline" | sed -n 's/.* --\{0,1\}grpc-addr[= ]\([^ ]*\).*/\1/p')
+  addr=$(tr '\0' ' ' < "/proc/$1/cmdline" | flag_of grpc-addr)
   [ -n "$addr" ] || addr=$(tr '\0' '\n' < "/proc/$1/environ" | sed -n 's/^RUNE_SERVER_GRPC_ADDRESS=//p' | head -n 1)
   [ -n "$addr" ] || addr=$(sed -n "s/^[[:space:]]*\(server\.\)\{0,1\}grpc_address[[:space:]]*[:=][[:space:]]*[\"']\{0,1\}\([^\"'#[:space:]]*\).*/\2/p" "$RUNEFILE" | head -n 1)
   addr=${addr##*:}
@@ -351,11 +369,13 @@ grpc_port() {
 # listens: process $1 is listening on TCP port $2, or on any if $2 is empty. It
 # reads /proc because minimal images ship neither netstat nor ss.
 listens() {
-  local inodes port=""
-  inodes=$(ls -l "/proc/$1/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | tr '\n' ' ')
+  local port=""
   if [ -n "$2" ]; then port=$(printf ':%04X' "$2"); fi
-  { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk -v inodes="$inodes" -v port="$port" '
-    BEGIN { n = split(inodes, a, " "); for (i = 1; i <= n; i++) own[a[i]] = 1 }
+  {
+    ls -l "/proc/$1/fd" | sed -n 's/.*socket:\[\([0-9]*\)\].*/own \1/p'
+    cat "/proc/$1/net/tcp" "/proc/$1/net/tcp6" || true
+  } 2>/dev/null | awk -v port="$port" '
+    $1 == "own" { own[$2] = 1; next }
     $4 == "0A" && ($10 in own) && (port == "" || substr($2, length($2) - 4) == port) { found = 1 }
     END { exit !found }'
 }
@@ -367,8 +387,8 @@ wait_for_runed() {
   local now start since=0 pid="" current
   start=$(cut -d. -f1 /proc/uptime) # not date: first boot may step the clock
   while now=$(cut -d. -f1 /proc/uptime) && [ $((now - start)) -lt 60 ]; do
-    current=$(systemctl show -p MainPID runed | cut -d= -f2)
-    if [ "${current:-0}" != 0 ] && PORT=$(grpc_port "$current" 2>/dev/null) && listens "$current" "$PORT"; then
+    current=$(runed_pid)
+    if [ -n "$current" ] && PORT=$(grpc_port "$current" 2>/dev/null) && listens "$current" "$PORT"; then
       if [ "$current" != "$pid" ]; then pid=$current since=$now; fi
       if [ $((now - since)) -ge 10 ]; then return 0; fi
     else
@@ -442,22 +462,34 @@ EOF
   log "Wrote $RUNEFILE (role=$role, cluster_cidr=$CLUSTER_CIDR${ACME_EMAIL:+, acme_email=$ACME_EMAIL})"
 }
 
-# set_file_caps gives runed a file capability for :80/:443 only under a unit
-# from before AmbientCapabilities. Under any other unit a file capability makes
-# the kernel drop the ambient ones, and runed can no longer create service VIPs.
+# set_file_caps gives runed a file capability for ports below 1024 (its DNS, and
+# the ingress) only under a unit without AmbientCapabilities. Under any other
+# unit a file capability makes the kernel drop the ambient ones, and runed can
+# no longer create service VIPs.
 set_file_caps() {
   command -v setcap >/dev/null 2>&1 || return 0
-  if systemctl cat runed | grep -q '^AmbientCapabilities='; then
+  if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
     setcap -r /usr/local/bin/runed 2>/dev/null || true
-  elif [ "$EDGE" = true ]; then
+  else
     setcap 'cap_net_bind_service=+ep' /usr/local/bin/runed
-    log "Granted cap_net_bind_service to runed: its unit has no AmbientCapabilities"
+    log "⚠️  Your runed unit has no AmbientCapabilities, so service VIPs won't work. 'runed print-systemd' prints the current unit."
   fi
+}
+
+# ours_without_caps: the unit is, byte for byte, one an installer wrote before
+# it granted capabilities. runed can't run under those, so they are replaced;
+# a unit someone edited is not.
+ours_without_caps() {
+  case "$(sha256sum "$1" | cut -c 1-12)" in
+    410380b78b02) ;; # install.sh, until it became a wrapper
+    c040e05fa768) ;; # install-server.sh, until 2025-11
+    *) return 1 ;;
+  esac
 }
 
 install_systemd() {
   local unit=/etc/systemd/system/runed.service
-  if [ -f "$unit" ]; then
+  if [ -f "$unit" ] && ! ours_without_caps "$unit"; then
     log "Systemd unit exists: $unit"
   else
     log "Installing systemd unit: $unit"

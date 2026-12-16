@@ -77,7 +77,7 @@ has_net_admin() { # what runed needs to create service VIPs
   local eff; eff=$(awk '/^CapEff/ { print $2 }' "/proc/$(pid)/status")
   [ $((0x$eff >> 12 & 1)) -eq 1 ]
 }
-pid() { systemctl show -p MainPID runed | cut -d= -f2; }
+pid() { pgrep -x runed || echo 0; }
 lints() { /usr/local/bin/rune lint "$1" > "$out" 2>&1; }
 stays_up() { # the same process for longer than RestartSec
   local before; before=$(pid)
@@ -144,6 +144,37 @@ check "wrote $runefile" test -s "$runefile"
 check "runed stays up" stays_up
 check "runed can create service VIPs" has_net_admin
 
+echo "--- install.sh repairs a host the old install.sh left crash-looping"
+wipe; useradd --system rune 2>/dev/null
+cat > /etc/systemd/system/runed.service <<'UNIT'
+[Unit]
+Description=Rune Server
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rune
+Group=rune
+ExecStart=/usr/local/bin/runed
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+run install.sh
+check "exits zero" test "$rc" -eq 0
+check "runed can create service VIPs" has_net_admin
+
+echo "--- install-server.sh keeps an edited unit, and gets runed up under it"
+systemctl stop runed; sed -i -e '/Capabilit.*=/d' -e 's/^RestartSec=.*/RestartSec=4/' /etc/systemd/system/runed.service
+run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "kept the edit" grep -q '^RestartSec=4' /etc/systemd/system/runed.service
+check "says VIPs won't work" said "service VIPs won't work"
+
 echo "--- install.sh fails when install-server.sh does"
 wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install.sh
 check "exits non-zero" test "$rc" -ne 0
@@ -191,6 +222,11 @@ systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
 check "exits zero" test "$rc" -eq 0
 check "checked the env file's port" said "gRPC port 7999"
 
+echo "--- upgrade-server.sh on a unit that wraps runed and uses a variable"
+systemctl stop runed; sed -i 's#^ExecStart=.*#Environment=F=/etc/rune/runefile.toml\nExecStart=/bin/sh -c "/usr/local/bin/runed --config ${F} 2>\&1 | cat"#' /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; sleep 3; run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
+
 echo "--- upgrade-server.sh finds a runefile passed as -config"
 systemctl stop runed; mkdir -p /opt/elsewhere; mv "$runefile" /opt/elsewhere/r.toml
 sed -i 's#^ExecStart=.*#ExecStart=/usr/local/bin/runed -config /opt/elsewhere/r.toml#' /etc/systemd/system/runed.service
@@ -218,7 +254,8 @@ echo "--- upgrade-server.sh on a host whose runefile runed would not read"
 mv /etc/rune/runefile.yaml /var/lib/rune/; before=$(pid); bin=$(sum /usr/local/bin/runed); run upgrade-server.sh
 check "exits non-zero" test "$rc" -ne 0
 check "left runed running" test "$(pid)" = "$before"
-sed -i 's#runefile.yaml#runefile.toml#' /etc/systemd/system/runed.service # as an old install-server.sh left it
+systemctl stop runed; mkdir -p /etc/systemd/system/runed.service.d # an old install-server.sh's path, in a drop-in
+printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml\n' > /etc/systemd/system/runed.service.d/config.conf
 run upgrade-server.sh; follow_advice; run upgrade-server.sh
 check "works after following its advice" test "$rc" -eq 0
 
