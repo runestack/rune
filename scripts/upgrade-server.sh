@@ -165,12 +165,12 @@ flag_of() { sed -n "s/.* --\{0,1\}$1[= ]\([^ ;]*\).*/\1/p" | head -n 1; }
 find_runefile() {
   local pid expected="" cwd="" dir ext found="" unit
   systemctl daemon-reload
+  expected=$(systemctl show -p ExecStart runed 2>/dev/null | flag_of config) || true
   pid=$(runed_pid)
-  if [ -n "$pid" ]; then # it knows best: the unit may use variables
-    expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config)
-    cwd=$(readlink "/proc/$pid/cwd")
-  else
-    expected=$(systemctl show -p ExecStart runed 2>/dev/null | flag_of config) || true
+  if [ -n "$pid" ]; then
+    cwd=$(readlink "/proc/$pid/cwd") || true
+    # Only to resolve a variable: the unit is what the next start uses.
+    case "$expected" in *\$*) expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true ;; esac
   fi
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected

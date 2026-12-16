@@ -316,12 +316,12 @@ flag_of() { sed -n "s/.* --\{0,1\}$1[= ]\([^ ;]*\).*/\1/p" | head -n 1; }
 find_runefile() {
   local pid expected="" cwd="" dir ext found="" unit
   systemctl daemon-reload
+  expected=$(systemctl show -p ExecStart runed 2>/dev/null | flag_of config) || true
   pid=$(runed_pid)
-  if [ -n "$pid" ]; then # it knows best: the unit may use variables
-    expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config)
-    cwd=$(readlink "/proc/$pid/cwd")
-  else
-    expected=$(systemctl show -p ExecStart runed 2>/dev/null | flag_of config) || true
+  if [ -n "$pid" ]; then
+    cwd=$(readlink "/proc/$pid/cwd") || true
+    # Only to resolve a variable: the unit is what the next start uses.
+    case "$expected" in *\$*) expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true ;; esac
   fi
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
@@ -468,6 +468,7 @@ EOF
 # no longer create service VIPs.
 set_file_caps() {
   command -v setcap >/dev/null 2>&1 || return 0
+  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
   if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
     setcap -r /usr/local/bin/runed 2>/dev/null || true
   else
@@ -478,11 +479,12 @@ set_file_caps() {
 
 # ours_without_caps: the unit is, byte for byte, one an installer wrote before
 # it granted capabilities. runed can't run under those, so they are replaced;
-# a unit someone edited is not.
+# one that someone edited, or changed with a drop-in, is not.
 ours_without_caps() {
+  [ -z "$(systemctl show -p DropInPaths runed | cut -d= -f2)" ] || return 1
   case "$(sha256sum "$1" | cut -c 1-12)" in
     410380b78b02) ;; # install.sh, until it became a wrapper
-    c040e05fa768) ;; # install-server.sh, until 2025-11
+    c040e05fa768) ;; # install-server.sh, until 2026-05
     *) return 1 ;;
   esac
 }

@@ -146,7 +146,7 @@ check "runed can create service VIPs" has_net_admin
 
 echo "--- install.sh repairs a host the old install.sh left crash-looping"
 wipe; useradd --system rune 2>/dev/null
-cat > /etc/systemd/system/runed.service <<'UNIT'
+cat > "$work/old.service" <<'UNIT'
 [Unit]
 Description=Rune Server
 After=network-online.target docker.service
@@ -164,9 +164,19 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 UNIT
+cp "$work/old.service" /etc/systemd/system/runed.service
 run install.sh
 check "exits zero" test "$rc" -eq 0
 check "runed can create service VIPs" has_net_admin
+
+echo "--- install-server.sh keeps that old unit if a drop-in made it work"
+cp "$work/old.service" /etc/systemd/system/runed.service; mkdir -p /etc/systemd/system/runed.service.d
+printf '[Service]\nUser=root\nGroup=root\n' > /etc/systemd/system/runed.service.d/root.conf
+systemctl daemon-reload; run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "kept the unit" cmp -s "$work/old.service" /etc/systemd/system/runed.service
+check "doesn't warn about a root unit" not said "AmbientCapabilities"
+rm -r /etc/systemd/system/runed.service.d; systemctl daemon-reload; run install-server.sh # replaces it
 
 echo "--- install-server.sh keeps an edited unit, and gets runed up under it"
 systemctl stop runed; sed -i -e '/Capabilit.*=/d' -e 's/^RestartSec=.*/RestartSec=4/' /etc/systemd/system/runed.service
@@ -254,8 +264,11 @@ echo "--- upgrade-server.sh on a host whose runefile runed would not read"
 mv /etc/rune/runefile.yaml /var/lib/rune/; before=$(pid); bin=$(sum /usr/local/bin/runed); run upgrade-server.sh
 check "exits non-zero" test "$rc" -ne 0
 check "left runed running" test "$(pid)" = "$before"
-systemctl stop runed; mkdir -p /etc/systemd/system/runed.service.d # an old install-server.sh's path, in a drop-in
+# As an old install-server.sh left it, its --config in a drop-in, and running.
+wipe; run install-server.sh; mkdir -p /etc/systemd/system/runed.service.d
 printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml\n' > /etc/systemd/system/runed.service.d/config.conf
+systemctl daemon-reload; systemctl restart runed; sleep 1; rm "$runefile"
+printf 'data_dir: /var/lib/rune\nserver:\n  grpc_address: ":7863"\n' > /var/lib/rune/runefile.yaml; chown rune /var/lib/rune/runefile.yaml
 run upgrade-server.sh; follow_advice; run upgrade-server.sh
 check "works after following its advice" test "$rc" -eq 0
 
