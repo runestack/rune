@@ -131,19 +131,61 @@ func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service,
 		// and no ingress.
 		return nil
 	}
-	hadVIP := svc.Discovery != nil && svc.Discovery.VIP != ""
-	if err := enrichServiceVIP(ctx, svc, s.cfg.VIPResolver); err != nil {
+	if svc.Discovery != nil && svc.Discovery.VIP != "" {
+		return s.registerServiceDataplane(svc)
+	}
+
+	// A watch event's service is shared with the store's other watchers.
+	withVIP := *svc
+	if svc.Discovery != nil {
+		discovery := *svc.Discovery
+		withVIP.Discovery = &discovery
+	}
+	if err := enrichServiceVIP(ctx, &withVIP, s.cfg.VIPResolver); err != nil {
 		return err
 	}
-	if backfillStore && !hadVIP && svc.Discovery != nil && svc.Discovery.VIP != "" && s.cfg.Store != nil {
-		if err := s.cfg.Store.Update(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc); err != nil {
+	if backfillStore && s.cfg.Store != nil {
+		live, err := s.storeVIP(ctx, &withVIP)
+		if err != nil {
+			// The service is still there, so it keeps the VIP. Its next
+			// update tries again.
 			s.log.Warn("Failed to backfill discovery.vip on service row",
 				log.Str("namespace", svc.Namespace),
 				log.Str("service", svc.Name),
 				log.Err(err))
+		} else if !live {
+			if err := s.cfg.VIPResolver.ReleaseVIP(svc.ID); err != nil {
+				s.log.Warn("Failed to release the VIP of a deleted service",
+					log.Str("namespace", svc.Namespace),
+					log.Str("service", svc.Name),
+					log.Err(err))
+			}
+			return nil
 		}
 	}
-	return s.registerServiceDataplane(svc)
+	return s.registerServiceDataplane(&withVIP)
+}
+
+// storeVIP records svc's VIP on its stored row and changes nothing else:
+// svc can be older than the row. live is false if the service has since been
+// deleted, is being deleted, or was replaced by another of the same name.
+func (s *Subsystem) storeVIP(ctx context.Context, svc *types.Service) (live bool, err error) {
+	var stored types.Service
+	err = s.cfg.Store.UpdateFunc(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, &stored, func() error {
+		live = stored.ID == svc.ID && (stored.Metadata == nil || stored.Metadata.DeletionTimestamp == nil)
+		if !live || (stored.Discovery != nil && stored.Discovery.VIP != "") {
+			return store.ErrSkipUpdate
+		}
+		if stored.Discovery == nil {
+			stored.Discovery = &types.ServiceDiscovery{}
+		}
+		stored.Discovery.VIP = svc.Discovery.VIP
+		return nil
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return live, err
 }
 
 func (s *Subsystem) registerServiceDataplane(svc *types.Service) error {

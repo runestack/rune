@@ -11,11 +11,14 @@ import (
 // VIPResolver resolves the stable cluster VIP for a service ID.
 type VIPResolver interface {
 	VIPForService(ctx context.Context, serviceID string) (net.IP, error)
+	// ReleaseVIP gives back the VIP of a service that is gone.
+	ReleaseVIP(serviceID string) error
 }
 
-// FuncVIPResolver adapts a lookup function to VIPResolver.
+// FuncVIPResolver adapts functions to VIPResolver. Release may be nil.
 type FuncVIPResolver struct {
-	Fn func(ctx context.Context, serviceID string) (net.IP, error)
+	Fn      func(ctx context.Context, serviceID string) (net.IP, error)
+	Release func(serviceID string) error
 }
 
 func (f FuncVIPResolver) VIPForService(ctx context.Context, serviceID string) (net.IP, error) {
@@ -23,6 +26,13 @@ func (f FuncVIPResolver) VIPForService(ctx context.Context, serviceID string) (n
 		return nil, fmt.Errorf("dataplane: nil VIP resolver")
 	}
 	return f.Fn(ctx, serviceID)
+}
+
+func (f FuncVIPResolver) ReleaseVIP(serviceID string) error {
+	if f.Release == nil {
+		return nil
+	}
+	return f.Release(serviceID)
 }
 
 // enrichServiceVIP ensures svc.Discovery.VIP is set, consulting the
