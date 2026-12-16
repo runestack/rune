@@ -6,6 +6,7 @@ package harness
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -27,7 +28,10 @@ const (
 	defaultReadyTimeout = 60 * time.Second
 	readyPollInterval   = 100 * time.Millisecond
 	shutdownGrace       = 5 * time.Second
+	maxStartAttempts    = 3
 )
+
+var errExitedEarly = errors.New("runed exited before becoming ready")
 
 // Server is a real runed process owned by a single test.
 type Server struct {
@@ -52,6 +56,44 @@ type Server struct {
 // until the gRPC HealthService answers. Cleanup is registered on t.
 func startServer(t *testing.T, opts Options) *Server {
 	t.Helper()
+	s, err := launchServer(t, opts, pickServerAddrs)
+	t.Cleanup(func() {
+		s.Stop()
+		if t.Failed() {
+			s.dumpLogTail(t)
+		}
+	})
+	if err != nil {
+		// Cleanup will dump the log; fail with the proximate cause.
+		t.Fatalf("harness: runed not ready: %v", err)
+	}
+	return s
+}
+
+// launchServer starts runed on the addresses pick returns. Another process
+// can take one of them before runed binds it, so that failure alone is
+// retried on new addresses; any other is returned at once. The caller owns
+// the returned server even when err is set.
+func launchServer(t *testing.T, opts Options, pick func(*testing.T) serverAddrs) (*Server, error) {
+	t.Helper()
+	for attempt := 1; ; attempt++ {
+		addrs := pick(t)
+		s := spawnServer(t, opts, addrs)
+		err := s.waitReady(readyTimeout())
+		if attempt == maxStartAttempts || !errors.Is(err, errExitedEarly) {
+			return s, err
+		}
+		if logs, logErr := s.Logs(); logErr != nil || !addrs.takenIn(logs) {
+			return s, err
+		}
+		t.Logf("harness: a port picked for runed was taken; starting it again on new ones (attempt %d failed)", attempt)
+		s.Stop()
+	}
+}
+
+// spawnServer configures and starts one runed process in its own directory.
+func spawnServer(t *testing.T, opts Options, addrs serverAddrs) *Server {
+	t.Helper()
 	runed, _ := binaries(t)
 
 	dir := t.TempDir()
@@ -61,19 +103,12 @@ func startServer(t *testing.T, opts Options) *Server {
 	}
 
 	s := &Server{
-		GRPCAddr: freeAddr(t),
-		HTTPAddr: freeAddr(t),
+		GRPCAddr: addrs.grpc,
+		HTTPAddr: addrs.http,
 		DataDir:  dataDir,
 		LogPath:  dir + "/runed.log",
 		tls:      opts.TLS,
 	}
-	// The ingress subsystem defaults to :8080/:8443 in dev mode, which
-	// is shared state the rest of the harness carefully avoids: a second
-	// runed (or any unrelated process on 8080) makes the agent fail to
-	// start and every test in the package fails at New(). Pin ingress to
-	// OS-assigned loopback ports so instances stay isolated.
-	ingressHTTP := freeAddr(t)
-	ingressHTTPS := freeAddr(t)
 
 	runefilePath := dir + "/runefile.toml"
 	runefile := renderRunefile(opts, dataDir, s.GRPCAddr, s.HTTPAddr)
@@ -87,9 +122,14 @@ func startServer(t *testing.T, opts Options) *Server {
 	}
 	s.logFile = logFile
 
+	// The ingress subsystem defaults to :8080/:8443 in dev mode, which
+	// is shared state the rest of the harness carefully avoids: a second
+	// runed (or any unrelated process on 8080) makes the agent fail to
+	// start and every test in the package fails at New(). Pin ingress to
+	// OS-assigned loopback ports so instances stay isolated.
 	cmd := exec.Command(runed, "--config", runefilePath, "--dev-mode",
-		"--ingress-http-addr", ingressHTTP,
-		"--ingress-https-addr", ingressHTTPS,
+		"--ingress-http-addr", addrs.ingressHTTP,
+		"--ingress-https-addr", addrs.ingressHTTPS,
 	)
 	cmd.Dir = dir
 	// Hermetic environment: the user's shell may carry RUNE_*
@@ -113,17 +153,6 @@ func startServer(t *testing.T, opts Options) *Server {
 		close(s.waitDone)
 	}()
 
-	t.Cleanup(func() {
-		s.Stop()
-		if t.Failed() {
-			s.dumpLogTail(t)
-		}
-	})
-
-	if err := s.waitReady(readyTimeout()); err != nil {
-		// Cleanup will dump the log; fail with the proximate cause.
-		t.Fatalf("harness: runed not ready: %v", err)
-	}
 	return s
 }
 
@@ -159,7 +188,7 @@ func (s *Server) waitReady(timeout time.Duration) error {
 	for time.Now().Before(deadline) {
 		select {
 		case <-s.waitDone:
-			return fmt.Errorf("runed exited before becoming ready: %v", s.waitErr)
+			return fmt.Errorf("%w: %v", errExitedEarly, s.waitErr)
 		default:
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
