@@ -103,8 +103,18 @@ check "runed can create service VIPs" has_net_admin
 
 echo "--- install-server.sh re-run keeps the runefile and restarts runed"
 echo '# operator edit' >> "$runefile"
+data=/var/lib/rune
+mkdir -p "$data/volumes/default/db" "$data/mounts/default/v1"; touch "$data/volumes/default/db/PG_VERSION" "$data/mounts/default/v1/f"
+chown -R 999:999 "$data/volumes" "$data/mounts"
+install -m 0600 /dev/null "$data/kek.b64" # there only if secrets use a key file
+systemctl stop runed; chown -R root:root "$data/store" "$data/node-identity.json" # as if once run by root
+systemctl start runed; sleep 2
+check "runed can't start on root's files" not stays_up
 before=$(pid); run install-server.sh
 check "exits zero" test "$rc" -eq 0
+check "gave runed its own files back" test -z "$(find "$data/store" "$data/kek.b64" "$data/node-identity.json" ! -user rune)"
+check "left volumes to their owner" test -z "$(find "$data/volumes" "$data/mounts" ! -user 999)"
+before=$(pid); run install-server.sh
 check "runefile untouched" grep -q '^# operator edit' "$runefile"
 check "runed restarted" test "$(pid)" != "$before"
 run install-server.sh --edge
@@ -291,6 +301,27 @@ systemctl stop runed; mkdir -p /opt/elsewhere; mv "$runefile" /opt/elsewhere/r.t
 sed -i 's#^ExecStart=.*#ExecStart=/usr/local/bin/runed -config /opt/elsewhere/r.toml#' /etc/systemd/system/runed.service
 systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
 check "exits zero" test "$rc" -eq 0
+
+echo "--- both scripts find the runefile when a script starts runed"
+wipe; run install-server.sh; rm "$runefile"; mkdir /opt/elsewhere
+printf 'data_dir = "/var/lib/rune"\n[server]\ngrpc_address = ":7963"\n' > /opt/elsewhere/r.toml; chmod 644 /opt/elsewhere/r.toml
+printf '#!/bin/sh\nexec /usr/local/bin/runed --config /opt/elsewhere/r.toml\n' > /opt/elsewhere/start; chmod 755 /opt/elsewhere/start
+systemctl stop runed; sed -i 's#^ExecStart=.*#ExecStart=/opt/elsewhere/start#' /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; sleep 3
+for s in upgrade-server.sh install-server.sh; do
+  run $s
+  check "$s exits zero" test "$rc" -eq 0
+  check "$s checked that runefile's port" said "gRPC port 7963"
+done
+check "wrote no second runefile" not test -e "$runefile"
+
+echo "--- both scripts warn about a unit that can't create service VIPs"
+wipe; run install-server.sh; sed -i 's/ CAP_NET_ADMIN//' /etc/systemd/system/runed.service; systemctl daemon-reload
+for s in upgrade-server.sh install-server.sh; do
+  run $s
+  check "$s exits zero" test "$rc" -eq 0
+  check "$s warns" said "VIPs won't work"
+done
 
 echo "--- upgrade-server.sh --refresh-unit on a unit from before AmbientCapabilities"
 wipe; run install-server.sh; systemctl stop runed

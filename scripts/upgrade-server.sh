@@ -190,6 +190,11 @@ find_runefile() {
     cwd=$(readlink "/proc/$pid/cwd") || true
     # Only to resolve a variable: the unit is what the next start uses.
     case "$expected" in *\$*) expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true ;; esac
+    # Or if the unit starts a script, which may pass its own.
+    if [ -z "$expected" ] && ! systemctl show -p ExecStart runed | grep 'path=[^ ]*/runed ' >/dev/null; then
+      expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true
+      [ -f "$expected" ] || expected=""
+    fi
   fi
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
@@ -397,6 +402,10 @@ warn_if_unit_missing_ambient() {
         log "    File caps cover this install today. To pick up newer unit"
         log "    directives, re-run with --refresh-unit (writes a fresh unit"
         log "    via 'runed print-systemd' from the upgraded binary)."
+      elif ! grep -q '^AmbientCapabilities=.*CAP_NET_ADMIN' "$unit"; then
+        log "⚠️  $unit is missing 'CAP_NET_ADMIN' on AmbientCapabilities."
+        log "    Service VIPs won't work, so services can't reach each other by"
+        log "    name. Re-run with --refresh-unit to pick up the newer unit."
       elif ! grep -q '^AmbientCapabilities=.*CAP_SYS_ADMIN' "$unit"; then
         log "⚠️  $unit is missing 'CAP_SYS_ADMIN' on AmbientCapabilities."
         log "    Cloud block-device volumes (do-volume + future) will fail"
