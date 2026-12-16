@@ -127,11 +127,9 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 			reservedPorts = ingressReservedPorts(b.flags.IngressHTTP, b.flags.IngressHTTPS, b.flags.DevMode)
 		}
 		dp, derr := dataplane.New(dataplane.Config{
-			OrderedLog: olog,
-			Store:      stateStore,
-			VIPResolver: dataplane.FuncVIPResolver{Fn: func(ctx context.Context, serviceID string) (net.IP, error) {
-				return vipAllocator.Allocate(ctx, serviceID)
-			}},
+			OrderedLog:        olog,
+			Store:             stateStore,
+			VIPResolver:       vipAllocator,
 			Node:              dataplane.StaticNodeID(a.Identity().NodeID),
 			Mode:              dpMode,
 			ReservedHostPorts: reservedPorts,
@@ -303,12 +301,11 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 				Email:      b.flags.ACMEEmail,
 				Challenges: challenges,
 			}
-			orch := acmesvc.New(acmesvc.Config{
-				Issuer: issuer,
-				Certs:  acmeCertStoreWithReload{store: certStore, loader: loader},
-				Status: acmeNoopStatus{logger: logger.WithComponent("acme")},
-				Logger: logger.WithComponent("acme"),
-			})
+			acmeCfg := acmeConfig(acmeCertStoreWithReload{store: certStore, loader: loader})
+			acmeCfg.Issuer = issuer
+			acmeCfg.Status = acmeNoopStatus{logger: logger.WithComponent("acme")}
+			acmeCfg.Logger = logger.WithComponent("acme")
+			orch := acmesvc.New(acmeCfg)
 
 			// Ingress route reconciler + upstream resolver. Watches
 			// the service store, builds a Route per service with

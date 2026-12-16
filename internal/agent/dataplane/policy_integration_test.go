@@ -11,6 +11,7 @@ import (
 	"github.com/runestack/rune/pkg/networking/endpoints"
 	"github.com/runestack/rune/pkg/networking/localinstances"
 	"github.com/runestack/rune/pkg/networking/policy"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -41,6 +42,11 @@ func startEcho(t *testing.T) *net.TCPAddr {
 // endpoints and local_instances Op kinds registered.
 func startDataplane(t *testing.T) *Subsystem {
 	t.Helper()
+	return startDataplaneWithStore(t, nil)
+}
+
+func startDataplaneWithStore(t *testing.T, st store.Store) *Subsystem {
+	t.Helper()
 	ol := newTestOlog(t)
 	if err := endpoints.Register(ol); err != nil {
 		t.Fatalf("endpoints register: %v", err)
@@ -48,7 +54,7 @@ func startDataplane(t *testing.T) *Subsystem {
 	if err := localinstances.Register(ol); err != nil {
 		t.Fatalf("local_instances register: %v", err)
 	}
-	dp, err := New(Config{OrderedLog: ol, Mode: ModeDev, Node: StaticNodeID("nodeA")})
+	dp, err := New(Config{OrderedLog: ol, Store: st, Mode: ModeDev, Node: StaticNodeID("nodeA")})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

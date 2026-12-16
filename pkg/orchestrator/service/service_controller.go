@@ -29,7 +29,6 @@ type Controller interface {
 	// the update lifecycle. Nil-safe; call once at startup.
 	SetEventLog(eventLog events.EventLog)
 	GetServiceStatus(ctx context.Context, namespace, name string) (*types.ServiceStatusInfo, error)
-	UpdateServiceStatus(ctx context.Context, service *types.Service, status types.ServiceStatus) error
 	GetServiceLogs(ctx context.Context, namespace, name string, opts types.LogOptions) (io.ReadCloser, error)
 	ExecInService(ctx context.Context, namespace, serviceName string, options types.ExecOptions) (types.ExecStream, error)
 	DialInService(ctx context.Context, namespace, serviceName string, port uint32) (net.Conn, *types.Instance, error)
@@ -249,40 +248,25 @@ func (sc *serviceController) GetServiceStatus(ctx context.Context, namespace, na
 		return nil, fmt.Errorf("failed to list instances: %w", err)
 	}
 
-	var observedGeneration int64
-	if service.Metadata != nil {
-		observedGeneration = service.Metadata.ObservedGeneration
-	}
-
 	status := &types.ServiceStatusInfo{
-		Status:             service.Status,
-		DesiredInstances:   service.Scale,
-		ObservedGeneration: observedGeneration,
+		Status:           service.Status,
+		DesiredInstances: service.Scale,
+	}
+	if service.Metadata != nil {
+		status.Generation = service.Metadata.Generation
+		status.ObservedGeneration = service.Metadata.ObservedGeneration
 	}
 
-	// Count ready instances
 	for _, instance := range instances {
+		if instance.CountsTowardScale() {
+			status.LiveInstances++
+		}
 		if instance.Status == types.InstanceStatusRunning {
 			status.RunningInstances++
 		}
 	}
 
 	return status, nil
-}
-
-func (sc *serviceController) UpdateServiceStatus(ctx context.Context, service *types.Service, status types.ServiceStatus) error {
-	// Write ONLY the Status field, atomically, on the freshly-read service so a
-	// concurrent scale write (the scaling controller) is never clobbered — the
-	// caller's `service` is a snapshot that may be stale by now (RFC #129).
-	var fresh types.Service
-	if err := sc.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
-		fresh.Status = status
-		return nil
-	}); err != nil {
-		return fmt.Errorf("failed to update service status: %w", err)
-	}
-	service.Status = status
-	return nil
 }
 
 func (sc *serviceController) GetServiceLogs(ctx context.Context, namespace, name string, opts types.LogOptions) (io.ReadCloser, error) {
@@ -694,16 +678,13 @@ func (sc *serviceController) DeleteService(ctx context.Context, request *types.D
 		return sc.abandonFinalizers(ctx, service, request.DryRun)
 	}
 
-	// Determine finalizer types based on service configuration
-	finalizerTypes := sc.determineFinalizerTypes(service)
-
 	// Handle dry run deletion
 	if request.DryRun {
-		return sc.handleDryRunDeletion(ctx, service, request, finalizerTypes)
+		return sc.handleDryRunDeletion(ctx, service, request, sc.determineFinalizerTypes(service))
 	}
 
 	// Handle real deletion
-	return sc.handleRealDeletion(ctx, service, request, finalizerTypes)
+	return sc.handleRealDeletion(ctx, service, request)
 }
 
 func (sc *serviceController) GetDeletionStatus(ctx context.Context, namespace, name string) (*types.DeletionOperation, error) {
@@ -1021,7 +1002,7 @@ func (sc *serviceController) handleDryRunDeletion(ctx context.Context, service *
 // reconcileDeletion — instances → volumes → record removal — with the record
 // never leaving the store until every finalizer clears. There is no async
 // worker pool: the deletion is just reconciliation of a tombstoned service.
-func (sc *serviceController) handleRealDeletion(ctx context.Context, service *types.Service, request *types.DeletionRequest, finalizerTypes []types.FinalizerType) (*types.DeletionResponse, error) {
+func (sc *serviceController) handleRealDeletion(ctx context.Context, service *types.Service, request *types.DeletionRequest) (*types.DeletionResponse, error) {
 	// Idempotent re-issue: an already-tombstoned service is a no-op success,
 	// not an error — the teardown is already in flight (checkServiceState
 	// would otherwise reject "already deleted").
@@ -1038,11 +1019,6 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 			Errors: errs,
 		}, fmt.Errorf("deletion validation failed: %s", strings.Join(errs, "; "))
 	}
-
-	// The finalizers the reconciler will run, in order. ServiceDeregister is
-	// NOT a finalizer — record removal is the terminal transition when the
-	// list empties, which is what makes the record provably outlive cleanup.
-	fins := deletionFinalizerList(service)
 
 	// Stamp the tombstone atomically. A concurrent re-issue that already
 	// stamped it loses the CAS race and is treated as idempotent success.
@@ -1065,7 +1041,12 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		}
 		now := time.Now()
 		fresh.Metadata.DeletionTimestamp = &now
-		fresh.Metadata.Finalizers = fins
+		// The finalizers the reconciler will run, in order, from the spec
+		// being marked: one read earlier may have had no claim template yet.
+		// ServiceDeregister is NOT a finalizer — record removal is the
+		// terminal transition when the list empties, which is what makes the
+		// record provably outlive cleanup.
+		fresh.Metadata.Finalizers = deletionFinalizerList(&fresh)
 		fresh.Status = types.ServiceStatusDeleted
 		return nil
 	}, store.WithOrchestrator())
@@ -1083,13 +1064,13 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		ID:               taskID,
 		Namespace:        service.Namespace,
 		ServiceName:      service.Name,
-		TotalInstances:   service.Scale,
+		TotalInstances:   fresh.Scale,
 		DeletedInstances: 0,
 		FailedInstances:  0,
 		StartTime:        time.Now(),
 		Status:           types.DeletionOperationStatusDeletingInstances,
 		DryRun:           false,
-		Finalizers:       sc.createFinalizersFromTypes(finalizerTypes),
+		Finalizers:       sc.createFinalizersFromTypes(sc.determineFinalizerTypes(&fresh)),
 	}
 	if err := sc.store.Create(ctx, types.ResourceTypeDeletionOperation, service.Namespace, taskID, deletionOperation); err != nil {
 		sc.logger.Error("Failed to store deletion operation shim", log.Err(err))
@@ -1102,7 +1083,7 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 	sc.logger.Info("Service tombstoned for deletion",
 		log.Str("service", service.Name),
 		log.Str("namespace", service.Namespace),
-		log.Any("finalizers", fins))
+		log.Any("finalizers", fresh.Metadata.Finalizers))
 
 	return &types.DeletionResponse{
 		DeletionID: taskID,

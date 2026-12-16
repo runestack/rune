@@ -318,7 +318,7 @@ func TestRevert_LeavesWhatThisCastCreatedButAnotherReleaseAdopted(t *testing.T) 
 	s, err := c.orch.GetService(ctx, "default", "web")
 	require.NoError(t, err)
 	s.Metadata.OwnedBy = other
-	require.NoError(t, c.orch.UpdateService(ctx, s))
+	putService(t, c, s)
 
 	for _, ref := range []types.OwnerRef{vol, svc} {
 		require.NoError(t, a.Revert(ctx, ref), ref.Key())

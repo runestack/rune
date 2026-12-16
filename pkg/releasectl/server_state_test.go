@@ -13,6 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// putService replaces the stored service outright, as if another writer had.
+func putService(t *testing.T, c *Controller, svc *types.Service) {
+	t.Helper()
+	require.NoError(t, c.orch.UpdateServiceFunc(context.Background(), svc.Namespace, svc.Name, func(stored *types.Service) error {
+		*stored = *svc
+		return nil
+	}))
+}
+
 // storeLegacyService stores a service whose metadata counters are all zero,
 // which is what older records on disk look like.
 func storeLegacyService(t *testing.T, ctx context.Context, c *Controller, svc *types.Service) {
@@ -21,7 +30,7 @@ func storeLegacyService(t *testing.T, ctx context.Context, c *Controller, svc *t
 	zeroed := *svc
 	// Zeroed counters, but stamped: a release has always stamped what it owns.
 	zeroed.Metadata = &types.ServiceMetadata{OwnedBy: svc.Metadata.OwnedBy}
-	require.NoError(t, c.orch.UpdateService(ctx, &zeroed))
+	putService(t, c, &zeroed)
 }
 
 // appStamp is what release "app" in namespace "default" writes on what it owns.
@@ -308,8 +317,9 @@ func TestRevert_LeavesATeardownItDidNotStart(t *testing.T) {
 	require.NoError(t, err)
 	now := time.Now()
 	deleted.Metadata.DeletionTimestamp = &now
+	deleted.Status = types.ServiceStatusDeleted
 	deleted.Metadata.Finalizers = []types.FinalizerType{types.FinalizerTypeInstanceCleanup}
-	require.NoError(t, c.orch.UpdateService(ctx, deleted))
+	putService(t, c, deleted)
 
 	require.NoError(t, a.Revert(ctx, ref))
 
@@ -317,6 +327,8 @@ func TestRevert_LeavesATeardownItDidNotStart(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, after.Metadata.DeletionTimestamp, "the delete must still be in flight")
 	assert.Equal(t, []types.FinalizerType{types.FinalizerTypeInstanceCleanup}, after.Metadata.Finalizers)
+	assert.Equal(t, types.ServiceStatusDeleted, after.Status,
+		"any other status makes the dataplane register a service that is going away")
 }
 
 // If the record vanished between apply and revert, there is nothing live to
@@ -427,7 +439,7 @@ func TestRevert_KeepsAVIPAllocatedAfterThePreImage(t *testing.T) {
 	allocated, err := c.orch.GetService(ctx, "default", "web")
 	require.NoError(t, err)
 	allocated.Discovery.VIP = "10.42.0.9"
-	require.NoError(t, c.orch.UpdateService(ctx, allocated))
+	putService(t, c, allocated)
 
 	require.NoError(t, a.Revert(ctx, ref))
 
@@ -628,4 +640,53 @@ func TestVerify_WaitsWhileAServiceIsStillDeploying(t *testing.T) {
 	err := a.Verify(ctx, []types.OwnerRef{svcRef("default", "web")})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out", "it waited rather than reporting success")
+}
+
+func TestVerified(t *testing.T) {
+	for name, tc := range map[string]struct {
+		st   types.ServiceStatusInfo
+		want bool
+	}{
+		"running": {types.ServiceStatusInfo{Status: types.ServiceStatusRunning, DesiredInstances: 1}, true},
+		"not running yet": {types.ServiceStatusInfo{Status: types.ServiceStatusPending, DesiredInstances: 1,
+			Generation: 2, ObservedGeneration: 2}, false},
+		"scale 0, settled": {types.ServiceStatusInfo{Status: types.ServiceStatusPending,
+			Generation: 2, ObservedGeneration: 2}, true},
+		"scale 0, not reconciled yet": {types.ServiceStatusInfo{Status: types.ServiceStatusPending,
+			Generation: 2, ObservedGeneration: 1}, false},
+		"scale 0, still draining": {types.ServiceStatusInfo{Status: types.ServiceStatusStopping,
+			Generation: 2, ObservedGeneration: 2, LiveInstances: 1}, false},
+		"scale 0, status from before the cast": {types.ServiceStatusInfo{Status: types.ServiceStatusRunning,
+			Generation: 2, ObservedGeneration: 1, LiveInstances: 1}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, verified(&tc.st))
+		})
+	}
+}
+
+// A service at scale 0 neither holds up the release nor hides another that
+// isn't ready.
+func TestVerify_MixesScaleZeroAndRunningServices(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	idle := stateService("IDLE-ID", "nginx:1", 0)
+	// Failed, as while a broken instance is torn down. The fake reports
+	// Pending as Running, which would pass at any scale.
+	idle.Name, idle.Status = "idle", types.ServiceStatusFailed
+	idle.Metadata.Generation, idle.Metadata.ObservedGeneration = 2, 2
+	require.NoError(t, c.orch.CreateService(ctx, idle))
+	web := stateService("WEB-ID", "nginx:1", 1)
+	web.Status = types.ServiceStatusRunning
+	require.NoError(t, c.orch.CreateService(ctx, web))
+
+	a := &applier{c: c}
+	refs := []types.OwnerRef{svcRef("default", "idle"), svcRef("default", "web")}
+	require.NoError(t, a.Verify(ctx, refs))
+
+	slow := stateService("SLOW-ID", "nginx:1", 1)
+	slow.Name, slow.Status = "slow", types.ServiceStatusDeploying
+	require.NoError(t, c.orch.CreateService(ctx, slow))
+	err := a.Verify(ctx, append(refs, svcRef("default", "slow")))
+	require.ErrorContains(t, err, "timed out")
 }
