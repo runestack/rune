@@ -193,9 +193,10 @@ find_runefile() {
     # Or if the unit starts a script, which may pass its own.
     if [ -z "$expected" ] && ! systemctl show -p ExecStart runed | grep 'path=[^ ]*/runed ' >/dev/null; then
       expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true
-      [ -f "$expected" ] || expected=""
+      (cd "$cwd" && [ -f "$expected" ]) || expected=""
     fi
   fi
+  case "$expected" in ''|/*|*\$*) ;; *) expected=${cwd%/}/$expected ;; esac
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
     return

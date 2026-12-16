@@ -158,6 +158,10 @@ ensure_user() {
   for own in store kek.b64 tls node-identity.json observe observe-spool.jsonl .rune; do
     if [ -e "$DATA_DIR/$own" ]; then chown -Rh "$RUNE_USER:" "$DATA_DIR/$own" || true; fi
   done
+  # The folders volumes are created in, if root made them, but nothing inside a
+  # volume. find, not a glob: rune could make one of these a link to /etc.
+  find "$DATA_DIR/volumes" "$DATA_DIR/mounts" -maxdepth 1 -user root \( -type d -o -name .parked.json \) \
+    -execdir chown -h "$RUNE_USER:" {} + 2>/dev/null || true
   
   # Add rune user to docker group if Docker is installed
   if command -v docker >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then
@@ -342,9 +346,10 @@ find_runefile() {
     # Or if the unit starts a script, which may pass its own.
     if [ -z "$expected" ] && ! systemctl show -p ExecStart runed | grep 'path=[^ ]*/runed ' >/dev/null; then
       expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true
-      [ -f "$expected" ] || expected=""
+      (cd "$cwd" && [ -f "$expected" ]) || expected=""
     fi
   fi
+  case "$expected" in ''|/*|*\$*) ;; *) expected=${cwd%/}/$expected ;; esac
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
     return

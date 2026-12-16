@@ -108,12 +108,18 @@ mkdir -p "$data/volumes/default/db" "$data/mounts/default/v1"; touch "$data/volu
 chown -R 999:999 "$data/volumes" "$data/mounts"
 install -m 0600 /dev/null "$data/kek.b64" # there only if secrets use a key file
 systemctl stop runed; chown -R root:root "$data/store" "$data/node-identity.json" # as if once run by root
+touch "$data/mounts/.parked.json"; chown root:root "$data"/volumes{,/default} "$data"/mounts{,/default,/.parked.json}
 systemctl start runed; sleep 2
 check "runed can't start on root's files" not stays_up
 before=$(pid); run install-server.sh
 check "exits zero" test "$rc" -eq 0
 check "gave runed its own files back" test -z "$(find "$data/store" "$data/kek.b64" "$data/node-identity.json" ! -user rune)"
-check "left volumes to their owner" test -z "$(find "$data/volumes" "$data/mounts" ! -user 999)"
+check "runed can create volumes" test -z "$(find "$data/volumes" "$data/mounts" -maxdepth 1 ! -user rune)"
+check "left volumes to their owner" test -z "$(find "$data/volumes" "$data/mounts" -mindepth 2 ! -user 999)"
+mkdir -p "$work/etc/d"; mv "$data/volumes" "$work/v"; ln -s "$work/etc" "$data/volumes"; ln -s "$work/etc" "$data/tls"
+run install-server.sh
+check "follows no link rune put there" test -z "$(find "$work/etc" ! -user root)"
+rm "$data/volumes" "$data/tls"; mv "$work/v" "$data/volumes"
 before=$(pid); run install-server.sh
 check "runefile untouched" grep -q '^# operator edit' "$runefile"
 check "runed restarted" test "$(pid)" != "$before"
@@ -305,7 +311,7 @@ check "exits zero" test "$rc" -eq 0
 echo "--- both scripts find the runefile when a script starts runed"
 wipe; run install-server.sh; rm "$runefile"; mkdir /opt/elsewhere
 printf 'data_dir = "/var/lib/rune"\n[server]\ngrpc_address = ":7963"\n' > /opt/elsewhere/r.toml; chmod 644 /opt/elsewhere/r.toml
-printf '#!/bin/sh\nexec /usr/local/bin/runed --config /opt/elsewhere/r.toml\n' > /opt/elsewhere/start; chmod 755 /opt/elsewhere/start
+printf '#!/bin/sh\ncd /opt/elsewhere; exec /usr/local/bin/runed --config r.toml\n' > /opt/elsewhere/start; chmod 755 /opt/elsewhere/start
 systemctl stop runed; sed -i 's#^ExecStart=.*#ExecStart=/opt/elsewhere/start#' /etc/systemd/system/runed.service
 systemctl daemon-reload; systemctl start runed; sleep 3
 for s in upgrade-server.sh install-server.sh; do
