@@ -27,6 +27,7 @@
 package acme
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -205,6 +206,14 @@ type Orchestrator struct {
 	requests map[string]*requestState // keyed by Request.Key()
 	wakeCh   chan struct{}            // signals the run loop
 
+	// issued holds the last cert issued for each host, so that a host whose
+	// cert was replaced meanwhile gets it back rather than a new one.
+	issued map[string]issuedCert
+
+	// writeMu is held across a cert store write and by Forget, so nothing
+	// is written for a request once Forget has returned. Taken before mu.
+	writeMu sync.Mutex
+
 	// afterSubmitRead, when set, runs between Submit's store read and its
 	// use, where a tick can interleave. Tests only.
 	afterSubmitRead func()
@@ -253,6 +262,7 @@ func New(cfg Config) *Orchestrator {
 	return &Orchestrator{
 		cfg:      cfg,
 		requests: make(map[string]*requestState),
+		issued:   make(map[string]issuedCert),
 		wakeCh:   make(chan struct{}, 1),
 	}
 }
@@ -321,6 +331,12 @@ func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert, key []b
 			return false // left unprobed: probe refuses it
 		}
 		live = expiry.After(now.Add(o.cfg.RenewBefore))
+		if herr := accepted(s.req.Host, cert, now); herr != nil {
+			live = false
+			if !fromSubmit {
+				o.cfg.Logger.Warn("acme clients would reject the stored cert; replacing it", log.Str("host", s.req.Host), log.Err(herr))
+			}
+		}
 	}
 	o.mu.Lock()
 	if fromSubmit && !live {
@@ -331,6 +347,9 @@ func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert, key []b
 	if !live {
 		o.mu.Unlock()
 		return false
+	}
+	if o.requests[s.req.Key()] == s { // or another cert may be stored by now
+		o.noteStored(s.req.Host, cert)
 	}
 	s.unstoredCert, s.unstoredKey = nil, nil
 	s.status.State = types.IngressCertIssued
@@ -372,7 +391,7 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 			o.readFailed(ctx, s, host, ns, name, err, now) // the refusal stays pending
 			return false
 		}
-		if err == nil && o.live(cert, key, now) {
+		if err == nil && o.live(host, cert, key, now) {
 			o.mu.Lock()
 			s.pendingRejection, s.pendingOverRecord = "", false
 			o.mu.Unlock()
@@ -389,8 +408,9 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 			s.pendingRejection, s.pendingOverRecord = "", false
 			o.mu.Unlock()
 		} else {
-			o.recordRejection(ctx, s, host, pending)
-			o.refuse(ctx, s, host, ns, name, pending, now)
+			if o.recordRejection(ctx, s, host, pending) {
+				o.refuse(ctx, s, host, ns, name, pending, now)
+			}
 			return false
 		}
 	}
@@ -425,9 +445,13 @@ func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, nam
 }
 
 // recordRejection records reason in the store, so a restart refuses too, or
-// keeps it pending on s to record on the next retry.
-func (o *Orchestrator) recordRejection(ctx context.Context, s *requestState, host, reason string) {
-	err := o.cfg.Certs.Reject(ctx, host, reason)
+// keeps it pending on s to record on the next retry. It reports false, and
+// does neither, if the request was forgotten.
+func (o *Orchestrator) recordRejection(ctx context.Context, s *requestState, host, reason string) bool {
+	var err error
+	if !o.write(s, func() { err = o.cfg.Certs.Reject(ctx, host, reason) }) {
+		return false
+	}
 	o.mu.Lock()
 	first := s.pendingRejection == ""
 	o.mu.Unlock()
@@ -448,6 +472,7 @@ func (o *Orchestrator) recordRejection(ctx context.Context, s *requestState, hos
 	if err != nil {
 		o.cfg.Logger.Warn("acme could not record a refused cert; retrying", log.Str("host", host), log.Err(err))
 	}
+	return true
 }
 
 // readFailed records a failed store read and schedules another.
@@ -470,12 +495,12 @@ func (o *Orchestrator) readFailed(ctx context.Context, s *requestState, host, ns
 
 // live reports whether cert and key can be served and are not yet due for
 // renewal.
-func (o *Orchestrator) live(cert, key []byte, now time.Time) bool {
+func (o *Orchestrator) live(host string, cert, key []byte, now time.Time) bool {
 	if len(cert) == 0 {
 		return false
 	}
 	expiry, err := usableUntil(cert, key)
-	return err == nil && expiry.After(now.Add(o.cfg.RenewBefore))
+	return err == nil && expiry.After(now.Add(o.cfg.RenewBefore)) && accepted(host, cert, now) == nil
 }
 
 // recordPresent reports whether the store holds a record for host. A read
@@ -516,11 +541,124 @@ func (o *Orchestrator) refuse(ctx context.Context, s *requestState, host, ns, na
 
 // Forget removes a request. Existing cert in the CertStore is left
 // alone (deletion is a separate concern owned by the controller
-// that drives orchestrator lifecycle).
+// that drives orchestrator lifecycle). It waits for a write in progress,
+// and the result of an issuance in progress is dropped, so the caller may
+// then store another cert for the host.
 func (o *Orchestrator) Forget(req Request) {
+	o.writeMu.Lock()
+	defer o.writeMu.Unlock()
 	o.mu.Lock()
 	delete(o.requests, req.Key())
 	o.mu.Unlock()
+}
+
+// Replace stores a cert that was not issued here for host. The caller must
+// have forgotten host's requests, or one could write over it. The cert last issued for host is kept for a
+// later request, unless it is no longer the one stored: the operator deleted
+// or replaced it, so it must not come back.
+func (o *Orchestrator) Replace(ctx context.Context, host string, cert, key []byte) error {
+	o.mu.Lock()
+	c := o.issued[host]
+	o.mu.Unlock()
+	removed := false
+	if c.recorded {
+		cur, _, err := o.cfg.Certs.Get(ctx, host)
+		removed = err != nil || c.removed(cur)
+	}
+	err := o.cfg.Certs.Set(ctx, host, cert, key)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now, ok := o.issued[host]
+	if !ok || !bytes.Equal(now.cert, c.cert) {
+		return err // an issuance in progress finished meanwhile; keep its cert
+	}
+	switch {
+	case removed:
+		delete(o.issued, host)
+	case err == nil:
+		now.replaced = true
+		o.issued[host] = now
+	}
+	return err
+}
+
+// issuedCert is a cert and key issued by this process.
+type issuedCert struct {
+	cert, key []byte
+	until     time.Time
+	// recorded is whether it was stored. If the store then holds no cert for
+	// the host, the operator deleted it.
+	recorded bool
+	// replaced is whether Replace stored another cert over this one.
+	replaced bool
+}
+
+// removed reports whether the operator removed c, given the host's stored
+// cert.
+func (c issuedCert) removed(stored []byte) bool {
+	return len(stored) == 0 || (!c.replaced && !bytes.Equal(stored, c.cert))
+}
+
+// keepIssued remembers a cert just issued for host, and drops those too
+// close to expiry to use again. It leaves one already known as it is. The
+// caller holds mu.
+func (o *Orchestrator) keepIssued(host string, cert, key []byte, until time.Time) {
+	due := o.cfg.Now().Add(o.cfg.RenewBefore)
+	for h, c := range o.issued {
+		if !c.until.After(due) {
+			delete(o.issued, h)
+		}
+	}
+	if c, ok := o.issued[host]; !ok || !bytes.Equal(c.cert, cert) {
+		o.issued[host] = issuedCert{cert: cert, key: key, until: until}
+	}
+}
+
+// noteStored notes that cert is the one stored for host, if it was issued
+// here. The caller holds mu.
+func (o *Orchestrator) noteStored(host string, cert []byte) {
+	if c, ok := o.issued[host]; ok && bytes.Equal(c.cert, cert) {
+		c.recorded, c.replaced = true, false
+		o.issued[host] = c
+	}
+}
+
+// issuedEarlier returns the cert last issued for host, unless it is due for
+// renewal or the operator removed it.
+func (o *Orchestrator) issuedEarlier(ctx context.Context, host string, now time.Time) (cert, key []byte) {
+	o.mu.Lock()
+	c, ok := o.issued[host]
+	o.mu.Unlock()
+	if !ok || !c.until.After(now.Add(o.cfg.RenewBefore)) {
+		return nil, nil
+	}
+	if c.recorded {
+		cur, _, err := o.cfg.Certs.Get(ctx, host)
+		if (err == nil || errors.Is(err, ErrEmptyCertRecord)) && c.removed(cur) {
+			return nil, nil
+		}
+	}
+	return c.cert, c.key
+}
+
+// tracked reports whether s is still the state of its request.
+func (o *Orchestrator) tracked(s *requestState) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.requests[s.req.Key()] == s
+}
+
+// write runs fn, which writes to the cert store for s, unless the request
+// was forgotten. It reports whether fn ran.
+func (o *Orchestrator) write(s *requestState, fn func()) bool {
+	o.writeMu.Lock()
+	defer o.writeMu.Unlock()
+	if !o.tracked(s) {
+		o.cfg.Logger.Info("acme request was dropped; its result is not stored", log.Str("host", s.req.Host))
+		return false
+	}
+	fn()
+	return true
 }
 
 // Status returns a snapshot of the current status for req, or
@@ -627,6 +765,9 @@ const minRenewalDelay = time.Hour
 // not hold the orchestrator mutex while calling the Issuer (network
 // I/O) or the StatusSink.
 func (o *Orchestrator) process(ctx context.Context, s *requestState) {
+	if !o.tracked(s) {
+		return // forgotten while an earlier request in this tick was issuing
+	}
 	o.mu.Lock()
 	state := s.status.State
 	host := s.req.Host
@@ -666,6 +807,11 @@ func (o *Orchestrator) attemptIssue(ctx context.Context, s *requestState, host, 
 		}
 	}
 	if cert == nil {
+		if cert, key = o.issuedEarlier(ctx, host, now); cert != nil {
+			o.cfg.Logger.Info("acme using the cert issued earlier", log.Str("host", host))
+		}
+	}
+	if cert == nil {
 		o.issue(ctx, s, host, ns, name)
 		return
 	}
@@ -674,6 +820,9 @@ func (o *Orchestrator) attemptIssue(ctx context.Context, s *requestState, host, 
 
 // issue obtains a new cert for host and stores it.
 func (o *Orchestrator) issue(ctx context.Context, s *requestState, host, ns, name string) {
+	if !o.tracked(s) {
+		return // forgotten while the store was read
+	}
 	cert, key, err := o.cfg.Issuer.Issue(ctx, host)
 	now := o.cfg.Now()
 	if err != nil {
@@ -704,15 +853,34 @@ func (o *Orchestrator) issue(ctx context.Context, s *requestState, host, ns, nam
 // s, so the retry writes them again instead of issuing.
 func (o *Orchestrator) store(ctx context.Context, s *requestState, host, ns, name string, cert, key []byte, now time.Time) {
 	expiry, useErr := usableUntil(cert, key)
+	if useErr == nil {
+		// Stored, it would be replaced, by issuing again, at each restart.
+		useErr = coversHost(host, cert)
+	}
 	if useErr != nil {
 		// Never written, so a cert still served for host keeps serving.
 		// The refusal is recorded instead, so a restart refuses too.
 		reason := fmt.Sprintf("issued cert for %s cannot be used (%v)", host, useErr)
-		o.recordRejection(ctx, s, host, reason)
-		o.refuse(ctx, s, host, ns, name, reason, now)
+		if o.recordRejection(ctx, s, host, reason) {
+			o.refuse(ctx, s, host, ns, name, reason, now)
+		}
 		return
 	}
-	if err := o.cfg.Certs.Set(ctx, host, cert, key); err != nil {
+	o.mu.Lock()
+	o.keepIssued(host, cert, key, expiry)
+	o.mu.Unlock()
+	var err error
+	wrote := o.write(s, func() {
+		if err = o.cfg.Certs.Set(ctx, host, cert, key); err == nil {
+			o.mu.Lock()
+			o.noteStored(host, cert)
+			o.mu.Unlock()
+		}
+	})
+	if !wrote {
+		return
+	}
+	if err != nil {
 		o.mu.Lock()
 		s.failedCount++
 		delay := o.cfg.Retry.nextDelay(s.failedCount)
@@ -814,4 +982,31 @@ var errNoCert = errors.New("acme: PEM bundle contained no certificate")
 // String satisfies the fmt.Stringer interface for log fields.
 func (r Request) String() string {
 	return fmt.Sprintf("%s/%s host=%s", r.Namespace, r.Name, r.Host)
+}
+
+// coversHost returns an error if clients would reject certPEM for host
+// because of its names.
+func coversHost(host string, certPEM []byte) error {
+	leaf, err := parseFirstCert(certPEM)
+	if err != nil {
+		return err
+	}
+	return leaf.VerifyHostname(host)
+}
+
+// clockSkew is how far in the future a stored cert's validity may start.
+// Replacing it because this machine's clock is behind would issue again.
+const clockSkew = 24 * time.Hour
+
+// accepted returns an error if clients would reject a stored cert for host
+// because of its names or because it is not valid yet.
+func accepted(host string, certPEM []byte, now time.Time) error {
+	leaf, err := parseFirstCert(certPEM)
+	if err != nil {
+		return err
+	}
+	if leaf.NotBefore.After(now.Add(clockSkew)) {
+		return fmt.Errorf("cert is not valid until %s", leaf.NotBefore.Format(time.RFC3339))
+	}
+	return leaf.VerifyHostname(host)
 }

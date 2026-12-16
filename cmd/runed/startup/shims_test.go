@@ -38,14 +38,24 @@ func (s *flakyCertStore) Get(ctx context.Context, host string) ([]byte, []byte, 
 
 func selfSigned(t *testing.T, host string, serial int64) (certPEM, keyPEM []byte) {
 	t.Helper()
+	return selfSignedFor(t, host, serial, 90*24*time.Hour)
+}
+
+func selfSignedFor(t *testing.T, host string, serial int64, validity time.Duration) (certPEM, keyPEM []byte) {
+	t.Helper()
+	return selfSignedBetween(t, host, serial, time.Now().Add(-time.Hour), time.Now().Add(validity))
+}
+
+func selfSignedBetween(t *testing.T, host string, serial int64, from, until time.Time) (certPEM, keyPEM []byte) {
+	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(serial),
 		Subject:      pkix.Name{CommonName: host},
 		DNSNames:     []string{host},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(90 * 24 * time.Hour),
+		NotBefore:    from,
+		NotAfter:     until,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	require.NoError(t, err)
