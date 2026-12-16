@@ -113,6 +113,9 @@ func (pm *ProxyManager) Register(svc *types.Service) error {
 		}
 		proto := normalizeProtocol(p.Protocol)
 		key := listenerKey{serviceID: svc.ID, port: p.Port, protocol: proto}
+		if _, repeated := wantKeys[key]; repeated {
+			continue // the first port with this number wins
+		}
 		wantKeys[key] = struct{}{}
 		if ln, exists := pm.listeners[key]; exists {
 			ln.dial.Store(dialSpecOf(svc, p))
@@ -189,7 +192,7 @@ func (pm *ProxyManager) Snapshot() []ListenerSummary {
 		out = append(out, ListenerSummary{
 			ServiceID:  k.serviceID,
 			Port:       k.port,
-			TargetPort: ln.dial.Load().targetPort,
+			TargetPort: types.Endpoint{}.TargetPortFor(ln.dial.Load().port),
 			Protocol:   k.protocol,
 			Addr:       ln.addr,
 			Active:     ln.activeConns(),
@@ -279,17 +282,12 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 // dialSpec is what a listener needs from the spec to choose where a
 // connection goes. It can change while the listener stays open.
 type dialSpec struct {
-	targetPort int
-	pref       string // locality preference
+	port types.ServicePort
+	pref string // locality preference
 }
 
 func dialSpecOf(svc *types.Service, p types.ServicePort) *dialSpec {
-	// An unset TargetPort means the service port. The endpoint's own port
-	// won't do: it is the first port's, whichever port this listener is for.
-	d := &dialSpec{targetPort: p.TargetPort}
-	if d.targetPort == 0 {
-		d.targetPort = p.Port
-	}
+	d := &dialSpec{port: p}
 	if svc.Discovery != nil {
 		d.pref = svc.Discovery.LocalityPreference
 	}
@@ -456,7 +454,7 @@ func (l *listener) handleTCP(client net.Conn) {
 		return
 	}
 
-	target := net.JoinHostPort(ep.IP, strconv.Itoa(dial.targetPort))
+	target := net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port)))
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	upstream, err := dialer.Dial("tcp", target)
 	if err != nil {
@@ -594,7 +592,7 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 		l.metrics.incTotal(l.service, "udp", "no_local_endpoint")
 		return
 	}
-	target := net.JoinHostPort(ep.IP, strconv.Itoa(dial.targetPort))
+	target := net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port)))
 	upstream, err := net.Dial("udp", target)
 	if err != nil {
 		l.metrics.incTotal(l.service, "udp", "dial_failed")

@@ -97,3 +97,49 @@ func TestRegister_UpdatesAnOpenListener(t *testing.T) {
 		})
 	}
 }
+
+// During a rollout each instance is reached on the port it was created with.
+func TestListener_DialsEachInstancesOwnPort(t *testing.T) {
+	older, newer := startReplier(t, "old"), startReplier(t, "new")
+	for _, proto := range []string{"tcp", "udp"} {
+		t.Run(proto, func(t *testing.T) {
+			dp := startDataplane(t)
+			port := mustFreePort(t)
+			spec := types.ServicePort{Name: "p", Port: port, TargetPort: newer, Protocol: proto}
+			created := spec
+			created.TargetPort = older
+			if err := dp.RegisterService(&types.Service{
+				ID: "id-a", Name: "api", Namespace: "prod", Ports: []types.ServicePort{spec},
+				Discovery: &types.ServiceDiscovery{VIP: "ignored"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				want string
+				own  []types.ServicePort
+			}{{"old", []types.ServicePort{created}}, {"new", []types.ServicePort{spec}}, {"new", nil}} {
+				dp.cache.Set("id-a", []types.Endpoint{{IP: "127.0.0.1", Port: newer, Healthy: true, Ports: tc.own}})
+				if got := askPort(t, proto, port); got != tc.want {
+					t.Errorf("instance created with %v: reply %q, want %q", tc.own, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestRegister_FirstOfTwoPortsWithOneNumber(t *testing.T) {
+	dp := startDataplane(t)
+	port := mustFreePort(t)
+	for range 2 { // opening the listener, then updating it
+		if err := dp.RegisterService(&types.Service{
+			ID: "id-a", Name: "api", Namespace: "prod",
+			Ports:     []types.ServicePort{{Name: "a", Port: port, TargetPort: 1111}, {Name: "b", Port: port, TargetPort: 2222}},
+			Discovery: &types.ServiceDiscovery{VIP: "ignored"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := dp.proxy.Snapshot(); len(got) != 1 || got[0].TargetPort != 1111 {
+			t.Errorf("listeners %+v, want one for port 1111", got)
+		}
+	}
+}
