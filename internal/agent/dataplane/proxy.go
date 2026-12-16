@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net"
 	"slices"
 	"strconv"
@@ -265,7 +264,6 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		fresh:       pm.fresh,
 		eval:        pm.eval,
 		localNode:   localNode,
-		rng:         rand.New(rand.NewSource(time.Now().UnixNano())), //nolint:gosec // G404: non-cryptographic RNG for endpoint load-balancing
 		drain:       pm.cfg.DrainTimeout,
 		stop:        make(chan struct{}),
 	}
@@ -357,7 +355,6 @@ type listener struct {
 	fresh       freshFn
 	eval        policyEvalFn
 	localNode   string
-	rng         *rand.Rand
 	drain       time.Duration
 
 	tcp net.Listener
@@ -470,7 +467,7 @@ func (l *listener) handleTCP(client net.Conn) {
 		return
 	}
 	dial := l.dial.Load()
-	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode, l.rng)
+	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode)
 	if !picked {
 		l.metrics.incTotal(l.service, "tcp", "no_local_endpoint")
 		return
@@ -609,7 +606,7 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 		return
 	}
 	dial := l.dial.Load()
-	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode, l.rng)
+	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode)
 	if !picked {
 		l.metrics.incTotal(l.service, "udp", "no_local_endpoint")
 		return
