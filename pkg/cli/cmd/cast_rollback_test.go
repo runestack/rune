@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,6 +21,14 @@ func rev(number int, status types.ReleaseStatus, contents string) []*types.Relea
 		return &types.Release{Revision: number, Status: s, RenderedDigest: contents, CreatedAt: releaseCreated}
 	}
 	return []*types.Release{rec(status), rec(types.ReleaseStatusPending)}
+}
+
+// rollbackOf marks a revision's records as a rollback to another.
+func rollbackOf(to int, recs []*types.Release) []*types.Release {
+	for _, rec := range recs {
+		rec.RollbackOf = to
+	}
+	return recs
 }
 
 func history(revs ...[]*types.Release) []*types.Release {
@@ -42,25 +51,41 @@ func TestPickRollbackTarget(t *testing.T) {
 		why     string
 		err     string
 	}{
-		"previous":       {history: history(rev(2, ok, "B"), rev(1, ok, "A")), want: 1, why: "the last one deployed before revision 2"},
+		"previous":       {history: history(rev(2, ok, "B"), rev(1, ok, "A")), want: 1, why: "the last different one deployed before revision 2"},
 		"current failed": {history: history(rev(3, failed, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 2},
 		"skips a failed one": {
 			history: history(rev(4, ok, "D"), rev(3, failed, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 2},
+		"skips the same contents": {
+			history: history(rev(3, ok, "B"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
 		"after a rollback": {
-			history: history(rev(4, ok, "B"), rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1,
-			why: "the last one deployed before revision 2, whose contents revision 4 repeats"},
-		"after a rollback to a repeat": {
-			history: history(rev(5, ok, "B"), rev(4, ok, "C"), rev(3, ok, "B"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
+			history: history(rollbackOf(2, rev(4, ok, "B")), rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1,
+			why: "the last different one deployed before revision 2, which revision 4 restored"},
+		"after a rollback to a rollback": {
+			history: history(rollbackOf(4, rev(6, ok, "B")), rev(5, ok, "D"), rollbackOf(2, rev(4, ok, "B")),
+				rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
 		"after a failed rollback": {
-			history: history(rev(4, failed, "B"), rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
+			history: history(rollbackOf(2, rev(4, failed, "B")), rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
+		"a rollback to a later repeat": {
+			history: history(rollbackOf(3, rev(5, ok, "A")), rev(4, ok, "C"), rev(3, ok, "A"), rev(2, ok, "B"), rev(1, ok, "A")), want: 2},
+		"before a rollback": {
+			history: history(rev(4, ok, "C"), rollbackOf(1, rev(3, ok, "A")), rev(2, ok, "B"), rev(1, ok, "A")), want: 3},
+		"nothing before the restored one": {
+			history: history(rollbackOf(1, rev(3, ok, "A")), rev(2, ok, "B"), rev(1, ok, "A")),
+			err:     "nothing different was deployed before revision 1, which revision 3 restored"},
+		"maybe a rollback": {
+			history: history(rev(5, ok, "B"), rev(4, ok, "D"), rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")),
+			err: "revision 5 has the same contents as revision 2, and isn't recorded as a rollback.\n" +
+				"If it was one, pass --to 1. If not, pass --to 4"},
+		"maybe a rollback to the first": {
+			history: history(rev(3, ok, "A"), rev(2, ok, "B"), rev(1, ok, "A")),
+			err:     "If it was one, there is nothing to go back to. If not, pass --to 2"},
+		"maybe a rollback, same answer": {
+			history: history(rev(4, ok, "B"), rev(3, ok, "B"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
 		"repeats one that failed": {
 			history: history(rev(4, ok, "C"), rev(3, ok, "B"), rev(2, failed, "C"), rev(1, ok, "A")), want: 3},
-		"nothing before the restored one": {
-			history: history(rev(3, ok, "A"), rev(2, ok, "B"), rev(1, ok, "A")),
-			err:     "nothing was deployed before revision 1, whose contents revision 3 repeats"},
 		"no digests are not repeats": {history: history(rev(2, ok, ""), rev(1, ok, "")), want: 1},
-		"only revision":              {history: rev(1, ok, "A"), err: "nothing was deployed before revision 1"},
-		"earlier ones all failed":    {history: history(rev(2, ok, "B"), rev(1, failed, "A")), err: "nothing was deployed"},
+		"only revision":              {history: rev(1, ok, "A"), err: "nothing different was deployed before revision 1"},
+		"earlier ones all failed":    {history: history(rev(2, ok, "B"), rev(1, failed, "A")), err: "nothing different was deployed"},
 		"uninstalled":                {history: uninstalled, err: "pass --to"},
 		"uninstalled, explicit":      {history: uninstalled, to: 1, want: 1},
 		"explicit":                   {history: history(rev(2, ok, "B"), rev(1, ok, "A")), to: 2, want: 2, why: "chosen with --to"},
@@ -70,7 +95,7 @@ func TestPickRollbackTarget(t *testing.T) {
 		"no history":                 {err: "no revision history"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			current := &types.Release{Revision: 5, CreatedAt: releaseCreated}
+			current := &types.Release{Revision: 9, CreatedAt: releaseCreated}
 			got, why, err := pickRollbackTarget(releaseRevisions(current, tc.history), tc.to)
 			if tc.err != "" {
 				require.ErrorContains(t, err, tc.err)
@@ -99,6 +124,78 @@ func TestReleaseRevisions_SkipsAPurgedRelease(t *testing.T) {
 	require.False(t, revs[0].deployed, "revision 1 deployed only in the purged release")
 	require.Same(t, now[0], revs[0].final)
 	require.Same(t, now[1], revs[0].intent)
+}
+
+// Servers up to dev.149 kept the creation time only on revision 1.
+func TestReleaseRevisions_WithoutCreationTimes(t *testing.T) {
+	const ok, failed = types.ReleaseStatusDeployed, types.ReleaseStatusFailed
+	at := releaseCreated
+	// life returns one lifetime of a release, oldest first.
+	life := func(statuses ...types.ReleaseStatus) []*types.Release {
+		var recs []*types.Release
+		created := at
+		for i, final := range statuses {
+			for _, s := range []types.ReleaseStatus{types.ReleaseStatusPending, final} {
+				recs = append(recs, &types.Release{Revision: i + 1, Status: s, CreatedAt: created, UpdatedAt: at})
+				at = at.Add(time.Minute)
+			}
+			created = time.Time{}
+		}
+		return recs
+	}
+	// listed is how History returns records: by revision, newest first.
+	listed := func(recs []*types.Release) []*types.Release {
+		out := slices.Clone(recs)
+		slices.Reverse(out)
+		slices.SortStableFunc(out, func(a, b *types.Release) int { return b.Revision - a.Revision })
+		return out
+	}
+
+	for name, purged := range map[string][]*types.Release{
+		"never purged": nil,
+		"purged at 1":  life(ok),
+		"purged at 2":  life(ok, ok),
+		"purged at 4":  life(ok, ok, ok, ok),
+		"purged twice": append(life(ok, ok, ok), life(ok, ok)...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := life(ok, failed, ok)
+			revs := releaseRevisions(now[len(now)-1], listed(append(slices.Clone(purged), now...)))
+			require.Len(t, revs, 3)
+			for i, want := range []struct {
+				number   int
+				deployed bool
+			}{{3, true}, {2, false}, {1, true}} {
+				require.Equal(t, want.number, revs[i].number)
+				require.Equal(t, want.deployed, revs[i].deployed, "revision %d", want.number)
+				require.Same(t, now[2*want.number-1], revs[i].final)
+				require.Same(t, now[2*want.number-2], revs[i].intent)
+			}
+		})
+	}
+}
+
+func TestSecretNotes(t *testing.T) {
+	secrets := map[string]*types.Secret{}
+	for name, value := range map[string]string{
+		"plain":  "x",
+		"inside": "{{ secret:plain/v }}",
+		"url":    "{{ secret:base/pw }}@{{ secret:base/pw }}@{{ secret:host.infra.rune/v }}",
+		"deep":   "{{ secret:url/v }}",
+	} {
+		secrets[name] = &types.Secret{Name: name, Namespace: "default", Data: map[string]string{"v": value}}
+	}
+	notes, err := secretNotes(secrets, 3)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"These secrets go back to their contents at revision 3: inside, plain",
+		"These secrets are built from others outside the release, and use their current values: " +
+			"deep (from default/base, infra/host), url (from default/base, infra/host)",
+	}, notes)
+
+	notes, err = secretNotes(nil, 3)
+	require.NoError(t, err)
+	require.Empty(t, notes)
 }
 
 func TestRenderedReleaseMatches(t *testing.T) {
@@ -145,13 +242,14 @@ func TestApproveRollback(t *testing.T) {
 	var out bytes.Buffer
 
 	// go test gives no terminal, as in CI.
-	err := approveRollback(&out, "app", "default", prune, &castOptions{})
+	err := approveRollback(&out, "app", "default", prune, []string{"a note"}, &castOptions{})
 	require.ErrorContains(t, err, "--yes")
 	require.Contains(t, out.String(), "volume/data")
-	require.NoError(t, approveRollback(&out, "app", "default", prune, &castOptions{yes: true}))
+	require.Contains(t, out.String(), "a note")
+	require.NoError(t, approveRollback(&out, "app", "default", prune, nil, &castOptions{yes: true}))
 
 	update := &client.Plan{Applyable: true, Changes: prune.Changes[:1]}
-	require.NoError(t, approveRollback(&out, "app", "default", update, &castOptions{}))
+	require.NoError(t, approveRollback(&out, "app", "default", update, nil, &castOptions{}))
 
-	require.ErrorContains(t, approveRollback(&out, "app", "default", &client.Plan{}, &castOptions{yes: true}), "--adopt")
+	require.ErrorContains(t, approveRollback(&out, "app", "default", &client.Plan{}, nil, &castOptions{yes: true}), "--adopt")
 }

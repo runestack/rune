@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,16 +55,21 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	if err := rendered.lint(); err != nil {
 		return err
 	}
+	notes, err := secretNotes(rendered.payloads.secrets, target.number)
+	if err != nil {
+		return err
+	}
 	if err := rendered.resolveSecretTemplates(api); err != nil {
 		return err
 	}
 
 	spec := rendered.toReleaseSpec(name, target.final.Source, &rollbackOpts)
+	spec.RollbackOf = target.number
 	plan, err := rcl.PlanSpec(spec)
 	if err != nil {
 		return err
 	}
-	if err := approveRollback(os.Stdout, name, namespace, plan, &rollbackOpts); err != nil {
+	if err := approveRollback(os.Stdout, name, namespace, plan, notes, &rollbackOpts); err != nil {
 		return err
 	}
 
@@ -89,9 +97,76 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	return nil
 }
 
+// secretNotes says what a rollback to revision does to the release's secrets.
+// The plan can't: it shows only that they are updated. Those built from secrets
+// outside the release get today's values, which the digest doesn't cover.
+func secretNotes(secrets map[string]*types.Secret, revision int) ([]string, error) {
+	byKey := map[secretKey]*types.Secret{}
+	for _, s := range secrets {
+		byKey[secretKey{Namespace: s.Namespace, Name: s.Name}] = s
+	}
+	var restored, current []string
+	for key, s := range byKey {
+		outside, err := outsideRefs(byKey, s, map[secretKey]bool{key: true})
+		if err != nil {
+			return nil, err
+		}
+		if len(outside) == 0 {
+			restored = append(restored, s.Name)
+			continue
+		}
+		slices.Sort(outside)
+		current = append(current, fmt.Sprintf("%s (from %s)", s.Name, strings.Join(slices.Compact(outside), ", ")))
+	}
+	slices.Sort(restored)
+	slices.Sort(current)
+
+	var notes []string
+	if len(restored) > 0 {
+		notes = append(notes, fmt.Sprintf("These secrets go back to their contents at revision %d: %s",
+			revision, strings.Join(restored, ", ")))
+	}
+	if len(current) > 0 {
+		notes = append(notes, "These secrets are built from others outside the release, and use their current values: "+
+			strings.Join(current, ", "))
+	}
+	return notes, nil
+}
+
+// outsideRefs lists the secrets outside the release that s is built from,
+// directly or through others in it.
+func outsideRefs(release map[secretKey]*types.Secret, s *types.Secret, seen map[secretKey]bool) ([]string, error) {
+	refs, err := secretRefsForSecret(s)
+	if err != nil {
+		return nil, err
+	}
+	var outside []string
+	for _, ref := range refs {
+		key := secretKey{Namespace: ref.Namespace, Name: ref.Name}
+		inside, ok := release[key]
+		if !ok {
+			outside = append(outside, key.String())
+			continue
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		more, err := outsideRefs(release, inside, seen)
+		if err != nil {
+			return nil, err
+		}
+		outside = append(outside, more...)
+	}
+	return outside, nil
+}
+
 // approveRollback shows the plan and returns an error unless it may be applied.
-func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, opts *castOptions) error {
+func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, notes []string, opts *castOptions) error {
 	renderPlanBlock(w, name, namespace, 0, plan)
+	for _, note := range notes {
+		fmt.Fprintf(w, "\n%s\n", note)
+	}
 	fmt.Fprintln(w)
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
@@ -118,13 +193,11 @@ type releaseRevision struct {
 	intent *types.Release
 }
 
-// releaseRevisions groups history, newest first, by revision. A purged release
-// leaves its history behind and starts again at revision 1, so records from
-// before current was created are left out.
+// releaseRevisions groups history, newest first, by revision.
 func releaseRevisions(current *types.Release, history []*types.Release) []releaseRevision {
 	var revs []releaseRevision
-	for _, rec := range history {
-		if rec.Revision > current.Revision || !rec.CreatedAt.Equal(current.CreatedAt) {
+	for _, rec := range sincePurge(current, history) {
+		if rec.Revision > current.Revision {
 			continue
 		}
 		if len(revs) == 0 || revs[len(revs)-1].number != rec.Revision {
@@ -137,11 +210,45 @@ func releaseRevisions(current *types.Release, history []*types.Release) []releas
 	return revs
 }
 
+// sincePurge returns the part of history that belongs to current. A purged
+// release leaves its history behind and starts again at revision 1.
+//
+// All of a release's records carry its creation time, except on servers up to
+// dev.149, which kept it only on revision 1; later servers carry that gap
+// forward. So without one, this goes back through the records in the order they
+// were written until the revision rises, or revision 1 was created twice.
+func sincePurge(current *types.Release, history []*types.Release) []*types.Release {
+	var mine []*types.Release
+	if !current.CreatedAt.IsZero() {
+		for _, rec := range history {
+			if rec.CreatedAt.Equal(current.CreatedAt) {
+				mine = append(mine, rec)
+			}
+		}
+		return mine
+	}
+	written := slices.Clone(history)
+	slices.SortStableFunc(written, func(a, b *types.Release) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
+	var created time.Time
+	for _, rec := range written {
+		if len(mine) > 0 && rec.Revision > mine[len(mine)-1].Revision {
+			break
+		}
+		if !rec.CreatedAt.IsZero() {
+			if !created.IsZero() && !rec.CreatedAt.Equal(created) {
+				break
+			}
+			created = rec.CreatedAt
+		}
+		mine = append(mine, rec)
+	}
+	return mine
+}
+
 // pickRollbackTarget returns the revision to roll back to and why. With to 0 it
-// is the last one deployed before the current revision. If the current revision
-// deployed the same contents as an earlier one, as a rollback does, it counts
-// back from that one: otherwise a second rollback would return to the version
-// the first one left.
+// is the last one deployed before the current revision, or, if that is itself a
+// rollback, before the revision it restored: otherwise a second rollback would
+// return to the version the first one left.
 func pickRollbackTarget(revs []releaseRevision, to int) (releaseRevision, string, error) {
 	if len(revs) == 0 {
 		return releaseRevision{}, "", fmt.Errorf("it has no revision history")
@@ -159,27 +266,78 @@ func pickRollbackTarget(revs []releaseRevision, to int) (releaseRevision, string
 		return releaseRevision{}, "", fmt.Errorf("revision %d is not in its history", to)
 	}
 
-	switch current := revs[0]; current.final.Status {
+	current := revs[0]
+	switch current.final.Status {
 	case types.ReleaseStatusUninstalled, types.ReleaseStatusUninstalling:
 		return releaseRevision{}, "", fmt.Errorf("it is %s; pass --to with the revision to install again", current.final.Status)
 	}
+	if current.final.RollbackOf == 0 {
+		if err := checkNotARepeat(revs); err != nil {
+			return releaseRevision{}, "", err
+		}
+	}
+	from := restoredFrom(revs)
+	basis := fmt.Sprintf("revision %d", revs[from].number)
+	if from > 0 {
+		basis += fmt.Sprintf(", which revision %d restored", current.number)
+	}
+	target, ok := lastDifferent(revs, from)
+	if !ok {
+		return releaseRevision{}, "", fmt.Errorf("nothing different was deployed before %s", basis)
+	}
+	return target, "the last different one deployed before " + basis, nil
+}
+
+// restoredFrom follows rollbacks back from the current revision to the one
+// whose contents it has, and returns its index.
+func restoredFrom(revs []releaseRevision) int {
 	from := 0
 	for i := 1; i < len(revs); i++ {
-		digest := revs[from].final.RenderedDigest
-		if digest != "" && revs[i].deployed && revs[i].final.RenderedDigest == digest {
+		if revs[i].number == revs[from].final.RollbackOf {
 			from = i
 		}
 	}
-	basis := fmt.Sprintf("revision %d", revs[0].number)
-	if from > 0 {
-		basis = fmt.Sprintf("revision %d, whose contents revision %d repeats", revs[from].number, revs[0].number)
-	}
+	return from
+}
+
+// lastDifferent returns the last revision deployed before revs[from] that
+// doesn't have the current contents, which would change nothing.
+func lastDifferent(revs []releaseRevision, from int) (releaseRevision, bool) {
 	for _, rev := range revs[from+1:] {
-		if rev.deployed {
-			return rev, "the last one deployed before " + basis, nil
+		if rev.deployed && !sameContents(rev, revs[0]) {
+			return rev, true
 		}
 	}
-	return releaseRevision{}, "", fmt.Errorf("nothing was deployed before %s", basis)
+	return releaseRevision{}, false
+}
+
+// checkNotARepeat returns an error if the current revision may be a rollback
+// that wasn't recorded as one, because an older server or CLI made it, and that
+// would change where to go back to.
+func checkNotARepeat(revs []releaseRevision) error {
+	oldest := 0
+	for i := range revs {
+		if revs[i].deployed && sameContents(revs[i], revs[0]) {
+			oldest = i
+		}
+	}
+	before, ok := lastDifferent(revs, 0)
+	if oldest == 0 || !ok {
+		return nil
+	}
+	ifRollback := "there is nothing to go back to"
+	if earlier, ok := lastDifferent(revs, oldest); ok {
+		if earlier.number == before.number {
+			return nil
+		}
+		ifRollback = fmt.Sprintf("pass --to %d", earlier.number)
+	}
+	return fmt.Errorf("revision %d has the same contents as revision %d, and isn't recorded as a rollback.\n"+
+		"If it was one, %s. If not, pass --to %d", revs[0].number, revs[oldest].number, ifRollback, before.number)
+}
+
+func sameContents(a, b releaseRevision) bool {
+	return a.final.RenderedDigest != "" && a.final.RenderedDigest == b.final.RenderedDigest
 }
 
 // renderRevision renders rev again from its source and stored values, and
@@ -212,7 +370,8 @@ func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOp
 	}
 	if !rendered.matches(rev.intent) {
 		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer gives what the revision deployed. "+
-			"It has probably changed since, or a different version of rune rendered it", rev.final.Source.Location))
+			"It has probably changed since. Otherwise another version of rune rendered it, or it uses a value that isn't "+
+			"stored exactly, such as a date", rev.final.Source.Location))
 	}
 	return rendered, rc.cleanup, nil
 }
@@ -253,7 +412,11 @@ func reproducibleSource(src types.ReleaseSource, opts *castOptions) (*resolvedCa
 		return resolveRemoteArchive(src.Location, opts)
 	case types.RunesetSourceTypePackageArchive:
 		if !utils.FileExists(src.Location) {
-			return nil, fmt.Errorf("package %q is no longer there", src.Location)
+			why := fmt.Sprintf("package %q is no longer there", src.Location)
+			if !filepath.IsAbs(src.Location) {
+				why += ". The path is relative to the directory it was cast from"
+			}
+			return nil, errors.New(why)
 		}
 		return resolvePackageArchive(src.Location, opts)
 	case types.RunesetSourceTypeGitHub:

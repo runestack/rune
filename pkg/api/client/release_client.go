@@ -298,6 +298,7 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		Source:         sourceToProto(spec.Source),
 		Manifest:       manifestToProto(spec.Manifest),
 		RenderedDigest: spec.RenderedDigest,
+		RollbackOf:     int32(spec.RollbackOf), //nolint:gosec // revision is a small monotonic counter
 		Adopt:          spec.Options.Adopt,
 		Detach:         spec.Detach,
 		Atomic:         spec.Atomic,
@@ -427,6 +428,7 @@ func protoToRelease(p *generated.Release) (*types.Release, error) {
 		Status:         types.ReleaseStatus(p.GetStatus()),
 		Revision:       int(p.GetRevision()),
 		RenderedDigest: p.GetRenderedDigest(),
+		RollbackOf:     int(p.GetRollbackOf()),
 	}
 	if src := p.GetSource(); src != nil {
 		rel.Source = types.ReleaseSource{

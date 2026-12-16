@@ -138,6 +138,8 @@ func TestReleaseRollback(t *testing.T) {
 		"reinstall": rollbackAfterDelete,
 		"purged":    rollbackIgnoresPurgedHistory,
 		"failed":    rollbackAfterFailedCast,
+		"by-hand":   rollbackAfterCastingOldAgain,
+		"secrets":   rollbackSaysWhatSecretsGet,
 	} {
 		t.Run(name, func(t *testing.T) {
 			run(rollbackCase{T: t, cli: ctx.CLI, release: name, dir: t.TempDir()})
@@ -154,7 +156,7 @@ func rollbackDefault(c rollbackCase) {
 	// Not three, the version the first rollback left.
 	c.rollback()
 	c.live("one")
-	c.refused("nothing was deployed before revision 1, whose contents revision 5 repeats")
+	c.refused("nothing different was deployed before revision 1, which revision 5 restored")
 	c.rollback("--to", "3")
 	c.live("three")
 }
@@ -209,7 +211,7 @@ func rollbackAsksBeforePruning(c rollbackCase) {
 
 func rollbackRefusesFirstRevision(c rollbackCase) {
 	c.cast(c.pkg("one", "one"))
-	c.refused("nothing was deployed before revision 1")
+	c.refused("nothing different was deployed before revision 1")
 	c.refused("revision 9 is not in its history", "--to", "9")
 	c.live("one")
 }
@@ -234,7 +236,7 @@ func rollbackIgnoresPurgedHistory(c rollbackCase) {
 	c.cast(c.pkg("older", "older"))
 	c.cli.MustRun(c.T, "release", "delete", c.release, "--yes", "--purge")
 	c.cast(c.pkg("one", "one"))
-	c.refused("nothing was deployed before revision 1")
+	c.refused("nothing different was deployed before revision 1")
 	c.live("one")
 }
 
@@ -244,4 +246,43 @@ func rollbackAfterFailedCast(c rollbackCase) {
 		"--set", "scale=1", "--set", "image=127.0.0.1:1/none:1")
 	c.rollback()
 	c.live("one")
+}
+
+func rollbackAfterCastingOldAgain(c rollbackCase) {
+	pkg := c.pkg("app", "default")
+	for _, ver := range []string{"base", "low", "mid", "low"} {
+		c.cast(pkg, "--set", "ver="+ver)
+	}
+	// Not base: nothing says revision 4 was a rollback to 2.
+	c.refused("If it was one, pass --to 1. If not, pass --to 3")
+	c.rollback("--to", "3")
+	c.live("mid")
+}
+
+func rollbackSaysWhatSecretsGet(c rollbackCase) {
+	base := func(pw string) string {
+		return writeManifest(c.T, "secret:\n  name: base\n  type: static\n  data:\n    - key: pw\n      value: "+pw+"\n")
+	}
+	secret := func(name, value string) string {
+		return "secret:\n  name: " + name + "\n  type: static\n  data:\n    - key: v\n      value: \"" + value + "\"\n"
+	}
+	c.cli.MustRun(c.T, "cast", base("base-old"), "--release", "base")
+	c.cast(c.pkg("one", "one", secret("own", "own-old")+secret("url", "{{ secret:base/pw }}")))
+	c.cli.MustRun(c.T, "cast", base("base-new"), "--release", "base")
+	c.cast(c.pkg("two", "two", secret("own", "own-new")+secret("url", "{{ secret:base/pw }}")))
+
+	out := c.cli.MustRun(c.T, "release", "rollback", c.release).Stdout
+	for _, want := range []string{
+		"These secrets go back to their contents at revision 1: own",
+		"use their current values: url (from default/base)",
+	} {
+		if !strings.Contains(out, want) {
+			c.Errorf("rollback said:\n%s\nwant it to say %q", out, want)
+		}
+	}
+	for name, want := range map[string]string{"own": "own-old", "url": "base-new"} {
+		if got := c.cli.MustRun(c.T, "secret", "reveal", name).Stdout; !strings.Contains(got, want) {
+			c.Errorf("secret %s = %s, want %s", name, got, want)
+		}
+	}
 }

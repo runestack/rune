@@ -230,14 +230,16 @@ func newReleaseRollbackCmd() *cobra.Command {
 		Long: `Rollback casts an earlier revision of a release again, as a new revision.
 
 Without --to it picks the last revision deployed before the current one. If the
-current revision repeats an earlier one's contents, as a rollback does, it counts
-back from that one.
+current revision is itself a rollback, it counts back from the one that restored.
 
 It fetches the revision's package again and renders it with the values recorded
 at the time. If the result isn't exactly what that revision deployed, for example
 because the package was rebuilt at the same path, it refuses and changes nothing.
 Revisions cast from a directory or loose files can't be rolled back to. In both
 cases, cast the old version again instead.
+
+The release's secrets go back too. A secret built from others outside the release
+gets their current values.
 
 It shows the plan, and asks first if that would prune anything.`,
 		Args: cobra.ExactArgs(1),
