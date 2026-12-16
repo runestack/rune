@@ -42,6 +42,14 @@ func (w acmeCertStoreWithReload) Delete(ctx context.Context, host string) error 
 	return w.store.Delete(ctx, host)
 }
 
+func (w acmeCertStoreWithReload) Reject(ctx context.Context, host, reason string) error {
+	return w.store.Reject(ctx, host, reason)
+}
+
+func (w acmeCertStoreWithReload) Rejection(ctx context.Context, host string) (string, error) {
+	return w.store.Rejection(ctx, host)
+}
+
 // notReadyMountResolver is the pre-agent MountResolver the orchestrator
 // is seeded with at startup. Every lookup returns ("", false) so the
 // instance controller treats every volume as "not yet mounted" and

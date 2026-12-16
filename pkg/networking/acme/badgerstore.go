@@ -29,6 +29,9 @@ const certNamePrefix = "acme-cert-"
 const (
 	certDataCert = "tls.crt"
 	certDataKey  = "tls.key"
+	// certDataRejected records why an issued cert was refused. It is not
+	// read by anything that serves the cert.
+	certDataRejected = "acme.rejected"
 )
 
 // BadgerCertStore persists ACME-issued certs through the existing
@@ -91,9 +94,55 @@ func (s *BadgerCertStore) Set(ctx context.Context, host string, cert, key []byte
 	})
 }
 
-// Get returns (nil, nil, nil) when no cert exists for host. Callers
-// (the orchestrator's check-before-issue gate) rely on the (nil, nil)
-// sentinel rather than an error to keep the happy path clean.
+// Reject records reason beside any cert stored for host, leaving the cert
+// as it is.
+func (s *BadgerCertStore) Reject(ctx context.Context, host, reason string) error {
+	if host == "" {
+		return errors.New("acme: Reject: empty host")
+	}
+	name := certNameFor(host)
+	// The marker is added to the secret as it stands inside the update's
+	// transaction, so a Set racing it is never overwritten. UpdateIf writes
+	// next after check returns, so check fills it in.
+	next := &types.Secret{Name: name, Namespace: CertNamespace}
+	err := s.repo.UpdateIf(ctx, CertNamespace, name, next, func(cur *types.Secret) error {
+		data := make(map[string]string, len(cur.Data)+1)
+		for k, v := range cur.Data {
+			data[k] = v
+		}
+		data[certDataRejected] = reason
+		*next = *cur
+		next.Data = data
+		return nil
+	})
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("acme: record refusal for %q: %w", host, err)
+	}
+	return s.repo.Create(ctx, &types.Secret{
+		Name:      name,
+		Namespace: CertNamespace,
+		Type:      "static",
+		Data:      map[string]string{certDataRejected: reason},
+	})
+}
+
+// Rejection returns the reason Reject recorded for host, or "".
+func (s *BadgerCertStore) Rejection(ctx context.Context, host string) (string, error) {
+	sec, err := s.repo.Get(ctx, CertNamespace, certNameFor(host))
+	if errors.Is(err, store.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("acme: load cert for %q: %w", host, err)
+	}
+	return sec.Data[certDataRejected], nil
+}
+
+// Get returns (nil, nil, nil) when no cert exists for host, and an error
+// wrapping ErrEmptyCertRecord for a record missing its cert or key.
 func (s *BadgerCertStore) Get(ctx context.Context, host string) ([]byte, []byte, error) {
 	if host == "" {
 		return nil, nil, errors.New("acme: Get: empty host")
@@ -108,7 +157,7 @@ func (s *BadgerCertStore) Get(ctx context.Context, host string) ([]byte, []byte,
 	cert := []byte(sec.Data[certDataCert])
 	key := []byte(sec.Data[certDataKey])
 	if len(cert) == 0 || len(key) == 0 {
-		return nil, nil, nil
+		return nil, nil, fmt.Errorf("acme: cert for %q: %w", host, ErrEmptyCertRecord)
 	}
 	return cert, key, nil
 }
