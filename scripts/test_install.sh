@@ -38,7 +38,7 @@ rel=$work/rel/$version
 sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
 for s in install-server.sh install.sh install-cli.sh upgrade-server.sh; do
   sed -E -e "s#https://github.com/(runestack/rune|\\$\{REPO\})/releases/download/#file://$work/rel/#" \
-    -e "s#https://raw.githubusercontent.com/runestack/rune/dev/scripts/#file://$work/#" "$here/$s" > "$work/$s"
+    -e "s#https://raw.githubusercontent.com/runestack/rune/released/scripts/#file://$work/#" "$here/$s" > "$work/$s"
   grep -q "file://$work/" "$work/$s" || { echo "$s: download URL not found; the test would hit GitHub" >&2; exit 2; }
 done
 
