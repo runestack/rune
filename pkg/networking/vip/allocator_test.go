@@ -2,6 +2,7 @@ package vip
 
 import (
 	"context"
+	"errors"
 	"net"
 	"path/filepath"
 	"sync"
@@ -155,6 +156,64 @@ func TestRelease_CooldownThenReuse(t *testing.T) {
 	}
 	if !ip2.Equal(ip1) {
 		t.Fatalf("expected reuse of %s, got %s", ip1, ip2)
+	}
+	// A release left pending would free the IP again, under svc-2.
+	if _, pending := a.Status(); pending != 0 {
+		t.Fatalf("%d releases still pending", pending)
+	}
+}
+
+// A rollback can recreate a service under its old ID while its VIP waits to
+// be released. The service keeps the VIP, and no one else is given it.
+func TestAllocate_CancelsAPendingRelease(t *testing.T) {
+	a := newAllocator(t, "10.96.0.0/30") // one usable address
+	ctx := context.Background()
+	want, err := a.Allocate(ctx, "svc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Release("svc-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.Allocate(ctx, "svc-1"); err != nil || !got.Equal(want) {
+		t.Fatalf("Allocate = %v, %v, want %v", got, err, want)
+	}
+	a.flushReady(time.Now().Add(2 * ReleaseCooldown))
+	if got, err := a.Allocate(ctx, "svc-2"); err == nil {
+		t.Fatalf("svc-2 was given %v while svc-1 is using it", got)
+	}
+}
+
+// The second Release starts while the release worker is freeing the VIP, and
+// the VIP then goes to another service.
+func TestRelease_TwiceLeavesTheNextOwnerAlone(t *testing.T) {
+	a := newAllocator(t, "10.96.0.0/30") // one usable address
+	ctx := context.Background()
+	if _, err := a.Allocate(ctx, "svc-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Release("svc-1"); err != nil {
+		t.Fatal(err)
+	}
+	a.pendingMu.Lock()
+	second := make(chan error)
+	go func() { second <- a.Release("svc-1") }()
+	time.Sleep(50 * time.Millisecond)
+	if _, err := a.olog.Propose(ctx, &releaseOp{ServiceID: "svc-1"}); err != nil {
+		t.Fatal(err)
+	}
+	delete(a.pending, "svc-1")
+	a.pendingMu.Unlock()
+	if err := <-second; !errors.Is(err, ErrServiceNotAllocated) {
+		t.Errorf("second Release = %v, want ErrServiceNotAllocated", err)
+	}
+
+	if _, err := a.Allocate(ctx, "svc-2"); err != nil {
+		t.Fatal(err)
+	}
+	a.flushReady(time.Now().Add(2 * ReleaseCooldown))
+	if got, err := a.Allocate(ctx, "svc-3"); err == nil {
+		t.Fatalf("svc-3 was given %v, which svc-2 holds", got)
 	}
 }
 

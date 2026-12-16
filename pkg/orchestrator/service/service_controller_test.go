@@ -114,24 +114,6 @@ func TestGetServiceStatus(t *testing.T) {
 	assert.Equal(t, int64(0), status.ObservedGeneration, "Observed generation should be 0 initially")
 }
 
-// TestUpdateServiceStatus tests the UpdateServiceStatus method
-func TestUpdateServiceStatus(t *testing.T) {
-	ctx, testStore, _, _, controller := setupTestServiceController(t)
-
-	// Create a test service
-	service := createTestService(ctx, t, testStore, "test-service")
-
-	// Update service status
-	err := controller.UpdateServiceStatus(ctx, service, types.ServiceStatusRunning)
-	require.NoError(t, err, "UpdateServiceStatus should not return an error")
-
-	// Verify the status was updated in the store
-	var updatedService types.Service
-	err = testStore.Get(ctx, types.ResourceTypeService, service.Namespace, service.Name, &updatedService)
-	require.NoError(t, err, "Should be able to get updated service")
-	assert.Equal(t, types.ServiceStatusRunning, updatedService.Status, "Service status should be updated")
-}
-
 // TestGetServiceLogs tests the GetServiceLogs method
 func TestGetServiceLogs(t *testing.T) {
 	ctx, testStore, fakeInstanceController, _, controller := setupTestServiceController(t)
@@ -1277,4 +1259,32 @@ func TestRestartService_LeavesInstancesThatHadContainers(t *testing.T) {
 	require.NoError(t, testStore.Get(ctx, types.ResourceTypeInstance, inst.Namespace, inst.ID, &got))
 	assert.Equal(t, 3, got.CreateAttempts,
 		"an instance that had a container must not be re-armed; the generation restamp replaces it")
+}
+
+// A release waits for a service at scale 0 to have no live instances, so one
+// still being torn down counts and the records kept after one is gone don't.
+func TestGetServiceStatus_LiveInstances(t *testing.T) {
+	ctx, testStore, _, _, controller := setupTestServiceController(t)
+	svc := createTestService(ctx, t, testStore, "web")
+	svc.Metadata.Generation, svc.Metadata.ObservedGeneration = 3, 2
+	require.NoError(t, testStore.Update(ctx, types.ResourceTypeService, "default", "web", svc))
+
+	serviceControllerCreateTestInstance(ctx, t, testStore, "web", "gone", types.InstanceStatusDeleted)
+	kept := serviceControllerCreateTestInstance(ctx, t, testStore, "web", "kept", types.InstanceStatusFailed)
+	failedAt := time.Now()
+	kept.FailedAt = &failedAt
+	require.NoError(t, testStore.Update(ctx, types.ResourceTypeInstance, "default", kept.ID, kept))
+	serviceControllerCreateTestInstance(ctx, t, testStore, "other", "elsewhere", types.InstanceStatusRunning)
+
+	status, err := controller.GetServiceStatus(ctx, "default", "web")
+	require.NoError(t, err)
+	assert.Zero(t, status.LiveInstances)
+	assert.EqualValues(t, 3, status.Generation)
+	assert.EqualValues(t, 2, status.ObservedGeneration)
+
+	serviceControllerCreateTestInstance(ctx, t, testStore, "web", "draining", types.InstanceStatusTerminating)
+	serviceControllerCreateTestInstance(ctx, t, testStore, "web", "broken", types.InstanceStatusFailed)
+	status, err = controller.GetServiceStatus(ctx, "default", "web")
+	require.NoError(t, err)
+	assert.Equal(t, 2, status.LiveInstances)
 }

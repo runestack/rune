@@ -204,12 +204,8 @@ func (fo *FakeOrchestrator) ScaleService(ctx context.Context, namespace, name st
 }
 
 // UpdateService implements Orchestrator interface
-func (fo *FakeOrchestrator) UpdateService(ctx context.Context, service *types.Service) error {
-	fo.mu.Lock()
-	defer fo.mu.Unlock()
-	key := service.Namespace + "/" + service.Name
-	fo.services[key] = service
-	return nil
+func (fo *FakeOrchestrator) UpdateService(ctx context.Context, desired *types.Service, merge func(stored, next *types.Service) error) error {
+	return fo.UpdateServiceFunc(ctx, desired.Namespace, desired.Name, replaceWith(desired, merge))
 }
 
 // TombstoneOnDelete makes DeleteService stamp a deletion timestamp and
@@ -456,9 +452,13 @@ func (fo *FakeOrchestrator) GetServiceStatus(ctx context.Context, namespace, ser
 	if st == types.ServiceStatusPending {
 		st = types.ServiceStatusRunning
 	}
-	info := &types.ServiceStatusInfo{Status: st}
+	info := &types.ServiceStatusInfo{Status: st, DesiredInstances: svc.Scale}
 	if svc.Metadata != nil {
+		info.Generation = svc.Metadata.Generation
 		info.ObservedGeneration = svc.Metadata.ObservedGeneration
+		if svc.Status == types.ServiceStatusPending {
+			info.ObservedGeneration = info.Generation
+		}
 	}
 	return info, nil
 }

@@ -289,3 +289,36 @@ func TestCast_ClassCheckFailsOnAVolumeLookupError(t *testing.T) {
 	require.NoError(t, gerr)
 	assert.False(t, found, "nothing was recorded")
 }
+
+// An operator's delete lands inside a rollback's write, after it read the
+// service. The rollback must see it on the retry and leave the service
+// Deleted, not set it back to a status the dataplane serves.
+func TestRevert_ADeleteInsideItsWriteStands(t *testing.T) {
+	c, cs := newConflictController(t)
+	ctx := context.Background()
+	require.NoError(t, c.orch.CreateService(ctx, stateService("STABLE-ID", "nginx:1", 1)))
+
+	ref := svcRef("default", "web")
+	a := &applier{c: c, stamp: appStamp, p: Payloads{Services: map[string]*types.Service{
+		ref.Key(): stateService("FRESH", "nginx:2", 1),
+	}}}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref}))
+
+	cs.inject = func() {
+		var cur types.Service
+		require.NoError(t, cs.BadgerStore.UpdateFunc(ctx, types.ResourceTypeService, "default", "web", &cur, func() error {
+			now := time.Now()
+			cur.Metadata.DeletionTimestamp = &now
+			cur.Status = types.ServiceStatusDeleted
+			return nil
+		}))
+	}
+	require.NoError(t, a.Revert(ctx, ref))
+	require.Nil(t, cs.inject, "the delete never landed")
+
+	after, err := c.orch.GetService(ctx, "default", "web")
+	require.NoError(t, err)
+	require.NotNil(t, after.Metadata.DeletionTimestamp)
+	require.Equal(t, types.ServiceStatusDeleted, after.Status)
+	require.Equal(t, "nginx:2", after.Image, "a rollback has nothing to restore on a service that is going away")
+}

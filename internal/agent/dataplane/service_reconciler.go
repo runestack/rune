@@ -12,6 +12,12 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
+// vipHost puts service VIPs on this node's loopback.
+type vipHost interface {
+	add(net.IP) error
+	remove(net.IP)
+}
+
 // reconcileServicesFromStore registers VIP listeners for every
 // non-deleted service in the store. Called at dataplane start and on
 // each service watch event.
@@ -25,6 +31,9 @@ func (s *Subsystem) reconcileServicesFromStore(ctx context.Context) error {
 	}
 	for i := range services {
 		svc := services[i]
+		if svc.Status == types.ServiceStatusDeleted {
+			continue // still being torn down
+		}
 		if err := s.reconcileOneService(ctx, &svc, false); err != nil {
 			s.log.Warn("Initial service dataplane reconcile failed",
 				log.Str("namespace", svc.Namespace),
@@ -89,12 +98,10 @@ func (s *Subsystem) watchServicesWithBackoff(ctx context.Context) (<-chan store.
 func (s *Subsystem) handleServiceWatchEvent(ctx context.Context, ev store.WatchEvent) {
 	switch ev.Type {
 	case store.WatchEventDeleted:
-		svc, ok := ev.Resource.(*types.Service)
-		if !ok || svc == nil {
-			return
-		}
-		s.unregisterServiceDataplane(svc)
-		return
+		// The update that set ServiceStatusDeleted already unregistered it.
+		// Acting here could take down its replacement: the store emits after
+		// it commits, so a fast recreate's event can arrive before this one,
+		// and a rollback recreates a service with its old ID.
 	case store.WatchEventCreated, store.WatchEventUpdated:
 		svc, ok := ev.Resource.(*types.Service)
 		if !ok || svc == nil {
@@ -124,25 +131,71 @@ func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service,
 	// running instances egressing unpoliced.
 	s.syncPolicy(svc)
 	if len(svc.Ports) == 0 {
-		// No ports means no VIP listener, but the service can still be
-		// the *source* of egress-policied traffic — a worker with no
-		// inbound ports is exactly the shape that carries egress rules
-		// and no ingress.
+		// No ports means no VIP listener, including any it had before its
+		// ports were removed. Policy stays: the service can still be the
+		// *source* of egress-policied traffic — a worker with no inbound
+		// ports is exactly the shape that carries egress rules and no
+		// ingress.
+		s.closeServiceVIP(svc.ID)
 		return nil
 	}
-	hadVIP := svc.Discovery != nil && svc.Discovery.VIP != ""
-	if err := enrichServiceVIP(ctx, svc, s.cfg.VIPResolver); err != nil {
+	if svc.Discovery != nil && svc.Discovery.VIP != "" {
+		return s.registerServiceDataplane(svc)
+	}
+
+	// A watch event's service is shared with the store's other watchers.
+	withVIP := *svc
+	if svc.Discovery != nil {
+		discovery := *svc.Discovery
+		withVIP.Discovery = &discovery
+	}
+	if err := enrichServiceVIP(ctx, &withVIP, s.cfg.VIPResolver); err != nil {
 		return err
 	}
-	if backfillStore && !hadVIP && svc.Discovery != nil && svc.Discovery.VIP != "" && s.cfg.Store != nil {
-		if err := s.cfg.Store.Update(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc); err != nil {
+	if backfillStore && s.cfg.Store != nil {
+		live, held, err := s.storeVIP(ctx, &withVIP)
+		if err != nil {
+			// The service is still there, so it keeps the VIP. Its next
+			// update tries again.
 			s.log.Warn("Failed to backfill discovery.vip on service row",
 				log.Str("namespace", svc.Namespace),
 				log.Str("service", svc.Name),
 				log.Err(err))
+		} else if !live {
+			s.unregisterServiceDataplane(svc)
+			if held {
+				return nil
+			}
+			return s.cfg.VIPResolver.Release(svc.ID)
 		}
 	}
-	return s.registerServiceDataplane(svc)
+	return s.registerServiceDataplane(&withVIP)
+}
+
+// storeVIP records svc's VIP on its stored row and changes nothing else:
+// svc can be older than the row. live is false if the service has since been
+// deleted, is being deleted, or was replaced by another of the same name.
+// held is true if its row has a VIP: a rollback can undo a delete, and the
+// service then keeps that VIP.
+func (s *Subsystem) storeVIP(ctx context.Context, svc *types.Service) (live, held bool, err error) {
+	var stored types.Service
+	err = s.cfg.Store.UpdateFunc(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, &stored, func() error {
+		ours := stored.ID == svc.ID
+		live = ours && (stored.Metadata == nil || stored.Metadata.DeletionTimestamp == nil)
+		held = ours && stored.Discovery != nil && stored.Discovery.VIP != ""
+		if !live || held {
+			return store.ErrSkipUpdate
+		}
+		if stored.Discovery == nil {
+			stored.Discovery = &types.ServiceDiscovery{}
+		}
+		stored.Discovery.VIP = svc.Discovery.VIP
+		return nil
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return false, false, nil
+	}
+	return live, held, err
 }
 
 func (s *Subsystem) registerServiceDataplane(svc *types.Service) error {
@@ -213,20 +266,22 @@ func (s *Subsystem) unregisterServiceDataplane(svc *types.Service) {
 	if svc == nil {
 		return
 	}
-	s.svcRegMu.Lock()
-	vip, wasRegistered := s.svcRegistered[svc.ID]
-	if wasRegistered {
-		delete(s.svcRegistered, svc.ID)
-	} else if svc.Discovery != nil {
-		vip = svc.Discovery.VIP
-	}
-	s.svcRegMu.Unlock()
-
-	s.UnregisterService(svc.ID)
+	s.closeServiceVIP(svc.ID)
 	// The service is actually going away (not just being rebuilt), so
 	// this is the one place policy state should be dropped.
 	s.dropPolicy(svc.ID)
-	if wasRegistered && vip != "" && s.cfg.Mode == ModeProduction {
+}
+
+// closeServiceVIP closes the service's listeners and takes its VIP off this
+// node, if it has any. It keeps the service's policy.
+func (s *Subsystem) closeServiceVIP(serviceID string) {
+	s.svcRegMu.Lock()
+	vip := s.svcRegistered[serviceID]
+	delete(s.svcRegistered, serviceID)
+	s.svcRegMu.Unlock()
+
+	s.UnregisterService(serviceID)
+	if vip != "" && s.cfg.Mode == ModeProduction {
 		s.vipHost.remove(net.ParseIP(vip))
 	}
 }
