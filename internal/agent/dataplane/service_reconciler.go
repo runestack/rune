@@ -145,7 +145,7 @@ func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service,
 		return err
 	}
 	if backfillStore && s.cfg.Store != nil {
-		live, err := s.storeVIP(ctx, &withVIP)
+		live, held, err := s.storeVIP(ctx, &withVIP)
 		if err != nil {
 			// The service is still there, so it keeps the VIP. Its next
 			// update tries again.
@@ -154,13 +154,11 @@ func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service,
 				log.Str("service", svc.Name),
 				log.Err(err))
 		} else if !live {
-			if err := s.cfg.VIPResolver.ReleaseVIP(svc.ID); err != nil {
-				s.log.Warn("Failed to release the VIP of a deleted service",
-					log.Str("namespace", svc.Namespace),
-					log.Str("service", svc.Name),
-					log.Err(err))
+			s.unregisterServiceDataplane(svc)
+			if held {
+				return nil
 			}
-			return nil
+			return s.cfg.VIPResolver.Release(svc.ID)
 		}
 	}
 	return s.registerServiceDataplane(&withVIP)
@@ -169,11 +167,15 @@ func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service,
 // storeVIP records svc's VIP on its stored row and changes nothing else:
 // svc can be older than the row. live is false if the service has since been
 // deleted, is being deleted, or was replaced by another of the same name.
-func (s *Subsystem) storeVIP(ctx context.Context, svc *types.Service) (live bool, err error) {
+// held is true if its row has a VIP: a rollback can undo a delete, and the
+// service then keeps that VIP.
+func (s *Subsystem) storeVIP(ctx context.Context, svc *types.Service) (live, held bool, err error) {
 	var stored types.Service
 	err = s.cfg.Store.UpdateFunc(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, &stored, func() error {
-		live = stored.ID == svc.ID && (stored.Metadata == nil || stored.Metadata.DeletionTimestamp == nil)
-		if !live || (stored.Discovery != nil && stored.Discovery.VIP != "") {
+		ours := stored.ID == svc.ID
+		live = ours && (stored.Metadata == nil || stored.Metadata.DeletionTimestamp == nil)
+		held = ours && stored.Discovery != nil && stored.Discovery.VIP != ""
+		if !live || held {
 			return store.ErrSkipUpdate
 		}
 		if stored.Discovery == nil {
@@ -183,9 +185,9 @@ func (s *Subsystem) storeVIP(ctx context.Context, svc *types.Service) (live bool
 		return nil
 	})
 	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
+		return false, false, nil
 	}
-	return live, err
+	return live, held, err
 }
 
 func (s *Subsystem) registerServiceDataplane(svc *types.Service) error {

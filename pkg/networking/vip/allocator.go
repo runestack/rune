@@ -93,7 +93,7 @@ type Allocator struct {
 	loaded bool
 
 	// Pending releases waiting for the cooldown window to elapse.
-	// IP -> release-time. The release goroutine flushes them via Propose,
+	// service ID -> release-time. The release goroutine flushes them via Propose,
 	// holding pendingMu so an Allocate can't reclaim an IP mid-release.
 	// Lock pendingMu before mu.
 	pendingMu sync.Mutex
@@ -205,9 +205,7 @@ func (a *Allocator) Allocate(ctx context.Context, serviceID string) (net.IP, err
 	a.mu.RLock()
 	existing, ok := a.state.AllocatedVIPs[serviceID]
 	a.mu.RUnlock()
-	if ok {
-		delete(a.pending, existing)
-	}
+	delete(a.pending, serviceID)
 	a.pendingMu.Unlock()
 	if ok {
 		return net.ParseIP(existing), nil
@@ -236,17 +234,18 @@ func (a *Allocator) Allocate(ctx context.Context, serviceID string) (net.IP, err
 // This keeps Release synchronous-feeling for callers without
 // blocking shutdown.
 func (a *Allocator) Release(serviceID string) error {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
 	a.mu.RLock()
 	ip, ok := a.state.AllocatedVIPs[serviceID]
 	a.mu.RUnlock()
 	if !ok {
 		return ErrServiceNotAllocated
 	}
-	a.pendingMu.Lock()
-	if _, dup := a.pending[ip]; !dup {
-		a.pending[ip] = time.Now().Add(ReleaseCooldown)
+	if _, dup := a.pending[serviceID]; dup {
+		return nil
 	}
-	a.pendingMu.Unlock()
+	a.pending[serviceID] = time.Now().Add(ReleaseCooldown)
 	a.log.Info("VIP scheduled for release",
 		log.Str("service_id", serviceID), log.Str("vip", ip),
 		log.Duration("cooldown", ReleaseCooldown))
@@ -323,17 +322,17 @@ func (a *Allocator) releaseWorker() {
 func (a *Allocator) flushReady(now time.Time) {
 	a.pendingMu.Lock()
 	defer a.pendingMu.Unlock()
-	for ip, t := range a.pending {
+	for serviceID, t := range a.pending {
 		if now.Before(t) {
 			continue
 		}
-		if _, err := a.olog.Propose(a.ctx, &releaseOp{IP: ip}); err != nil {
+		if _, err := a.olog.Propose(a.ctx, &releaseOp{ServiceID: serviceID}); err != nil {
 			a.log.Warn("vip: release propose failed; will retry",
-				log.Str("vip", ip), log.Err(err))
+				log.Str("service_id", serviceID), log.Err(err))
 			// Left in pending, so the next tick tries again.
 			continue
 		}
-		delete(a.pending, ip)
+		delete(a.pending, serviceID)
 	}
 }
 
@@ -442,20 +441,13 @@ func (a *Allocator) applyRelease(tx orderedlog.Txn, op orderedlog.Op) ([]ordered
 	if err != nil {
 		return nil, err
 	}
-	// Find serviceID owning this IP and drop it.
-	var owner string
-	for sid, vip := range cur.AllocatedVIPs {
-		if vip == ro.IP {
-			owner = sid
-			break
-		}
-	}
-	if owner == "" {
-		// Already released or unknown IP. Idempotent no-op.
+	ip, ok := cur.AllocatedVIPs[ro.ServiceID]
+	if !ok {
+		// Already released. Idempotent no-op.
 		return nil, nil
 	}
-	delete(cur.AllocatedVIPs, owner)
-	cur.FreeList = append(cur.FreeList, ro.IP)
+	delete(cur.AllocatedVIPs, ro.ServiceID)
+	cur.FreeList = append(cur.FreeList, ip)
 
 	muts, err := saveStateTxn(tx, cur)
 	if err != nil {

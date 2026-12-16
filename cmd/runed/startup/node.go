@@ -129,7 +129,7 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		dp, derr := dataplane.New(dataplane.Config{
 			OrderedLog:        olog,
 			Store:             stateStore,
-			VIPResolver:       dataplane.FuncVIPResolver{Fn: vipAllocator.Allocate, Release: vipAllocator.Release},
+			VIPResolver:       vipAllocator,
 			Node:              dataplane.StaticNodeID(a.Identity().NodeID),
 			Mode:              dpMode,
 			ReservedHostPorts: reservedPorts,
