@@ -435,6 +435,32 @@ func metaOf(svc *types.Service) serviceMeta {
 	return m
 }
 
+// sourcePolicy returns the policy of the service a local container belongs
+// to. exists is false if there is no such service: a container that failed to
+// stop can outlive its service, and has no policy left to hold it back.
+func (s *Subsystem) sourcePolicy(src types.NamespacedName) (compiled *policy.Compiled, exists bool) {
+	s.policyMu.RLock()
+	id, known := s.serviceByName[src]
+	compiled = s.policies[id]
+	s.policyMu.RUnlock()
+	// Containers from before these labels existed can't be matched.
+	if known || s.cfg.Store == nil || src.Namespace == "" || src.Name == "" {
+		return compiled, true
+	}
+	// A service can be new enough that its event hasn't arrived yet.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var svc types.Service
+	if err := s.cfg.Store.Get(ctx, types.ResourceTypeService, src.Namespace, src.Name, &svc); err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			s.log.Warn("Failed to look up the service a connection came from; refusing the connection",
+				log.Str("namespace", src.Namespace), log.Str("service", src.Name), log.Err(err))
+		}
+		return nil, false
+	}
+	return policy.Compile(&svc), true
+}
+
 // evaluatePolicy is the closure handed to the proxy manager. It
 // resolves the source IP to identity via the LocalInstances table,
 // checks the *source* service's egress policy against the dial target
@@ -451,14 +477,21 @@ func (s *Subsystem) evaluatePolicy(serviceID string, srcIP, dstIP net.IP, port i
 	s.policyMu.RLock()
 	dstPolicy := s.policies[serviceID]
 	dst := s.svcMeta[serviceID]
+	s.policyMu.RUnlock()
 	var srcPolicy *policy.Compiled
 	if peer.SameNode && peer.Identity != nil {
-		srcPolicy = s.policies[s.serviceByName[types.NamespacedName{
-			Namespace: peer.Identity.Namespace,
-			Name:      peer.Identity.Service,
-		}]]
+		src := types.NamespacedName{Namespace: peer.Identity.Namespace, Name: peer.Identity.Service}
+		var exists bool
+		if srcPolicy, exists = s.sourcePolicy(src); !exists {
+			return policy.Result{
+				Decision:    policy.DecisionDeny,
+				Reason:      policy.ReasonDeniedSourceGone,
+				MatchedRule: -1,
+				Direction:   policy.DirectionEgress,
+				PolicyOwner: src,
+			}
+		}
 	}
-	s.policyMu.RUnlock()
 
 	if peer.Identity == nil || !peer.SameNode {
 		// No identity means no egress rules are applied at all — this
