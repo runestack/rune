@@ -401,23 +401,27 @@ func (b *BadgerBackend) removeSub(s *subscription) {
 	if b.subs != nil {
 		delete(b.subs, s)
 	}
+	// Ends the watcher's goroutine when it is publish dropping it: the
+	// watcher's own context may live as long as the process.
+	s.cancel()
 	// Also when a concurrent Close() has already nilled b.subs: a watcher
 	// ranging over a channel that never closes would hang on shutdown.
 	s.close()
 }
 
 // backfill drains events strictly greater than from up to the current head
-// into sub. It reports false when they did not all fit. Caller MUST hold
-// b.proposeMu.
+// into sub. It reports false when they did not all fit, and ErrCompacted
+// when some are no longer retained. Caller MUST hold b.proposeMu.
 func (b *BadgerBackend) backfill(sub *subscription, from uint64) (complete bool, err error) {
 	if from >= b.lastSeq.Load() {
 		return true, nil
 	}
 	complete = true
+	next := from + 1
 	err = b.db.View(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
 		defer it.Close()
-		start := eventKey(from + 1)
+		start := eventKey(next)
 		for it.Seek(start); it.ValidForPrefix([]byte(eventKeyPrefix)); it.Next() {
 			item := it.Item()
 			var ev Event
@@ -426,10 +430,19 @@ func (b *BadgerBackend) backfill(sub *subscription, from uint64) (complete bool,
 			}); err != nil {
 				return fmt.Errorf("orderedlog: decode backfill event: %w", err)
 			}
+			// Retention deletes in batches and moves minSeq only at the end,
+			// so the events after from can be gone already.
+			if ev.Seq != next {
+				return ErrCompacted
+			}
+			next++
 			if !sub.deliver(ev) {
 				complete = false
 				return nil
 			}
+		}
+		if next <= b.lastSeq.Load() {
+			return ErrCompacted
 		}
 		return nil
 	})

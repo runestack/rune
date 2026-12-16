@@ -501,7 +501,13 @@ func TestWatch_LongHistoryHasNoGap(t *testing.T) {
 	for last < total {
 		ch, err := be.Watch(t.Context(), last)
 		require.NoError(t, err)
-		propose() // published while this watch may be incomplete
+		// Make room first: a watch that went live after filling its buffer
+		// would take this event and show the hole.
+		ev, ok := <-ch
+		require.True(t, ok)
+		require.Equal(t, last+1, ev.Seq)
+		last = ev.Seq
+		propose()
 		total++
 		for last < total {
 			ev, ok := <-ch
@@ -511,5 +517,51 @@ func TestWatch_LongHistoryHasNoGap(t *testing.T) {
 			require.Equal(t, last+1, ev.Seq)
 			last = ev.Seq
 		}
+	}
+}
+
+// Pruning deletes first and moves minSeq last. A watch in between must not
+// start at whatever event is left.
+func TestWatch_ErrCompactedDuringPrune(t *testing.T) {
+	for name, left := range map[string]uint64{"more left than the buffer holds": 10, "none left": 100} {
+		t.Run(name, func(t *testing.T) {
+			be, db := newTestBackend(t)
+			for range 100 {
+				_, err := be.Propose(context.Background(), &putOp{Key: "k", Value: "v"})
+				require.NoError(t, err)
+			}
+			require.NoError(t, db.Update(func(txn *badger.Txn) error {
+				for seq := uint64(1); seq <= left; seq++ {
+					if err := txn.Delete(eventKey(seq)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+			_, err := be.Watch(t.Context(), 3)
+			require.ErrorIs(t, err, ErrCompacted)
+		})
+	}
+}
+
+// Dropping a watcher ends its goroutine, however long its context lives.
+func TestWatch_DroppedWatcherIsReleased(t *testing.T) {
+	be, _ := newTestBackend(t)
+	_, err := be.Watch(t.Context(), 0)
+	require.NoError(t, err)
+	var sub *subscription
+	be.subsMu.Lock()
+	for s := range be.subs {
+		sub = s
+	}
+	be.subsMu.Unlock()
+	released := make(chan struct{})
+	cancel := sub.cancel
+	sub.cancel = sync.OnceFunc(func() { cancel(); close(released) })
+	be.removeSub(sub)
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not released")
 	}
 }
