@@ -1,0 +1,151 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/runestack/rune/pkg/api/generated"
+	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// tokenServer issues "new-token" for every command that takes --out-file, and
+// counts the calls that change something.
+type tokenServer struct {
+	generated.UnimplementedAdminServiceServer
+	generated.UnimplementedAuthServiceServer
+	refuse bool
+	calls  int
+}
+
+func (s *tokenServer) call() error {
+	s.calls++
+	if s.refuse {
+		return status.Error(codes.FailedPrecondition, "refused")
+	}
+	return nil
+}
+
+func (s *tokenServer) AdminBootstrap(context.Context, *generated.AdminBootstrapRequest) (*generated.AdminBootstrapResponse, error) {
+	return &generated.AdminBootstrapResponse{TokenSecret: "new-token"}, s.call()
+}
+
+func (s *tokenServer) UserCreate(context.Context, *generated.UserCreateRequest) (*generated.UserCreateResponse, error) {
+	return &generated.UserCreateResponse{}, s.call()
+}
+
+func (s *tokenServer) CreateToken(context.Context, *generated.CreateTokenRequest) (*generated.CreateTokenResponse, error) {
+	return &generated.CreateTokenResponse{Secret: "new-token"}, s.call()
+}
+
+func startTokenServer(t *testing.T) *tokenServer {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv, g := &tokenServer{}, grpc.NewServer()
+	generated.RegisterAdminServiceServer(g, srv)
+	generated.RegisterAuthServiceServer(g, srv)
+	go func() { _ = g.Serve(lis) }()
+	t.Cleanup(g.Stop)
+
+	writeCLIConfig(t, "current-context: test\ncontexts:\n  test:\n    server: "+lis.Addr().String()+"\n")
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	return srv
+}
+
+func TestOutFileIsOpenedBeforeTheTokenIsIssued(t *testing.T) {
+	commands := map[string]func(out string) *cobra.Command{
+		"bootstrap": func(out string) *cobra.Command {
+			c := newAdminBootstrapCmd()
+			c.SetArgs([]string{"--out-file", out})
+			return c
+		},
+		"token create": func(out string) *cobra.Command {
+			c := newAdminTokenCreateCmd()
+			c.SetArgs([]string{"--name", "x", "--out-file", out})
+			return c
+		},
+		"service create": func(out string) *cobra.Command {
+			c := newAdminServiceCreateCmd()
+			c.SetArgs([]string{"x", "--out-file", out})
+			return c
+		},
+	}
+	for name, command := range commands {
+		t.Run(name, func(t *testing.T) {
+			run := func(out string) error {
+				c := command(out)
+				c.SilenceUsage, c.SilenceErrors = true, true
+				c.SetOut(&bytes.Buffer{})
+				return c.Execute()
+			}
+			dir := t.TempDir()
+
+			t.Run("creates the directory", func(t *testing.T) {
+				startTokenServer(t)
+				out := filepath.Join(dir, "new", "token")
+				require.NoError(t, run(out))
+				requireFile(t, out, "new-token")
+				fi, err := os.Stat(out)
+				require.NoError(t, err)
+				require.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+			})
+
+			t.Run("asks the server for nothing if it can't write", func(t *testing.T) {
+				srv := startTokenServer(t)
+				require.Error(t, run(dir), "a directory is not a file")
+				require.Zero(t, srv.calls)
+			})
+
+			t.Run("leaves no file if the server refuses", func(t *testing.T) {
+				srv := startTokenServer(t)
+				srv.refuse = true
+				out := filepath.Join(dir, "refused")
+				require.ErrorContains(t, run(out), "refused")
+				require.NoFileExists(t, out)
+			})
+
+			t.Run("keeps an existing token if the server refuses", func(t *testing.T) {
+				srv := startTokenServer(t)
+				srv.refuse = true
+				out := filepath.Join(dir, "existing")
+				require.NoError(t, os.WriteFile(out, []byte("a longer, older token"), 0o600))
+				require.Error(t, run(out))
+				requireFile(t, out, "a longer, older token")
+
+				srv.refuse = false
+				require.NoError(t, run(out))
+				requireFile(t, out, "new-token")
+			})
+		})
+	}
+}
+
+func TestSecretFilePrintsTheSecretItCannotWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	out, err := openSecretFile(path)
+	require.NoError(t, err)
+	require.NoError(t, out.f.Close()) // every write now fails
+
+	var printed bytes.Buffer
+	require.ErrorContains(t, out.save("new-token", &printed), path)
+	require.Equal(t, "new-token\n", printed.String())
+	out.discard()
+	require.NoFileExists(t, path)
+}
+
+func requireFile(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, want, string(got))
+}
