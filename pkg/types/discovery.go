@@ -243,6 +243,11 @@ type Endpoint struct {
 	// Protocol for this endpoint
 	Protocol string `json:"protocol,omitempty" yaml:"protocol,omitempty"`
 
+	// Ports are the service's ports as they were when the instance was
+	// created. During a rollout they can differ from the service's own.
+	// Empty if the instance's record has none.
+	Ports []ServicePort `json:"ports,omitempty" yaml:"ports,omitempty"`
+
 	// Endpoint-specific metadata
 	Metadata map[string]string `json:"metadata,omitempty" yaml:"metadata,omitempty"`
 
@@ -251,6 +256,25 @@ type Endpoint struct {
 
 	// Last health check timestamp
 	LastCheck time.Time `json:"lastCheck,omitempty" yaml:"lastCheck,omitempty"`
+}
+
+// TargetPortFor returns the port to dial on this endpoint for the service
+// port p. It goes by the ports the instance was created with, because a
+// rollout can change p.TargetPort while older instances still serve. A port
+// is matched by name, then by number if it was renamed; one the instance
+// doesn't know uses p's own targetPort.
+func (e Endpoint) TargetPortFor(p ServicePort) int {
+	for _, own := range e.Ports {
+		if p.Name != "" && own.Name == p.Name && own.sameProtocol(p) {
+			return own.containerPort()
+		}
+	}
+	for _, own := range e.Ports {
+		if own.Port == p.Port && own.sameProtocol(p) {
+			return own.containerPort()
+		}
+	}
+	return p.containerPort()
 }
 
 // GatewaySpec represents the YAML specification for a gateway.
