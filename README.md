@@ -74,9 +74,11 @@ rune version
 
 #### Scripted upgrade (recommended)
 ```bash
-# Upgrade runed on the server to v0.0.1-dev.10 (keeps config/data)
-curl -fsSL https://raw.githubusercontent.com/runestack/rune/master/scripts/install-server.sh \
-| sudo bash -s -- --version v0.0.1-dev.10 --skip-docker
+# Swaps the binaries, restarts runed, and rolls back if it doesn't stay up.
+# Keeps config and data.
+VER=v0.0.1-dev.151
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/upgrade-server.sh" \
+| sudo bash -s -- --version "$VER"
 ```
 
 #### Manual binary swap
