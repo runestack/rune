@@ -12,12 +12,14 @@ import (
 func TestProblemsIn(t *testing.T) {
 	log := "Using config file: {tmp}/runefile.toml\n" +
 		`{"level":"INFO","message":"started","timestamp":"t0"}` +
-		`{"level":"ERROR","message":"pull failed","error":"a {brace}","timestamp":"t1"}` +
+		`{"level":"ERROR","message":"pull failed","error":"a {brace}","duration":118666,"timestamp":"t1"}` +
 		"panic: {\n" +
 		`{"level":"WARN","message":"slow","timestamp":"t2"}` +
-		`{"level":"ERROR","message":"pull failed","error":"a {brace}","timestamp":"t3"}`
-	want := `t1 {"error":"a {brace}","level":"ERROR","message":"pull failed"} (2 times)` + "\n" +
-		`t2 {"level":"WARN","message":"slow"}` + "\n"
+		`{"level":"ERROR","message":"pull failed","error":"a {brace}","duration":97201,"timestamp":"t3"}` +
+		`{"level":"ERROR","message":"pull failed","error":"another","duration":5,"timestamp":"t4"}`
+	want := `t1 {"duration":118666,"error":"a {brace}","level":"ERROR","message":"pull failed"} (2 times)` + "\n" +
+		`t2 {"level":"WARN","message":"slow"}` + "\n" +
+		`t4 {"duration":5,"error":"another","level":"ERROR","message":"pull failed"}` + "\n"
 	if got := problemsIn(log); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}

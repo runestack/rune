@@ -6,6 +6,7 @@ package harness
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -16,39 +17,48 @@ const maxProblems = 100
 // that recurs every few seconds can't push the others out.
 func problemsIn(log string) string {
 	type problem struct {
-		at    string
+		text  string
 		count int
 	}
 	seen := map[string]*problem{}
-	var order []string
-	for _, entry := range logEntries(log) {
-		level, _ := entry["level"].(string)
-		if level != "WARN" && level != "ERROR" && level != "FATAL" {
-			continue
+	var order []*problem
+	eachLogEntry(log, func(entry map[string]any) {
+		switch entry["level"] {
+		case "WARN", "ERROR", "FATAL":
+		default:
+			return
 		}
 		at, _ := entry["timestamp"].(string)
 		delete(entry, "timestamp")
 		text, err := json.Marshal(entry)
 		if err != nil {
-			continue
+			return
 		}
-		key := string(text)
-		if p := seen[key]; p != nil {
+		// Durations and counters differ between repeats of the same problem.
+		maps.DeleteFunc(entry, func(_ string, v any) bool {
+			_, number := v.(json.Number)
+			return number
+		})
+		key, err := json.Marshal(entry)
+		if err != nil {
+			return
+		}
+		if p := seen[string(key)]; p != nil {
 			p.count++
-			continue
+			return
 		}
-		seen[key] = &problem{at: at, count: 1}
-		order = append(order, key)
-	}
+		p := &problem{text: at + " " + string(text), count: 1}
+		seen[string(key)] = p
+		order = append(order, p)
+	})
 
 	var b strings.Builder
-	for i, key := range order {
+	for i, p := range order {
 		if i == maxProblems {
 			fmt.Fprintf(&b, "… and %d more\n", len(order)-maxProblems)
 			break
 		}
-		p := seen[key]
-		fmt.Fprintf(&b, "%s %s", p.at, key)
+		b.WriteString(p.text)
 		if p.count > 1 {
 			fmt.Fprintf(&b, " (%d times)", p.count)
 		}
@@ -57,23 +67,23 @@ func problemsIn(log string) string {
 	return b.String()
 }
 
-// logEntries decodes the JSON entries in a log. runed writes them without
+// eachLogEntry calls f with each JSON entry in a log. runed writes them without
 // newlines, and other output can sit between them, so this can't go by line.
-func logEntries(log string) []map[string]any {
-	var entries []map[string]any
+func eachLogEntry(log string, f func(map[string]any)) {
 	for {
 		start := strings.IndexByte(log, '{')
 		if start < 0 {
-			return entries
+			return
 		}
 		log = log[start:]
 		dec := json.NewDecoder(strings.NewReader(log))
+		dec.UseNumber()
 		var entry map[string]any
 		if err := dec.Decode(&entry); err != nil {
 			log = log[1:]
 			continue
 		}
-		entries = append(entries, entry)
+		f(entry)
 		log = log[dec.InputOffset():]
 	}
 }
