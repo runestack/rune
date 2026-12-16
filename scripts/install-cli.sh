@@ -10,7 +10,7 @@ set -eu
 REPO="runestack/rune"
 RUNE_VERSION=""
 FROM_SOURCE=false
-BRANCH="master"
+BRANCH="dev"
 INSTALL_DIR="/usr/local/bin"
 FORCE=true
 
@@ -43,7 +43,7 @@ Usage: $0 [--version vX.Y.Z | --from-source] [--branch NAME] [--install-dir PATH
 Options:
   --version vX.Y.Z   Install from GitHub release tag (preferred)
   --from-source      Build from source if no release is specified
-  --branch NAME      Git branch to clone when building from source (default: master)
+  --branch NAME      Git branch to clone when building from source (default: dev)
   --install-dir PATH Install directory (default: /usr/local/bin)
   --force            Force overwrite if binary exists
   -h, --help         Show help
