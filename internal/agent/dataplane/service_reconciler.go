@@ -12,6 +12,12 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
+// vipHost puts service VIPs on this node's loopback.
+type vipHost interface {
+	add(net.IP) error
+	remove(net.IP)
+}
+
 // reconcileServicesFromStore registers VIP listeners for every
 // non-deleted service in the store. Called at dataplane start and on
 // each service watch event.
@@ -125,10 +131,12 @@ func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service,
 	// running instances egressing unpoliced.
 	s.syncPolicy(svc)
 	if len(svc.Ports) == 0 {
-		// No ports means no VIP listener, but the service can still be
-		// the *source* of egress-policied traffic — a worker with no
-		// inbound ports is exactly the shape that carries egress rules
-		// and no ingress.
+		// No ports means no VIP listener, including any it had before its
+		// ports were removed. Policy stays: the service can still be the
+		// *source* of egress-policied traffic — a worker with no inbound
+		// ports is exactly the shape that carries egress rules and no
+		// ingress.
+		s.closeServiceVIP(svc.ID)
 		return nil
 	}
 	hadVIP := svc.Discovery != nil && svc.Discovery.VIP != ""
@@ -214,20 +222,22 @@ func (s *Subsystem) unregisterServiceDataplane(svc *types.Service) {
 	if svc == nil {
 		return
 	}
-	s.svcRegMu.Lock()
-	vip, wasRegistered := s.svcRegistered[svc.ID]
-	if wasRegistered {
-		delete(s.svcRegistered, svc.ID)
-	} else if svc.Discovery != nil {
-		vip = svc.Discovery.VIP
-	}
-	s.svcRegMu.Unlock()
-
-	s.UnregisterService(svc.ID)
+	s.closeServiceVIP(svc.ID)
 	// The service is actually going away (not just being rebuilt), so
 	// this is the one place policy state should be dropped.
 	s.dropPolicy(svc.ID)
-	if wasRegistered && vip != "" && s.cfg.Mode == ModeProduction {
+}
+
+// closeServiceVIP closes the service's listeners and takes its VIP off this
+// node, if it has any. It keeps the service's policy.
+func (s *Subsystem) closeServiceVIP(serviceID string) {
+	s.svcRegMu.Lock()
+	vip := s.svcRegistered[serviceID]
+	delete(s.svcRegistered, serviceID)
+	s.svcRegMu.Unlock()
+
+	s.UnregisterService(serviceID)
+	if vip != "" && s.cfg.Mode == ModeProduction {
 		s.vipHost.remove(net.ParseIP(vip))
 	}
 }

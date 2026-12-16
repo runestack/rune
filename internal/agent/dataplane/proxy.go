@@ -272,6 +272,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 			return nil, err
 		}
 		l.udp = pc
+		l.wg.Add(1)
 		go l.serveUDP()
 	} else {
 		nl, err := net.Listen("tcp", addr)
@@ -279,6 +280,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 			return nil, err
 		}
 		l.tcp = nl
+		l.wg.Add(1)
 		go l.serveTCP()
 	}
 	pm.cfg.Logger.Info("proxy listener opened",
@@ -341,7 +343,9 @@ type listener struct {
 	stop     chan struct{}
 
 	active int64 // active connections (atomic)
-	wg     sync.WaitGroup
+	// wg counts the accept loop too, so shutdown can't miss a connection it
+	// accepted just before closing.
+	wg sync.WaitGroup
 }
 
 func (l *listener) activeConns() int64 { return atomic.LoadInt64(&l.active) }
@@ -375,6 +379,7 @@ func (l *listener) shutdown(drain time.Duration) {
 
 // serveTCP is the per-listener accept loop.
 func (l *listener) serveTCP() {
+	defer l.wg.Done()
 	for {
 		conn, err := l.tcp.Accept()
 		if err != nil {
@@ -521,6 +526,7 @@ func closeWrite(c net.Conn) error {
 // state (no source-IP affinity) — the spec deliberately starts
 // stateless.
 func (l *listener) serveUDP() {
+	defer l.wg.Done()
 	buf := make([]byte, 64*1024)
 	for {
 		n, src, err := l.udp.ReadFrom(buf)
