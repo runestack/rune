@@ -15,6 +15,7 @@ import (
 	"crypto/x509"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,6 +146,9 @@ func New(cfg Config) *Controller {
 // container IPs after restarts. The dataplane cache is keyed by
 // service ID; when no VIP is assigned yet, it falls back to the first
 // healthy cached endpoint for that ID.
+//
+// port is the service's port. The VIP listens on it; a container listens on
+// its targetPort.
 func (c *Controller) Resolve(namespace, service string, port int) (string, bool) {
 	if service == "" || port == 0 {
 		return "", false
@@ -171,6 +175,9 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	}
 	ep := eps[0]
 	dialPort := ep.Port
+	if p := tcpPort(svc, port); p != nil {
+		dialPort = p.TargetPort
+	}
 	if dialPort == 0 {
 		dialPort = port
 	}
@@ -255,7 +262,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 		if s.Expose == nil || s.Expose.Host == "" {
 			continue
 		}
-		port := primaryServicePort(s)
+		port := exposedPort(s)
 		if port == 0 {
 			continue
 		}
@@ -590,15 +597,29 @@ func parseAllowCIDRs(cidrs []string, host string, logger log.Logger) []*net.IPNe
 	return out
 }
 
-func primaryServicePort(s *types.Service) int {
+// exposedPort returns the service port that expose.port names, by name or
+// number. Only a castfile is checked for naming one it declares, so otherwise
+// it returns the first.
+func exposedPort(s *types.Service) int {
 	if len(s.Ports) == 0 {
 		return 0
 	}
-	p := s.Ports[0]
-	if p.TargetPort != 0 {
-		return p.TargetPort
+	for _, p := range s.Ports {
+		if p.Name == s.Expose.Port || strconv.Itoa(p.Port) == s.Expose.Port {
+			return p.Port
+		}
 	}
-	return p.Port
+	return s.Ports[0].Port
+}
+
+// tcpPort returns the declared TCP port with this number, or nil.
+func tcpPort(s *types.Service, port int) *types.ServicePort {
+	for i := range s.Ports {
+		if p := &s.Ports[i]; p.Port == port && !strings.EqualFold(p.Protocol, "udp") {
+			return p
+		}
+	}
+	return nil
 }
 
 func sameSet(a, b map[string]struct{}) bool {
