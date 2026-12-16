@@ -15,7 +15,7 @@ GRPC_PORT=7863
 HTTP_PORT=7861
 RUNE_VERSION=""
 FROM_SOURCE=false
-BRANCH="master"
+BRANCH="dev"
 SKIP_DOCKER=false
 EDGE=false
 ACME_EMAIL=""
@@ -26,27 +26,29 @@ die() { echo "[install-server] ERROR: $*" >&2; exit 1; }
 
 usage() {
   cat <<USAGE
-Usage: $0 [--version vX.Y.Z | --from-source] [--branch NAME] [--grpc-port N] [--http-port N] [--skip-docker]
-           [--edge] [--acme-email EMAIL] [--cluster-cidr CIDR]
+Usage: install-server.sh [--version vX.Y.Z | --from-source [--branch NAME]] [--grpc-port N] [--http-port N]
+                         [--skip-docker] [--edge] [--acme-email EMAIL] [--cluster-cidr CIDR]
 Options:
-  --version vX.Y.Z      Install from GitHub release tag (preferred)
-  --from-source         Build from source if no release is specified
-  --branch NAME         Git branch to clone when building from source (default: master)
+  --version vX.Y.Z      Release to install (default: the latest)
+  --from-source         Build from source instead of installing a release
+  --branch NAME         Git branch to build from source (default: dev)
   --grpc-port N         gRPC port (default: 7863)
   --http-port N         HTTP port (default: 7861)
   --skip-docker         Skip Docker installation (assume already installed)
-  --edge                Configure as edge node: sets node.role=edge in runefile.toml
-                        and grants cap_net_bind_service so runed can bind :80/:443
+  --edge                Configure as edge node: sets node.role=edge in runefile.toml,
+                        so runed serves the ingress on :80/:443
   --acme-email EMAIL    ACME / Let's Encrypt contact email (writes [acme].email)
   --cluster-cidr CIDR   Cluster CIDR for the networking layer (default: 10.96.0.0/16)
   -h, --help            Show help
 
-This installer sets up the complete Rune server environment including Docker.
-For CLI-only installation, use: curl -fsSL https://rune.sh/install-cli.sh | bash
+The ports, --edge, --acme-email and --cluster-cidr only shape a new runefile;
+an existing one is left untouched.
+
+This installs the whole server, Docker included. For the CLI only:
+  curl -fsSL https://get.runestack.io | sh
 
 Example (edge node with ACME):
-  curl -fsSL https://rune.sh/install-server.sh | bash -s -- \
-    --version v0.0.1-dev.18 --edge --acme-email you@example.com
+  curl -fsSL https://install.runestack.io | sudo sh -s -- --edge --acme-email you@example.com
 USAGE
 }
 
@@ -155,17 +157,30 @@ ensure_user() {
   fi
 }
 
+# resolve_latest prints the newest release tag, prereleases included: every
+# release so far is one, so GitHub's releases/latest has nothing to return.
+resolve_latest() {
+  local tag
+  tag=$(curl -fsSL "https://api.github.com/repos/runestack/rune/releases?per_page=1" 2>/dev/null |
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1) || true
+  [ -n "$tag" ] || die "could not resolve the latest release (GitHub API unreachable or rate-limited). Pass --version vX.Y.Z."
+  echo "$tag"
+}
+
 install_from_release() {
-  local arch url tmp
+  local arch asset base tmp want have
   arch=$(arch_normalize)
+  asset="rune_linux_${arch}.tar.gz"
+  base="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}"
   tmp=$(mktemp -d)
-  url="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}/rune_linux_${arch}.tar.gz"
-  log "Downloading $url"
-  
-  if ! curl -fsSL -o "$tmp/rune.tgz" "$url"; then
-    die "Failed to download release from $url"
-  fi
-  
+  log "Downloading $base/$asset"
+  curl -fsSL -o "$tmp/rune.tgz" "$base/$asset" || die "Failed to download $base/$asset"
+  curl -fsSL -o "$tmp/checksums.txt" "$base/checksums.txt" || die "Failed to download $base/checksums.txt"
+  want=$(awk -v asset="$asset" '$2 ~ ("(^|/|[*])" asset "$") { print $1; exit }' "$tmp/checksums.txt")
+  have=$(sha256sum "$tmp/rune.tgz" | awk '{ print $1 }')
+  [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
+  [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
+
   tar -C /usr/local/bin -xzf "$tmp/rune.tgz" rune runed
   rm -rf "$tmp"
   log "Installed Rune binaries from release ${RUNE_VERSION}"
@@ -272,7 +287,7 @@ setup_cli_access() {
   fi
 }
 
-# >>> runed checks: identical in install.sh, install-server.sh and
+# >>> runed checks: identical in install-server.sh and
 # upgrade-server.sh, which are each fetched on their own.
 # scripts/test_install.sh fails if they differ.
 
@@ -346,9 +361,13 @@ require_runed_up() {
     log "✅ runed is running and listening on gRPC port $port"
     return 0
   fi
-  echo "--- last runed journal lines" >&2
-  journalctl -u runed --no-pager -n 30 >&2 || true
-  die "runed did not stay up on gRPC port $port (runefile: $1). See the journal lines above."
+  # The errors first: runed logs dozens of shutdown lines after the one that
+  # says why it is stopping.
+  echo "--- runed's last errors" >&2
+  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|ERROR|FATAL|panic:' | tail -n 5 >&2 || true
+  echo "--- last journal lines (journalctl -u runed for more)" >&2
+  journalctl -u runed --no-pager -n 15 >&2 || true
+  die "runed did not stay up on gRPC port $port (runefile: $1). See its log lines above."
 }
 # <<< runed checks
 
@@ -411,6 +430,19 @@ EOF
   log "Wrote $RUNEFILE (role=$role, cluster_cidr=$CLUSTER_CIDR${ACME_EMAIL:+, acme_email=$ACME_EMAIL})"
 }
 
+# set_file_caps gives runed a file capability for :80/:443 only under a unit
+# from before AmbientCapabilities. Under any other unit a file capability makes
+# the kernel drop the ambient ones, and runed can no longer create service VIPs.
+set_file_caps() {
+  command -v setcap >/dev/null 2>&1 || return 0
+  if systemctl cat runed | grep -q '^AmbientCapabilities='; then
+    setcap -r /usr/local/bin/runed 2>/dev/null || true
+  elif [ "$EDGE" = true ]; then
+    setcap 'cap_net_bind_service=+ep' /usr/local/bin/runed
+    log "Granted cap_net_bind_service to runed: its unit has no AmbientCapabilities"
+  fi
+}
+
 install_systemd() {
   local unit=/etc/systemd/system/runed.service
   if [ -f "$unit" ]; then
@@ -461,6 +493,7 @@ UNIT
 
 
   systemctl daemon-reload
+  set_file_caps
   systemctl enable runed
   # restart, not "enable --now", which leaves an already running runed on the
   # old binary. require_runed_up reports a failed start.
@@ -516,24 +549,11 @@ main() {
   # Before the binaries: it can refuse, and must leave a working host alone.
   ensure_runefile
 
-  if [ -n "$RUNE_VERSION" ]; then
-    install_from_release || { log "Release install failed; falling back to source"; install_from_source; }
-  elif [ "$FROM_SOURCE" = true ]; then
+  if [ "$FROM_SOURCE" = true ]; then
     install_from_source
   else
-    log "No version specified; installing from source"
-    install_from_source
-  fi
-
-  # Edge mode: grant low-port binding capability so runed can listen on :80/:443
-  # without running as root.
-  if [ "$EDGE" = true ] && [ -x /usr/local/bin/runed ]; then
-    if command -v setcap >/dev/null 2>&1; then
-      setcap 'cap_net_bind_service=+ep' /usr/local/bin/runed
-      log "Granted cap_net_bind_service to /usr/local/bin/runed (edge mode)"
-    else
-      log "⚠️  setcap not found; ingress binds on :80/:443 may fail. Install libcap2-bin (Debian/Ubuntu) or libcap (RHEL)."
-    fi
+    [ -n "$RUNE_VERSION" ] || RUNE_VERSION=$(resolve_latest)
+    install_from_release
   fi
 
   install_systemd

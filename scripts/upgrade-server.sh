@@ -138,7 +138,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# >>> runed checks: identical in install.sh, install-server.sh and
+# >>> runed checks: identical in install-server.sh and
 # upgrade-server.sh, which are each fetched on their own.
 # scripts/test_install.sh fails if they differ.
 
@@ -212,9 +212,13 @@ require_runed_up() {
     log "✅ runed is running and listening on gRPC port $port"
     return 0
   fi
-  echo "--- last runed journal lines" >&2
-  journalctl -u runed --no-pager -n 30 >&2 || true
-  die "runed did not stay up on gRPC port $port (runefile: $1). See the journal lines above."
+  # The errors first: runed logs dozens of shutdown lines after the one that
+  # says why it is stopping.
+  echo "--- runed's last errors" >&2
+  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|ERROR|FATAL|panic:' | tail -n 5 >&2 || true
+  echo "--- last journal lines (journalctl -u runed for more)" >&2
+  journalctl -u runed --no-pager -n 15 >&2 || true
+  die "runed did not stay up on gRPC port $port (runefile: $1). See its log lines above."
 }
 # <<< runed checks
 
@@ -468,8 +472,9 @@ main() {
   backup_binaries
   stop_service
   swap_binaries
-  reapply_caps
+  # The unit first: whether runed needs a file capability depends on it.
   refresh_unit
+  reapply_caps
   warn_if_unit_missing_ambient
   start_service
   verify
