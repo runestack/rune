@@ -254,6 +254,7 @@ systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
 check "exits zero" test "$rc" -eq 0
 
 echo "--- both scripts find the runefile when a script starts runed"
+wipe; run install-server.sh; rm "$runefile"; mkdir /opt/elsewhere
 printf 'data_dir = "/var/lib/rune"\n[server]\ngrpc_address = ":7963"\n' > /opt/elsewhere/r.toml; chmod 644 /opt/elsewhere/r.toml
 printf '#!/bin/sh\nexec /usr/local/bin/runed --config /opt/elsewhere/r.toml\n' > /opt/elsewhere/start; chmod 755 /opt/elsewhere/start
 systemctl stop runed; sed -i 's#^ExecStart=.*#ExecStart=/opt/elsewhere/start#' /etc/systemd/system/runed.service
