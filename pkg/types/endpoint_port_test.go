@@ -24,6 +24,7 @@ func TestEndpoint_TargetPortFor(t *testing.T) {
 		{"no stored ports or targetPort", nil, ServicePort{Name: "http", Port: 8080}, 8080},
 		{"unnamed", []ServicePort{{Port: 8181, TargetPort: 9181}, {Port: 8080, TargetPort: 3000}}, ServicePort{Port: 8080, TargetPort: 4000}, 3000},
 		{"UDP port of the same name and number", []ServicePort{{Name: "http", Port: 8080, TargetPort: 5353, Protocol: "UDP"}, http}, http, 3000},
+		{"renamed, with a UDP port of the same number", []ServicePort{{Name: "quic", Port: 8080, TargetPort: 5353, Protocol: "UDP"}, http}, ServicePort{Name: "web", Port: 8080, TargetPort: 4000}, 3000},
 		{"protocol written in either case", []ServicePort{{Name: "dns", Port: 53, TargetPort: 5353, Protocol: "UDP"}}, ServicePort{Name: "dns", Port: 53, TargetPort: 5454, Protocol: "udp"}, 5353},
 	} {
 		if got := (Endpoint{Ports: tc.own}).TargetPortFor(tc.now); got != tc.want {
