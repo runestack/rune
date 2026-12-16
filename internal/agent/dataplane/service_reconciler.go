@@ -2,7 +2,6 @@ package dataplane
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -26,6 +25,9 @@ func (s *Subsystem) reconcileServicesFromStore(ctx context.Context) error {
 	}
 	for i := range services {
 		svc := services[i]
+		if svc.Status == types.ServiceStatusDeleted {
+			continue // still being torn down
+		}
 		if err := s.reconcileOneService(ctx, &svc, false); err != nil {
 			s.log.Warn("Initial service dataplane reconcile failed",
 				log.Str("namespace", svc.Namespace),
@@ -90,17 +92,10 @@ func (s *Subsystem) watchServicesWithBackoff(ctx context.Context) (<-chan store.
 func (s *Subsystem) handleServiceWatchEvent(ctx context.Context, ev store.WatchEvent) {
 	switch ev.Type {
 	case store.WatchEventDeleted:
-		// Usually a repeat: the tombstone update already unregistered it.
-		// Not if runed restarted during teardown and registered the
-		// tombstone again.
-		svc, err := deletedService(ev.Resource)
-		if err != nil {
-			s.log.Warn("Service delete event not understood; its listeners and gauges stay until restart",
-				log.Str("namespace", ev.Namespace), log.Str("service", ev.Name), log.Err(err))
-			return
-		}
-		s.unregisterServiceDataplane(svc)
-		return
+		// The update that set ServiceStatusDeleted already unregistered it.
+		// Acting here could take down its replacement: the store emits after
+		// it commits, so a fast recreate's event can arrive before this one,
+		// and a rollback recreates a service with its old ID.
 	case store.WatchEventCreated, store.WatchEventUpdated:
 		svc, ok := ev.Resource.(*types.Service)
 		if !ok || svc == nil {
@@ -117,26 +112,6 @@ func (s *Subsystem) handleServiceWatchEvent(ctx context.Context, ev store.WatchE
 				log.Err(err))
 		}
 	}
-}
-
-// deletedService reads the service from a delete event. The Badger store
-// emits deleted records as untyped JSON.
-func deletedService(res interface{}) (*types.Service, error) {
-	if svc, ok := res.(*types.Service); ok && svc != nil {
-		return svc, nil
-	}
-	b, err := json.Marshal(res)
-	if err != nil {
-		return nil, err
-	}
-	var svc types.Service
-	if err := json.Unmarshal(b, &svc); err != nil {
-		return nil, err
-	}
-	if svc.ID == "" {
-		return nil, errors.New("deleted service has no ID")
-	}
-	return &svc, nil
 }
 
 func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service, backfillStore bool) error {

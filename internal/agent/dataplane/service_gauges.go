@@ -24,11 +24,11 @@ type serviceGauges struct {
 	endpointCount func(serviceID string) (n int, ok bool)
 
 	mu sync.Mutex
-	// names and owners are inverses: registering a name drops its previous
-	// owner from both, so an ID found in names owns that name.
-	names     map[string]types.NamespacedName // service ID -> name
-	owners    map[types.NamespacedName]string // name -> service ID
-	listeners map[string]map[string]int       // service ID -> protocol -> open
+	// names and owners are inverses: an ID never changes its name, and
+	// registering a name drops its previous owner from both. So an ID found
+	// in names owns that name.
+	names  map[string]types.NamespacedName // service ID -> name
+	owners map[types.NamespacedName]string // name -> service ID
 }
 
 func newServiceGauges(m *Metrics, cache *Cache) *serviceGauges {
@@ -38,9 +38,8 @@ func newServiceGauges(m *Metrics, cache *Cache) *serviceGauges {
 			eps, ok := cache.Get(id)
 			return len(eps), ok
 		},
-		names:     make(map[string]types.NamespacedName),
-		owners:    make(map[types.NamespacedName]string),
-		listeners: make(map[string]map[string]int),
+		names:  make(map[string]types.NamespacedName),
+		owners: make(map[types.NamespacedName]string),
 	}
 }
 
@@ -48,9 +47,6 @@ func newServiceGauges(m *Metrics, cache *Cache) *serviceGauges {
 func (g *serviceGauges) register(serviceID string, name types.NamespacedName, policyRules int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if prev, ok := g.names[serviceID]; ok && prev != name {
-		g.releaseLocked(serviceID)
-	}
 	if owner, ok := g.owners[name]; ok && owner != serviceID {
 		g.releaseLocked(owner)
 	}
@@ -59,9 +55,6 @@ func (g *serviceGauges) register(serviceID string, name types.NamespacedName, po
 
 	g.m.PolicyRules.WithLabelValues(name.Name, name.Namespace).Set(float64(policyRules))
 	g.m.PolicyLastSeq.WithLabelValues(name.Name, name.Namespace).Set(float64(time.Now().Unix()))
-	for proto, n := range g.listeners[serviceID] {
-		g.m.ListenersOpen.WithLabelValues(name.Name, name.Namespace, proto).Set(float64(n))
-	}
 	// Endpoints can be recorded before the service is known.
 	if n, ok := g.endpointCount(serviceID); ok {
 		g.m.EndpointHealth.WithLabelValues(name.Name, name.Namespace).Set(float64(n))
@@ -106,23 +99,12 @@ func (g *serviceGauges) endpointsChanged(serviceID string) {
 func (g *serviceGauges) listenerOpened(serviceID, proto string) { g.addListener(serviceID, proto, 1) }
 func (g *serviceGauges) listenerClosed(serviceID, proto string) { g.addListener(serviceID, proto, -1) }
 
-func (g *serviceGauges) addListener(serviceID, proto string, delta int) {
+// addListener can count in the gauge itself because a service registers
+// before it opens its first listener.
+func (g *serviceGauges) addListener(serviceID, proto string, delta float64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	open := g.listeners[serviceID]
-	if open == nil {
-		open = make(map[string]int)
-		g.listeners[serviceID] = open
-	}
-	open[proto] += delta
-	n := open[proto]
-	if n == 0 {
-		delete(open, proto)
-	}
-	if len(open) == 0 {
-		delete(g.listeners, serviceID)
-	}
 	if name, owns := g.names[serviceID]; owns {
-		g.m.ListenersOpen.WithLabelValues(name.Name, name.Namespace, proto).Set(float64(n))
+		g.m.ListenersOpen.WithLabelValues(name.Name, name.Namespace, proto).Add(delta)
 	}
 }

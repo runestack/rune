@@ -177,6 +177,25 @@ func TestMetrics_EndpointsRecordedBeforeTheService(t *testing.T) {
 	wantSeries(t, scrape(t, dp), apiEndpoints, "1")
 }
 
+// Dropping a port, or closing the listeners to rebuild them, is counted.
+func TestMetrics_ClosedListenersAreCounted(t *testing.T) {
+	dp := startDataplane(t)
+	svc := metricsService("id-a", "api", "prod", mustFreePort(t), 1234, "127.0.0.0/8")
+	onePort := *svc
+	svc.Ports = append(svc.Ports, types.ServicePort{Name: "admin", Port: mustFreePort(t), Protocol: "tcp"})
+	for _, step := range []struct {
+		svc  *types.Service
+		want string
+	}{{svc, "2"}, {&onePort, "1"}} {
+		if err := dp.RegisterService(step.svc); err != nil {
+			t.Fatal(err)
+		}
+		wantSeries(t, scrape(t, dp), apiListeners, step.want)
+	}
+	dp.UnregisterService("id-a")
+	wantSeries(t, scrape(t, dp), apiListeners, "0")
+}
+
 // A service recreated under its old name registers before the old one's
 // endpoint delete arrives. That delete must not touch the new gauges.
 func TestMetrics_LateEventsOfAReplacedServiceAreIgnored(t *testing.T) {
@@ -322,26 +341,102 @@ func TestMetrics_ConcurrentRecreateAndEndpointEvents(t *testing.T) {
 	wantNoAPIGauges(t, scrape(t, dp))
 }
 
-// runed restarted during teardown registers the tombstone again, so the
-// final delete is the only event that unregisters it. The Badger store
-// emits that record untyped.
-func TestServiceDeleteEvent_UntypedRecordUnregisters(t *testing.T) {
-	dp := startDataplane(t)
-	svc := metricsService("id-a", "api", "prod", mustFreePort(t), 1234, "127.0.0.0/8")
-	if err := dp.registerServiceDataplane(svc); err != nil {
-		t.Fatal(err)
+// A service still being torn down when runed starts gets no listeners,
+// policy or gauges: nothing would remove them once its record is deleted.
+func TestServiceReconcile_SkipsTombstonesAtBoot(t *testing.T) {
+	st := store.NewTestStore()
+	live := metricsService("id-live", "web", "prod", mustFreePort(t), 1234, "127.0.0.0/8")
+	tombstone := metricsService("id-a", "api", "prod", mustFreePort(t), 1234, "127.0.0.0/8")
+	tombstone.Status = types.ServiceStatusDeleted
+	for _, svc := range []*types.Service{live, tombstone} {
+		if err := st.Create(context.Background(), types.ResourceTypeService, svc.Namespace, svc.Name, svc); err != nil {
+			t.Fatal(err)
+		}
 	}
+	dp := startDataplaneWithStore(t, st)
+
+	if got := openListeners(dp); got["id-a"] != 0 || got["id-live"] != 1 {
+		t.Errorf("listeners by service = %v, want only id-live", got)
+	}
+	if dp.PolicyFor("id-a") != nil {
+		t.Error("the tombstone's policy was registered")
+	}
+	if dp.PolicyFor("id-live") == nil {
+		t.Error("the live service's policy was not registered")
+	}
+	wantNoAPIGauges(t, scrape(t, dp))
+}
+
+// The store emits after it commits, so a recreated service's Created event
+// can arrive before the old record's Deleted. The live service keeps its
+// listeners, its policy and its gauges.
+func TestServiceDeleteEvent_AfterTheRecreateIsIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		name, newID string
+		untyped     bool // as the Badger store emits it
+	}{
+		{"same ID, untyped", "id-old", true}, // a rollback restores the old ID
+		{"new ID, untyped", "id-new", true},
+		{"same ID, typed", "id-old", false},
+		{"new ID, typed", "id-new", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dp := startDataplane(t)
+			old := metricsService("id-old", "api", "prod", mustFreePort(t), 1234, "127.0.0.0/8")
+			live := metricsService(tc.newID, "api", "prod", old.Ports[0].Port, 1234, "127.0.0.0/8")
+			if tc.newID != old.ID {
+				live.Ports[0].Port = mustFreePort(t)
+				// The old service can still be registered if its teardown
+				// finished before the watch began.
+				if err := dp.registerServiceDataplane(old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var record interface{} = old
+			if tc.untyped {
+				record = untypedRecord(t, old)
+			}
+			ctx := context.Background()
+			dp.handleServiceWatchEvent(ctx, store.WatchEvent{Type: store.WatchEventCreated, Resource: live})
+			dp.handleServiceWatchEvent(ctx, store.WatchEvent{Type: store.WatchEventDeleted, Resource: record})
+
+			if n := openListeners(dp)[live.ID]; n != 1 {
+				t.Errorf("live service has %d listeners, want 1", n)
+			}
+			policy := dp.PolicyFor(live.ID)
+			if policy == nil {
+				t.Fatal("live service lost its policy")
+			}
+			// Egress rules are looked up by name.
+			if dp.policyByName[types.NamespacedName{Namespace: "prod", Name: "api"}] != policy {
+				t.Error("live service's policy is no longer found by name")
+			}
+			got := scrape(t, dp)
+			wantSeries(t, got, apiRules, "1")
+			wantSeries(t, got, apiListeners, "1")
+		})
+	}
+}
+
+func untypedRecord(t *testing.T, svc *types.Service) interface{} {
+	t.Helper()
 	b, err := json.Marshal(svc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var untyped interface{}
-	if err := json.Unmarshal(b, &untyped); err != nil {
+	var v interface{}
+	if err := json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	dp.handleServiceWatchEvent(context.Background(), store.WatchEvent{Type: store.WatchEventDeleted, Resource: untyped})
-	if n := len(dp.proxy.Snapshot()); n != 0 {
-		t.Errorf("%d listeners still open", n)
+	return v
+}
+
+func openListeners(dp *Subsystem) map[string]int {
+	dp.proxy.mu.Lock()
+	defer dp.proxy.mu.Unlock()
+	out := map[string]int{}
+	for key := range dp.proxy.listeners {
+		out[key.serviceID]++
 	}
-	wantNoAPIGauges(t, scrape(t, dp))
+	return out
 }
