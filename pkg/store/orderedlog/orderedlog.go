@@ -178,7 +178,9 @@ type OrderedLog interface {
 	//
 	// The returned channel is closed when ctx is cancelled or the
 	// OrderedLog is closed. Slow consumers may be dropped (channel
-	// closed early) if they fall too far behind; the buffer size is
+	// closed early) if they fall too far behind, and a watch with more
+	// history than the buffer holds ends after what fits. Either way, watch
+	// again from the last event received. The buffer size is
 	// implementation-defined.
 	Watch(ctx context.Context, fromSeq uint64) (<-chan Event, error)
 
