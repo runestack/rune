@@ -36,6 +36,7 @@ BACKUP_RUNED=""
 BACKUP_UNIT=""
 HAD_CAPS=false
 UNIT_REFRESHED=false
+RUNEFILE=""
 
 log() { echo "[upgrade-server] $*"; }
 die() { echo "[upgrade-server] ERROR: $*" >&2; exit 1; }
@@ -79,7 +80,8 @@ Behaviour:
   4. With --refresh-unit: writes \`runed print-unit\` from the NEW
      binary to $UNIT_PATH (backing up the previous unit) and runs
      \`systemctl daemon-reload\` before restart.
-  5. Starts $SERVICE_NAME and waits up to 15s for it to report active.
+  5. Starts $SERVICE_NAME and waits up to 60s for it to stay up with its
+     gRPC port listening.
   6. On verification failure: restores the backup binaries and (if
      refreshed) the previous unit, then restarts.
 
@@ -135,6 +137,98 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+
+# >>> runed checks: identical in install.sh, install-server.sh and
+# upgrade-server.sh, which are each fetched on their own.
+# scripts/test_install.sh fails if they differ.
+
+# unit_config prints the --config path the installed unit passes, if any.
+unit_config() {
+  systemctl show -p ExecStart runed 2>/dev/null | sed -n 's/.*--config[= ]\([^ ;]*\).*/\1/p' | head -n 1
+}
+
+# find_runefile prints the runefile runed will load, or nothing if there is
+# none: the unit's --config path, else the first one in /etc/rune.
+find_runefile() {
+  local path ext
+  path=$(unit_config)
+  if [ -n "$path" ]; then
+    if [ -f "$path" ]; then echo "$path"; fi
+    return 0
+  fi
+  for ext in toml yaml yml; do
+    if [ -f "/etc/rune/runefile.$ext" ]; then
+      echo "/etc/rune/runefile.$ext"
+      return 0
+    fi
+  done
+}
+
+# grpc_port prints the port runed will serve gRPC on, resolved in runed's
+# order: --grpc-addr, then the environment, then the runefile ($1).
+grpc_port() {
+  local addr
+  addr=$(systemctl show -p ExecStart runed 2>/dev/null | sed -n 's/.*--grpc-addr[= ]\([^ ;]*\).*/\1/p' | head -n 1)
+  [ -n "$addr" ] || addr=$(systemctl show -p Environment runed 2>/dev/null | tr ' ' '\n' | sed -n 's/.*RUNE_SERVER_GRPC_ADDRESS=//p' | head -n 1)
+  [ -n "$addr" ] || addr=$(sed -n "s/^[[:space:]]*\(server\.\)\{0,1\}grpc_address[[:space:]]*[:=][[:space:]]*[\"']\{0,1\}\([^\"'#[:space:]]*\).*/\2/p" "$1" 2>/dev/null | head -n 1)
+  addr=${addr##*:}
+  case "$addr" in
+    ''|*[!0-9]*) echo 7863 ;;
+    *) echo "$addr" ;;
+  esac
+}
+
+# port_listening reads /proc because minimal images ship neither netstat nor ss.
+port_listening() {
+  { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } |
+    awk -v port="$(printf ':%04X' "$1")" '$4 == "0A" && substr($2, length($2) - 4) == port { found = 1 } END { exit !found }'
+}
+
+# wait_for_runed succeeds once one runed process has kept port $1 open for 10
+# seconds, and gives up after 60. "active" alone proves nothing: a
+# crash-looping unit reports it between restarts.
+wait_for_runed() {
+  local deadline now since pid current
+  deadline=$(($(date +%s) + 60)) since=0 pid=""
+  while now=$(date +%s) && [ "$now" -lt "$deadline" ]; do
+    current=$(systemctl show -p MainPID runed | cut -d= -f2)
+    if systemctl is-active --quiet runed && port_listening "$1"; then
+      if [ "$current" != "$pid" ]; then pid=$current since=$now; fi
+      if [ $((now - since)) -ge 10 ]; then return 0; fi
+    else
+      pid=""
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# require_runed_up dies with runed's last journal lines unless it stays up.
+require_runed_up() {
+  local port
+  port=$(grpc_port "$1")
+  log "Waiting for runed to come up on gRPC port $port"
+  if wait_for_runed "$port"; then
+    log "✅ runed is running and listening on gRPC port $port"
+    return 0
+  fi
+  echo "--- last runed journal lines" >&2
+  journalctl -u runed --no-pager -n 30 >&2 || true
+  die "runed did not stay up on gRPC port $port (runefile: $1). See the journal lines above."
+}
+# <<< runed checks
+
+# check_runefile refuses before anything changes: runed exits without a
+# runefile, so the new binary would only crash-loop.
+check_runefile() {
+  RUNEFILE=$(find_runefile)
+  if [ -n "$RUNEFILE" ]; then
+    return
+  fi
+  local path
+  path=$(unit_config)
+  die "no runefile at ${path:-/etc/rune/runefile.toml (or .yaml, .yml)}, and runed will not start without one. Nothing was changed. If yours is in /var/lib/rune, move it to /etc/rune/: runed no longer reads it there. Otherwise run install-server.sh, which writes a default one."
+}
 
 download_release() {
   local arch url
@@ -291,7 +385,7 @@ refresh_unit() {
   new_unit="$TMP_DIR/runed.service.new"
   # Render with the NEW binary so the unit matches what the new runed
   # expects (ExecStart points at it, any new directives ship cleanly).
-  if ! "$BIN_DIR/runed" print-systemd > "$new_unit"; then
+  if ! "$BIN_DIR/runed" print-systemd --config "$RUNEFILE" > "$new_unit"; then
     die "--refresh-unit: 'runed print-systemd' failed"
   fi
 
@@ -314,7 +408,7 @@ start_service() {
     return
   fi
   log "Starting $SERVICE_NAME"
-  systemctl start "$SERVICE_NAME"
+  systemctl start "$SERVICE_NAME" || true # verify reports a failed start
 }
 
 verify() {
@@ -322,21 +416,7 @@ verify() {
     return
   fi
 
-  local deadline=$(( $(date +%s) + 15 ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
-      log "✅ $SERVICE_NAME is active"
-      break
-    fi
-    sleep 1
-  done
-
-  if ! systemctl is-active --quiet "$SERVICE_NAME"; then
-    log "❌ $SERVICE_NAME did not become active within 15s"
-    log "Recent logs:"
-    journalctl -u "$SERVICE_NAME" --no-pager -n 30 || true
-    die "Service did not come up after upgrade"
-  fi
+  require_runed_up "$RUNEFILE"
 
   # Spot-check the new binary actually got swapped in.
   local installed
@@ -380,6 +460,7 @@ main() {
   [ -n "$RUNE_VERSION" ] || die "--version is required (e.g. --version v0.0.1-dev.43)"
 
   ensure_root
+  check_runefile
 
   log "Upgrading Rune server to $RUNE_VERSION"
   download_release

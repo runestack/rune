@@ -190,6 +190,128 @@ install_go() {
   rm -rf "$tmp"
 }
 
+# >>> runed checks: identical in install.sh, install-server.sh and
+# upgrade-server.sh, which are each fetched on their own.
+# scripts/test_install.sh fails if they differ.
+
+# unit_config prints the --config path the installed unit passes, if any.
+unit_config() {
+  systemctl show -p ExecStart runed 2>/dev/null | sed -n 's/.*--config[= ]\([^ ;]*\).*/\1/p' | head -n 1
+}
+
+# find_runefile prints the runefile runed will load, or nothing if there is
+# none: the unit's --config path, else the first one in /etc/rune.
+find_runefile() {
+  local path ext
+  path=$(unit_config)
+  if [ -n "$path" ]; then
+    if [ -f "$path" ]; then echo "$path"; fi
+    return 0
+  fi
+  for ext in toml yaml yml; do
+    if [ -f "/etc/rune/runefile.$ext" ]; then
+      echo "/etc/rune/runefile.$ext"
+      return 0
+    fi
+  done
+}
+
+# grpc_port prints the port runed will serve gRPC on, resolved in runed's
+# order: --grpc-addr, then the environment, then the runefile ($1).
+grpc_port() {
+  local addr
+  addr=$(systemctl show -p ExecStart runed 2>/dev/null | sed -n 's/.*--grpc-addr[= ]\([^ ;]*\).*/\1/p' | head -n 1)
+  [ -n "$addr" ] || addr=$(systemctl show -p Environment runed 2>/dev/null | tr ' ' '\n' | sed -n 's/.*RUNE_SERVER_GRPC_ADDRESS=//p' | head -n 1)
+  [ -n "$addr" ] || addr=$(sed -n "s/^[[:space:]]*\(server\.\)\{0,1\}grpc_address[[:space:]]*[:=][[:space:]]*[\"']\{0,1\}\([^\"'#[:space:]]*\).*/\2/p" "$1" 2>/dev/null | head -n 1)
+  addr=${addr##*:}
+  case "$addr" in
+    ''|*[!0-9]*) echo 7863 ;;
+    *) echo "$addr" ;;
+  esac
+}
+
+# port_listening reads /proc because minimal images ship neither netstat nor ss.
+port_listening() {
+  { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } |
+    awk -v port="$(printf ':%04X' "$1")" '$4 == "0A" && substr($2, length($2) - 4) == port { found = 1 } END { exit !found }'
+}
+
+# wait_for_runed succeeds once one runed process has kept port $1 open for 10
+# seconds, and gives up after 60. "active" alone proves nothing: a
+# crash-looping unit reports it between restarts.
+wait_for_runed() {
+  local deadline now since pid current
+  deadline=$(($(date +%s) + 60)) since=0 pid=""
+  while now=$(date +%s) && [ "$now" -lt "$deadline" ]; do
+    current=$(systemctl show -p MainPID runed | cut -d= -f2)
+    if systemctl is-active --quiet runed && port_listening "$1"; then
+      if [ "$current" != "$pid" ]; then pid=$current since=$now; fi
+      if [ $((now - since)) -ge 10 ]; then return 0; fi
+    else
+      pid=""
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# require_runed_up dies with runed's last journal lines unless it stays up.
+require_runed_up() {
+  local port
+  port=$(grpc_port "$1")
+  log "Waiting for runed to come up on gRPC port $port"
+  if wait_for_runed "$port"; then
+    log "✅ runed is running and listening on gRPC port $port"
+    return 0
+  fi
+  echo "--- last runed journal lines" >&2
+  journalctl -u runed --no-pager -n 30 >&2 || true
+  die "runed did not stay up on gRPC port $port (runefile: $1). See the journal lines above."
+}
+# <<< runed checks
+
+# ensure_runefile sets RUNEFILE to the runefile runed will load, writing a
+# default one if there is none. runed exits without a runefile.
+ensure_runefile() {
+  local target dir ext
+  RUNEFILE=$(find_runefile)
+  if [ -n "$RUNEFILE" ]; then
+    log "Existing runefile found at $RUNEFILE; leaving untouched"
+    return
+  fi
+
+  target=$(unit_config)
+  target=${target:-/etc/rune/runefile.toml}
+  # A runefile somewhere runed won't look is the operator's config. Writing
+  # defaults beside it would quietly drop their settings.
+  for dir in /etc/rune "$DATA_DIR"; do
+    for ext in toml yaml yml; do
+      if [ -f "$dir/runefile.$ext" ]; then
+        die "$dir/runefile.$ext exists, but runed will not read it there. Nothing was installed. Move it to /etc/rune/ (and point the unit's --config at it, if it has one), or remove it to get a default runefile, then re-run."
+      fi
+    done
+  done
+  if [ "$target" != /etc/rune/runefile.toml ]; then
+    die "the runed unit passes --config $target, which does not exist. Nothing was installed. Restore that file or fix the unit, then re-run."
+  fi
+
+  RUNEFILE=$target
+  mkdir -p /etc/rune
+  cat > "$RUNEFILE" <<EOF
+data_dir = "$DATA_DIR"
+
+[server]
+grpc_address = ":$GRPC_PORT"
+http_address = ":$HTTP_PORT"
+
+[node]
+role = "worker"
+EOF
+  chown "$RUNE_USER":"$RUNE_GROUP" "$RUNEFILE" 2>/dev/null || true
+  chmod 0640 "$RUNEFILE"
+  log "Wrote $RUNEFILE"
+}
+
 install_systemd() {
   local unit=/etc/systemd/system/runed.service
   if [ -f "$unit" ]; then
@@ -216,7 +338,10 @@ WantedBy=multi-user.target
 UNIT
   fi
   systemctl daemon-reload
-  systemctl enable --now runed
+  systemctl enable runed
+  # restart, not "enable --now", which leaves an already running runed on the
+  # old binary. require_runed_up reports a failed start.
+  systemctl restart runed || true
 }
 
 main() {
@@ -235,6 +360,8 @@ main() {
   ensure_root
   install_docker
   ensure_user
+  # Before the binaries: it can refuse, and must leave a working host alone.
+  ensure_runefile
 
   if [ "$FROM_SOURCE" = true ]; then
     install_from_source
@@ -245,6 +372,7 @@ main() {
   fi
 
   install_systemd
+  require_runed_up "$RUNEFILE"
 
   log "Done. Check status with: systemctl status runed --no-pager"
 }
