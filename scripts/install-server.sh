@@ -20,6 +20,8 @@ SKIP_DOCKER=false
 EDGE=false
 ACME_EMAIL=""
 CLUSTER_CIDR="10.96.0.0/16"
+RUNEFILE=""
+RUNEFILE_FLAGS=""
 
 log() { echo "[install-server] $*"; }
 die() { echo "[install-server] ERROR: $*" >&2; exit 1; }
@@ -293,55 +295,80 @@ setup_cli_access() {
 
 # unit_config prints the --config path the installed unit passes, if any.
 unit_config() {
-  systemctl show -p ExecStart runed 2>/dev/null | sed -n 's/.*--config[= ]\([^ ;]*\).*/\1/p' | head -n 1
+  systemctl show -p ExecStart runed 2>/dev/null | sed -n 's/.* --\{0,1\}config[= ]\([^ ;]*\).*/\1/p' | head -n 1 || true
 }
 
-# find_runefile prints the runefile runed will load, or nothing if there is
-# none: the unit's --config path, else the first one in /etc/rune.
+# find_runefile sets RUNEFILE to the runefile runed will load: the unit's
+# --config path, else the first one in /etc/rune. Empty means there is none.
+# It dies if there is one, but where runed won't look: that is the operator's
+# config, and carrying on would drop it or crash-loop.
 find_runefile() {
-  local path ext
-  path=$(unit_config)
-  if [ -n "$path" ]; then
-    if [ -f "$path" ]; then echo "$path"; fi
-    return 0
+  local expected dir ext found=""
+  systemctl daemon-reload
+  expected=$(unit_config)
+  if [ -n "$expected" ] && [ -f "$expected" ]; then
+    RUNEFILE=$expected
+    return
   fi
-  for ext in toml yaml yml; do
-    if [ -f "/etc/rune/runefile.$ext" ]; then
-      echo "/etc/rune/runefile.$ext"
-      return 0
-    fi
+  for dir in /etc/rune /var/lib/rune; do
+    for ext in toml yaml yml; do
+      if [ -z "$found" ] && [ -f "$dir/runefile.$ext" ]; then found=$dir/runefile.$ext; fi
+    done
   done
+  if [ -z "$expected" ] && [ "${found%/*}" = /etc/rune ]; then
+    RUNEFILE=$found
+    return
+  fi
+  if [ -n "$found" ]; then
+    echo "$found exists, but runed will not read it. To use it:" >&2
+    if [ "${found%/*}" != /etc/rune ]; then echo "    mkdir -p /etc/rune && mv $found /etc/rune/" >&2; fi
+    if [ -n "$expected" ] && [ "$expected" != "/etc/rune/${found##*/}" ]; then
+      echo "    sed -i 's#$expected#/etc/rune/${found##*/}#' $(systemctl show -p FragmentPath runed | cut -d= -f2)" >&2
+    fi
+    die "nothing was changed. Run the above, or delete $found to start from defaults, then run this again."
+  fi
+  if [ -n "$expected" ] && [ "$expected" != /etc/rune/runefile.toml ]; then
+    die "the runed unit passes --config $expected, which does not exist. Nothing was changed. Restore that file or fix the unit, then run this again."
+  fi
+  RUNEFILE=""
 }
 
-# grpc_port prints the port runed will serve gRPC on, resolved in runed's
-# order: --grpc-addr, then the environment, then the runefile ($1).
+# grpc_port prints the port process $1 was told to serve gRPC on, in runed's
+# order: flag, environment, runefile ($RUNEFILE). It prints nothing if it can't
+# tell, say from an inline table.
 grpc_port() {
   local addr
-  addr=$(systemctl show -p ExecStart runed 2>/dev/null | sed -n 's/.*--grpc-addr[= ]\([^ ;]*\).*/\1/p' | head -n 1)
-  [ -n "$addr" ] || addr=$(systemctl show -p Environment runed 2>/dev/null | tr ' ' '\n' | sed -n 's/.*RUNE_SERVER_GRPC_ADDRESS=//p' | head -n 1)
-  [ -n "$addr" ] || addr=$(sed -n "s/^[[:space:]]*\(server\.\)\{0,1\}grpc_address[[:space:]]*[:=][[:space:]]*[\"']\{0,1\}\([^\"'#[:space:]]*\).*/\2/p" "$1" 2>/dev/null | head -n 1)
+  addr=$(tr '\0' ' ' < "/proc/$1/cmdline" | sed -n 's/.* --\{0,1\}grpc-addr[= ]\([^ ]*\).*/\1/p')
+  [ -n "$addr" ] || addr=$(tr '\0' '\n' < "/proc/$1/environ" | sed -n 's/^RUNE_SERVER_GRPC_ADDRESS=//p' | head -n 1)
+  [ -n "$addr" ] || addr=$(sed -n "s/^[[:space:]]*\(server\.\)\{0,1\}grpc_address[[:space:]]*[:=][[:space:]]*[\"']\{0,1\}\([^\"'#[:space:]]*\).*/\2/p" "$RUNEFILE" | head -n 1)
   addr=${addr##*:}
   case "$addr" in
-    ''|*[!0-9]*) echo 7863 ;;
+    *[!0-9]*) ;;
     *) echo "$addr" ;;
   esac
 }
 
-# port_listening reads /proc because minimal images ship neither netstat nor ss.
-port_listening() {
-  { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } |
-    awk -v port="$(printf ':%04X' "$1")" '$4 == "0A" && substr($2, length($2) - 4) == port { found = 1 } END { exit !found }'
+# listens: process $1 is listening on TCP port $2, or on any if $2 is empty. It
+# reads /proc because minimal images ship neither netstat nor ss.
+listens() {
+  local inodes port=""
+  inodes=$(ls -l "/proc/$1/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | tr '\n' ' ')
+  if [ -n "$2" ]; then port=$(printf ':%04X' "$2"); fi
+  { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk -v inodes="$inodes" -v port="$port" '
+    BEGIN { n = split(inodes, a, " "); for (i = 1; i <= n; i++) own[a[i]] = 1 }
+    $4 == "0A" && ($10 in own) && (port == "" || substr($2, length($2) - 4) == port) { found = 1 }
+    END { exit !found }'
 }
 
-# wait_for_runed succeeds once one runed process has kept port $1 open for 10
-# seconds, and gives up after 60. "active" alone proves nothing: a
-# crash-looping unit reports it between restarts.
+# wait_for_runed succeeds once one runed process has listened for 10 seconds,
+# and gives up after 60. "active" alone proves nothing: a crash-looping unit
+# reports it between restarts.
 wait_for_runed() {
-  local deadline now since pid current
-  deadline=$(($(date +%s) + 60)) since=0 pid=""
-  while now=$(date +%s) && [ "$now" -lt "$deadline" ]; do
+  local now start since=0 pid="" current
+  start=$(cut -d. -f1 /proc/uptime) # not date: first boot may step the clock
+  while now=$(cut -d. -f1 /proc/uptime) && [ $((now - start)) -lt 60 ]; do
     current=$(systemctl show -p MainPID runed | cut -d= -f2)
-    if systemctl is-active --quiet runed && port_listening "$1"; then
+    if [ "${current:-0}" != 0 ] && PORT=$(grpc_port "$current" 2>/dev/null) && listens "$current" "$PORT"; then
       if [ "$current" != "$pid" ]; then pid=$current since=$now; fi
       if [ $((now - since)) -ge 10 ]; then return 0; fi
     else
@@ -352,56 +379,41 @@ wait_for_runed() {
   return 1
 }
 
-# require_runed_up dies with runed's last journal lines unless it stays up.
+# require_runed_up dies, showing why, unless runed comes up and stays up.
 require_runed_up() {
-  local port
-  port=$(grpc_port "$1")
-  log "Waiting for runed to come up on gRPC port $port"
-  if wait_for_runed "$port"; then
-    log "✅ runed is running and listening on gRPC port $port"
+  PORT=""
+  log "Waiting for runed to come up and stay up"
+  if wait_for_runed; then
+    log "✅ runed is running${PORT:+ and listening on gRPC port $PORT}"
     return 0
   fi
   # The errors first: runed logs dozens of shutdown lines after the one that
   # says why it is stopping.
   echo "--- runed's last errors" >&2
-  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|ERROR|FATAL|panic:' | tail -n 5 >&2 || true
+  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 >&2 || true
   echo "--- last journal lines (journalctl -u runed for more)" >&2
   journalctl -u runed --no-pager -n 15 >&2 || true
-  die "runed did not stay up on gRPC port $port (runefile: $1). See its log lines above."
+  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
 }
 # <<< runed checks
 
-# ensure_runefile sets RUNEFILE to the runefile runed will load, writing a
-# default one if there is none. runed exits without a runefile.
-ensure_runefile() {
-  local target dir ext
-  RUNEFILE=$(find_runefile)
+# write_runefile writes a default runefile if there is none: runed exits
+# without one.
+write_runefile() {
   if [ -n "$RUNEFILE" ]; then
     log "Existing runefile found at $RUNEFILE; leaving untouched"
+    if [ -n "$RUNEFILE_FLAGS" ]; then
+      log "⚠️  Ignored, because they only shape a new runefile:$RUNEFILE_FLAGS. Edit $RUNEFILE and restart runed instead."
+    fi
     return
-  fi
-
-  target=$(unit_config)
-  target=${target:-/etc/rune/runefile.toml}
-  # A runefile somewhere runed won't look is the operator's config. Writing
-  # defaults beside it would quietly drop their settings.
-  for dir in /etc/rune "$DATA_DIR"; do
-    for ext in toml yaml yml; do
-      if [ -f "$dir/runefile.$ext" ]; then
-        die "$dir/runefile.$ext exists, but runed will not read it there. Nothing was installed. Move it to /etc/rune/ (and point the unit's --config at it, if it has one), or remove it to get a default runefile, then re-run."
-      fi
-    done
-  done
-  if [ "$target" != /etc/rune/runefile.toml ]; then
-    die "the runed unit passes --config $target, which does not exist. Nothing was installed. Restore that file or fix the unit, then re-run."
   fi
 
   # "worker" is what Terraform and the docs call a node without the ingress.
   local role="worker"
   [ "$EDGE" = true ] && role="edge"
 
-  RUNEFILE=$target
-  mkdir -p /etc/rune
+  RUNEFILE=/etc/rune/runefile.toml
+  install -d -m 0755 /etc/rune # runed reads it as the rune user
   cat > "$RUNEFILE" <<EOF
 data_dir = "$DATA_DIR"
 
@@ -507,13 +519,13 @@ verify_installation() {
   # Check binaries
   if command -v rune >/dev/null 2>&1 && command -v runed >/dev/null 2>&1; then
     log "✅ Rune binaries installed successfully"
-    rune version
+    rune --version
     runed --version
   else
     die "❌ Rune binaries not found in PATH"
   fi
   
-  require_runed_up "$RUNEFILE"
+  require_runed_up
 
   # Check Docker
   if command -v docker >/dev/null 2>&1; then
@@ -531,12 +543,12 @@ main() {
       --version) RUNE_VERSION="$2"; shift 2 ;;
       --from-source) FROM_SOURCE=true; shift ;;
       --branch) BRANCH="$2"; shift 2 ;;
-      --grpc-port) GRPC_PORT="$2"; shift 2 ;;
-      --http-port) HTTP_PORT="$2"; shift 2 ;;
+      --grpc-port) RUNEFILE_FLAGS="$RUNEFILE_FLAGS --grpc-port"; GRPC_PORT="$2"; shift 2 ;;
+      --http-port) RUNEFILE_FLAGS="$RUNEFILE_FLAGS --http-port"; HTTP_PORT="$2"; shift 2 ;;
       --skip-docker) SKIP_DOCKER=true; shift ;;
-      --edge) EDGE=true; shift ;;
-      --acme-email) ACME_EMAIL="$2"; shift 2 ;;
-      --cluster-cidr) CLUSTER_CIDR="$2"; shift 2 ;;
+      --edge) RUNEFILE_FLAGS="$RUNEFILE_FLAGS --edge"; EDGE=true; shift ;;
+      --acme-email) RUNEFILE_FLAGS="$RUNEFILE_FLAGS --acme-email"; ACME_EMAIL="$2"; shift 2 ;;
+      --cluster-cidr) RUNEFILE_FLAGS="$RUNEFILE_FLAGS --cluster-cidr"; CLUSTER_CIDR="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "Unknown argument: $1" ;;
     esac
@@ -544,10 +556,10 @@ main() {
 
   log "Starting Rune Complete Server Installation..."
   ensure_root
+  find_runefile # first: it can refuse, and must leave the host alone
   install_docker
   ensure_user
-  # Before the binaries: it can refuse, and must leave a working host alone.
-  ensure_runefile
+  write_runefile
 
   if [ "$FROM_SOURCE" = true ]; then
     install_from_source
@@ -565,9 +577,7 @@ main() {
   log "🎉 Rune Complete Server Installation completed successfully!"
   log "Check service status with: systemctl status runed --no-pager"
   log "View logs with: journalctl -u runed -f"
-  log "Test endpoints:"
-  log "  - gRPC: localhost:${GRPC_PORT}"
-  log "  - HTTP: localhost:${HTTP_PORT}"
+  log "Configure it in: $RUNEFILE"
 }
 
 main "$@"

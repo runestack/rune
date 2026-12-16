@@ -20,11 +20,22 @@ out=$work/out
 runefile=/etc/rune/runefile.toml
 
 case $(uname -m) in x86_64) arch=amd64 ;; *) arch=arm64 ;; esac
+broken=v0.0.1-dev.901 # a release whose runed exits
+release() { # release <version> <dir with rune and runed>
+  mkdir -p "$work/rel/$1"
+  tar -C "$2" -czf "$work/rel/$1/rune_linux_$arch.tar.gz" rune runed
+  tar -C "$2" -czf "$work/rel/$1/rune-cli_linux_$arch.tar.gz" rune
+  (cd "$work/rel/$1" && sha256sum -- *.tar.gz | sed 's#  #  dist/#' > checksums.txt) # release.yml writes dist/ too
+}
+release "$version" "$bins"
+mkdir "$work/brokenbins" && cp "$bins/rune" "$work/brokenbins/"
+printf '#!/bin/sh\necho "ERR this build is broken" >&2; sleep 2; exit 1\n' > "$work/brokenbins/runed"
+chmod +x "$work/brokenbins/runed"
+release "$broken" "$work/brokenbins"
 rel=$work/rel/$version
-mkdir -p "$rel"
-tar -C "$bins" -czf "$rel/rune_linux_$arch.tar.gz" rune runed
-tar -C "$bins" -czf "$rel/rune-cli_linux_$arch.tar.gz" rune
-(cd "$rel" && sha256sum -- *.tar.gz | sed 's#  #  dist/#' > checksums.txt) # release.yml writes dist/ too
+# Docker lowers this inside containers, which hides a runed without
+# CAP_NET_BIND_SERVICE. Real hosts have 1024.
+sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
 for s in install-server.sh install.sh install-cli.sh upgrade-server.sh; do
   sed -E -e "s#https://github.com/(runestack/rune|\\$\{REPO\})/releases/download/#file://$work/rel/#" \
     -e "s#https://raw.githubusercontent.com/runestack/rune/dev/scripts/#file://$work/#" "$here/$s" > "$work/$s"
@@ -42,7 +53,11 @@ not() { ! "$@"; }
 quiet() { "$@" > /dev/null 2>&1; }
 said() { grep -qF -- "$1" "$out"; }
 
+sum() { sha256sum "$1" | cut -d' ' -f1; }
+follow_advice() { grep '^    ' "$out" | sh; }
+
 wipe() {
+  rm -rf /opt/elsewhere
   systemctl disable --now runed >/dev/null 2>&1
   systemctl reset-failed runed 2>/dev/null
   rm -rf /etc/rune /var/lib/rune /etc/systemd/system/runed.service* /usr/local/bin/rune /usr/local/bin/runed /usr/local/bin/.rune*.bak
@@ -52,9 +67,9 @@ run() { # run <script> [args...]; sets rc
   local script=$work/$1; shift
   if head -n 1 "$script" | grep -q '^#!/bin/sh'; then
     # As users run it: piped, into the shell Debian and Ubuntu call sh.
-    cat "$script" | dash -s -- --version "$version" "$@" > "$out" 2>&1
+    cat "$script" | dash -s -- --version "${use:-$version}" "$@" > "$out" 2>&1
   else
-    bash "$script" --version "$version" "$@" > "$out" 2>&1
+    bash "$script" --version "${use:-$version}" "$@" > "$out" 2>&1
   fi
   rc=$?
 }
@@ -92,6 +107,8 @@ before=$(pid); run install-server.sh
 check "exits zero" test "$rc" -eq 0
 check "runefile untouched" grep -q '^# operator edit' "$runefile"
 check "runed restarted" test "$(pid)" != "$before"
+run install-server.sh --edge
+check "says which flags it ignored" said "only shape a new runefile: --edge."
 
 echo "--- install-server.sh fails when runed cannot start"
 wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install-server.sh
@@ -112,6 +129,13 @@ wipe; mkdir -p /var/lib/rune; echo 'data_dir: /var/lib/rune' > /var/lib/rune/run
 check "exits non-zero" test "$rc" -ne 0
 check "names the file" said "/var/lib/rune/runefile.yaml exists"
 check "installed nothing" not test -e /usr/local/bin/runed
+follow_advice; run install-server.sh
+check "works after following its advice" test "$rc" -eq 0
+check "kept that runefile" not test -e "$runefile"
+
+echo "--- install-server.sh under a strict umask"
+wipe; (umask 077; run install-server.sh; exit "$rc")
+check "exits zero" test $? -eq 0
 
 echo "--- install.sh, piped into dash, does the same"
 wipe; run install.sh
@@ -154,10 +178,24 @@ check "verified the checksum" said "checksum verified"
 check "installed a working CLI" quiet "$work/cli/rune" --help
 
 echo "--- upgrade-server.sh on a healthy host"
-wipe; run install-server.sh; before=$(pid); run upgrade-server.sh --refresh-unit
+wipe; run install-server.sh; printf x >> /usr/local/bin/runed # an older build
+run upgrade-server.sh --refresh-unit
 check "exits zero" test "$rc" -eq 0
-check "runed restarted" test "$(pid)" != "$before"
+check "installed the new build" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
 check "runed stays up" stays_up
+
+echo "--- upgrade-server.sh on a Terraform-style unit: env file, root, no --config"
+systemctl stop runed; echo 'RUNE_SERVER_GRPC_ADDRESS=:7999' > /etc/rune/runed.env
+printf '[Service]\nEnvironmentFile=-/etc/rune/runed.env\nExecStart=/usr/local/bin/runed\nRestart=on-failure\nRestartSec=5s\n' > /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
+check "checked the env file's port" said "gRPC port 7999"
+
+echo "--- upgrade-server.sh finds a runefile passed as -config"
+systemctl stop runed; mkdir -p /opt/elsewhere; mv "$runefile" /opt/elsewhere/r.toml
+sed -i 's#^ExecStart=.*#ExecStart=/usr/local/bin/runed -config /opt/elsewhere/r.toml#' /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
 
 echo "--- upgrade-server.sh --refresh-unit on a unit from before AmbientCapabilities"
 wipe; run install-server.sh; systemctl stop runed
@@ -176,18 +214,27 @@ run upgrade-server.sh --refresh-unit
 check "exits zero" test "$rc" -eq 0
 check "unit points at runefile.yaml" grep -q -- '--config /etc/rune/runefile.yaml' /etc/systemd/system/runed.service
 
+echo "--- upgrade-server.sh on a host whose runefile runed would not read"
+mv /etc/rune/runefile.yaml /var/lib/rune/; before=$(pid); bin=$(sum /usr/local/bin/runed); run upgrade-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "left runed running" test "$(pid)" = "$before"
+sed -i 's#runefile.yaml#runefile.toml#' /etc/systemd/system/runed.service # as an old install-server.sh left it
+run upgrade-server.sh; follow_advice; run upgrade-server.sh
+check "works after following its advice" test "$rc" -eq 0
+
 echo "--- upgrade-server.sh on a host with no runefile"
-mv /etc/rune/runefile.yaml "$work/"; before=$(pid); run upgrade-server.sh
+rm /etc/rune/runefile.*; before=$(pid); run upgrade-server.sh
 check "exits non-zero" test "$rc" -ne 0
 check "says nothing was changed" said "Nothing was changed"
 check "left runed running" test "$(pid)" = "$before"
 
 echo "--- upgrade-server.sh rolls back a build that crash-loops"
-wipe; run install-server.sh
-echo '[server' > "$runefile"; run upgrade-server.sh
+wipe; run install-server.sh; use=$broken run upgrade-server.sh
 check "exits non-zero" test "$rc" -ne 0
-check "rolled back" said "Rolled back"
-check "does not claim success" not said "Upgrade to $version complete"
+check "shows the build's error" said "ERR this build is broken"
+check "does not claim success" not grep -q 'Upgrade to .* complete' "$out"
+check "put the old build back" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
+check "runed stays up" stays_up
 
 wipe; rm -rf "$work"
 echo "=== $pass passed, $fail failed"
