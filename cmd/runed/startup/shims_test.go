@@ -145,3 +145,51 @@ func TestCertStoreWithReload_AGarbageRenewalKeepsTheOldCertServed(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, oldLeaf, served.Certificate[0], "no longer serving the old cert")
 }
+
+// A cert the orchestrator finds in the store and keeps is served, even when
+// something else wrote it and the loader still caches the one before.
+func TestACMEConfig_AReusedCertIsServed(t *testing.T) {
+	ctx := context.Background()
+	const host = "api.example.com"
+	store := acmesvc.NewMemCertStore()
+	loader := ingress.NewCertLoader(store)
+	w := acmeCertStoreWithReload{store: store, loader: loader}
+	oldCert, oldKey := selfSigned(t, host, 1)
+	require.NoError(t, w.Set(ctx, host, oldCert, oldKey))
+	newCert, newKey := selfSigned(t, host, 2)
+	require.NoError(t, store.Set(ctx, host, newCert, newKey)) // past the wrapper
+
+	cfg := acmeConfig(w)
+	cfg.Issuer, cfg.Status = &countingIssuer{}, nopStatus{}
+	acmesvc.New(cfg).Submit(acmesvc.Request{Namespace: "prod", Name: "api", Host: host})
+
+	want, err := tls.X509KeyPair(newCert, newKey)
+	require.NoError(t, err)
+	got, err := loader.GetCertificate(&tls.ClientHelloInfo{ServerName: host})
+	require.NoError(t, err)
+	assert.Equal(t, want.Certificate[0], got.Certificate[0], "still serving the cached cert")
+}
+
+// If the reused cert cannot be read back, the cached one is dropped rather
+// than served past its expiry.
+func TestACMEConfig_AFailedReloadOnReuseDropsTheCachedCert(t *testing.T) {
+	ctx := context.Background()
+	const host = "api.example.com"
+	store := &flakyCertStore{CertStore: acmesvc.NewMemCertStore()}
+	loader := ingress.NewCertLoader(store)
+	w := acmeCertStoreWithReload{store: store, loader: loader}
+	oldCert, oldKey := selfSigned(t, host, 1)
+	require.NoError(t, w.Set(ctx, host, oldCert, oldKey))
+	newCert, newKey := selfSigned(t, host, 2)
+	require.NoError(t, store.Set(ctx, host, newCert, newKey))
+
+	store.getErr = errors.New("disk error")
+	acmeConfig(w).Reused(ctx, host)
+	store.getErr = nil
+
+	want, err := tls.X509KeyPair(newCert, newKey)
+	require.NoError(t, err)
+	got, err := loader.GetCertificate(&tls.ClientHelloInfo{ServerName: host})
+	require.NoError(t, err)
+	assert.Equal(t, want.Certificate[0], got.Certificate[0])
+}

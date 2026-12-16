@@ -303,12 +303,11 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 				Email:      b.flags.ACMEEmail,
 				Challenges: challenges,
 			}
-			orch := acmesvc.New(acmesvc.Config{
-				Issuer: issuer,
-				Certs:  acmeCertStoreWithReload{store: certStore, loader: loader},
-				Status: acmeNoopStatus{logger: logger.WithComponent("acme")},
-				Logger: logger.WithComponent("acme"),
-			})
+			acmeCfg := acmeConfig(acmeCertStoreWithReload{store: certStore, loader: loader})
+			acmeCfg.Issuer = issuer
+			acmeCfg.Status = acmeNoopStatus{logger: logger.WithComponent("acme")}
+			acmeCfg.Logger = logger.WithComponent("acme")
+			orch := acmesvc.New(acmeCfg)
 
 			// Ingress route reconciler + upstream resolver. Watches
 			// the service store, builds a Route per service with

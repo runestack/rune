@@ -172,6 +172,10 @@ type Config struct {
 	Retry  RetryPolicy
 	// RenewBefore is how long before ExpiresAt to renew. Default 30 days.
 	RenewBefore time.Duration
+	// Reused, when set, is called when a stored cert is kept for host
+	// rather than issuing. Something else may have written it, so whatever
+	// serves certs may still hold an older one.
+	Reused func(ctx context.Context, host string)
 	// Now overrides the clock for tests.
 	Now func() time.Time
 }
@@ -213,7 +217,9 @@ type requestState struct {
 	nextAction  time.Time // earliest time to attempt next state transition
 	// unprobed is set until a store read for an existing cert succeeds:
 	// from Submit, which reads outside the mutex while a tick may already
-	// be due, and after a failed write, which may have stored the cert.
+	// be due, after a failed write, which may have stored the cert, and
+	// before a renewal or a retried issuance, as another service on the
+	// same host may have renewed the cert or had an issuance refused.
 	// Issuing then could replace a live cert and spend the ACME rate
 	// limit, so issuance waits for a read that succeeds.
 	unprobed bool
@@ -340,6 +346,9 @@ func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert, key []b
 		log.Str("namespace", s.req.Namespace),
 		log.Str("name", s.req.Name),
 		log.Time("expiresAt", expiry))
+	if o.cfg.Reused != nil {
+		o.cfg.Reused(ctx, s.req.Host)
+	}
 	_ = o.cfg.Status.UpdateIngressCert(ctx, s.req.Namespace, s.req.Name, snapshotStatus(s, &o.mu))
 	return true
 }
@@ -348,13 +357,27 @@ func (o *Orchestrator) reuse(ctx context.Context, s *requestState, cert, key []b
 // ahead: yes over no cert, an expiring one, or an empty record. Not when an
 // earlier issuance was refused, when the read fails, or over a stored cert
 // that cannot be used, all recorded as failures and read again with
-// backoff. Not when the read finds a live cert to reuse.
+// backoff. Not when the read finds a live cert to reuse, which also lifts a
+// refusal not recorded yet.
 func (o *Orchestrator) probe(ctx context.Context, s *requestState, host, ns, name string) bool {
 	now := o.cfg.Now()
 	o.mu.Lock()
 	pending := s.pendingRejection
 	o.mu.Unlock()
 	if pending != "" {
+		// Another service on the host may have renewed the cert since.
+		// Recorded beside that one, the refusal would block its renewal.
+		cert, key, err := o.cfg.Certs.Get(ctx, host)
+		if err != nil && !errors.Is(err, ErrEmptyCertRecord) {
+			o.refuse(ctx, s, host, ns, name, pending, now) // still pending
+			return false
+		}
+		if err == nil && o.live(cert, key, now) {
+			o.mu.Lock()
+			s.pendingRejection, s.pendingOverRecord = "", false
+			o.mu.Unlock()
+			return !o.reuse(ctx, s, cert, key, now, false)
+		}
 		o.mu.Lock()
 		overRecord := s.pendingOverRecord
 		o.mu.Unlock()
@@ -438,6 +461,16 @@ func (o *Orchestrator) recordRejection(ctx context.Context, s *requestState, hos
 	if err != nil {
 		o.cfg.Logger.Warn("acme could not record a refused cert; retrying", log.Str("host", host), log.Err(err))
 	}
+}
+
+// live reports whether cert and key can be served and are not yet due for
+// renewal.
+func (o *Orchestrator) live(cert, key []byte, now time.Time) bool {
+	if len(cert) == 0 {
+		return false
+	}
+	expiry, err := usableUntil(cert, key)
+	return err == nil && expiry.After(now.Add(o.cfg.RenewBefore))
 }
 
 // recordPresent reports whether the store holds a record for host. A read
@@ -647,6 +680,7 @@ func (o *Orchestrator) issue(ctx context.Context, s *requestState, host, ns, nam
 		s.status.LastError = err.Error()
 		s.status.NextRetry = &next
 		s.nextAction = next
+		s.unprobed = true
 		o.mu.Unlock()
 		o.cfg.Logger.Warn("acme issuance failed",
 			log.Str("host", host),
@@ -727,8 +761,10 @@ func (o *Orchestrator) maybeRenew(s *requestState, host string) {
 		o.mu.Unlock()
 		return
 	}
-	// Renewal time. Drop back to Pending so attemptIssue runs.
+	// Renewal time. Drop back to Pending so the store is read again and,
+	// if its cert is still the one due, attemptIssue runs.
 	s.status.State = types.IngressCertPending
+	s.unprobed = true
 	s.nextAction = now
 	o.mu.Unlock()
 	o.cfg.Logger.Info("acme cert renewal triggered", log.Str("host", host))
