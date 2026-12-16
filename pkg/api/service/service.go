@@ -361,9 +361,10 @@ func matchSelectors(service *types.Service, labels map[string]string, fields map
 	return true
 }
 
-// UpdateService updates an existing service. What the client does not own is
-// taken from the stored record inside the write, so a delete, scale or
-// restart landing at any point is kept. A service being deleted is refused.
+// UpdateService replaces an existing service's spec, scale included. What the
+// client does not own is taken from the stored record inside the write, so
+// nothing another writer put there is lost. A service being deleted is
+// refused.
 func (s *ServiceService) UpdateService(ctx context.Context, req *generated.UpdateServiceRequest) (*generated.ServiceResponse, error) {
 	s.logger.Debug("UpdateService called")
 
