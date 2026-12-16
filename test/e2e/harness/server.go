@@ -247,8 +247,10 @@ func (s *Server) LogsContain(needle string) bool {
 	return err == nil && strings.Contains(logs, needle)
 }
 
-// dumpLogTail prints the end of the server log into the test output so
-// a red CI run carries the server's side of the story. Capped by bytes,
+// dumpLogTail prints the server's warnings and errors, then the end of its
+// log, into the test output so a red CI run carries the server's side of the
+// story. The tail covers only the last moments, and at debug level that is
+// often long after the failure. Capped by bytes,
 // not lines — the JSON formatter emits entries without newlines, so the
 // whole log can be one enormous physical line.
 func (s *Server) dumpLogTail(t *testing.T) {
@@ -257,6 +259,9 @@ func (s *Server) dumpLogTail(t *testing.T) {
 	if err != nil {
 		t.Logf("harness: could not read server log: %v", err)
 		return
+	}
+	if problems := problemsIn(logs); problems != "" {
+		t.Logf("harness: warnings and errors in runed log:\n%s", problems)
 	}
 	tail := logs
 	if len(tail) > maxBytes {
