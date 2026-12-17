@@ -78,9 +78,10 @@ func TestWithdrawn_EndsAConnectionThatStandsStill(t *testing.T) {
 		}
 	}
 	t.Run("download", func(t *testing.T) {
-		dp, _, _, upstream := startStalling(t)
+		dp, _, client, upstream := startStalling(t)
 		fill(upstream)
 		ends(t, dp, func() { setEndpoints(dp, nil) })
+		wantReset(t, "client", client) // once it reads again
 	})
 	t.Run("upload", func(t *testing.T) {
 		dp, _, client, _ := startStalling(t)
