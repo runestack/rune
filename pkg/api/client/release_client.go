@@ -54,7 +54,9 @@ type PlannedChange struct {
 	Name         string
 	Action       string
 	Conflict     string
-	Notes        []string
+	// Owner is the release an adopted resource belongs to now, if any.
+	Owner string
+	Notes []string
 }
 
 // Plan is the render-friendly projection of a reconcile plan (diff).
@@ -101,7 +103,7 @@ func (c *ReleaseClient) GetRelease(namespace, name string) (*types.Release, erro
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("release not found: %s/%s", namespace, name)
+			return nil, fmt.Errorf("release %w: %s/%s", ErrNotFound, namespace, name)
 		}
 		return nil, convertGRPCError("get release", err)
 	}
@@ -239,6 +241,7 @@ func (p *Plan) Expected() *release.Plan {
 		out.Changes = append(out.Changes, release.PlannedChange{
 			Ref:    types.OwnerRef{ResourceType: types.ResourceType(ch.ResourceType), Namespace: ch.Namespace, Name: ch.Name},
 			Action: release.Action(ch.Action),
+			Owner:  ch.Owner,
 		})
 	}
 	return out
@@ -358,6 +361,7 @@ func expectedPlanToProto(p *release.Plan) *generated.Plan {
 				Name:         ch.Ref.Name,
 			},
 			Action: actionToProto(string(ch.Action)),
+			Owner:  ch.Owner,
 		})
 	}
 	return out
@@ -537,6 +541,7 @@ func protoToPlan(p *generated.Plan) *Plan {
 			Action:   actionString(ch.GetAction()),
 			Conflict: ch.GetConflictReason(),
 			Notes:    ch.GetNotes(),
+			Owner:    ch.GetOwner(),
 		}
 		if ref := ch.GetRef(); ref != nil {
 			pc.ResourceType = ref.GetResourceType()
