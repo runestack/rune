@@ -36,6 +36,15 @@ func TestCast_RefusesAPlanThatChanged(t *testing.T) {
 	resp, err := cast(nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, resp.Release.Revision, "the refused cast must not take a revision")
+
+	// Cast again within a second or so, as right after the prompt.
+	again, err := s.Plan(ctx, &generated.PlanRequest{Spec: webCastRequest(t, false).Spec})
+	require.NoError(t, err)
+	_, err = cast(again.Plan)
+	require.NoError(t, err)
+	again.Plan.CreatedAt = ""
+	_, err = cast(again.Plan)
+	require.Equal(t, codes.Aborted, status.Code(err), "%v", err)
 }
 
 func TestProtoToExpectedPlan_KeepsEveryAction(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 // The server compares what comes back with its own plan, so a cast must return
 // the one it was shown unchanged.
 func TestSpecToProto_ReturnsTheShownPlan(t *testing.T) {
-	shown := &generated.Plan{Release: "app", Namespace: "prod", Revision: 7}
+	shown := &generated.Plan{Release: "app", Namespace: "prod", Revision: 7, CreatedAt: "2026-12-17T04:00:00Z"}
 	for n := range generated.Action_name {
 		if n != 0 {
 			shown.Changes = append(shown.Changes, &generated.PlannedChange{
