@@ -51,7 +51,9 @@ type EgressRule struct {
 }
 
 type NetworkPolicyPeer struct {
-	Service         string            `json:"service,omitempty" yaml:"service,omitempty"`
+	Service string `json:"service,omitempty" yaml:"service,omitempty"`
+	// Namespace defaults to the policy's own when Service is set. "*" matches
+	// every namespace.
 	Namespace       string            `json:"namespace,omitempty" yaml:"namespace,omitempty"`
 	ServiceSelector map[string]string `json:"serviceSelector,omitempty" yaml:"serviceSelector,omitempty"`
 	CIDR            string            `json:"cidr,omitempty" yaml:"cidr,omitempty"`
