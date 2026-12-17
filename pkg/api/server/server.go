@@ -38,6 +38,12 @@ type APIServer struct {
 	options *Options
 	logger  log.Logger
 
+	// allowRemoteAdmin is read from viper once at construction and never again:
+	// the admin interceptor runs on every admin request, and reading viper there
+	// races the admin registry RPCs' viper.Set/WriteConfig (a concurrent map read
+	// and write). A restart is required to change it anyway.
+	allowRemoteAdmin bool
+
 	// Core services
 	namespaceService    *service.NamespaceService
 	serviceService      *service.ServiceService
@@ -122,12 +128,13 @@ func New(opts ...Option) (*APIServer, error) {
 
 	// Initialize the basic server with options
 	server := &APIServer{
-		options:       options,
-		logger:        logger,
-		store:         options.Store,
-		orchestrator:  options.Orchestrator,
-		shutdownCh:    make(chan struct{}),
-		runnerManager: runnerManager,
+		options:          options,
+		logger:           logger,
+		store:            options.Store,
+		orchestrator:     options.Orchestrator,
+		shutdownCh:       make(chan struct{}),
+		runnerManager:    runnerManager,
+		allowRemoteAdmin: viper.GetBool("auth.allow_remote_admin"),
 	}
 
 	return server, nil
@@ -555,7 +562,7 @@ func (s *APIServer) adminUnaryInterceptor() grpc.UnaryServerInterceptor {
 			return handler(ctx, req)
 		}
 		resource := methodToResource(info.FullMethod)
-		if resource == "admin" && !viper.GetBool("auth.allow_remote_admin") {
+		if resource == "admin" && !s.allowRemoteAdmin {
 			// If remote admin is allowed, skip the local admin check
 			if p, ok := peerFromContext(ctx); ok {
 				if !isLocalhost(p) {
