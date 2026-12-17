@@ -318,7 +318,8 @@ type ServiceExpose struct {
 	AllowCIDRs []string `json:"allowCidrs,omitempty" yaml:"allowCidrs,omitempty"`
 
 	// ClientCert requires a trusted client certificate (mTLS) on inbound
-	// TLS connections, verified at the ingress handshake. The primary
+	// TLS connections: the ingress requests one at the handshake and
+	// verifies it per request against this service's CA. The primary
 	// origin-lockdown control — strongest when the CA is account-specific
 	// (not a CDN's shared origin-pull CA).
 	ClientCert *ExposeClientCert `json:"clientCert,omitempty" yaml:"clientCert,omitempty"`
@@ -841,6 +842,12 @@ func (s *Service) Validate() error {
 		if s.Expose.Port == "" {
 			return NewValidationError("expose port is required")
 		}
+		// The exposed port must reference a declared port, as cast requires. This
+		// runs when a service is created (CreateService and cast), not on the
+		// update or read paths, so it cannot refuse a service already in the store.
+		if s.exposePort() == nil {
+			return NewValidationError("expose.port must reference a declared service port by name or number")
+		}
 	}
 
 	// Validate volume mounts (RUNE-070).
@@ -870,6 +877,27 @@ func (s *Service) Validate() error {
 		return err
 	}
 
+	return nil
+}
+
+// exposePort resolves Expose.Port against the declared ports by name or number,
+// scanning in declaration order so a numeric match on an earlier port wins over
+// a name match on a later one. Returns nil when nothing matches (including when
+// no ports are declared). Mirrors ServiceSpec.portByNameOrNumber.
+func (s *Service) exposePort() *ServicePort {
+	if s.Expose == nil {
+		return nil
+	}
+	ref := s.Expose.Port
+	for i := range s.Ports {
+		p := &s.Ports[i]
+		if p.Name == ref {
+			return p
+		}
+		if n, err := strconv.Atoi(ref); err == nil && n == p.Port {
+			return p
+		}
+	}
 	return nil
 }
 
