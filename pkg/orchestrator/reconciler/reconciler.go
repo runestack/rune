@@ -151,6 +151,7 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	r.logger.Info("Starting reconciler")
 
 	r.ctx, r.cancel = context.WithCancel(ctx)
+	r.settleAllDeletionOps(r.ctx)
 
 	// Start the reconcile workers. queue.Work blocks until the context is
 	// cancelled (which shuts the queue down), so it runs under the WaitGroup

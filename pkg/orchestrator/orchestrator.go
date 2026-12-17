@@ -488,12 +488,18 @@ func (o *orchestrator) UpdateServiceFunc(ctx context.Context, namespace, name st
 	// Wrapped so a caller's own error is never mistaken for absence, even one
 	// that wraps store.ErrNotFound: callers answer "no such service" by
 	// creating one.
+	restored := false
 	err := o.store.UpdateFunc(ctx, types.ResourceTypeService, namespace, name, &fresh, func() error {
+		deleting := beingDeleted(&fresh)
 		if err := mutate(&fresh); err != nil {
 			return mutateRejected{err}
 		}
+		restored = deleting && !beingDeleted(&fresh)
 		return nil
 	})
+	if err == nil && restored {
+		o.serviceController.SettleDeletionOps(ctx, namespace, name)
+	}
 	var rejected mutateRejected
 	if errors.As(err, &rejected) {
 		return rejected.err
@@ -502,6 +508,10 @@ func (o *orchestrator) UpdateServiceFunc(ctx context.Context, namespace, name st
 		return fmt.Errorf("%w: %s/%s", ErrServiceNotFound, namespace, name)
 	}
 	return err
+}
+
+func beingDeleted(service *types.Service) bool {
+	return service.Metadata != nil && service.Metadata.DeletionTimestamp != nil
 }
 
 // ErrServiceNotFound reports that a service does not exist. Callers branch on
@@ -544,7 +554,7 @@ func (o *orchestrator) UpdateService(ctx context.Context, desired *types.Service
 // otherwise replace it with desired as merge completes it.
 func replaceWith(desired *types.Service, merge func(stored, next *types.Service) error) func(*types.Service) error {
 	return func(stored *types.Service) error {
-		if stored.Metadata != nil && stored.Metadata.DeletionTimestamp != nil {
+		if beingDeleted(stored) {
 			return fmt.Errorf("%w: %s/%s", ErrServiceBeingDeleted, stored.Namespace, stored.Name)
 		}
 		next := *desired

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
@@ -36,14 +35,23 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, service *types.Servi
 	// Terminal: all finalizers cleared → remove the record. This is the SOLE
 	// service-record remover in the system.
 	if len(fins) == 0 {
-		r.markDeletionOpCompleted(ctx, service)
+		// A release rollback can meet the service already gone, so who asked
+		// has to be known before the record is removed.
+		requested := service.Metadata != nil && service.Metadata.DeletionRequested
+		if requested {
+			if err := r.updateDeletionOps(ctx, service, func(op *types.DeletionOperation) { op.Requested = true }); err != nil {
+				return fmt.Errorf("failed to record who asked for the deletion of %s/%s: %w", ns, name, err)
+			}
+		}
 		// Checked again in the delete's transaction: a release rollback can
 		// lift a teardown its own prune started, after service was read. One
-		// started over since has cleanup of its own to run first.
+		// started over since has cleanup of its own to run first, and a delete
+		// that joined since has to be recorded first.
 		var fresh types.Service
 		changed := false
 		if err := r.store.DeleteFunc(ctx, types.ResourceTypeService, ns, name, &fresh, func() error {
-			changed = fresh.Metadata == nil || fresh.Metadata.DeletionTimestamp == nil || len(fresh.Metadata.Finalizers) > 0
+			changed = fresh.Metadata == nil || fresh.Metadata.DeletionTimestamp == nil ||
+				len(fresh.Metadata.Finalizers) > 0 || fresh.Metadata.DeletionRequested != requested
 			if changed {
 				return store.ErrSkipUpdate
 			}
@@ -57,6 +65,7 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, service *types.Servi
 			r.Enqueue(ns, name)
 			return nil
 		}
+		r.SettleDeletionOps(ctx, ns, name)
 		r.logger.Info("Service teardown complete; record removed",
 			log.Str("service", name), log.Str("namespace", ns))
 		return nil
@@ -360,51 +369,5 @@ func (r *Reconciler) setTeardownWait(ctx context.Context, service *types.Service
 	}, store.WithOrchestrator())
 	if err != nil {
 		r.logger.Debug("Failed to record teardown wait on service", log.Err(err))
-	}
-}
-
-// --- GetDeletionStatus compatibility shim ---------------------------------
-//
-// The CLI/dashboard poll a DeletionOperation record via GetDeletionStatus.
-// reconcileDeletion advances that record as teardown progresses. It is a shim,
-// not the source of truth (the tombstoned service is), so all writes are
-// best-effort — a failed shim write never blocks the teardown.
-
-// findDeletionOp returns the non-terminal deletion-operation shim for a service.
-func (r *Reconciler) findDeletionOp(ctx context.Context, service *types.Service) (*types.DeletionOperation, bool) {
-	var ops []types.DeletionOperation
-	if err := r.store.List(ctx, types.ResourceTypeDeletionOperation, service.Namespace, &ops); err != nil {
-		return nil, false
-	}
-	for i := range ops {
-		if ops[i].ServiceName == service.Name && ops[i].Status != types.DeletionOperationStatusCompleted {
-			return &ops[i], true
-		}
-	}
-	return nil, false
-}
-
-func (r *Reconciler) setDeletionOpStatus(ctx context.Context, service *types.Service, status types.DeletionOperationStatus) {
-	op, ok := r.findDeletionOp(ctx, service)
-	if !ok || op.Status == status {
-		return
-	}
-	op.Status = status
-	if err := r.store.Update(ctx, types.ResourceTypeDeletionOperation, op.Namespace, op.ID, op); err != nil {
-		r.logger.Debug("Failed to update deletion-op shim status", log.Err(err))
-	}
-}
-
-func (r *Reconciler) markDeletionOpCompleted(ctx context.Context, service *types.Service) {
-	op, ok := r.findDeletionOp(ctx, service)
-	if !ok {
-		return
-	}
-	op.Status = types.DeletionOperationStatusCompleted
-	op.DeletedInstances = op.TotalInstances
-	now := time.Now()
-	op.EndTime = &now
-	if err := r.store.Update(ctx, types.ResourceTypeDeletionOperation, op.Namespace, op.ID, op); err != nil {
-		r.logger.Debug("Failed to mark deletion-op shim completed", log.Err(err))
 	}
 }
