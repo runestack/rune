@@ -508,11 +508,11 @@ type serverWatch struct {
 
 	version string // what the server answered just now, "" if it didn't
 	ready   bool
-	// downSince is when it first stopped answering, cameUp whether the new
-	// version has answered since, and downFor how long that took.
-	downSince time.Time
-	cameUp    bool
-	downFor   time.Duration
+	// downSince is when it first stopped answering, silentSince when it last did
+	// if it still doesn't answer, and downFor how long it was silent in all.
+	downSince, silentSince time.Time
+	downFor                time.Duration
+	cameUp                 bool // the new version has been ready
 	// goodSince is since when the new version has answered without a break.
 	goodSince time.Time
 }
@@ -530,7 +530,14 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 		if w.downSince.IsZero() {
 			w.downSince = time.Now()
 		}
+		if w.silentSince.IsZero() {
+			w.silentSince = time.Now()
+		}
 		return false, nil
+	}
+	if !w.silentSince.IsZero() {
+		w.downFor += time.Since(w.silentSince)
+		w.silentSince = time.Time{}
 	}
 	w.version, w.ready = upgrade.SanitizeServerDetail(resp.GetVersion()), resp.Ready == nil || resp.GetReady()
 	good := w.version == w.target && w.ready
@@ -584,9 +591,6 @@ func (w *serverWatch) sawTarget() {
 		return
 	}
 	w.cameUp = true
-	if !w.downSince.IsZero() {
-		w.downFor = time.Since(w.downSince)
-	}
 	fmt.Printf("  server: %s is up; waiting until the host is sure of it\n", w.target)
 }
 

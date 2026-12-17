@@ -231,3 +231,24 @@ func TestCheckDecided(t *testing.T) {
 		})
 	}
 }
+
+// A server that answers but is still starting isn't down.
+func TestServerWatch_DownFor(t *testing.T) {
+	no := false
+	server := &fakeServer{version: "v0.0.1-dev.151", ready: &no}
+	api, _ := server.start(t)
+	now := time.Now()
+	w := serverWatch{api: api, target: "v0.0.1-dev.151", downSince: now.Add(-4 * time.Minute), silentSince: now.Add(-3 * time.Second)}
+	for range 2 {
+		if _, err := w.poll(t.Context(), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server.ready = nil
+	if _, err := w.poll(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if s := int(w.downFor.Seconds()); s < 3 || s > 10 {
+		t.Errorf("down for %s, want about 3s", w.downFor)
+	}
+}
