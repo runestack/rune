@@ -35,7 +35,9 @@ const (
 //     known seq = strictly after that seq).
 //   - The server first replays buffered events from from_seq+1 through
 //     the current head, then streams live events as they are
-//     proposed. There is no gap between replay and live.
+//     proposed. There is no gap between replay and live. A replay longer
+//     than the server's buffer ends early with SLOW_CONSUMER; the client
+//     resumes from the last seq it got, as often as it takes.
 //   - If the requested seq has been compacted out of the retention
 //     window, the server emits a single COMPACTED status response and
 //     closes the stream. The client must take a fresh Snapshot and
@@ -43,7 +45,8 @@ const (
 //
 // Backpressure: the server enforces a per-stream send buffer. If the
 // client falls behind, the server cancels the stream with
-// SLOW_CONSUMER and the client must reconnect.
+// SLOW_CONSUMER and the client must reconnect. A long replay ends the same
+// way, however fast the client is.
 type WatchServiceClient interface {
 	// Subscribe streams events from from_seq forward.
 	Subscribe(ctx context.Context, in *SubscribeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchEvent], error)
@@ -89,7 +92,9 @@ type WatchService_SubscribeClient = grpc.ServerStreamingClient[WatchEvent]
 //     known seq = strictly after that seq).
 //   - The server first replays buffered events from from_seq+1 through
 //     the current head, then streams live events as they are
-//     proposed. There is no gap between replay and live.
+//     proposed. There is no gap between replay and live. A replay longer
+//     than the server's buffer ends early with SLOW_CONSUMER; the client
+//     resumes from the last seq it got, as often as it takes.
 //   - If the requested seq has been compacted out of the retention
 //     window, the server emits a single COMPACTED status response and
 //     closes the stream. The client must take a fresh Snapshot and
@@ -97,7 +102,8 @@ type WatchService_SubscribeClient = grpc.ServerStreamingClient[WatchEvent]
 //
 // Backpressure: the server enforces a per-stream send buffer. If the
 // client falls behind, the server cancels the stream with
-// SLOW_CONSUMER and the client must reconnect.
+// SLOW_CONSUMER and the client must reconnect. A long replay ends the same
+// way, however fast the client is.
 type WatchServiceServer interface {
 	// Subscribe streams events from from_seq forward.
 	Subscribe(*SubscribeRequest, grpc.ServerStreamingServer[WatchEvent]) error

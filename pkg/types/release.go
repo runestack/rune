@@ -57,6 +57,9 @@ type Release struct {
 	// baseline for drift detection.
 	RenderedDigest string `json:"renderedDigest,omitempty" yaml:"renderedDigest,omitempty"`
 
+	// RollbackOf is the revision this one restored, or 0 if it isn't a rollback.
+	RollbackOf int `json:"rollbackOf,omitempty" yaml:"rollbackOf,omitempty"`
+
 	// Owns is the authoritative set of resources this revision owns.
 	Owns []OwnerRef `json:"owns,omitempty" yaml:"owns,omitempty"`
 
