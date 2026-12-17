@@ -30,29 +30,27 @@ Rune is a lightweight, powerful orchestration platform designed to simplify the 
 
 #### Quick Install (Recommended)
 
-```bash
-# CLI (your machine) — latest release, no root needed
-curl -fsSL https://get.runestack.io | bash
-
-# Server (a node) — Docker + runed + systemd; latest release, requires root
-curl -fsSL https://install.runestack.io | sudo bash
-```
-
-Both default to the latest release. Pin a version or tweak options by passing
-flags after `-s --`:
+Find the latest tag on the [releases page](https://github.com/runestack/rune/releases);
+the examples use `v0.0.1-dev.152`.
 
 ```bash
-# Pin the CLI to a specific release, or install somewhere on your PATH
-curl -fsSL https://get.runestack.io | bash -s -- --version v0.0.1-dev.116
-curl -fsSL https://get.runestack.io | bash -s -- --install-dir ~/.local/bin
+VER=v0.0.1-dev.152
 
-# Pin the server version / set ports
-curl -fsSL https://install.runestack.io | sudo bash -s -- --version v0.0.1-dev.116 --http-port 7861
+# CLI (your machine): /usr/local/bin with sudo, ~/.local/bin without
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-cli.sh" \
+  | sudo bash -s -- --version "$VER"
+
+# Server (a node): Docker + runed + systemd, requires root
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-server.sh" \
+  | sudo bash -s -- --version "$VER"
 ```
 
-> The one-liners are served from `get.runestack.io` / `install.runestack.io`,
-> which front `scripts/install-cli.sh` and `scripts/install.sh` in this repo.
-> You can always pipe those raw URLs directly instead.
+For an edge node also pass `--edge`, and `--acme-email you@example.com` for your
+Let's Encrypt contact. Other server options (e.g. `--http-port 7861`) go after
+`-s --`.
+
+> `get.runestack.io` / `install.runestack.io` still serve older scripts, so use
+> the URLs above.
 
 #### From Source
 
@@ -76,19 +74,19 @@ rune version
 ```bash
 # Swaps the binaries, restarts runed, and rolls back if it doesn't stay up.
 # Keeps config and data.
-VER=v0.0.1-dev.151
+VER=v0.0.1-dev.152
 curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/upgrade-server.sh" \
 | sudo bash -s -- --version "$VER"
 ```
 
 #### Manual binary swap
 ```bash
-VER=v0.0.1-dev.10
+VER=v0.0.1-dev.152
 ARCH=$(uname -m); case "$ARCH" in x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) echo "Unsupported arch"; exit 1 ;; esac
 
 sudo systemctl stop runed
 curl -L -o /tmp/rune.tgz "https://github.com/runestack/rune/releases/download/$VER/rune_linux_${ARCH}.tar.gz"
-sudo tar -C /usr/local/bin -xzf /tmp/rune.tgz rune runed
+sudo tar --no-same-owner -C /usr/local/bin -xzf /tmp/rune.tgz rune runed  # root owns the files
 sudo systemctl start runed
 ```
 
