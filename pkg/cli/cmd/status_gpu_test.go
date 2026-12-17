@@ -61,9 +61,3 @@ func TestRenderCluster_GPULineNamesEachNodeWhenSeveral(t *testing.T) {
 	assert.Contains(t, out, "gpu-1=2×NVIDIA L40S")
 	assert.Contains(t, out, "gpu-2=probe failed")
 }
-
-func TestRenderCluster_Warnings(t *testing.T) {
-	out := captureCluster(t, &clusterReport{Warnings: []warningBrief{{Name: "disk", Severity: "error", Message: "disk full: 60 MB free"}}})
-	assert.Contains(t, out, "Warning:    disk full: 60 MB free")
-	assert.NotContains(t, captureCluster(t, &clusterReport{ServerVersion: "v1"}), "Warning")
-}

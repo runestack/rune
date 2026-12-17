@@ -42,53 +42,30 @@ type HealthService struct {
 	capacityMem int64
 	hasCapacity bool
 
-	warnings []namedWarning
+	warnings []func() []types.Warning
 }
 
-// WarningFunc reports something the operator should act on, or ok=true if
-// there is nothing. The message is shown as it is in `rune status` and the
-// dashboard, to everyone who may read health: no secrets in it.
-type WarningFunc func() (st generated.HealthStatus, message string, ok bool)
-
-type namedWarning struct {
-	name string
-	fn   WarningFunc
-}
-
-// AddWarning adds a source for the "warnings" component type. Not safe once
-// the server is running.
-func (s *HealthService) AddWarning(name string, fn WarningFunc) {
-	s.warnings = append(s.warnings, namedWarning{name, fn})
+// AddWarnings adds a source for the "warnings" component type. It is called on
+// every request, so it should report what is already known. Not safe once the
+// server is running.
+func (s *HealthService) AddWarnings(source func() []types.Warning) {
+	s.warnings = append(s.warnings, source)
 }
 
 func (s *HealthService) getWarnings() *generated.GetHealthResponse {
 	resp := &generated.GetHealthResponse{Status: &generated.Status{Code: int32(codes.OK), Message: "warnings"}}
-	for _, w := range s.warnings {
-		st, msg, ok := w.fn()
-		if ok {
-			continue
+	for _, source := range s.warnings {
+		for _, w := range source() {
+			st := generated.HealthStatus_HEALTH_STATUS_DEGRADED
+			if w.Error {
+				st = generated.HealthStatus_HEALTH_STATUS_UNHEALTHY
+			}
+			resp.Warnings = append(resp.Warnings, &generated.HealthWarning{
+				Code: w.Code, Status: st, Message: w.Message, Action: w.Action,
+			})
 		}
-		resp.Components = append(resp.Components, &generated.ComponentHealth{
-			ComponentType: "warnings",
-			Id:            w.name,
-			Name:          w.name,
-			Status:        st,
-			Message:       msg,
-			Timestamp:     time.Now().Format(time.RFC3339),
-		})
 	}
 	return resp
-}
-
-// diskWarning is degraded while something still works, unhealthy once nothing
-// can be written.
-func (s *HealthService) diskWarning() (st generated.HealthStatus, message string, ok bool) {
-	level, text := store.DiskGuardOf(s.store).Status()
-	st = generated.HealthStatus_HEALTH_STATUS_DEGRADED
-	if level == store.DiskNoSave {
-		st = generated.HealthStatus_HEALTH_STATUS_UNHEALTHY
-	}
-	return st, text, level == store.DiskOK
 }
 
 // NewHealthService creates a new HealthService. runners may be nil (the
@@ -101,7 +78,6 @@ func NewHealthService(store store.Store, runners RunnerHealthReporter, logger lo
 	}
 	// Best-effort capacity detection at construction
 	hs.DetectAndSetCapacity()
-	hs.AddWarning("disk", hs.diskWarning)
 	return hs
 }
 

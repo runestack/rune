@@ -231,6 +231,9 @@ func (s *APIServer) Prepare() error {
 	}
 	s.portForwardService = service.NewPortForwardService(s.logger, s.orchestrator, controlPlaneAddr)
 	s.healthService = service.NewHealthService(s.store, s.runnerManager, s.logger)
+	for _, source := range s.options.Warnings {
+		s.healthService.AddWarnings(source)
+	}
 	s.secretService = service.NewSecretService(s.store, s.logger)
 	s.configService = service.NewConfigmapService(s.store, s.logger)
 	// RUNE-201: construct the shared refresh manager before AuthService so the

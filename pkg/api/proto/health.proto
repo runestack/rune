@@ -92,8 +92,7 @@ message NodeResources {
 // GetHealthRequest requests health information.
 message GetHealthRequest {
   // Component type to check (e.g., "service", "instance", "node", "api-server").
-  // "warnings" returns what the operator should act on, one component each
-  // with a message to show as it is, and none if all is well.
+  // "warnings" fills only warnings in the response.
   string component_type = 1;
   
   // Component name to check (optional)
@@ -113,6 +112,25 @@ message GetHealthResponse {
   
   // Status message
   Status status = 2;
+
+  // What the operator should act on; empty if all is well. Only for the
+  // component type "warnings".
+  repeated HealthWarning warnings = 3;
+}
+
+// HealthWarning is shown to people as it is: the message, then the action.
+message HealthWarning {
+  // Short and stable, for scripts (e.g., "disk-full")
+  string code = 1;
+
+  // DEGRADED, or UNHEALTHY if something no longer works
+  HealthStatus status = 2;
+
+  // What is wrong
+  string message = 3;
+
+  // What to do about it
+  string action = 4;
 }
 
 // GetServerVersionRequest requests server build/version information.

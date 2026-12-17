@@ -333,7 +333,7 @@ export interface OverviewData {
   };
   nodes: Node[];
   /** What the server wants the operator to act on, worded by the server. */
-  warnings: { name: string; message: string }[];
+  warnings: { code: string; message: string; action: string }[];
   services: Service[];
   events: FeedItem[];
   cpuHistory: number[];
@@ -414,7 +414,7 @@ export function useOverview(): Query<OverviewData> {
         cpuCores, memGi,
       },
       nodes,
-      warnings: (warnRes?.components ?? []).map((c) => ({ name: c.name, message: c.message })),
+      warnings: (warnRes?.warnings ?? []).map((w) => ({ code: w.code, message: w.message, action: w.action })),
       services,
       events: [],
       cpuHistory: flat(cpu),

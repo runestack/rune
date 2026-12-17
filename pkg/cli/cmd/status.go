@@ -162,27 +162,26 @@ type clusterReport struct {
 }
 
 type warningBrief struct {
-	Name     string `json:"name" yaml:"name"`
+	Code     string `json:"code" yaml:"code"`
 	Severity string `json:"severity" yaml:"severity"` // "warning" or "error"
 	Message  string `json:"message" yaml:"message"`
+	Action   string `json:"action,omitempty" yaml:"action,omitempty"`
 }
 
 // collectWarnings returns nothing for an older server, which refuses the
 // component type.
-func collectWarnings(api *client.Client, hc generated.HealthServiceClient) []warningBrief {
-	ctx, cancel := api.Context()
-	defer cancel()
+func collectWarnings(ctx context.Context, hc generated.HealthServiceClient) []warningBrief {
 	resp, err := hc.GetHealth(ctx, &generated.GetHealthRequest{ComponentType: "warnings"})
 	if err != nil {
 		return nil
 	}
 	var out []warningBrief
-	for _, c := range resp.GetComponents() {
+	for _, c := range resp.GetWarnings() {
 		severity := "warning"
 		if c.Status == generated.HealthStatus_HEALTH_STATUS_UNHEALTHY {
 			severity = "error"
 		}
-		out = append(out, warningBrief{Name: c.Name, Severity: severity, Message: c.Message})
+		out = append(out, warningBrief{Code: c.Code, Severity: severity, Message: c.Message, Action: c.Action})
 	}
 	return out
 }
@@ -405,7 +404,10 @@ func collectCluster(api *client.Client) *clusterReport {
 		}
 		cancel()
 	}
-	cr.Warnings = collectWarnings(api, hc)
+	if ctx, cancel := api.Context(); true {
+		cr.Warnings = collectWarnings(ctx, hc)
+		cancel()
+	}
 	// Live node pressure (CPU%/mem). Single-node today, so "node" == host.
 	if ctx, cancel := api.Context(); true {
 		if resp, err := hc.GetHealth(ctx, &generated.GetHealthRequest{ComponentType: "node"}); err == nil && resp != nil && len(resp.Components) > 0 {
@@ -719,6 +721,9 @@ func renderCluster(w *os.File, c *clusterReport) {
 	fmt.Fprintln(w, format.Highlight("Cluster"))
 	for _, warning := range c.Warnings {
 		fmt.Fprintf(w, "  %-11s %s\n", "Warning:", warning.Message)
+		if warning.Action != "" {
+			fmt.Fprintf(w, "  %-11s %s\n", "", warning.Action)
+		}
 	}
 	if c.ServerVersion != "" {
 		fmt.Fprintf(w, "  %-11s %s\n", "Server:", c.ServerVersion)

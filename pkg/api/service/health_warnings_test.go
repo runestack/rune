@@ -2,40 +2,37 @@ package service
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
 func TestWarnings(t *testing.T) {
-	var free atomic.Uint64
-	st := store.NewTestStore()
-	st.SetDiskGuard(store.NewTestDiskGuard(&free))
-	svc := NewHealthService(st, nil, log.NewTestLogger())
-	warnings := func(freeMB uint64) []*generated.ComponentHealth {
-		free.Store(freeMB)
+	svc := NewHealthService(store.NewTestStore(), nil, log.NewTestLogger())
+	ask := func() []*generated.HealthWarning {
 		resp, err := svc.GetHealth(context.Background(), &generated.GetHealthRequest{ComponentType: "warnings"})
 		require.NoError(t, err)
-		return resp.Components
+		require.Empty(t, resp.Components)
+		return resp.Warnings
 	}
+	require.Empty(t, ask())
 
-	require.Empty(t, warnings(5000))
+	var several []types.Warning
+	svc.AddWarnings(func() []types.Warning { return several })
+	svc.AddWarnings(func() []types.Warning { return []types.Warning{{Code: "c", Message: "third"}} })
+	require.Len(t, ask(), 1, "a source with nothing to report adds nothing")
 
-	got := warnings(300)
-	require.Len(t, got, 1)
-	require.Equal(t, "disk", got[0].Name)
+	several = []types.Warning{{Code: "a", Message: "first", Action: "do this"}, {Code: "b", Message: "second", Error: true}}
+	got := ask()
+	require.Len(t, got, 3)
+	require.Equal(t, "a", got[0].Code)
+	require.Equal(t, "first", got[0].Message)
+	require.Equal(t, "do this", got[0].Action)
 	require.Equal(t, generated.HealthStatus_HEALTH_STATUS_DEGRADED, got[0].Status)
-	require.Contains(t, got[0].Message, "300 MB free")
-
-	svc.AddWarning("other", func() (generated.HealthStatus, string, bool) {
-		return generated.HealthStatus_HEALTH_STATUS_DEGRADED, "something else", false
-	})
-	got = warnings(100)
-	require.Len(t, got, 2)
-	require.Equal(t, generated.HealthStatus_HEALTH_STATUS_UNHEALTHY, got[0].Status)
-	require.Equal(t, "something else", got[1].Message)
+	require.Equal(t, generated.HealthStatus_HEALTH_STATUS_UNHEALTHY, got[1].Status)
+	require.Equal(t, "c", got[2].Code)
 }
