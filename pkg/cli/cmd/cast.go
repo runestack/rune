@@ -205,7 +205,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	// 5) Detach pre-check (C3): refuse --detach when the plan prunes. We surface
 	// it here (before any mutation) rather than letting the server reject mid-flight.
-	if opts.detach && planHasPrune(plan) {
+	if opts.detach && planHasPrune(plan) && usedVolumeError(plan, true) == nil {
 		return fmt.Errorf("--detach is not allowed: this plan prunes resources (detach is create/update-only)\n"+
 			"hint: drop --detach to apply the destructive plan, or run 'rune release diff %s' to inspect it", rc.releaseName)
 	}
@@ -219,7 +219,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		// operator is still deciding.
 		printUpdateWarnings(os.Stdout, rendered.updateWarnings())
 	}
-	if err := deletesUsedVolume(plan); err != nil {
+	if err := usedVolumeError(plan, !opts.outputJSON); err != nil {
 		return err
 	}
 	if !plan.Applyable {

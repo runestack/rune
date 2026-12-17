@@ -295,12 +295,17 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 	}
 	for _, m := range p.GetMounts() {
 		if spec.Mounts == nil {
-			spec.Mounts = map[string][]types.OwnerRef{}
+			spec.Mounts, spec.Options.Uses = map[string][]types.OwnerRef{}, map[string]release.Uses{}
 		}
+		key := protoToOwnerRef(m.GetService()).Key()
 		for _, v := range m.GetVolumes() {
-			key := protoToOwnerRef(m.GetService()).Key()
 			spec.Mounts[key] = append(spec.Mounts[key], protoToOwnerRef(v))
 		}
+		uses := release.Uses{Volumes: spec.Mounts[key], Templates: map[string]types.ReclaimPolicy{}}
+		for mount, policy := range m.GetTemplates() {
+			uses.Templates[mount] = types.ReclaimPolicy(policy)
+		}
+		spec.Options.Uses[key] = uses
 	}
 	return spec, nil
 }

@@ -40,21 +40,13 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	if found {
 		prev = current
 	}
-	spec.Options.UserOf = func(volume types.OwnerRef) (types.OwnerRef, bool) {
-		for _, d := range spec.Resources {
-			if slices.Contains(spec.Mounts[d.Ref.Key()], volume) {
-				return d.Ref, true
-			}
-		}
-		return types.OwnerRef{}, false
-	}
 	plan, err := release.BuildPlan(spec.Name, spec.Namespace, spec.Resources, prev, &liveLookup{c: c}, spec.Options)
 	if err != nil {
 		return nil, err
 	}
 	// A plan says which resources exist and which release owns them, so
 	// previewing one needs read access to everything it names.
-	if err := c.admission.AdmitReleaseReads(ctx, plan.Changes); err != nil {
+	if err := c.admission.AdmitReleaseReads(ctx, plan.Touched()); err != nil {
 		return nil, err
 	}
 	var declared []types.OwnerRef
@@ -65,7 +57,7 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	}
 	annotatePlan(plan, c.keptNotes(ctx, declared, spec.Mounts))
 	c.noteKeptPrunes(ctx, plan)
-	c.noteReturned(ctx, plan)
+	noteReturned(plan)
 	return plan, nil
 }
 

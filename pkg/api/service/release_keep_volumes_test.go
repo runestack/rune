@@ -7,6 +7,7 @@ import (
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/releasectl"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
@@ -53,4 +54,16 @@ func TestPlan_NamesKeptVolumesOfTheMounts(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Plan.Changes[0].Notes, 1)
 	require.Contains(t, resp.Plan.Changes[0].Notes[0], "default/data-web-0")
+}
+
+// Plan needs both to say that the cast would delete a volume it needs.
+func TestProtoToSpec_Uses(t *testing.T) {
+	svc := types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: "default", Name: "web"}
+	shared := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "shared"}
+	spec, err := protoToSpec(&generated.ReleaseSpec{Name: "app", Mounts: []*generated.ServiceMounts{{Service: toProtoOwnerRef(svc),
+		Volumes: []*generated.OwnerRef{toProtoOwnerRef(shared)}, Templates: map[string]string{"data": "delete"}}}})
+	require.NoError(t, err)
+	require.Equal(t, map[string]release.Uses{svc.Key(): {Volumes: []types.OwnerRef{shared},
+		Templates: map[string]types.ReclaimPolicy{"data": types.ReclaimPolicyDelete}}}, spec.Options.Uses)
+	require.Equal(t, []types.OwnerRef{shared}, spec.Mounts[svc.Key()])
 }

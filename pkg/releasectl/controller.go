@@ -109,7 +109,7 @@ func (c *Controller) admit(ctx context.Context, p Payloads) error {
 // pending record is written, with the caller's context, so the --detach
 // path is denied synchronously too.
 func (c *Controller) admitPlan(ctx context.Context, plan *release.Plan) error {
-	return c.admission.AdmitReleaseChanges(ctx, plan.Changes)
+	return c.admission.AdmitReleaseChanges(ctx, plan.Touched())
 }
 
 // sortedServiceKeys gives admission a deterministic order so a release
@@ -167,7 +167,7 @@ func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		}
 		annotatePlan(plan, notes)
 		c.noteKeptPrunes(ctx, plan)
-		c.noteReturned(ctx, plan)
+		noteReturned(plan)
 	}
 	return rel, plan, err
 }
@@ -283,14 +283,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	}
 	spec.Operation = uuid.New().String()
 	a.op = spec.Operation
-	spec.Options.UserOf = func(volume types.OwnerRef) (types.OwnerRef, bool) {
-		for _, d := range spec.Resources {
-			if svc := p.Services[d.Ref.Key()]; svc != nil && svc.Mounts(volume) {
-				return d.Ref, true
-			}
-		}
-		return types.OwnerRef{}, false
-	}
+	spec.Options.Uses = release.UsesOf(p.Services)
 	recs := &records{repo: c.releases}
 	live := &liveLookup{c: c}
 
@@ -424,7 +417,7 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 		if err != nil {
 			return absentOr(err)
 		}
-		state := release.LiveState{Exists: true, OwnedBy: v.OwnedBy}
+		state := release.LiveState{Exists: true, OwnedBy: v.OwnedBy, Kept: v.Kept != nil}
 		if namespace, name, ok := strings.Cut(v.OwnerService, "/"); ok {
 			state.MadeBy = types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: namespace, Name: name}
 		}

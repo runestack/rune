@@ -83,16 +83,8 @@ func TestMountedVolumes(t *testing.T) {
 	for _, other := range []string{"data-db-2", "data-db--1", "data-db-+1", "data-db-01", "data-db-", "data-db", "data-d-0", "x-db-0", "shared", "tmp-db-0"} {
 		require.Nil(t, s.TemplateFor(other), other)
 	}
-	for _, v := range s.MountedVolumes() {
-		require.True(t, s.Mounts(v), v)
-	}
-	for _, other := range []OwnerRef{ref("a", "data-db-2"), ref("b", "data-db-0"), ref("b", "shared"), ref("a", "other"), ref("a", "tmp"),
-		{ResourceType: ResourceTypeSecret, Namespace: "a", Name: "shared"}} {
-		require.False(t, s.Mounts(other), other)
-	}
 	s.Scale = 0
 	require.Equal(t, []OwnerRef{ref("a", "shared"), ref("b", "other")}, s.MountedVolumes(), "a paused service still needs what it claims")
-	require.True(t, s.Mounts(ref("a", "shared")))
 	require.Nil(t, s.TemplateFor("data-db-0"))
 }
 

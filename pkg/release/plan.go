@@ -8,6 +8,7 @@
 package release
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -77,7 +78,22 @@ type Plan struct {
 }
 
 // ReturnedVolume is a volume that goes with the service that made it again.
-type ReturnedVolume struct{ Volume, Service types.OwnerRef }
+type ReturnedVolume struct {
+	Volume, Service types.OwnerRef
+	// Policy is what the service's claimTemplate says, or empty if the service
+	// has none for the volume any more. The volume then keeps its own.
+	Policy types.ReclaimPolicy
+}
+
+// Touched lists all that the plan writes: the changes, and the returned volumes
+// as updates. The caller needs rights for each.
+func (p *Plan) Touched() []PlannedChange {
+	out := slices.Clone(p.Changes)
+	for _, r := range p.Returned {
+		out = append(out, PlannedChange{Ref: r.Volume, Action: ActionUpdate})
+	}
+	return out
+}
 
 // Same reports whether both plans do the same things to the same revision. Times
 // are compared in seconds, which is what the API carries.
@@ -126,6 +142,8 @@ type LiveState struct {
 	OwnedBy *types.OwnedBy
 	// MadeBy is the service that made a volume from its claimTemplate, if any.
 	MadeBy types.OwnerRef
+	// Kept means that a volume is kept on purpose, so that no prune deletes it.
+	Kept bool
 }
 
 // LiveLookup reports the live state of a resource. Implemented server-side
@@ -139,9 +157,51 @@ type Options struct {
 	// Adopt allows taking over resources that exist but are unmanaged or owned
 	// by a different release (the --adopt flag).
 	Adopt bool
-	// UserOf returns a service of the cast that mounts volume. Nil means that
-	// none does.
-	UserOf func(volume types.OwnerRef) (service types.OwnerRef, ok bool)
+	// Uses says what the services of the cast mount, by their key.
+	Uses map[string]Uses
+}
+
+// Uses is what a service mounts: volumes by name, and those that its replicas
+// have from a claimTemplate. Templates has the reclaim policies by mount.
+type Uses struct {
+	Volumes   []types.OwnerRef
+	Templates map[string]types.ReclaimPolicy
+}
+
+// UsesOf lists what each of services mounts, by the service's key.
+func UsesOf(services map[string]*types.Service) map[string]Uses {
+	out := map[string]Uses{}
+	for key, svc := range services {
+		if svc == nil {
+			continue
+		}
+		u := Uses{Templates: map[string]types.ReclaimPolicy{}}
+		for _, m := range svc.Volumes {
+			switch {
+			case m.ClaimTemplate != nil:
+				u.Templates[m.Name] = cmp.Or(m.ClaimTemplate.ReclaimPolicy, types.ReclaimPolicyRetain)
+			case m.Claim != nil:
+				namespace, name := m.Claim.Volume(svc.Namespace)
+				u.Volumes = append(u.Volumes, types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: types.NS(namespace), Name: name})
+			}
+		}
+		out[key] = u
+	}
+	return out
+}
+
+// template returns the reclaim policy of the claimTemplate that service has
+// volume from, at any scale: a paused service comes back for its data.
+func (o Options) template(service, volume types.OwnerRef) (types.ReclaimPolicy, bool) {
+	if types.NS(service.Namespace) != types.NS(volume.Namespace) {
+		return "", false
+	}
+	for mount, policy := range o.Uses[service.Key()].Templates {
+		if _, ok := types.ClaimTemplateOrdinal(volume.Name, mount, service.Name); ok {
+			return policy, true
+		}
+	}
+	return "", false
 }
 
 // isSharedClusterKind returns true for inherently-shared, cluster-scoped kinds
@@ -240,10 +300,11 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 				continue
 			}
 			if desiredKeys[state.MadeBy.Key()] {
-				plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: state.MadeBy})
+				policy, _ := opts.template(state.MadeBy, ref)
+				plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: state.MadeBy, Policy: policy})
 				continue
 			}
-			plan.Changes = append(plan.Changes, PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, opts)})
+			plan.Changes = append(plan.Changes, PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, desired, opts)})
 		}
 	}
 
@@ -251,18 +312,21 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 }
 
 // inUse is the conflict of deleting a volume that a service of the same cast
-// mounts, or nil.
-func inUse(ref types.OwnerRef, state LiveState, opts Options) *Conflict {
-	if !state.Exists || opts.UserOf == nil {
+// needs, or nil.
+func inUse(ref types.OwnerRef, state LiveState, desired []DesiredResource, opts Options) *Conflict {
+	if !state.Exists || state.Kept || ref.ResourceType != types.ResourceTypeVolume {
 		return nil
 	}
-	svc, ok := opts.UserOf(ref)
-	if !ok {
-		return nil
+	for _, d := range desired {
+		_, ok := opts.template(d.Ref, ref)
+		if !ok && !slices.Contains(opts.Uses[d.Ref.Key()].Volumes, ref) {
+			continue
+		}
+		return &Conflict{OwnedBy: state.OwnedBy, Reason: "the release no longer declares this volume, which would delete it, but service " +
+			d.Ref.Namespace + "/" + d.Ref.Name + " still needs it; declare it again, or first move it to a release of its own: " +
+			"cast a file with only the volume, with --adopt and another --release"}
 	}
-	return &Conflict{OwnedBy: state.OwnedBy, Reason: "the release no longer declares this volume, which would delete it, but service " +
-		svc.Namespace + "/" + svc.Name + " still uses it; declare it again, or first move it to a release of its own: " +
-		"cast a file with only the volume, with --adopt and another --release"}
+	return nil
 }
 
 // OwnerName identifies the release that owns a resource, empty for none.

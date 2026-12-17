@@ -1,6 +1,7 @@
 package releasectl
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -135,6 +136,11 @@ func (a *applier) endKeep(ctx context.Context, plan *release.Plan) {
 		a.c.log.Warn("Kept volumes stay marked after the cast", log.Err(err))
 		return
 	}
+	for _, r := range plan.Returned {
+		if err := a.giveBackReturned(ctx, r); err != nil {
+			a.c.log.Warn("The volume goes with the release until that is deleted", log.Str("volume", r.Volume.Key()), log.Err(err))
+		}
+	}
 	// Only what the plan names: the caller's rights were checked for that, and
 	// not for the rest of the payload.
 	for _, ch := range plan.Changes {
@@ -151,11 +157,6 @@ func (a *applier) endKeep(ctx context.Context, plan *release.Plan) {
 			a.c.log.Warn("Kept volumes stay marked after the cast", log.Str("resource", ch.Ref.Key()), log.Err(err))
 		}
 	}
-	for _, r := range plan.Returned {
-		if err := a.giveBackReturned(ctx, r); err != nil {
-			a.c.log.Warn("The volume goes with the release until that is deleted", log.Str("volume", r.Volume.Key()), log.Err(err))
-		}
-	}
 }
 
 func (a *applier) giveBackReturned(ctx context.Context, r release.ReturnedVolume) error {
@@ -167,7 +168,7 @@ func (a *applier) giveBackReturned(ctx context.Context, r release.ReturnedVolume
 	if err != nil {
 		return err
 	}
-	_, err = a.giveBack(ctx, v, svc)
+	_, err = a.giveBack(ctx, v, svc, r.Policy)
 	return err
 }
 
@@ -191,7 +192,7 @@ func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef) erro
 		if tmpl == nil {
 			continue
 		}
-		goes, err := a.giveBack(ctx, v, svc)
+		goes, err := a.giveBack(ctx, v, svc, "")
 		if err == nil && v.Kept != nil {
 			policy := &tmpl.ReclaimPolicy
 			if !goes { // then the template doesn't decide on it either
@@ -206,8 +207,8 @@ func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef) erro
 
 // giveBack lets v go with svc again, which made it and has it from a
 // claimTemplate, once no release declares it any more. Otherwise nothing would
-// ever delete it. It reports whether v goes with svc.
-func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Service) (bool, error) {
+// ever delete it. It reports whether v goes with svc. A policy replaces v's own.
+func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Service, policy types.ReclaimPolicy) (bool, error) {
 	if v.OwnedBy == nil || v.OwnerService != svc.Namespace+"/"+svc.Name {
 		return v.MadeBy(svc.Namespace + "/" + svc.Name), nil
 	}
@@ -227,6 +228,7 @@ func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Serv
 	}
 	next := deepCopy(v)
 	next.OwnedBy = nil
+	next.ReclaimPolicy = cmp.Or(policy, v.ReclaimPolicy)
 	err = a.c.volumes.UpdateIf(ctx, next, func(cur *types.Volume) error {
 		if !cur.UpdatedAt.Equal(v.UpdatedAt) {
 			return fmt.Errorf("volume %s changed meanwhile", v)
@@ -267,7 +269,7 @@ func (a *applier) giveBackDropped(ctx context.Context, rel *types.Release) error
 		vols, err := a.c.listVolumes(ctx, svc.Namespace)
 		errs = append(errs, err)
 		for _, v := range vols {
-			_, err := a.giveBack(ctx, v, svc)
+			_, err := a.giveBack(ctx, v, svc, "")
 			errs = append(errs, err)
 		}
 	}
@@ -358,18 +360,18 @@ func (c *Controller) noteKeptPrunes(ctx context.Context, plan *release.Plan) {
 
 // noteReturned says which volumes stay though the release no longer declares
 // them.
-func (c *Controller) noteReturned(ctx context.Context, plan *release.Plan) {
+func noteReturned(plan *release.Plan) {
 	if plan == nil {
 		return
 	}
 	for _, r := range plan.Returned {
-		if c.admission.AdmitReleaseReads(ctx, []release.PlannedChange{{Ref: r.Volume, Action: release.ActionUpdate}}) != nil {
-			continue
+		note := fmt.Sprintf("volume %s/%s isn't declared any more; it stays, and goes with this service from now on", r.Volume.Namespace, r.Volume.Name)
+		if r.Policy != "" {
+			note += fmt.Sprintf(", with the claimTemplate's reclaimPolicy, %s", r.Policy)
 		}
 		for i := range plan.Changes {
 			if ch := &plan.Changes[i]; ch.Ref == r.Service {
-				ch.Notes = append(ch.Notes, fmt.Sprintf("volume %s/%s isn't declared any more; it stays, and goes with this service from now on",
-					r.Volume.Namespace, r.Volume.Name))
+				ch.Notes = append(ch.Notes, note)
 			}
 		}
 	}

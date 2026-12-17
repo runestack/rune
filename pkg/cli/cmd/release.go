@@ -389,7 +389,7 @@ func renderReleasePlan(plan *client.Plan, format string) error {
 		if err := w.Flush(); err != nil {
 			return err
 		}
-		if !plan.Applyable && deletesUsedVolume(plan) == nil {
+		if adoptHelps(plan) {
 			fmt.Fprintln(os.Stderr, "\nPlan has conflicts; pass --adopt on cast to take ownership.")
 		}
 		return nil

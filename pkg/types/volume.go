@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -242,30 +241,19 @@ func (v *Volume) MadeBy(service string) bool {
 // that name from, or nil.
 func (s *Service) TemplateFor(volume string) *VolumeClaimTemplate {
 	for _, m := range s.Volumes {
-		ordinal, ok := strings.CutPrefix(volume, m.Name+"-"+s.Name+"-")
-		if i, err := strconv.Atoi(ordinal); ok && m.ClaimTemplate != nil && err == nil &&
-			i >= 0 && i < s.Scale && ClaimTemplateVolumeName(m.Name, s.Name, i) == volume {
+		if i, ok := ClaimTemplateOrdinal(volume, m.Name, s.Name); ok && m.ClaimTemplate != nil && i < s.Scale {
 			return m.ClaimTemplate
 		}
 	}
 	return nil
 }
 
-// Mounts reports whether volume is one of MountedVolumes, at any scale.
-func (s *Service) Mounts(volume OwnerRef) bool {
-	if volume.ResourceType != ResourceTypeVolume {
-		return false
-	}
-	if NS(volume.Namespace) == NS(s.Namespace) && s.TemplateFor(volume.Name) != nil {
-		return true
-	}
-	return slices.ContainsFunc(s.Volumes, func(m VolumeMount) bool {
-		if m.Claim == nil {
-			return false
-		}
-		namespace, name := m.Claim.Volume(s.Namespace)
-		return NS(namespace) == NS(volume.Namespace) && name == volume.Name
-	})
+// ClaimTemplateOrdinal returns the replica of service that has volume from the
+// claimTemplate of mount, going by the names alone.
+func ClaimTemplateOrdinal(volume, mount, service string) (int, bool) {
+	ordinal, ok := strings.CutPrefix(volume, mount+"-"+service+"-")
+	i, err := strconv.Atoi(ordinal)
+	return i, ok && err == nil && i >= 0 && ClaimTemplateVolumeName(mount, service, i) == volume
 }
 
 // ClaimTemplateVolumeName names the volume that a replica of service makes from

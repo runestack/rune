@@ -17,7 +17,7 @@ var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --ado
 
 // ErrVolumeInUse is returned when a plan would delete a volume that a service of
 // the same cast uses.
-var ErrVolumeInUse = errors.New("the cast would delete a volume that it uses")
+var ErrVolumeInUse = errors.New("the cast would delete a volume that it needs")
 
 // ErrDetachWouldPrune is returned when --detach is requested for a plan that
 // would delete resources (Decision C3: detach is create/update-only).

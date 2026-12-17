@@ -103,13 +103,19 @@ func TestRenderPlanBlock_AVolumeInUse(t *testing.T) {
 	renderPlanBlock(&buf, "app", "default", 2, plan)
 	require.Contains(t, buf.String(), "volume/data: service default/web still uses it")
 	require.NotContains(t, buf.String(), "take ownership")
-	require.ErrorIs(t, deletesUsedVolume(plan), release.ErrVolumeInUse)
+	require.EqualError(t, usedVolumeError(plan, true), "the cast would delete a volume that it needs: "+used.Namespace+"/data")
+	require.EqualError(t, usedVolumeError(plan, false), "the cast would delete a volume that it needs: "+used.Namespace+"/data: service default/web still uses it")
+	require.ErrorIs(t, usedVolumeError(plan, false), release.ErrVolumeInUse)
 	require.ErrorIs(t, approveRollback(io.Discard, "app", "default", plan, nil, &castOptions{}, true), release.ErrVolumeInUse)
 
-	require.NoError(t, deletesUsedVolume(planWith(ch("prune", "volume", "data"))))
+	require.NoError(t, usedVolumeError(planWith(ch("prune", "volume", "data")), true))
 	adopt := ch("adopt", "volume", "data")
 	adopt.Conflict = "owned"
-	require.NoError(t, deletesUsedVolume(planWith(adopt)))
+	require.NoError(t, usedVolumeError(planWith(adopt), true))
+
+	buf.Reset()
+	renderPlanBlock(&buf, "app", "default", 2, planWith(used, adopt))
+	require.Contains(t, buf.String(), "take ownership", "it helps with the other one")
 }
 
 func TestBuildCastJSON_CountsAndResult(t *testing.T) {

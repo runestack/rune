@@ -102,13 +102,15 @@ message ReleaseSpec {
   // Cast changes nothing and returns ABORTED. Ignored by Plan.
   Plan expected_plan = 13;
   // The volumes each service mounts, so that Plan can say which of them were
-  // kept. Ignored by Cast.
+  // kept, and which the cast must not delete. Ignored by Cast.
   repeated ServiceMounts mounts = 14;
 }
 
 message ServiceMounts {
   OwnerRef service = 1;
   repeated OwnerRef volumes = 2;
+  // Reclaim policies of its claimTemplates, by mount.
+  map<string, string> templates = 3;
 }
 
 // Action mirrors release.Action — the reconcile verb for a single resource.

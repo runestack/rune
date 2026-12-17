@@ -91,7 +91,7 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 				fmt.Fprintf(w, "  - %s/%s: %s\n", ch.ResourceType, ch.Name, ch.Conflict)
 			}
 		}
-		if deletesUsedVolume(plan) == nil {
+		if adoptHelps(plan) {
 			fmt.Fprintln(w, "  pass --adopt to take ownership.")
 		}
 	}
@@ -99,15 +99,27 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 	return destructive
 }
 
-// deletesUsedVolume is the error for a plan that is refused because of a prune,
-// which --adopt doesn't help with, or nil.
-func deletesUsedVolume(plan *client.Plan) error {
+// usedVolumeError is the error for a plan that is refused because it would delete
+// a volume that the cast needs, or nil. It has the reason only if the plan
+// itself isn't shown.
+func usedVolumeError(plan *client.Plan, shown bool) error {
 	for _, ch := range plan.Changes {
-		if ch.Action == string(release.ActionPrune) && ch.Conflict != "" {
+		if ch.Action != string(release.ActionPrune) || ch.Conflict == "" {
+			continue
+		}
+		if shown {
 			return fmt.Errorf("%w: %s/%s", release.ErrVolumeInUse, ch.Namespace, ch.Name)
 		}
+		return fmt.Errorf("%w: %s/%s: %s", release.ErrVolumeInUse, ch.Namespace, ch.Name, ch.Conflict)
 	}
 	return nil
+}
+
+// adoptHelps reports whether --adopt resolves any of the conflicts.
+func adoptHelps(plan *client.Plan) bool {
+	return slices.ContainsFunc(plan.Changes, func(ch client.PlannedChange) bool {
+		return ch.Conflict != "" && ch.Action != string(release.ActionPrune)
+	})
 }
 
 // printPlanNotes prints the server's caveats about applied changes: parts of

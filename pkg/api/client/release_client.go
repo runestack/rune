@@ -345,11 +345,14 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		})
 	}
 	for _, d := range spec.Resources {
-		vols := spec.Mounts[d.Ref.Key()]
-		if len(vols) == 0 {
+		vols, templates := spec.Mounts[d.Ref.Key()], spec.Options.Uses[d.Ref.Key()].Templates
+		if len(vols) == 0 && len(templates) == 0 {
 			continue
 		}
-		m := &generated.ServiceMounts{Service: ownerRefToProto(d.Ref)}
+		m := &generated.ServiceMounts{Service: ownerRefToProto(d.Ref), Templates: map[string]string{}}
+		for mount, policy := range templates {
+			m.Templates[mount] = string(policy)
+		}
 		for _, v := range vols {
 			m.Volumes = append(m.Volumes, ownerRefToProto(v))
 		}

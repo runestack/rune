@@ -226,7 +226,7 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 		fmt.Fprintf(w, "\n%s\n", note)
 	}
 	fmt.Fprintln(w)
-	if err := deletesUsedVolume(plan); err != nil {
+	if err := usedVolumeError(plan, true); err != nil {
 		return err
 	}
 	if !plan.Applyable {

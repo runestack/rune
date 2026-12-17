@@ -25,20 +25,26 @@ func claiming(name, volume string) *types.Service {
 // preview is the plan that a client asks for before it casts resources.
 func (f *keptFixture) preview(name string, resources ...any) *release.Plan {
 	f.t.Helper()
-	spec := release.ReleaseSpec{Name: name, Namespace: "default", Mounts: map[string][]types.OwnerRef{}}
+	plan, err := f.tryPreview(name, resources...)
+	require.NoError(f.t, err)
+	return plan
+}
+
+func (f *keptFixture) tryPreview(name string, resources ...any) (*release.Plan, error) {
+	services := map[string]*types.Service{}
+	spec := release.ReleaseSpec{Name: name, Namespace: "default"}
 	for _, r := range resources {
 		switch r := r.(type) {
 		case *types.Service:
 			ref := svcRef("default", r.Name)
 			spec.Resources = append(spec.Resources, release.DesiredResource{Ref: ref})
-			spec.Mounts[ref.Key()] = r.MountedVolumes()
+			services[ref.Key()] = r
 		case *types.Volume:
 			spec.Resources = append(spec.Resources, release.DesiredResource{Ref: volRef(r.Name)})
 		}
 	}
-	plan, err := f.c.Plan(f.ctx, spec)
-	require.NoError(f.t, err)
-	return plan
+	spec.Options.Uses = release.UsesOf(services)
+	return f.c.Plan(f.ctx, spec)
 }
 
 func (f *keptFixture) volume(name string) *types.Volume {
@@ -54,10 +60,18 @@ func (f *keptFixture) volume(name string) *types.Volume {
 // The release declared the volume for a while. The service that made it has
 // its data, whether it mounts it right now or not.
 func TestCast_AVolumeGoesBackToTheServiceThatMadeIt(t *testing.T) {
-	for name, change := range map[string]func(*types.Service){
-		"mounted":          func(*types.Service) {},
-		"paused":           func(s *types.Service) { s.Scale = 0 },
-		"template dropped": func(s *types.Service) { s.Volumes = nil },
+	template := func(p types.ReclaimPolicy) func(*types.Service) {
+		return func(s *types.Service) { s.Volumes[0].ClaimTemplate.ReclaimPolicy = p }
+	}
+	for name, tc := range map[string]struct {
+		change       func(*types.Service)
+		note, policy types.ReclaimPolicy
+	}{
+		"mounted":          {func(*types.Service) {}, types.ReclaimPolicyDelete, types.ReclaimPolicyDelete},
+		"retain":           {template(types.ReclaimPolicyRetain), types.ReclaimPolicyRetain, types.ReclaimPolicyRetain},
+		"default policy":   {template(""), types.ReclaimPolicyRetain, types.ReclaimPolicyRetain},
+		"paused":           {func(s *types.Service) { s.Scale = 0 }, types.ReclaimPolicyDelete, types.ReclaimPolicyDelete},
+		"template dropped": {func(s *types.Service) { s.Volumes = nil }, "", types.ReclaimPolicyDelete},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newKeptFixture(t)
@@ -67,10 +81,13 @@ func TestCast_AVolumeGoesBackToTheServiceThatMadeIt(t *testing.T) {
 			require.NotNil(t, f.volume("data-db-0").OwnedBy)
 
 			svc := f.service("db", 1)
-			change(svc)
+			tc.change(svc)
 			shown := f.preview("app", svc)
 			require.False(t, shown.HasPrune())
 			note := "volume default/data-db-0 isn't declared any more; it stays, and goes with this service from now on"
+			if tc.note != "" {
+				note += ", with the claimTemplate's reclaimPolicy, " + string(tc.note)
+			}
 			require.Contains(t, notesOf(shown, svcRef("default", "db")), note)
 
 			plan, err := f.cast("app", func(s *release.ReleaseSpec) { s.Expected = shown }, svc)
@@ -79,6 +96,7 @@ func TestCast_AVolumeGoesBackToTheServiceThatMadeIt(t *testing.T) {
 			v := f.volume("data-db-0")
 			require.NotNil(t, v)
 			require.True(t, v.MadeBy("default/db"))
+			require.Equal(t, tc.policy, v.ReclaimPolicy)
 			require.Equal(t, []types.OwnerRef{svcRef("default", "db")}, f.release("app").Owns)
 		})
 	}
@@ -95,15 +113,53 @@ func TestCast_AVolumeGoesBackAfterADetachedCast(t *testing.T) {
 	require.Eventually(t, func() bool { return f.volume("data-db-0").OwnedBy == nil }, 10*time.Second, 10*time.Millisecond)
 }
 
-// Whoever may not read volumes doesn't learn its name.
-func TestPlan_NamesAReturnedVolumeOnlyToReaders(t *testing.T) {
+// Once the volume goes with its service, deleting the service deletes it. So
+// this takes the right to change volumes.
+func TestCast_GivingAVolumeBackTakesTheRightToIt(t *testing.T) {
 	f := newKeptFixture(t)
 	f.made("data-db-0", "default/db")
 	_, err := f.cast("app", adopting, f.service("db", 1), declaredVolume("data-db-0"))
 	require.NoError(t, err)
-	f.c.SetAdmission(authz.NewGate(noVolumes{}))
 	f.ctx = authctx.WithSubject(f.ctx, "ci")
-	require.Empty(t, notesOf(f.preview("app", f.service("db", 1)), svcRef("default", "db")))
+	f.c.SetAdmission(authz.NewGate(noVolumes{}))
+	_, err = f.tryPreview("app", f.service("db", 1))
+	require.True(t, authz.IsDenied(err), "got %v", err)
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.True(t, authz.IsDenied(err), "got %v", err)
+	require.NotNil(t, f.volume("data-db-0").OwnedBy)
+	require.Contains(t, f.release("app").Owns, volRef("data-db-0"))
+}
+
+// No prune deletes it, so there is nothing to refuse.
+func TestCast_AKeptVolumeIsNoReasonToRefuse(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, claiming("web", "shared"), declaredVolume("shared"))
+	require.NoError(t, err)
+	_, err = f.c.volumes.Keep(f.ctx, "default", "shared", false)
+	require.NoError(t, err)
+	require.True(t, f.preview("app", claiming("web", "shared")).Applyable())
+	_, err = f.cast("app", nil, claiming("web", "shared"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"shared"}, f.marked("shared"))
+}
+
+// Its mark ends with the template's policy, as for any volume of the service.
+func TestCast_AKeptVolumeGoesBackToo(t *testing.T) {
+	f := newKeptFixture(t)
+	f.made("data-db-0", "default/db")
+	_, err := f.cast("app", adopting, f.service("db", 1), declaredVolume("data-db-0"))
+	require.NoError(t, err)
+	_, err = f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
+	require.NoError(t, err)
+	paused := f.service("db", 0)
+	_, err = f.cast("app", nil, paused)
+	require.NoError(t, err)
+	require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0"), "a paused service doesn't use it yet")
+	require.True(t, f.volume("data-db-0").MadeBy("default/db"))
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.NoError(t, err)
+	require.Nil(t, f.volume("data-db-0").Kept)
+	require.Equal(t, types.ReclaimPolicyDelete, f.volume("data-db-0").ReclaimPolicy)
 }
 
 // Until the cast is deployed, a rollback may need the declaration.
@@ -133,7 +189,7 @@ func TestCast_RefusesToDeleteAVolumeThatItUses(t *testing.T) {
 			require.False(t, shown.Applyable())
 			_, err = f.cast("app", nil, svc)
 			require.ErrorIs(t, err, release.ErrVolumeInUse)
-			require.ErrorContains(t, err, "service default/web still uses it")
+			require.ErrorContains(t, err, "service default/web still needs it")
 			require.Equal(t, before, f.release("app"))
 			require.NotNil(t, f.volume("shared").OwnedBy)
 
@@ -153,9 +209,11 @@ func TestCast_RefusesForAVolumeOfATemplateThatDidNotMakeIt(t *testing.T) {
 	f := newKeptFixture(t)
 	_, err := f.cast("app", nil, f.service("db", 1), declaredVolume("data-db-0"))
 	require.NoError(t, err)
-	require.False(t, f.preview("app", f.service("db", 1)).Applyable())
-	_, err = f.cast("app", nil, f.service("db", 1))
-	require.ErrorIs(t, err, release.ErrVolumeInUse)
+	for _, scale := range []int{1, 0} {
+		require.False(t, f.preview("app", f.service("db", scale)).Applyable())
+		_, err = f.cast("app", nil, f.service("db", scale))
+		require.ErrorIs(t, err, release.ErrVolumeInUse)
+	}
 }
 
 func TestCast_StillPrunesAVolumeThatItDoesNotUse(t *testing.T) {
