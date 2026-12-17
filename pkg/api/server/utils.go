@@ -203,10 +203,18 @@ func methodToResource(method string) string {
 
 // extractNamespace best-effort extracts a Namespace string field from request
 func extractNamespace(req interface{}) string {
-	// Warnings are about the whole server, so a right to one namespace must not
-	// be enough, whichever namespace the request names.
-	if r, ok := req.(*generated.GetHealthRequest); ok && r.GetComponentType() == "warnings" {
-		return ""
+	// Only service- and instance-health answers are limited to a namespace;
+	// node, runner, store, gpu, api-server, warnings and the default (api-server)
+	// report the whole server and ignore the namespace. Returning "" for those
+	// makes the RBAC check demand a server-wide grant, so a right to one
+	// namespace can't read them whichever namespace the request names.
+	if r, ok := req.(*generated.GetHealthRequest); ok {
+		switch r.GetComponentType() {
+		case "service", "instance":
+			return r.GetNamespace()
+		default:
+			return ""
+		}
 	}
 	rv := reflect.ValueOf(req)
 	if rv.Kind() == reflect.Ptr {

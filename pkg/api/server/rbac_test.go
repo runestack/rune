@@ -171,6 +171,14 @@ func TestExtractNamespace_NestedSpec(t *testing.T) {
 		{"nested payload (CreateSecret)", &generated.CreateSecretRequest{Secret: &generated.Secret{Namespace: "app"}}, "app"},
 		{"nil spec", &generated.PlanRequest{}, ""},
 		{"cluster-scoped payload has no namespace", &generated.CreateStorageClassRequest{StorageClass: &generated.StorageClass{Name: "fast"}}, ""},
+		// Health: only service/instance answers are namespace-limited; the
+		// whole-server components must not carry the request's namespace, or a
+		// single-namespace health grant could read them.
+		{"health service keeps namespace", &generated.GetHealthRequest{ComponentType: "service", Namespace: "app"}, "app"},
+		{"health instance keeps namespace", &generated.GetHealthRequest{ComponentType: "instance", Namespace: "app"}, "app"},
+		{"health node drops namespace", &generated.GetHealthRequest{ComponentType: "node", Namespace: "app"}, ""},
+		{"health store drops namespace", &generated.GetHealthRequest{ComponentType: "store", Namespace: "app"}, ""},
+		{"health default drops namespace", &generated.GetHealthRequest{Namespace: "app"}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
