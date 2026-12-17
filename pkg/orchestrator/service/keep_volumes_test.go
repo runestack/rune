@@ -16,10 +16,13 @@ func TestDeleteService_KeepVolumes(t *testing.T) {
 		svc := createTestService(ctx, t, st, "db")
 		svc.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/d", ClaimTemplate: &types.VolumeClaimTemplate{Size: "1Gi"}}}
 		require.NoError(t, st.Update(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc))
-		for _, name := range []string{"data-db-0", "data-db-1"} {
+		for _, name := range []string{"data-db-0", "data-db-1", "declared"} {
 			vol := &types.Volume{Name: name, Namespace: svc.Namespace, OwnerService: svc.Namespace + "/db", Handle: "/v",
 				ReclaimPolicy: types.ReclaimPolicyDelete, BoundNode: "n", BoundClaim: svc.Namespace + "/db-0", Status: types.VolumeStatusBound}
-			if name == "data-db-1" {
+			if name == "declared" { // by a release since, so the service has no say in it
+				vol.OwnedBy = &types.OwnedBy{Release: "app", Namespace: svc.Namespace}
+			}
+			if name != "data-db-0" {
 				vol.Keep(time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC))
 			}
 			require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, vol))
@@ -38,7 +41,7 @@ func TestDeleteService_KeepVolumes(t *testing.T) {
 			}
 			assert.Equal(t, []types.FinalizerType{types.FinalizerTypeInstanceCleanup, step, types.FinalizerTypeServiceDeregister}, steps)
 			require.Len(t, resp.Warnings, 1)
-			assert.Contains(t, resp.Warnings[0], "kept on purpose, so they stay: data-db-1 (since 2026-01-02 03:04 UTC)")
+			assert.Contains(t, resp.Warnings[0], "kept on purpose, so they stay: data-db-1 (since 2026-01-02 03:04 UTC). ")
 		}
 		var got types.Service
 		require.NoError(t, st.Get(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, &got))

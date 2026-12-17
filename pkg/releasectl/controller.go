@@ -313,8 +313,11 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// subject. The deadline counts from the cast's start, as the lock's does.
 	execCtx, cancel := context.WithDeadline(authz.WithSystem(context.Background()), hold.Started.Add(c.castTimeout))
 	unlockOnReturn = false
-	// The caller gets a copy: Execute keeps writing the record it holds.
+	// The caller gets copies: Execute keeps writing the record it holds, and
+	// reads the plan, to which the caller adds notes.
 	pending := deepCopy(prep.Release)
+	plan := *prep.Plan
+	plan.Changes = slices.Clone(plan.Changes)
 	go func() {
 		defer unlock()
 		defer cancel()
@@ -327,7 +330,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		}
 		a.endKeep(execCtx, prep.Plan)
 	}()
-	return pending, prep.Plan, nil
+	return pending, &plan, nil
 }
 
 // --- ReleaseRecords adapter over ReleaseRepo ---
