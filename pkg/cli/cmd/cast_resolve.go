@@ -207,7 +207,7 @@ func refuseOtherURLs(source string) error {
 	if scheme := urlScheme.FindString(source); scheme != "" {
 		return fmt.Errorf("unsupported source %q: a URL must start with https://", scheme+"…")
 	}
-	if beforeAt, _, _ := strings.Cut(source, "@"); strings.HasPrefix(source, "github.com/") && !strings.Contains(beforeAt, ":") {
+	if path, github := strings.CutPrefix(source, "github.com/"); github && !credentialsInPath(path) {
 		return nil
 	}
 	if !strings.ContainsAny(source, "@?#%") {
@@ -218,6 +218,13 @@ func refuseOtherURLs(source string) error {
 	}
 	return errors.New("source not found. It isn't shown here, because with an @, ?, # or % in it, it could be a URL " +
 		"with credentials. A URL must start with https://")
+}
+
+// credentialsInPath reports whether the first part of a GitHub path can't be an
+// owner, but may be credentials put in the wrong place.
+func credentialsInPath(path string) bool {
+	owner, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	return strings.ContainsAny(owner, ":@")
 }
 
 // isArchiveURL reports whether a URL names a package, in its path or, as with

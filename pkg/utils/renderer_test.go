@@ -240,8 +240,9 @@ func TestRenderer_LimitsOutput(t *testing.T) {
 	writeFile(t, root, "t10", "")
 	writeFile(t, root, "list", strings.Repeat("x\n", 20))
 	writeFile(t, root, "blank", strings.Repeat("\n", 10<<10))
+	writeFile(t, root, "gone", "# a\n"+strings.Repeat("{{values:empty}}\n", 600))
 	values := map[string]interface{}{
-		"big": strings.Repeat("x", 10<<10), "list": []interface{}{strings.Repeat("y", 10<<10)},
+		"empty": "", "big": strings.Repeat("x", 10<<10), "list": []interface{}{strings.Repeat("y", 10<<10)},
 	}
 	for name, input := range map[string]string{
 		"nested includes": twice("t0"),
@@ -249,6 +250,8 @@ func TestRenderer_LimitsOutput(t *testing.T) {
 		"many lines":      strings.Repeat("a: {{ values:big }}\n", 7),
 		"whole nodes":     strings.Repeat("a: {{ values:list }}\n", 7),
 		"indented":        strings.Repeat(" ", 10<<10) + "{{ template: list }}",
+		"lines that go":   strings.Repeat("{{ template: gone }}\n", 7),
+		"spaces":          strings.Repeat("{{ template: t10 }}"+strings.Repeat(" ", 10<<10)+"\n", 7),
 		"blank lines":     strings.Repeat("{{ template: blank }}\n", 7),
 		"indented file":   strings.Repeat(" ", 10<<10) + "a: {{ file: list }}",
 		"file includes":   strings.Repeat("a: {{ file: t10 }}\n", 70),
@@ -263,14 +266,20 @@ func TestRenderer_LimitsOutput(t *testing.T) {
 		}
 	}
 
-	shared := map[string]interface{}{"v": strings.Repeat("z", 1<<10)}
-	list := make([]interface{}, 100)
+	shared := strings.Repeat("z", 1<<10)
+	list, numbered := make([]interface{}, 100), map[interface{}]interface{}{}
 	for i := range list {
-		list[i] = shared
+		list[i], numbered[i] = shared, shared
 	}
-	r := NewRenderer(root, nil, nil)
-	if err := r.RenderValuesMapFixpoint(map[string]interface{}{"list": list}, 3); err == nil || !strings.Contains(err.Error(), "too much text") {
-		t.Errorf("YAML aliases: got error %v", err)
+	var deep interface{} = make([]interface{}, 300)
+	for range 100 {
+		deep = map[string]interface{}{"k": deep}
+	}
+	for name, v := range map[string]interface{}{"aliases": list, "number keys": numbered, "deep nesting": deep} {
+		r := NewRenderer(root, nil, nil)
+		if err := r.RenderValuesMapFixpoint(map[string]interface{}{"v": v}, 3); err == nil || !strings.Contains(err.Error(), "too much text") {
+			t.Errorf("%s: got error %v", name, err)
+		}
 	}
 	if _, err := NewRenderer(root, values, nil).RenderString(strings.Repeat("a: {{ values:big }}\n", 3)+twice("t8"), 0); err != nil {
 		t.Errorf("within the limit: %v", err)

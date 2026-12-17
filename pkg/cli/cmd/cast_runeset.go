@@ -642,7 +642,7 @@ func showSource(source string) string {
 	}
 	u, err := url.Parse(source)
 	// With a / in it, a password counts as part of the path.
-	if err != nil || (u.Host != "github.com" && strings.Contains(u.Path, "@")) {
+	if err != nil || (u.Host != "github.com" && strings.Contains(u.Path, "@")) || (u.Host == "github.com" && credentialsInPath(u.Path)) {
 		return scheme + "…"
 	}
 	return publicURL(u)

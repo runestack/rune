@@ -509,6 +509,7 @@ func TestResolveCastSource_HidesWhatMayHoldCredentials(t *testing.T) {
 		"hunter2@github.com/org/repo", "host/a.runeset.tgz?token=hunter2", "//user:hunter2@host/a.runeset.tgz",
 		" https://user:hunter2@host/a.runeset.tgz", "user:hunter2@host/a.yaml", "host?hunter2/[",
 		"host/app.runeset.tgz#token=hunter2", "user:hunter2%40host/app.yaml", "github.com/user:hunter2@org/repo",
+		"github.com/hunter2@org/repo", "github.com/org@hunter2",
 	} {
 		for _, args := range [][]string{{source}, {source, "b.yaml"}, {"b.yaml", source}} {
 			_, err := resolveCastSource(args, &castOptions{releaseName: "app"})
@@ -519,7 +520,10 @@ func TestResolveCastSource_HidesWhatMayHoldCredentials(t *testing.T) {
 			require.NotContains(t, err.Error(), "hunter2")
 		}
 	}
-	_, err := resolveCastSource([]string{"nope.yaml"}, &castOptions{})
+	_, err := resolveCastSource([]string{"https://github.com/user:hunter2@org"}, &castOptions{})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "hunter2")
+	_, err = resolveCastSource([]string{"nope.yaml"}, &castOptions{})
 	require.ErrorContains(t, err, "nope.yaml")
 
 	// They are fine in the name of a file or directory, and a ? in a pattern.
@@ -532,5 +536,14 @@ func TestResolveCastSource_HidesWhatMayHoldCredentials(t *testing.T) {
 		rc, err := resolveCastSource(args, &castOptions{releaseName: "app"})
 		require.NoError(t, err, args)
 		require.Len(t, rc.inlineFiles, len(args))
+	}
+}
+
+func TestCredentialsInPath(t *testing.T) {
+	for path, want := range map[string]bool{
+		"org/repo": false, "org/repo/pa:th@v1": false, "/org/repo@v1": false,
+		"user:pass@org/repo": true, "/token@org/repo": true, "org@token": true,
+	} {
+		require.Equal(t, want, credentialsInPath(path), path)
 	}
 }

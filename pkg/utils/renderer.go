@@ -162,15 +162,15 @@ func (r *Renderer) RenderValuesMap(values map[string]interface{}) error {
 	return err
 }
 
-// maxRendered limits what a renderer writes in all. Tests lower it.
+// maxRendered limits the text a renderer reads and writes in all. Tests lower it.
 var maxRendered = 64 << 20
 
 // includeCost is what an include counts for, however little it gives. Files
 // that include others several times multiply at each level.
 const includeCost = 1024
 
-// spend counts n bytes of text and fails above maxRendered. Call it before
-// building the text. Text counts again at each level of includes.
+// spend counts n bytes of text, read or written, and fails above maxRendered.
+// Call it before building the text. Text counts again at each level of includes.
 func (r *Renderer) spend(n int) error {
 	if r.written += n; r.written > maxRendered {
 		return fmt.Errorf("this renders to too much text (limit: %d bytes). Files that include others several times "+
@@ -179,35 +179,30 @@ func (r *Renderer) spend(n int) error {
 	return nil
 }
 
-// spendValue counts v as it is written out, with each YAML alias in full.
-func (r *Renderer) spendValue(v interface{}) error {
-	switch t := v.(type) {
-	case map[string]interface{}:
-		for k, item := range t {
-			if err := r.spend(len(k) + 1); err != nil {
-				return err
-			}
-			if err := r.spendValue(item); err != nil {
-				return err
-			}
-		}
-	case []interface{}:
-		for _, item := range t {
-			if err := r.spendValue(item); err != nil {
-				return err
-			}
-		}
-	case string:
-		return r.spend(len(t) + 1)
-	}
-	return r.spend(1)
+// spendWriter counts what is written to it.
+type spendWriter struct {
+	r   *Renderer
+	out bytes.Buffer
 }
 
+func (w *spendWriter) Write(p []byte) (int, error) {
+	if err := w.r.spend(len(p)); err != nil {
+		return 0, err
+	}
+	return w.out.Write(p)
+}
+
+// marshal is yaml.Marshal, which writes each alias in full, with a limit.
 func (r *Renderer) marshal(v interface{}) ([]byte, error) {
-	if err := r.spendValue(v); err != nil {
+	w := &spendWriter{r: r}
+	enc := yaml.NewEncoder(w)
+	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return yaml.Marshal(v)
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return w.out.Bytes(), nil
 }
 
 // indentLines splits text into lines that start with indent.
@@ -230,6 +225,9 @@ func (r *Renderer) RenderString(input string, depth int) (string, error) {
 	lines := strings.Split(input, "\n")
 	var out []string
 	for _, line := range lines {
+		if err := r.spend(len(line) + 1); err != nil {
+			return "", err
+		}
 		trim := strings.TrimSpace(line)
 		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
 		// Standalone inclusion for template: (full line)
@@ -251,10 +249,7 @@ func (r *Renderer) RenderString(input string, depth int) (string, error) {
 			return "", err
 		}
 		if processed == nil {
-			// Nothing is left of the line, but reading it took time.
-			if err := r.spend(len(line) + 1); err != nil {
-				return "", err
-			}
+			// line consumed (e.g., file: whole-node)
 			continue
 		}
 		if err := r.spend(len(*processed) + 1); err != nil {
