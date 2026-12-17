@@ -73,6 +73,9 @@ func (r *Reconciler) runHousekeeping(ctx context.Context) {
 func (r *Reconciler) cleanUpOrphanedInstances(ctx context.Context, orphanedInstances []*types.Instance) error {
 	var errs []error
 	for _, instance := range orphanedInstances {
+		if ctx.Err() != nil {
+			break // runed is stopping, and the next start finds the rest
+		}
 		if instance != nil {
 			r.logger.Info("Cleaning up orphaned instance",
 				log.Str("instance", instance.ID),

@@ -166,7 +166,6 @@ func (r *Reconciler) Start(ctx context.Context) error {
 		r.logger.Error("Initial reconcile enqueue failed", log.Err(err))
 		// Continue despite error as this will be retried by the ticker
 	}
-	r.runHousekeeping(r.ctx)
 
 	// Start the periodic resync: re-enqueue every service (safety net for
 	// anything event-driven flow missed) and run the cross-service sweeps.
@@ -174,6 +173,10 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+
+		// Not in Start: the API, ingress and dataplane open only after it
+		// returns, and stopping many leftover containers takes minutes.
+		r.runHousekeeping(r.ctx)
 
 		// Track the last time we ran garbage collection
 		// Initially run after 5 minutes to ensure system is stable
