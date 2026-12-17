@@ -30,6 +30,8 @@ type staleRunner struct {
 	unremovable bool
 	// noAnswer is what it says when asked how a container is.
 	noAnswer error
+	// mute is the only container it doesn't answer for, "" for all.
+	mute string
 	// gone is what the runner says once somebody else has removed them.
 	gone bool
 	// stops counts the attempts to stop one.
@@ -61,7 +63,7 @@ func (r *staleRunner) Remove(ctx context.Context, inst *types.Instance, force bo
 }
 
 func (r *staleRunner) Status(ctx context.Context, inst *types.Instance) (types.InstanceStatus, error) {
-	if r.noAnswer != nil {
+	if r.noAnswer != nil && (r.mute == "" || r.mute == inst.ID) {
 		return "", r.noAnswer
 	}
 	if _, ok := r.Instances[inst.ID]; !ok && r.gone {

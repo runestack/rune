@@ -4,7 +4,9 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -13,8 +15,9 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// updateServiceStatus updates a service's status based on its instances
-func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Service) error {
+// updateServiceStatus updates a service's status based on its instances. undone
+// is why the pass couldn't do all that was asked for, nil if it could.
+func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Service, undone error) error {
 	// Don't change the status if service is already marked as deleted
 	if service.Status == types.ServiceStatusDeleted {
 		return nil
@@ -36,7 +39,13 @@ func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Ser
 		upd, stalled = r.computeUpdateStatus(ctx, service, instanceData)
 		to = rollUpStatus(service, instanceData.Instances, upd, stalled)
 	}
-	return r.saveServiceStatus(ctx, service, to, upd, stalled)
+	if undone == nil && instanceData.Unclear {
+		undone = cannotTell(service)
+	}
+	if undone != nil {
+		to = undoneState(service, undone, instanceData.Instances, to)
+	}
+	return r.saveServiceStatus(ctx, service, to, upd, stalled, undone == nil)
 }
 
 // serviceState is what a service's status tells.
@@ -119,7 +128,8 @@ func countByStatus(instances []types.Instance) (running int, worstFailed, worstP
 }
 
 // saveServiceStatus writes only the status, and only if it changes something.
-func (r *Reconciler) saveServiceStatus(ctx context.Context, service *types.Service, to serviceState, upd *types.UpdateStatus, stalled bool) error {
+// done tells whether the service has all that was asked for.
+func (r *Reconciler) saveServiceStatus(ctx context.Context, service *types.Service, to serviceState, upd *types.UpdateStatus, stalled, done bool) error {
 	// The generation we just reconciled. Recording it in ObservedGeneration is
 	// how the service controller later recognises a status-only update and skips
 	// a redundant reconcile (RFC #129 Phase 2). Capture the snapshot generation,
@@ -128,6 +138,9 @@ func (r *Reconciler) saveServiceStatus(ctx context.Context, service *types.Servi
 	reconciledGen := int64(0)
 	if service.Metadata != nil {
 		reconciledGen = service.Metadata.Generation
+		if !done {
+			reconciledGen = service.Metadata.ObservedGeneration
+		}
 	}
 
 	statusChanged := service.Status != to.Status ||
@@ -215,6 +228,31 @@ func (r *Reconciler) saveServiceStatus(ctx context.Context, service *types.Servi
 	return nil
 }
 
+// undoneState keeps a service from reading as done while something that was
+// asked for is not, and says why.
+func undoneState(service *types.Service, undone error, instances []types.Instance, s serviceState) serviceState {
+	if s.Status == types.ServiceStatusRunning &&
+		(len(instances) < service.Scale || service.Metadata == nil ||
+			service.Metadata.ObservedGeneration != service.Metadata.Generation || anyOutdated(service, instances)) {
+		s.Status = types.ServiceStatusDeploying
+	}
+	if s.Status == types.ServiceStatusFailed || (s.Message != "" && undone != cannotTell(service)) {
+		return s
+	}
+	why := undoneError("the last attempt to start or stop its instances failed; trying again")
+	errors.As(undone, &why)
+	s.Reason, s.Message = types.ServiceReasonUnknown, string(why)
+	return s
+}
+
+// anyOutdated goes by the records alone. An update is observed when it starts,
+// and casting the same version again clears its progress.
+func anyOutdated(service *types.Service, instances []types.Instance) bool {
+	return slices.ContainsFunc(instances, func(inst types.Instance) bool {
+		return inst.Metadata != nil && inst.Metadata.ServiceGeneration < service.Metadata.TemplateGeneration
+	})
+}
+
 // computeUpdateStatus derives the in-flight update block for a service, and
 // reports whether the update has stalled (RUNE-042 §7.3/§8.2).
 //
@@ -241,8 +279,8 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 	views := make([]instanceView, 0, len(instanceData.Instances))
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
-		class := r.instanceController.ClassifyInstance(ctx, inst, service).Class
-		if class == instancectl.CompatUnknown {
+		class := r.classify(ctx, service, inst, instanceData).Class
+		if class == instancectl.CompatUnknown && service.Scale > 0 {
 			// Nothing was learned about the update, so it is where it was.
 			return service.Update, service.Update != nil && service.StatusReason == types.ServiceReasonUpdateStalled
 		}
@@ -302,12 +340,18 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 		}
 	}
 	next.CarryPeaksFrom(prev)
+	if service.StatusReason == types.ServiceReasonUnknown && service.StatusMessage == cannotTell(service).Error() {
+		next.LastProgressAt = now // nothing could move until this pass
+	}
 
 	// A dependency gate freezes instance creation entirely, so the stall
 	// clock would expire on a service that is behaving correctly.
 	if len(service.Dependencies) > 0 {
 		if ready, err := r.dependenciesReady(ctx, service); err == nil && !ready {
-			next.LastProgressAt = now
+			// Not on every pass, as each write makes the service reconcile again.
+			if now.Sub(next.LastProgressAt) > params.StallDeadline/2 {
+				next.LastProgressAt = now
+			}
 			next.Message = "blocked on dependency"
 			return next, false
 		}

@@ -50,6 +50,9 @@ const (
 	CompatUnknown
 )
 
+// ErrUnknownState is why an instance of class CompatUnknown is not updated.
+var ErrUnknownState = errors.New("can't tell whether the instance is running")
+
 // CompatVerdict carries the class plus the human-facing reason that has
 // always been logged and surfaced in events. A CompatOK with a reason is an
 // instance that ought to be replaced, but could not be started again.
