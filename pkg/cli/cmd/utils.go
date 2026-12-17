@@ -465,6 +465,60 @@ func loginConnectError(server, contextName, credFlags string, enrollOrRefresh, c
 	}
 }
 
+// bootstrapConnectError augments a failed admin-bootstrap connection with the
+// same kind of trust hint `rune login` gives. With no context configured the
+// command dials the localhost default in plaintext, which times out against a
+// TLS-only server and reports nothing actionable. If no context is set and the
+// server turns out to speak TLS, print the context set/trust steps; otherwise
+// return the original error unchanged. Called only on the error path, so the
+// extra TLS probe costs nothing in the normal case.
+func bootstrapConnectError(err error) error {
+	target := getTargetRuneServer()
+	useTLS, _, _ := tlsDecision(target,
+		viper.GetString("contexts.default.server"),
+		viper.GetBool("contexts.default.tls"),
+		viper.GetString("contexts.default.caFingerprint"),
+		viper.GetString("contexts.default.caFile"))
+	if useTLS {
+		// The dial already used TLS; a cert or hostname failure is carried in err
+		// and belongs to the login-style hints, not this one.
+		return err
+	}
+	if _, ferr := fetchServerFingerprint(target); ferr != nil {
+		return err
+	}
+	return bootstrapTrustHint(target, currentContextName(), err)
+}
+
+// currentContextName returns the configured current context's name, or "" when
+// none is set, so a hint can trust the existing context instead of inventing a
+// second one.
+func currentContextName() string {
+	cfg, err := loadContextConfig()
+	if err != nil || cfg == nil || cfg.CurrentContext == "" {
+		return ""
+	}
+	if _, ok := cfg.Contexts[cfg.CurrentContext]; !ok {
+		return ""
+	}
+	return cfg.CurrentContext
+}
+
+// bootstrapTrustHint builds the "server speaks TLS but we dialed plaintext"
+// message. If a context already exists it only needs trusting (naming it);
+// with none, suggest creating one — `admin`, matching the docs — first.
+func bootstrapTrustHint(target, contextName string, err error) error {
+	if contextName != "" {
+		return fmt.Errorf("%s is serving TLS, but context %q dials it in plaintext. Trust its certificate, then re-run:\n"+
+			"  rune context trust %s\n"+
+			"  rune admin bootstrap …: %w", target, contextName, contextName, err)
+	}
+	return fmt.Errorf("%s is serving TLS, but no context is set, so this dialed it in plaintext. Set up and pin a context, then re-run:\n"+
+		"  rune context set admin --server %s --token none\n"+
+		"  rune context trust admin\n"+
+		"  rune admin bootstrap …: %w", target, target, err)
+}
+
 // shellSingleQuote wraps s so it pastes into a POSIX shell as a single
 // argument, whatever spaces or metacharacters a path holds. An embedded single
 // quote is closed, backslash-escaped, then reopened. Used for the path in a
