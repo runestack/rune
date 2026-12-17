@@ -60,8 +60,30 @@ func TestVolumeRepo_Keep(t *testing.T) {
 	left, err := r.Keep(ctx, "default", "data", true)
 	require.NoError(t, err)
 	require.True(t, left.Kept.Leftover)
+	again, err = r.Keep(ctx, "default", "data", true)
+	require.NoError(t, err)
+	require.True(t, again.Kept.Leftover)
 	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
 	require.Empty(t, get().ReclaimPolicy)
+
+	// Until someone keeps it on purpose, or a release declares it.
+	_, err = r.Keep(ctx, "default", "data", true)
+	require.NoError(t, err)
+	again, err = r.Keep(ctx, "default", "data", false)
+	require.NoError(t, err)
+	require.False(t, again.Kept.Leftover)
+	again, err = r.Keep(ctx, "default", "data", true)
+	require.NoError(t, err)
+	require.False(t, again.Kept.Leftover)
+	require.NoError(t, r.EndKeep(ctx, "default", "data", nil))
+	for _, owner := range []*types.OwnedBy{nil, {Release: "app", Namespace: "default"}} {
+		left, err = r.Keep(ctx, "default", "data", true)
+		require.NoError(t, err)
+		left.OwnedBy = owner
+		require.NoError(t, r.UpdateIf(ctx, left, func(*types.Volume) error { return nil }))
+		require.Equal(t, owner == nil, get().Kept.Leftover)
+	}
+	require.NoError(t, r.EndKeep(ctx, "default", "data", nil))
 
 	_, err = r.Keep(ctx, "default", "none", false)
 	require.ErrorIs(t, err, store.ErrNotFound)

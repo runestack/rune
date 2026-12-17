@@ -811,3 +811,73 @@ func TestGiveBack_OnlyWhatItRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "new", got.OwnedBy.Release)
 }
+
+// The record of a release that isn't settled doesn't list a volume that it may
+// still go back to.
+func TestGiveBack_OnlyIfTheReleaseIsDoneWithIt(t *testing.T) {
+	other := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "other"}
+	for status, back := range map[types.ReleaseStatus]bool{
+		types.ReleaseStatusPending: false, types.ReleaseStatusFailed: false, types.ReleaseStatusUninstalling: false,
+		types.ReleaseStatusDeployed: true, types.ReleaseStatusUninstalled: true,
+	} {
+		for _, namespace := range []string{"default", ""} { // an old stamp has none
+			for _, listed := range []bool{false, true} {
+				f := newKeptFixture(t)
+				f.made("data-db-0", "default/db")
+				rel := &types.Release{Name: "vols", Namespace: "default", Status: status, Revision: 1, Owns: []types.OwnerRef{other}}
+				if listed {
+					rel.Owns = append(rel.Owns, volRef("data-db-0"))
+				}
+				require.NoError(t, f.c.releases.Create(f.ctx, rel))
+				require.NoError(t, f.c.releases.Create(f.ctx, &types.Release{Name: "unrelated", Namespace: "default", Status: types.ReleaseStatusPending, Revision: 1}))
+				var v types.Volume
+				require.NoError(t, f.st.UpdateFunc(f.ctx, types.ResourceTypeVolume, "default", "data-db-0", &v, func() error {
+					v.OwnedBy = &types.OwnedBy{Release: "vols", Namespace: namespace}
+					return nil
+				}))
+				require.NoError(t, (&applier{c: f.c}).giveBack(f.ctx, &v, f.service("db", 1)))
+				got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+				require.NoError(t, err)
+				require.Equal(t, back && !listed, got.MadeBy("default/db"), "%s, stamp in %q, listed: %v", status, namespace, listed)
+			}
+		}
+	}
+}
+
+// A leftover that someone then keeps on purpose, or that a cast declares, takes
+// the policy from the file like any other.
+func TestCast_LeftoverThatSomeoneDecidedOn(t *testing.T) {
+	for name, decide := range map[string]func(f *keptFixture) error{
+		"kept": func(f *keptFixture) error {
+			_, err := f.uninstall("app", true)
+			return err
+		},
+		"declared by a cast that fails": func(f *keptFixture) error {
+			_, err := f.cast("app", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, f.service("db", 1), declaredVolume("data-db-0"))
+			require.Error(t, err)
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newKeptFixture(t)
+			f.made("data-db-0", "default/db")
+			svc := func() *types.Service {
+				s := f.service("db", 1)
+				s.Volumes[0].ClaimTemplate.ReclaimPolicy = types.ReclaimPolicyRetain
+				return s
+			}
+			f.orch.failed = "db"
+			_, err := f.cast("app", nil, svc())
+			require.Error(t, err)
+			require.NoError(t, decide(f))
+			f.orch.failed = ""
+			plan, err := f.cast("app", nil, svc())
+			require.NoError(t, err)
+			require.Contains(t, notesOf(plan, svcRef("default", "db")), "volume data: volumes that were kept get its reclaimPolicy, retain")
+			got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+			require.NoError(t, err)
+			require.Nil(t, got.Kept)
+			require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
+		})
+	}
+}

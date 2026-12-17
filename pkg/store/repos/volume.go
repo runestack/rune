@@ -204,6 +204,9 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 		owner := next.OwnedBy
 		types.CarryServerOwnedVolumeFields(&stored, &next)
 		next.OwnedBy = owner
+		if next.Kept != nil && owner != nil {
+			next.Kept.Leftover = false // the release decides on it now
+		}
 		next.CreatedAt = stored.CreatedAt
 		next.UpdatedAt = time.Now()
 		stored = next
@@ -216,13 +219,15 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 }
 
 // Keep marks the volume as kept on purpose, unless it is already, and returns it
-// as stored. leftover is for VolumeKept.Leftover.
+// as stored. leftover is for VolumeKept.Leftover, which a later call without it
+// ends.
 func (r *VolumeRepo) Keep(ctx context.Context, namespace, name string, leftover bool) (*types.Volume, error) {
 	return r.change(ctx, namespace, name, func(stored *types.Volume) error {
-		if !stored.Keep(time.Now()) {
+		if !stored.Keep(time.Now()) && (leftover || !stored.Kept.Leftover) {
 			return store.ErrSkipUpdate
 		}
 		stored.Kept.Leftover = leftover
+		stored.UpdatedAt = time.Now()
 		return nil
 	})
 }

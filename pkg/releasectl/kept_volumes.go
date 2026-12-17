@@ -188,12 +188,18 @@ func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Serv
 	if v.OwnedBy == nil || v.OwnerService != svc.Namespace+"/"+svc.Name {
 		return nil
 	}
-	rel, err := a.c.releases.GetByName(ctx, v.OwnedBy.Namespace, v.OwnedBy.Release)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	releases, err := a.c.releases.ListAll(ctx)
+	if err != nil {
 		return err
 	}
-	if err == nil && slices.Contains(rel.Owns, types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}) {
-		return nil
+	ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
+	for _, rel := range releases {
+		// One that is neither deployed nor deleted may go back to a revision
+		// with the volume, which its record doesn't list then.
+		settled := rel.Status == types.ReleaseStatusDeployed || rel.Status == types.ReleaseStatusUninstalled
+		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Owns, ref)) {
+			return nil
+		}
 	}
 	next := deepCopy(v)
 	next.OwnedBy = nil
