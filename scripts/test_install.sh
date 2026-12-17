@@ -48,7 +48,10 @@ check() { # check <name> <command...>
   local name=$1; shift
   if "$@"; then echo "  ok   $name"; pass=$((pass + 1)); return; fi
   echo "  FAIL $name"; fail=$((fail + 1))
-  sed 's/^/       | /' "$out" 2>/dev/null | tail -15
+  [ -z "$shown" ] || return 0
+  shown=1
+  { cat "$out"; echo "--- runed's log"; journalctl -u runed --no-pager -o cat --since "@$began"
+    echo "--- who is listening"; ss -Hltnp; } 2>&1 | sed 's/^/       | /'
 }
 not() { ! "$@"; }
 quiet() { "$@" > /dev/null 2>&1; }
@@ -66,6 +69,7 @@ wipe() {
 }
 run() { # run <script> [args...]; sets rc
   local script=$work/$1; shift
+  began=$(date +%s) shown=""
   if head -n 1 "$script" | grep -q '^#!/bin/sh'; then
     # As users run it: piped, into the shell Debian and Ubuntu call sh.
     cat "$script" | dash -s -- --version "${use:-$version}" "$@" > "$out" 2>&1
@@ -75,8 +79,8 @@ run() { # run <script> [args...]; sets rc
   rc=$?
 }
 has_net_admin() { # what runed needs to create service VIPs
-  local eff; eff=$(awk '/^CapEff/ { print $2 }' "/proc/$(pid)/status")
-  [ $((0x$eff >> 12 & 1)) -eq 1 ]
+  local eff; eff=$(awk '/^CapEff/ { print $2 }' "/proc/$(pid)/status" 2>/dev/null)
+  [ $((0x${eff:-0} >> 12 & 1)) -eq 1 ]
 }
 pid() { pgrep -x runed || echo 0; }
 dest=/usr/local/bin
@@ -144,6 +148,13 @@ wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install-server.sh
 check "exits non-zero" test "$rc" -ne 0
 check "prints the error" said "Failed to read runefile"
 check "does not claim success" not said "completed successfully"
+
+echo "--- install-server.sh --edge fails when port 80 is taken"
+wipe; python3 -c 'import signal, socket; s = socket.create_server(("", 80)); signal.pause()' & holder=$!
+sleep 1; run install-server.sh --edge
+kill "$holder"; wait "$holder" 2>/dev/null
+check "exits non-zero" test "$rc" -ne 0
+check "prints the error" said "listen tcp :80: bind: address already in use"
 
 echo "--- install-server.sh uses an existing runefile.yaml"
 wipe; mkdir -p /etc/rune
