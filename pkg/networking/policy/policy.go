@@ -84,6 +84,8 @@ const (
 	ReasonDeniedPort           Reason = "port_not_allowed"
 	ReasonDeniedCrossNodeIdent Reason = "cross_node_identity_unresolved"
 	ReasonDeniedSourceGone     Reason = "source_service_gone"
+	ReasonDeniedOutsideNode    Reason = "outside_node"
+	ReasonDeniedOriginUnknown  Reason = "origin_unknown"
 )
 
 // Direction says which half of a policy produced a decision. It is a
@@ -385,6 +387,8 @@ type Result struct {
 	// the destination for ingress, the *source* for egress. Denials
 	// are attributed to it so an operator opens the right spec.
 	PolicyOwner types.NamespacedName
+	// Err is why a decision couldn't be made, if that's the reason to deny.
+	Err error
 }
 
 // owner returns the NamespacedName a decision should be attributed to.
