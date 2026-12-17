@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,8 +88,11 @@ func resolveCastSource(args []string, opts *castOptions) (*resolvedCast, error) 
 		// Reject mixing a runeset into a multi-arg inline cast — that is
 		// ambiguous (which manifest wins?).
 		for _, a := range args {
+			if err := refuseOtherURLs(a); err != nil {
+				return nil, err
+			}
 			if isRunesetArg(a) {
-				return nil, fmt.Errorf("argument %q is a runeset; runesets cannot be combined with other sources in one cast", a)
+				return nil, fmt.Errorf("argument %q is a runeset; runesets cannot be combined with other sources in one cast", showSource(a))
 			}
 		}
 		return resolveInlineFiles(args, opts.releaseName, false, opts)
@@ -96,14 +101,17 @@ func resolveCastSource(args []string, opts *castOptions) (*resolvedCast, error) 
 	arg := args[0]
 
 	// Remote URL forms.
+	if err := refuseOtherURLs(arg); err != nil {
+		return nil, err
+	}
 	if strings.HasPrefix(arg, "https://") {
-		if strings.HasSuffix(strings.ToLower(arg), ".runeset.tgz") {
+		if isArchiveURL(arg) {
 			return resolveRemoteArchive(arg, opts)
 		}
 		if strings.Contains(arg, "github.com/") {
 			return resolveGitHub(arg, opts)
 		}
-		return nil, fmt.Errorf("unsupported https source %q: expected a .runeset.tgz archive or a github.com URL", arg)
+		return nil, fmt.Errorf("unsupported https source %q: expected a .runeset.tgz archive or a github.com URL", showSource(arg))
 	}
 
 	// GitHub shorthand.
@@ -179,8 +187,7 @@ func isRunesetArg(arg string) bool {
 		return true
 	}
 	if strings.HasPrefix(arg, "https://") {
-		la := strings.ToLower(arg)
-		return strings.HasSuffix(la, ".runeset.tgz") || strings.Contains(arg, "github.com/")
+		return true
 	}
 	if strings.HasSuffix(strings.ToLower(arg), ".runeset.tgz") && utils.FileExists(arg) {
 		return true
@@ -189,6 +196,33 @@ func isRunesetArg(arg string) bool {
 		return true
 	}
 	return false
+}
+
+// refuseOtherURLs returns an error if source is a URL that isn't https, also one
+// with credentials but no scheme. Later errors would show it whole, as a file.
+func refuseOtherURLs(source string) error {
+	if strings.HasPrefix(source, "https://") || utils.FileExists(source) {
+		return nil
+	}
+	shown := showSource(source)
+	if scheme := urlScheme.FindString(source); scheme != "" {
+		shown = scheme + "…"
+	}
+	if shown != source && !strings.HasPrefix(source, "github.com/") {
+		return fmt.Errorf("unsupported source %q: a URL must start with https://", shown)
+	}
+	return nil
+}
+
+// isArchiveURL reports whether a URL names a package, in its path or, as with
+// some download links, at the end of its query.
+func isArchiveURL(source string) bool {
+	const suffix = ".runeset.tgz"
+	if strings.HasSuffix(strings.ToLower(source), suffix) {
+		return true
+	}
+	u, err := url.Parse(source)
+	return err == nil && strings.HasSuffix(strings.ToLower(u.Path), suffix)
 }
 
 // deriveNameFromPath turns a file or directory path into a release name: the
@@ -231,33 +265,45 @@ func resolveRunesetDir(root string, opts *castOptions) (*resolvedCast, error) {
 	}, nil
 }
 
-func resolveRemoteArchive(url string, opts *castOptions) (*resolvedCast, error) {
-	tmpFile, err := downloadRunesetArchive(url)
+func resolveRemoteArchive(location string, opts *castOptions) (*resolvedCast, error) {
+	u, err := url.Parse(location)
 	if err != nil {
-		return nil, err
+		// Without the reason, which can quote the password.
+		return nil, errors.New("invalid package URL; special characters must be percent-encoded, also in a username or password")
 	}
-	tmpDir, err := extractRunesetArchive(tmpFile)
+	tmpFile, err := downloadRunesetArchive(location)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", showSource(location), err)
+	}
+	tmpDir, links, err := extractRunesetArchive(tmpFile, nil)
 	_ = os.Remove(tmpFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", showSource(location), err)
 	}
 	rc, err := resolveRunesetDir(tmpDir, opts)
+	if err == nil {
+		err = refuseLinks(tmpDir, links)
+	}
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	rc.source.Type = types.RunesetSourceTypeRemoteArchive
-	rc.source.Location = url
+	// Anyone who can see the release can see this.
+	rc.source.Location = publicURL(u)
 	rc.cleanup = func() { _ = os.RemoveAll(tmpDir) }
 	return rc, nil
 }
 
 func resolvePackageArchive(path string, opts *castOptions) (*resolvedCast, error) {
-	tmpDir, err := extractRunesetArchive(path)
+	tmpDir, links, err := extractRunesetArchive(path, nil)
 	if err != nil {
 		return nil, err
 	}
 	rc, err := resolveRunesetDir(tmpDir, opts)
+	if err == nil {
+		err = refuseLinks(tmpDir, links)
+	}
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
@@ -268,20 +314,24 @@ func resolvePackageArchive(path string, opts *castOptions) (*resolvedCast, error
 	return rc, nil
 }
 
-func resolveGitHub(ref string, opts *castOptions) (*resolvedCast, error) {
-	root, err := resolveGitHubRuneset(ref)
+func resolveGitHub(source string, opts *castOptions) (*resolvedCast, error) {
+	gh, err := parseGitHubSource(source)
+	if err != nil {
+		return nil, err
+	}
+	root, tmpDir, err := gh.fetch()
 	if err != nil {
 		return nil, err
 	}
 	rc, err := resolveRunesetDir(root, opts)
 	if err != nil {
-		_ = os.RemoveAll(root)
+		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	rc.source.Type = types.RunesetSourceTypeGitHub
-	rc.source.Location = ref
-	rc.source.Ref = githubRef(ref)
-	rc.cleanup = func() { _ = os.RemoveAll(root) }
+	rc.source.Location = source
+	rc.source.Ref = gh.ref
+	rc.cleanup = func() { _ = os.RemoveAll(tmpDir) }
 	return rc, nil
 }
 
@@ -305,14 +355,4 @@ func resolveInlineFiles(args []string, name string, derived bool, opts *castOpti
 		},
 		inlineFiles: files,
 	}, nil
-}
-
-// githubRef extracts the ref portion (after @) of a github shorthand, defaulting
-// to main — mirrors resolveGitHubRuneset's parsing so the recorded source is
-// reproducible.
-func githubRef(ref string) string {
-	if i := strings.LastIndex(ref, "@"); i >= 0 && i+1 < len(ref) {
-		return ref[i+1:]
-	}
-	return "main"
 }

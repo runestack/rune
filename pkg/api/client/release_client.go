@@ -54,7 +54,9 @@ type PlannedChange struct {
 	Name         string
 	Action       string
 	Conflict     string
-	Notes        []string
+	// Owner is the release an adopted resource belongs to now, if any.
+	Owner string
+	Notes []string
 }
 
 // Plan is the render-friendly projection of a reconcile plan (diff).
@@ -62,7 +64,10 @@ type Plan struct {
 	Release   string
 	Namespace string
 	Applyable bool
-	Changes   []PlannedChange
+	// Revision is the release's revision this was planned against. It is 0 if
+	// the release has none, or the server is too old to say.
+	Revision int
+	Changes  []PlannedChange
 }
 
 // ListReleases lists releases. namespace="" lists across all namespaces.
@@ -98,7 +103,7 @@ func (c *ReleaseClient) GetRelease(namespace, name string) (*types.Release, erro
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("release not found: %s/%s", namespace, name)
+			return nil, fmt.Errorf("release %w: %s/%s", ErrNotFound, namespace, name)
 		}
 		return nil, convertGRPCError("get release", err)
 	}
@@ -225,6 +230,23 @@ func (c *ReleaseClient) Diff(namespace, name string, resources []types.OwnerRef)
 // to detect a refused-detach precondition without string matching.
 var ErrDetachWouldPrune = release.ErrDetachWouldPrune
 
+// ErrPlanChanged means the server changed nothing, because the cast would no
+// longer do what its Expected plan says.
+var ErrPlanChanged = release.ErrPlanChanged
+
+// Expected is p in the form a cast's spec takes.
+func (p *Plan) Expected() *release.Plan {
+	out := &release.Plan{Release: p.Release, Namespace: p.Namespace, Revision: p.Revision}
+	for _, ch := range p.Changes {
+		out.Changes = append(out.Changes, release.PlannedChange{
+			Ref:    types.OwnerRef{ResourceType: types.ResourceType(ch.ResourceType), Namespace: ch.Namespace, Name: ch.Name},
+			Action: release.Action(ch.Action),
+			Owner:  ch.Owner,
+		})
+	}
+	return out
+}
+
 // Cast runs a server-side reconcile for a fully-rendered release spec + payloads
 // (C1: client renders, server plans+applies). It returns the recorded Release
 // and the executed Plan. A plan with unresolved ownership conflicts, or a detach
@@ -282,6 +304,9 @@ func classifyCastError(op string, err error) error {
 		if st.Code() == codes.FailedPrecondition && strings.Contains(st.Message(), "detach") && strings.Contains(st.Message(), "prune") {
 			return ErrDetachWouldPrune
 		}
+		if st.Code() == codes.Aborted {
+			return ErrPlanChanged
+		}
 		if st.Code() == codes.FailedPrecondition {
 			return errors.New(st.Message())
 		}
@@ -313,6 +338,30 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 			ResourceType: string(d.Ref.ResourceType),
 			Namespace:    d.Ref.Namespace,
 			Name:         d.Ref.Name,
+		})
+	}
+	out.ExpectedPlan = expectedPlanToProto(spec.Expected)
+	return out
+}
+
+func expectedPlanToProto(p *release.Plan) *generated.Plan {
+	if p == nil {
+		return nil
+	}
+	out := &generated.Plan{
+		Release:   p.Release,
+		Namespace: p.Namespace,
+		Revision:  int32(p.Revision), //nolint:gosec // revision is a small monotonic counter
+	}
+	for _, ch := range p.Changes {
+		out.Changes = append(out.Changes, &generated.PlannedChange{
+			Ref: &generated.OwnerRef{
+				ResourceType: string(ch.Ref.ResourceType),
+				Namespace:    ch.Ref.Namespace,
+				Name:         ch.Ref.Name,
+			},
+			Action: actionToProto(string(ch.Action)),
+			Owner:  ch.Owner,
 		})
 	}
 	return out
@@ -485,12 +534,14 @@ func protoToPlan(p *generated.Plan) *Plan {
 		Release:   p.GetRelease(),
 		Namespace: p.GetNamespace(),
 		Applyable: p.GetApplyable(),
+		Revision:  int(p.GetRevision()),
 	}
 	for _, ch := range p.GetChanges() {
 		pc := PlannedChange{
 			Action:   actionString(ch.GetAction()),
 			Conflict: ch.GetConflictReason(),
 			Notes:    ch.GetNotes(),
+			Owner:    ch.GetOwner(),
 		}
 		if ref := ch.GetRef(); ref != nil {
 			pc.ResourceType = ref.GetResourceType()
@@ -500,6 +551,15 @@ func protoToPlan(p *generated.Plan) *Plan {
 		out.Changes = append(out.Changes, pc)
 	}
 	return out
+}
+
+func actionToProto(action string) generated.Action {
+	for n := range generated.Action_name {
+		if a := generated.Action(n); actionString(a) == action {
+			return a
+		}
+	}
+	return generated.Action_ACTION_UNSPECIFIED
 }
 
 func actionString(a generated.Action) string {

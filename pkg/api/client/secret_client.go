@@ -259,7 +259,7 @@ func (s *SecretClient) RevealSecret(namespace, name string) (*types.Secret, erro
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("secret not found: %s/%s", namespace, name)
+			return nil, fmt.Errorf("secret %w: %s/%s", ErrNotFound, namespace, name)
 		}
 		s.logger.Error("Failed to reveal secret", log.Err(err), log.Str("name", name))
 		return nil, convertGRPCError("reveal secret", err)
