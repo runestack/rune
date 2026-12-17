@@ -250,6 +250,11 @@ func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedCha
 	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
 	defer cancel()
 	if e.spec.Atomic {
+		if e.prev != nil {
+			// An interrupted uninstall goes on after this, and must still
+			// keep the volumes.
+			e.rel.KeepVolumes, e.rel.VolumesAtRisk = e.prev.KeepVolumes, e.prev.VolumesAtRisk
+		}
 		if rerr := revertChanges(ctx, applier, done); rerr != nil {
 			cause = errors.Join(cause,
 				fmt.Errorf("atomic rollback incomplete: %w", rerr))

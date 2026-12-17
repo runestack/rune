@@ -873,7 +873,7 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 				return check(owner)
 			},
 		})
-		if a.tooLateForVolumes(resp, err) {
+		if a.tooLateForVolumes(resp, err) && !slices.Contains(a.volumesAtRisk, ref) {
 			a.volumesAtRisk = append(a.volumesAtRisk, ref)
 		}
 		if err == nil && resp != nil && resp.AlreadyDeleting {

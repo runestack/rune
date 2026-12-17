@@ -226,6 +226,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
 	out := &generated.Status{Code: int32(codes.OK)}
+	unlisted := false
 	err := s.ctl.Uninstall(ctx, req.Namespace, req.Name, releasectl.UninstallOptions{
 		KeepVolumes: req.GetKeepVolumes(),
 		Purge:       req.GetPurge(),
@@ -237,6 +238,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 				out.Details = append(out.Details, strings.TrimSpace(v.Namespace+"/"+v.Name+" "+string(v.ReclaimPolicy)))
 			}
 			out.Message = keptVolumesWarning(kept)
+			unlisted = len(kept.Unknown) > 0
 		},
 	})
 	if err != nil {
@@ -250,6 +252,9 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 			return nil, status.Errorf(codes.FailedPrecondition, "uninstall: %v", err)
 		}
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
+	}
+	if unlisted {
+		return nil, status.Error(codes.Internal, "the release was deleted, but not everything about its volumes is known. "+out.Message)
 	}
 	return out, nil
 }
@@ -271,17 +276,17 @@ func keptVolumesWarning(kept releasectl.KeptVolumes) string {
 	}
 	var out []string
 	if kept.TooLate {
-		out = append(out, "This release had already been deleted without --keep-volumes, so its volumes may be gone. 'rune volume list' shows what is left once its services are gone.")
+		out = append(out, "This release had already been deleted, and not by a delete that is known to have kept its volumes, so they may be gone. 'rune volume list' shows what is left once its services are gone.")
 	}
 	if len(kept.AtRisk) > 0 {
-		out = append(out, "These services were gone or being deleted before, so the volumes they made from a claimTemplate may be gone: "+
+		out = append(out, "These services were gone or being deleted before, so any volumes they had made from a claimTemplate may be gone too: "+
 			names(kept.AtRisk)+". 'rune volume list' shows what is left once the services are gone.")
 	}
 	if len(kept.Missing) > 0 {
 		out = append(out, "These volumes were already gone: "+names(kept.Missing)+".")
 	}
 	if len(kept.Unknown) > 0 {
-		out = append(out, "The volumes were kept, but could not be listed in "+strings.Join(kept.Unknown, ", ")+".")
+		out = append(out, "The volumes in these namespaces could not be listed, so check them with 'rune volume list': "+strings.Join(kept.Unknown, ", ")+".")
 	}
 	var empty []string
 	for _, v := range kept.Volumes {

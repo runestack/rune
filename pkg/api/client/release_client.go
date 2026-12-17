@@ -513,7 +513,7 @@ func (c *ReleaseClient) canKeepVolumes(namespace, name string) error {
 		}
 	}
 	if len(lost) > 0 {
-		return fmt.Errorf("nothing was deleted: this server is too old to keep the volumes that services made from a claimTemplate with reclaimPolicy: delete. It would destroy the data of %s. Upgrade the server first", strings.Join(lost, ", "))
+		return fmt.Errorf("nothing was deleted: this server is too old to keep the volumes that services made from a claimTemplate with reclaimPolicy: delete. It would destroy the data of %s. Upgrade the server first. Or scale their services to 0, run 'rune volume detach' on each of these volumes, and try again", strings.Join(lost, ", "))
 	}
 	return nil
 }

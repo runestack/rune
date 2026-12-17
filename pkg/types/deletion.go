@@ -1,6 +1,7 @@
 package types
 
 import (
+	"slices"
 	"time"
 )
 
@@ -209,4 +210,16 @@ type DeletionResponse struct {
 	// already have deleted the service's volumes, or be doing so. If Finalizers
 	// has no volume-release, an earlier request may have kept them.
 	VolumesAtRisk bool `json:"volumes_at_risk,omitempty"`
+}
+
+// VolumesPastKeeping reports whether the teardown of s may already have deleted
+// the volumes s made from a claimTemplate, or be doing so. It is certain not to
+// only while volume-cleanup isn't the next step: the reconciler runs one step
+// per read of the record.
+func VolumesPastKeeping(s *Service) bool {
+	if s.Metadata == nil || s.Metadata.DeletionTimestamp == nil || !s.HasClaimTemplateVolume() {
+		return false
+	}
+	steps := s.Metadata.Finalizers
+	return !slices.Contains(steps, FinalizerTypeVolumeRelease) && slices.Index(steps, FinalizerTypeVolumeCleanup) <= 0
 }

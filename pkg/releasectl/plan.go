@@ -94,6 +94,13 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		return err
 	}
 
+	atRisk := rel.VolumesAtRisk
+	if keepVolumes && !rel.KeepVolumes {
+		if atRisk, err = c.pastKeeping(ctx, order); err != nil {
+			return err
+		}
+	}
+
 	// Take the record for this uninstall, and mark it so a crash mid-prune is
 	// diagnosable. A cast that lost its lock to this uninstall then fails its
 	// next write instead of reviving what this one pruned.
@@ -104,7 +111,12 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 				release.ErrReleaseConflict, namespace, name, cur.Revision, rel.Revision)
 		}
 		cur.Operation = op
-		cur.KeepVolumes = keepVolumes
+		// A release that is gone already was deleted without keeping them, and
+		// stays that way.
+		if cur.Status != types.ReleaseStatusUninstalled {
+			cur.KeepVolumes = keepVolumes
+		}
+		cur.VolumesAtRisk = atRisk
 		cur.Status = types.ReleaseStatusUninstalling
 		return nil
 	})
@@ -117,7 +129,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 
 	// Prune in reverse dependency order: services first, volumes last. We reuse
 	// the same applier prune path the reconcile loop uses.
-	a := &applier{c: c, op: op, keepVolumes: keepVolumes, keptBefore: rel.KeepVolumes, volumesAtRisk: rel.VolumesAtRisk, stamp: types.OwnedBy{Release: name, Namespace: namespace, Revision: rel.Revision}}
+	a := &applier{c: c, op: op, keepVolumes: keepVolumes, keptBefore: rel.KeepVolumes, volumesAtRisk: atRisk, stamp: types.OwnedBy{Release: name, Namespace: namespace, Revision: rel.Revision}}
 	for _, ref := range order {
 		if keepVolumes && ref.ResourceType == types.ResourceTypeVolume {
 			c.log.Info("keeping volume on uninstall", log.Str("volume", ref.Key()))
@@ -183,10 +195,29 @@ type KeptVolumes struct {
 	AtRisk []types.OwnerRef
 	// Missing are volumes of the release that no longer exist.
 	Missing []types.OwnerRef
-	// TooLate is set if the release was deleted before, without keeping them.
+	// TooLate is set if the release was deleted before, and not by an uninstall
+	// that is known to have kept them.
 	TooLate bool
 	// Unknown are namespaces whose volumes could not be listed.
 	Unknown []string
+}
+
+// pastKeeping returns the services in refs whose volumes may already be gone.
+func (c *Controller) pastKeeping(ctx context.Context, refs []types.OwnerRef) ([]types.OwnerRef, error) {
+	var out []types.OwnerRef
+	for _, ref := range refs {
+		if ref.ResourceType != types.ResourceTypeService {
+			continue
+		}
+		svc, err := c.orch.GetService(ctx, ref.Namespace, ref.Name)
+		if err != nil && !isAbsent(err) {
+			return nil, fmt.Errorf("look up %s: %w", ref.Key(), err)
+		}
+		if err != nil || types.VolumesPastKeeping(svc) {
+			out = append(out, ref)
+		}
+	}
+	return out, nil
 }
 
 // storeVolumesAtRisk records atRisk on the release, for a retry of uninstall op.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/orchestrator"
 	"github.com/runestack/rune/pkg/release"
@@ -18,10 +19,18 @@ import (
 type deleteRecorder struct {
 	orchestrator.Orchestrator
 	before func(*types.DeletionRequest) error
+	getErr error
 	kept   map[string]bool
 	// late is the service whose teardown had already started, with lateSteps left.
 	late      string
 	lateSteps []types.FinalizerType
+}
+
+func (d *deleteRecorder) GetService(ctx context.Context, namespace, name string) (*types.Service, error) {
+	if d.getErr != nil {
+		return nil, d.getErr
+	}
+	return d.Orchestrator.GetService(ctx, namespace, name)
 }
 
 func (d *deleteRecorder) DeleteService(ctx context.Context, req *types.DeletionRequest) (*types.DeletionResponse, error) {
@@ -117,14 +126,74 @@ func TestUninstall_KeepVolumesTooLate(t *testing.T) {
 		assert.Equal(t, []string{"data-web-0"}, names(got))
 	})
 
+	// The first attempt never reaches web, so it must look at it before.
+	t.Run("interrupted before a service that was too late", func(t *testing.T) {
+		for name, tooLate := range map[string]func(*deleteRecorder){
+			"gone": func(o *deleteRecorder) {
+				_, err := o.Orchestrator.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "web"})
+				require.NoError(t, err)
+			},
+			"deleting its volumes": func(o *deleteRecorder) {
+				require.NoError(t, o.UpdateServiceFunc(ctx, "default", "web", func(s *types.Service) error {
+					now := time.Now()
+					s.Metadata.DeletionTimestamp, s.Metadata.Finalizers = &now, []types.FinalizerType{types.FinalizerTypeVolumeCleanup}
+					s.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/d", ClaimTemplate: &types.VolumeClaimTemplate{Size: "1Gi"}}}
+					return nil
+				}))
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, orch, uninstall := setup(t)
+				tooLate(orch)
+				orch.before = refuse("db")
+				_, err := uninstall(UninstallOptions{KeepVolumes: true})
+				require.ErrorContains(t, err, "interrupted")
+				orch.before = nil
+				got, err := uninstall(UninstallOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, []types.OwnerRef{web}, got.AtRisk)
+			})
+		}
+	})
+
+	t.Run("the services can't be looked up", func(t *testing.T) {
+		c, orch, uninstall := setup(t)
+		orch.getErr = errors.New("disk error")
+		_, err := uninstall(UninstallOptions{KeepVolumes: true})
+		require.ErrorContains(t, err, "disk error")
+		rel, err := c.releases.GetByName(ctx, "default", "app")
+		require.NoError(t, err)
+		assert.Equal(t, types.ReleaseStatusDeployed, rel.Status)
+	})
+
+	// The rollback restores the release the interrupted delete had left.
+	t.Run("an atomic cast fails after an interrupted delete", func(t *testing.T) {
+		c, orch, uninstall := setup(t)
+		_, err := orch.Orchestrator.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "db"})
+		require.NoError(t, err)
+		orch.before = refuse("web")
+		_, err = uninstall(UninstallOptions{KeepVolumes: true})
+		require.ErrorContains(t, err, "interrupted")
+		orch.before = nil
+		_, _, err = c.Cast(ctx, release.ReleaseSpec{Name: "app", Namespace: "default", Atomic: true, Resources: []release.DesiredResource{{Ref: svcRef("default", "zzz")}}}, Payloads{})
+		require.ErrorContains(t, err, "rolled back")
+		got, err := uninstall(UninstallOptions{})
+		require.NoError(t, err)
+		assert.True(t, orch.kept["web"])
+		assert.ElementsMatch(t, []string{"data-web-0", "shared"}, names(got))
+		assert.Equal(t, []types.OwnerRef{db}, got.AtRisk)
+	})
+
 	t.Run("the release was already deleted", func(t *testing.T) {
 		for _, kept := range []bool{false, true} {
 			_, _, uninstall := setup(t)
 			_, err := uninstall(UninstallOptions{KeepVolumes: kept})
 			require.NoError(t, err)
-			got, err := uninstall(UninstallOptions{KeepVolumes: true})
-			require.NoError(t, err)
-			assert.Equal(t, KeptVolumes{TooLate: !kept}, got)
+			for range 2 {
+				got, err := uninstall(UninstallOptions{KeepVolumes: true})
+				require.NoError(t, err)
+				assert.Equal(t, KeptVolumes{TooLate: !kept}, got)
+			}
 		}
 	})
 
@@ -242,4 +311,44 @@ func TestKeptVolumes_CannotList(t *testing.T) {
 	c.volumes = repos.NewVolumeRepo(unlistable{st})
 	ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "shared"}
 	assert.Equal(t, KeptVolumes{Unknown: []string{"default"}}, c.keptVolumes(context.Background(), []types.OwnerRef{ref}, nil))
+}
+
+// The failed cast makes one volume itself, and finds three: one that an earlier
+// uninstall kept for the service, one it kept for the release, and one the
+// service would reuse for a second replica.
+func TestCast_RollbackAfterKeepVolumes(t *testing.T) {
+	ctx := context.Background()
+	c, st := newTestController(t)
+	orch := &deleteRecorder{Orchestrator: c.orch, kept: map[string]bool{}}
+	c.orch = orch
+	ref := func(name string) types.OwnerRef {
+		return types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: name}
+	}
+	declared := func(name string) *types.Volume {
+		return &types.Volume{Name: name, Namespace: "default", StorageClassName: "local", Size: "1Gi", AccessMode: types.AccessModeRWO, ReclaimPolicy: types.ReclaimPolicyDelete}
+	}
+	web := svcRef("default", "web")
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default", Atomic: true, Resources: []release.DesiredResource{{Ref: ref("shared")}, {Ref: web}}}
+	payloads := Payloads{Services: map[string]*types.Service{web.Key(): validPayload()}, Volumes: map[string]*types.Volume{ref("shared").Key(): declared("shared")}}
+	_, _, err := c.Cast(ctx, spec, payloads)
+	require.NoError(t, err)
+	for _, name := range []string{"data-web-0", "data-web-1"} {
+		require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", name, &types.Volume{Name: name, Namespace: "default", OwnerService: "default/web"}))
+	}
+	require.NoError(t, c.Uninstall(ctx, "default", "app", UninstallOptions{KeepVolumes: true}))
+
+	orch.kept = map[string]bool{}
+	spec.Resources = append(spec.Resources, release.DesiredResource{Ref: ref("fresh")}, release.DesiredResource{Ref: svcRef("default", "zzz")}) // no payload
+	payloads.Volumes[ref("fresh").Key()] = declared("fresh")
+	_, _, err = c.Cast(ctx, spec, payloads)
+	require.Error(t, err)
+
+	assert.Equal(t, map[string]bool{"web": true}, orch.kept)
+	var left []types.Volume
+	require.NoError(t, st.List(ctx, types.ResourceTypeVolume, "default", &left))
+	var names []string
+	for _, v := range left {
+		names = append(names, v.Name)
+	}
+	assert.ElementsMatch(t, []string{"shared", "data-web-0", "data-web-1"}, names)
 }

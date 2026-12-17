@@ -1213,9 +1213,8 @@ func deletionFinalizerList(service *types.Service, keepVolumes bool) []types.Fin
 }
 
 // keepVolumesOfDeleting makes a teardown that is already running keep the
-// volumes. That is certain only while volume-cleanup isn't the next step: the
-// reconciler runs one step per read of the record. Otherwise it reports
-// VolumesAtRisk. There is no way back, so a later delete can't undo it.
+// volumes, or reports VolumesAtRisk if that may be too late. There is no way
+// back, so a later delete can't undo it.
 func (sc *serviceController) keepVolumesOfDeleting(ctx context.Context, service *types.Service, precondition func(*types.Service) error) (*types.DeletionResponse, error) {
 	atRisk := false
 	var fresh types.Service
@@ -1229,12 +1228,11 @@ func (sc *serviceController) keepVolumesOfDeleting(ctx context.Context, service 
 		if fresh.Metadata == nil || fresh.Metadata.DeletionTimestamp == nil {
 			return errors.New("it was created again meanwhile; retry")
 		}
+		atRisk = types.VolumesPastKeeping(&fresh)
 		i := slices.Index(fresh.Metadata.Finalizers, types.FinalizerTypeVolumeCleanup)
 		if i < 0 {
-			atRisk = serviceHasClaimTemplate(&fresh) && !slices.Contains(fresh.Metadata.Finalizers, types.FinalizerTypeVolumeRelease)
 			return store.ErrSkipUpdate
 		}
-		atRisk = i == 0
 		fresh.Metadata.Finalizers[i] = types.FinalizerTypeVolumeRelease
 		return nil
 	}, store.WithOrchestrator())
