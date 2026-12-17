@@ -82,19 +82,32 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 		}
 	}
 
-	// Surface conflicts explicitly: a non-applyable plan needs --adopt.
+	// Say why a plan can't be applied, which --adopt may solve.
 	if !plan.Applyable {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, format.Error("Plan has ownership conflicts:"))
+		fmt.Fprintln(w, format.Error("Plan has conflicts:"))
 		for _, ch := range plan.Changes {
 			if ch.Conflict != "" {
 				fmt.Fprintf(w, "  - %s/%s: %s\n", ch.ResourceType, ch.Name, ch.Conflict)
 			}
 		}
-		fmt.Fprintln(w, "  pass --adopt to take ownership.")
+		if deletesUsedVolume(plan) == nil {
+			fmt.Fprintln(w, "  pass --adopt to take ownership.")
+		}
 	}
 	printPlanNotes(w, plan)
 	return destructive
+}
+
+// deletesUsedVolume is the error for a plan that is refused because of a prune,
+// which --adopt doesn't help with, or nil.
+func deletesUsedVolume(plan *client.Plan) error {
+	for _, ch := range plan.Changes {
+		if ch.Action == string(release.ActionPrune) && ch.Conflict != "" {
+			return fmt.Errorf("%w: %s/%s", release.ErrVolumeInUse, ch.Namespace, ch.Name)
+		}
+	}
+	return nil
 }
 
 // printPlanNotes prints the server's caveats about applied changes: parts of

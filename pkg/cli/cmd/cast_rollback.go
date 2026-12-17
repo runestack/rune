@@ -226,6 +226,9 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 		fmt.Fprintf(w, "\n%s\n", note)
 	}
 	fmt.Fprintln(w)
+	if err := deletesUsedVolume(plan); err != nil {
+		return err
+	}
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
 	}

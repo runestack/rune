@@ -2,10 +2,12 @@ package cmd
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/stretchr/testify/require"
 )
 
@@ -90,6 +92,24 @@ func TestRenderPlanBlock_SurfacesConflicts(t *testing.T) {
 	out := buf.String()
 	require.Contains(t, out, "conflict")
 	require.Contains(t, out, "--adopt")
+}
+
+// --adopt doesn't help there.
+func TestRenderPlanBlock_AVolumeInUse(t *testing.T) {
+	var buf bytes.Buffer
+	used := ch("prune", "volume", "data")
+	used.Conflict = "service default/web still uses it"
+	plan := planWith(ch("update", "service", "web"), used)
+	renderPlanBlock(&buf, "app", "default", 2, plan)
+	require.Contains(t, buf.String(), "volume/data: service default/web still uses it")
+	require.NotContains(t, buf.String(), "take ownership")
+	require.ErrorIs(t, deletesUsedVolume(plan), release.ErrVolumeInUse)
+	require.ErrorIs(t, approveRollback(io.Discard, "app", "default", plan, nil, &castOptions{}, true), release.ErrVolumeInUse)
+
+	require.NoError(t, deletesUsedVolume(planWith(ch("prune", "volume", "data"))))
+	adopt := ch("adopt", "volume", "data")
+	adopt.Conflict = "owned"
+	require.NoError(t, deletesUsedVolume(planWith(adopt)))
 }
 
 func TestBuildCastJSON_CountsAndResult(t *testing.T) {

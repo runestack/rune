@@ -72,7 +72,12 @@ type Plan struct {
 	// again starts over at revision 1.
 	CreatedAt time.Time
 	Changes   []PlannedChange
+	// Returned are volumes that the release no longer declares, but that stay.
+	Returned []ReturnedVolume
 }
+
+// ReturnedVolume is a volume that goes with the service that made it again.
+type ReturnedVolume struct{ Volume, Service types.OwnerRef }
 
 // Same reports whether both plans do the same things to the same revision. Times
 // are compared in seconds, which is what the API carries.
@@ -119,6 +124,8 @@ type LiveState struct {
 	// OwnedBy is the OwnedBy stamp found on the live resource, or nil if the
 	// resource is unmanaged (exists but carries no release ownership).
 	OwnedBy *types.OwnedBy
+	// MadeBy is the service that made a volume from its claimTemplate, if any.
+	MadeBy types.OwnerRef
 }
 
 // LiveLookup reports the live state of a resource. Implemented server-side
@@ -132,6 +139,9 @@ type Options struct {
 	// Adopt allows taking over resources that exist but are unmanaged or owned
 	// by a different release (the --adopt flag).
 	Adopt bool
+	// UserOf returns a service of the cast that mounts volume. Nil means that
+	// none does.
+	UserOf func(volume types.OwnerRef) (service types.OwnerRef, ok bool)
 }
 
 // isSharedClusterKind returns true for inherently-shared, cluster-scoped kinds
@@ -161,6 +171,8 @@ func isSharedClusterKind(rt types.ResourceType) bool {
 //     else a Conflict.
 //   - A resource in current.Owns no longer desired → ActionPrune, unless it now
 //     belongs to someone else, which is dropped from the release untouched.
+//   - A volume that would be pruned but that a service of the cast made → goes back
+//     to that service. One that a service only mounts → Conflict.
 func BuildPlan(releaseName, namespace string, desired []DesiredResource, current *types.Release, live LiveLookup, opts Options) (*Plan, error) {
 	plan := &Plan{Release: releaseName, Namespace: namespace}
 
@@ -227,11 +239,30 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 			if state.Exists && !state.OwnedBy.IsRelease(releaseName, namespace) {
 				continue
 			}
-			plan.Changes = append(plan.Changes, PlannedChange{Ref: ref, Action: ActionPrune})
+			if desiredKeys[state.MadeBy.Key()] {
+				plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: state.MadeBy})
+				continue
+			}
+			plan.Changes = append(plan.Changes, PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, opts)})
 		}
 	}
 
 	return plan, nil
+}
+
+// inUse is the conflict of deleting a volume that a service of the same cast
+// mounts, or nil.
+func inUse(ref types.OwnerRef, state LiveState, opts Options) *Conflict {
+	if !state.Exists || opts.UserOf == nil {
+		return nil
+	}
+	svc, ok := opts.UserOf(ref)
+	if !ok {
+		return nil
+	}
+	return &Conflict{OwnedBy: state.OwnedBy, Reason: "the release no longer declares this volume, which would delete it, but service " +
+		svc.Namespace + "/" + svc.Name + " still uses it; declare it again, or first move it to a release of its own: " +
+		"cast a file with only the volume, with --adopt and another --release"}
 }
 
 // OwnerName identifies the release that owns a resource, empty for none.

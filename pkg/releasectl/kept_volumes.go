@@ -151,6 +151,24 @@ func (a *applier) endKeep(ctx context.Context, plan *release.Plan) {
 			a.c.log.Warn("Kept volumes stay marked after the cast", log.Str("resource", ch.Ref.Key()), log.Err(err))
 		}
 	}
+	for _, r := range plan.Returned {
+		if err := a.giveBackReturned(ctx, r); err != nil {
+			a.c.log.Warn("The volume goes with the release until that is deleted", log.Str("volume", r.Volume.Key()), log.Err(err))
+		}
+	}
+}
+
+func (a *applier) giveBackReturned(ctx context.Context, r release.ReturnedVolume) error {
+	svc, err := a.c.orch.GetService(ctx, r.Service.Namespace, r.Service.Name)
+	if err != nil {
+		return err
+	}
+	v, err := a.c.volumes.Get(ctx, r.Volume.Namespace, r.Volume.Name)
+	if err != nil {
+		return err
+	}
+	_, err = a.giveBack(ctx, v, svc)
+	return err
 }
 
 // endKeepOfService is endKeep for what the service's replicas have from a
@@ -271,7 +289,7 @@ func refsOf(vols map[string]*types.Volume) []types.OwnerRef {
 func (c *Controller) keptMounts(ctx context.Context, services map[string]*types.Service) map[string][]types.OwnerRef {
 	out := map[string][]types.OwnerRef{}
 	for key, svc := range services {
-		if svc == nil || svc.Scale < 1 {
+		if svc == nil {
 			continue
 		}
 		vols, err := c.listVolumes(ctx, svc.Namespace)
@@ -334,6 +352,25 @@ func (c *Controller) noteKeptPrunes(ctx context.Context, plan *release.Plan) {
 		}
 		if since := c.keptSince(ctx, ch.Ref); since != "" {
 			plan.Changes[i].Notes = append(plan.Changes[i].Notes, "kept since "+since+", so it stays")
+		}
+	}
+}
+
+// noteReturned says which volumes stay though the release no longer declares
+// them.
+func (c *Controller) noteReturned(ctx context.Context, plan *release.Plan) {
+	if plan == nil {
+		return
+	}
+	for _, r := range plan.Returned {
+		if c.admission.AdmitReleaseReads(ctx, []release.PlannedChange{{Ref: r.Volume, Action: release.ActionUpdate}}) != nil {
+			continue
+		}
+		for i := range plan.Changes {
+			if ch := &plan.Changes[i]; ch.Ref == r.Service {
+				ch.Notes = append(ch.Notes, fmt.Sprintf("volume %s/%s isn't declared any more; it stays, and goes with this service from now on",
+					r.Volume.Namespace, r.Volume.Name))
+			}
 		}
 	}
 }

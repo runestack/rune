@@ -219,6 +219,9 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		// operator is still deciding.
 		printUpdateWarnings(os.Stdout, rendered.updateWarnings())
 	}
+	if err := deletesUsedVolume(plan); err != nil {
+		return err
+	}
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; pass --adopt to take ownership")
 	}

@@ -703,7 +703,7 @@ func TestKeptMounts_GoesByTheVolumesThatExist(t *testing.T) {
 	svc.Volumes = append(svc.Volumes, types.VolumeMount{Name: "x", Claim: &types.VolumeClaim{Name: "shared"}})
 	require.Equal(t, map[string][]types.OwnerRef{"k": {volRef("shared")}}, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc}))
 	svc.Scale = 0
-	require.Empty(t, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc}))
+	require.Equal(t, map[string][]types.OwnerRef{"k": {volRef("shared")}}, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc}), "as the client does")
 }
 
 // It is part of that release, which the new service doesn't change.

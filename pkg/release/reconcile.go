@@ -15,6 +15,10 @@ import (
 // unresolved ownership conflicts (resource owned elsewhere, no --adopt).
 var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --adopt or resolve ownership")
 
+// ErrVolumeInUse is returned when a plan would delete a volume that a service of
+// the same cast uses.
+var ErrVolumeInUse = errors.New("the cast would delete a volume that it uses")
+
 // ErrDetachWouldPrune is returned when --detach is requested for a plan that
 // would delete resources (Decision C3: detach is create/update-only).
 var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that prunes resources")
@@ -157,6 +161,11 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	}
 	if spec.Expected != nil && !plan.Same(spec.Expected) {
 		return &PreparedCast{Plan: plan}, ErrPlanChanged
+	}
+	for _, ch := range plan.Changes {
+		if ch.Action == ActionPrune && ch.Conflict != nil {
+			return &PreparedCast{Plan: plan}, fmt.Errorf("%w: %s: %s", ErrVolumeInUse, ch.Ref.Key(), ch.Conflict.Reason)
+		}
 	}
 	if !plan.Applyable() {
 		return &PreparedCast{Plan: plan}, ErrConflicts

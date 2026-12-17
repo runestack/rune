@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -250,17 +251,32 @@ func (s *Service) TemplateFor(volume string) *VolumeClaimTemplate {
 	return nil
 }
 
+// Mounts reports whether volume is one of MountedVolumes, at any scale.
+func (s *Service) Mounts(volume OwnerRef) bool {
+	if volume.ResourceType != ResourceTypeVolume {
+		return false
+	}
+	if NS(volume.Namespace) == NS(s.Namespace) && s.TemplateFor(volume.Name) != nil {
+		return true
+	}
+	return slices.ContainsFunc(s.Volumes, func(m VolumeMount) bool {
+		if m.Claim == nil {
+			return false
+		}
+		namespace, name := m.Claim.Volume(s.Namespace)
+		return NS(namespace) == NS(volume.Namespace) && name == volume.Name
+	})
+}
+
 // ClaimTemplateVolumeName names the volume that a replica of service makes from
 // the claimTemplate of a mount, or finds again.
 func ClaimTemplateVolumeName(mount, service string, ordinal int) string {
 	return fmt.Sprintf("%s-%s-%d", mount, service, ordinal)
 }
 
-// MountedVolumes lists the volumes that s mounts at its scale.
+// MountedVolumes lists the volumes that s mounts: those it claims, and those its
+// replicas have from a claimTemplate.
 func (s *Service) MountedVolumes() []OwnerRef {
-	if s.Scale < 1 {
-		return nil
-	}
 	var out []OwnerRef
 	add := func(namespace, name string) {
 		out = append(out, OwnerRef{ResourceType: ResourceTypeVolume, Namespace: NS(namespace), Name: name})

@@ -15,6 +15,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -166,6 +167,7 @@ func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		}
 		annotatePlan(plan, notes)
 		c.noteKeptPrunes(ctx, plan)
+		c.noteReturned(ctx, plan)
 	}
 	return rel, plan, err
 }
@@ -281,6 +283,14 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	}
 	spec.Operation = uuid.New().String()
 	a.op = spec.Operation
+	spec.Options.UserOf = func(volume types.OwnerRef) (types.OwnerRef, bool) {
+		for _, d := range spec.Resources {
+			if svc := p.Services[d.Ref.Key()]; svc != nil && svc.Mounts(volume) {
+				return d.Ref, true
+			}
+		}
+		return types.OwnerRef{}, false
+	}
 	recs := &records{repo: c.releases}
 	live := &liveLookup{c: c}
 
@@ -414,7 +424,11 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 		if err != nil {
 			return absentOr(err)
 		}
-		return release.LiveState{Exists: true, OwnedBy: v.OwnedBy}, nil
+		state := release.LiveState{Exists: true, OwnedBy: v.OwnedBy}
+		if namespace, name, ok := strings.Cut(v.OwnerService, "/"); ok {
+			state.MadeBy = types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: namespace, Name: name}
+		}
+		return state, nil
 	default:
 		// Shared cluster kinds are planned as ActionReference and never reach a
 		// live lookup; anything else is treated as absent.
