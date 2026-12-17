@@ -328,25 +328,35 @@ func TestApproveRollback(t *testing.T) {
 	var out bytes.Buffer
 
 	// go test gives no terminal, as in CI.
-	err := approveRollback(&out, "app", "default", prune, []string{"a note"}, &castOptions{})
+	err := approveRollback(&out, "app", "default", prune, []string{"a note"}, &castOptions{}, false)
 	require.ErrorContains(t, err, "--yes")
 	require.Contains(t, out.String(), "volume/data")
 	require.Contains(t, out.String(), "a note")
-	require.NoError(t, approveRollback(&out, "app", "default", prune, nil, &castOptions{yes: true}))
+	require.NoError(t, approveRollback(&out, "app", "default", prune, nil, &castOptions{yes: true}, false))
 
 	update := &client.Plan{Applyable: true, Changes: prune.Changes[:1]}
-	require.NoError(t, approveRollback(&out, "app", "default", update, nil, &castOptions{}))
+	require.NoError(t, approveRollback(&out, "app", "default", update, nil, &castOptions{}, false))
 
-	require.ErrorContains(t, approveRollback(&out, "app", "default", &client.Plan{}, nil, &castOptions{yes: true}), "--adopt")
+	require.ErrorContains(t, approveRollback(&out, "app", "default", &client.Plan{}, nil, &castOptions{yes: true}, false), "--adopt")
 }
 
-func TestApproveRollback_DryRunOnlyShowsThePlan(t *testing.T) {
+func TestApproveRollback_DryRunShowsThePlanAndDoesNotAsk(t *testing.T) {
 	var out bytes.Buffer
-	plan := &client.Plan{Changes: []client.PlannedChange{{Action: "prune", ResourceType: "volume", Name: "data"}}}
-	require.NoError(t, approveRollback(&out, "app", "default", plan, []string{"a note"}, &castOptions{dryRun: true}))
+	plan := &client.Plan{Applyable: true, Changes: []client.PlannedChange{{Action: "prune", ResourceType: "volume", Name: "data"}}}
+	require.NoError(t, approveRollback(&out, "app", "default", plan, []string{"a note"}, &castOptions{}, true))
 	require.Contains(t, out.String(), "volume/data")
 	require.Contains(t, out.String(), "a note")
-	require.Contains(t, out.String(), "nothing was rolled back")
+
+	plan.Applyable = false
+	require.ErrorContains(t, approveRollback(&out, "app", "default", plan, nil, &castOptions{}, true), "with --adopt",
+		"a dry run fails where the rollback would")
+}
+
+func TestSecretUnreadable(t *testing.T) {
+	require.ErrorContains(t, secretUnreadable(fmt.Errorf("secret %w: a/b", client.ErrNotFound)), "Create it")
+	require.ErrorContains(t, secretUnreadable(fmt.Errorf("%w: no", client.ErrPermissionDenied)), "secrets:reveal")
+	other := errors.New("service unavailable")
+	require.Equal(t, other, secretUnreadable(other))
 }
 
 func TestValuesUnreadable(t *testing.T) {

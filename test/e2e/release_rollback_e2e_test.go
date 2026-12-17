@@ -199,7 +199,7 @@ func rollbackAfterFailedAtomic(c rollbackCase) {
 }
 
 func rollbackAsksBeforePruning(c rollbackCase) {
-	c.cast(c.pkg("one", "one"))
+	c.cast(c.pkg("one", "one", "configmap:\n  name: mode\n  data:\n    - key: mode\n      value: \"{{ context:mode }}\"\n"))
 	c.cast(c.pkg("two", "two", rollbackDB))
 	c.refused("requires confirmation")
 
@@ -410,5 +410,5 @@ func rollbackSaysWhatSecretsGet(c rollbackCase) {
 
 	c.cli.MustRun(c.T, "release", "delete", "base", "--yes")
 	c.refused("nothing was changed", "--to", "2")
-	c.refused("Make sure that secret exists", "--to", "2")
+	c.refused("secret not found: default/base. Create it", "--to", "2")
 }

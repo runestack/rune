@@ -12,6 +12,7 @@ import (
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/cli/format"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/runestack/rune/pkg/utils"
 )
@@ -21,6 +22,10 @@ import (
 // it rendered, but not the rendered resources, so this renders them again and
 // refuses unless the result matches what the revision deployed.
 func runReleaseRollback(namespace, name string, toRevision int, opts *castOptions) error {
+	timeout, err := time.ParseDuration(opts.timeoutStr)
+	if err != nil {
+		return fmt.Errorf("invalid timeout value: %w", err)
+	}
 	api, err := newAPIClient("", "")
 	if err != nil {
 		return err
@@ -38,57 +43,36 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	}
 	target, why, err := pickRollbackTarget(releaseRevisions(current, history), current.Revision, toRevision)
 	if err != nil {
-		return fmt.Errorf("cannot roll back %s/%s: %w", namespace, name, err)
+		return fmt.Errorf("cannot roll back %s/%s, nothing was changed: %w", namespace, name, err)
 	}
 	fmt.Fprintf(os.Stderr, "Rolling back %s/%s to revision %d (%s)\n", namespace, name, target.number, why)
+	refused := func(why error) error {
+		return fmt.Errorf("cannot roll back %s/%s to revision %d, nothing was changed: %w", namespace, name, target.number, why)
+	}
 
 	rollbackOpts := *opts
 	rollbackOpts.releaseName = name
 	rollbackOpts.namespace = namespace
+	// A package can use the mode, so a dry run must render as the real one would.
+	rollbackOpts.dryRun = false
 	rendered, cleanup, err := renderRevision(rcl, target, &rollbackOpts)
 	if cleanup != nil {
 		defer cleanup()
 	}
 	if err != nil {
-		return rollbackRefused(namespace, name, target.number, err)
+		return refused(err)
 	}
-	if err := rendered.lint(); err != nil {
-		return err
-	}
-	notes, err := secretNotes(rendered.payloads.secrets, target.number)
+	spec, err := planRollback(api, current, target, rendered, &rollbackOpts, opts.dryRun)
 	if err != nil {
-		return err
+		return refused(err)
 	}
-	if err := rendered.resolveSecretTemplates(api); err != nil {
-		return rollbackRefused(namespace, name, target.number, fmt.Errorf("%w.\nMake sure that secret exists with that key, "+
-			"and that you have the secrets:reveal permission for it, then roll back again", err))
+	if opts.dryRun {
+		fmt.Println(format.Dim("dry-run: nothing was rolled back. Run it again without --dry-run to do it."))
+		return nil
 	}
 
-	spec := rendered.toReleaseSpec(name, target.final.Source, &rollbackOpts)
-	spec.RollbackOf = target.number
-	plan, err := rcl.PlanSpec(spec)
-	if err != nil {
-		return err
-	}
-	// Which revision to go back to was decided from the current one, and fetching
-	// its package can take a while. From here on, the server checks the plan.
-	now, err := rcl.GetRelease(namespace, name)
-	if err != nil && !errors.Is(err, client.ErrNotFound) {
-		return err
-	}
-	if !unchangedRelease(current, now) {
-		return rollbackOvertaken(errors.New("the release has changed since this started"), target.number)
-	}
-	if err := approveRollback(os.Stdout, name, namespace, plan, notes, &rollbackOpts); err != nil || opts.dryRun {
-		return err
-	}
-
-	spec.Expected = plan.Expected()
-	timeout, err := time.ParseDuration(opts.timeoutStr)
-	if err != nil {
-		return fmt.Errorf("invalid timeout value: %w", err)
-	}
 	var rel *types.Release
+	var plan *client.Plan
 	err = runWithSpinner("Applying…", func() error {
 		var castErr error
 		rel, plan, castErr = rcl.Cast(spec, client.CastPayloads{
@@ -101,7 +85,7 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	})
 	if errors.Is(err, client.ErrPlanChanged) {
 		showNewPlan(os.Stdout, rcl, spec)
-		return rollbackOvertaken(err, target.number)
+		return refused(overtaken(err, target.number))
 	}
 	if err != nil {
 		return err
@@ -112,8 +96,40 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	return nil
 }
 
-func rollbackRefused(namespace, name string, revision int, why error) error {
-	return fmt.Errorf("cannot roll back %s/%s to revision %d, nothing was changed: %w", namespace, name, revision, why)
+// planRollback shows what casting rendered would do, and returns the spec to
+// cast, or an error if it may not be.
+func planRollback(api *client.Client, current *types.Release, target releaseRevision, rendered *renderedRelease,
+	opts *castOptions, dryRun bool) (release.ReleaseSpec, error) {
+	none := release.ReleaseSpec{}
+	if err := rendered.lint(); err != nil {
+		return none, err
+	}
+	notes, err := secretNotes(rendered.payloads.secrets, target.number)
+	if err != nil {
+		return none, err
+	}
+	if err := rendered.resolveSecretTemplates(api); err != nil {
+		return none, secretUnreadable(err)
+	}
+
+	rcl := client.NewReleaseClient(api)
+	spec := rendered.toReleaseSpec(opts.releaseName, target.final.Source, opts)
+	spec.RollbackOf = target.number
+	plan, err := rcl.PlanSpec(spec)
+	if err != nil {
+		return none, err
+	}
+	// Which revision to go back to was decided from the current one, and fetching
+	// its package can take a while. From here on, the server checks the plan.
+	now, err := rcl.GetRelease(opts.namespace, opts.releaseName)
+	if err != nil && !errors.Is(err, client.ErrNotFound) {
+		return none, err
+	}
+	if !unchangedRelease(current, now) {
+		return none, overtaken(errors.New("the release has changed since this started"), target.number)
+	}
+	spec.Expected = plan.Expected()
+	return spec, approveRollback(os.Stdout, opts.releaseName, opts.namespace, plan, notes, opts, dryRun)
 }
 
 // unchangedRelease reports whether now, nil if it is gone, is still the release
@@ -122,10 +138,20 @@ func unchangedRelease(then, now *types.Release) bool {
 	return now != nil && now.Revision == then.Revision && now.Status == then.Status && now.CreatedAt.Equal(then.CreatedAt)
 }
 
-// rollbackOvertaken names the revision, since the default may be another one now.
-func rollbackOvertaken(err error, revision int) error {
-	return fmt.Errorf("%w, so nothing was rolled back. Check 'rune release history' and run it again, "+
-		"with --to %d if you still want that revision", err, revision)
+// overtaken names the revision, since the default may be another one now.
+func overtaken(why error, revision int) error {
+	return fmt.Errorf("%w. Check 'rune release history' and run it again, with --to %d if you still want that revision", why, revision)
+}
+
+// secretUnreadable adds what to do about a secret from outside the release.
+func secretUnreadable(err error) error {
+	switch {
+	case errors.Is(err, client.ErrNotFound):
+		return fmt.Errorf("%w. Create it, then roll back again", err)
+	case errors.Is(err, client.ErrPermissionDenied):
+		return fmt.Errorf("%w. You need the secrets:reveal permission for it", err)
+	}
+	return err
 }
 
 // secretNotes says what a rollback to revision does to the release's secrets.
@@ -193,26 +219,25 @@ func outsideRefs(release map[secretKey]*types.Secret, s *types.Secret, seen map[
 }
 
 // approveRollback shows the plan and returns an error unless it may be applied.
-// For a dry run, showing it is all.
-func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, notes []string, opts *castOptions) error {
+// A dry run doesn't ask.
+func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, notes []string, opts *castOptions, dryRun bool) error {
 	renderPlanBlock(w, name, namespace, 0, plan)
 	for _, note := range notes {
 		fmt.Fprintf(w, "\n%s\n", note)
 	}
 	fmt.Fprintln(w)
-	if opts.dryRun {
-		fmt.Fprintln(w, format.Dim("dry-run: nothing was rolled back. Run it again without --dry-run to do it."))
-		return nil
-	}
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
+	}
+	if dryRun {
+		return nil
 	}
 	ok, err := confirmApply(plan, opts)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("rollback aborted by user")
+		return fmt.Errorf("aborted by user")
 	}
 	return nil
 }
@@ -410,7 +435,7 @@ func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOp
 	if err != nil {
 		// The error is left out because it can quote the rendered text.
 		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer renders with the revision's stored values. "+
-			"It has probably changed since", rev.final.Source.Location))
+			"It has probably changed since. Otherwise this version of rune reads it differently", rev.final.Source.Location))
 	}
 	if !rendered.matches(rev.intent) {
 		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer gives what the revision deployed. "+
