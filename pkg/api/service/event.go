@@ -32,12 +32,13 @@ func NewEventService(eventLog events.EventLog, logger log.Logger) *EventService 
 	}
 }
 
-// ListEvents returns the most-recent events for the requested target.
-// For="<kind>/<name>" narrows to one resource; empty For lists across
-// the namespace (currently implemented as "all recent events" — the
-// EventLog has no namespace-wide indexed view yet, so we fall back to
-// the global Seq cursor and filter by namespace in process). Limit
-// defaults to 20 when zero.
+// maxEventLimit bounds what one request can make the server collect.
+const maxEventLimit = 1000
+
+// ListEvents returns the most recent events of the requested target, newest
+// first: one resource with For="<kind>/<name>", else the namespace. With
+// AfterSeq it returns the namespace's events after that number, oldest first.
+// Limit defaults to 20 when zero.
 func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
 	if s.log == nil {
 		return nil, status.Error(codes.Unavailable, "event log not configured on this server")
@@ -46,12 +47,18 @@ func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEvents
 	if limit <= 0 {
 		limit = 20
 	}
+	limit = min(limit, maxEventLimit)
+	if req.For != "" && req.AfterSeq != nil {
+		return nil, status.Error(codes.InvalidArgument, "after_seq can't be used together with for")
+	}
 
 	var (
-		out []types.Event
-		err error
+		out  []types.Event
+		last *int64
+		err  error
 	)
-	if req.For != "" {
+	switch {
+	case req.For != "":
 		kind, name, ok := splitKindName(req.For)
 		if !ok {
 			return nil, status.Errorf(codes.InvalidArgument, "for must be <kind>/<name>, got %q", req.For)
@@ -70,27 +77,20 @@ func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEvents
 			ns = ""
 		}
 		out, err = s.log.ListByResource(ctx, ns, canonKind, name, limit)
-	} else {
-		// Namespace-wide view: scan the cursor index and filter. Cheap
-		// for typical TTL windows (~1h of state-transition events).
-		var all []types.Event
-		all, err = s.log.ListSince(ctx, 0, 1000)
-		if err == nil {
-			// Newest first, filter by namespace.
-			for i := len(all) - 1; i >= 0 && len(out) < limit; i-- {
-				if req.Namespace != "" && all[i].Namespace != req.Namespace {
-					continue
-				}
-				out = append(out, all[i])
-			}
-		}
+	case req.AfterSeq != nil:
+		last = new(int64)
+		out, *last, err = s.log.ListSince(ctx, req.Namespace, *req.AfterSeq, limit)
+	default:
+		last = new(int64)
+		out, *last, err = s.log.ListLatest(ctx, req.Namespace, limit)
 	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "list events: %v", err)
 	}
 	return &generated.ListEventsResponse{
-		Events: protoEvents(out),
-		Status: &generated.Status{Code: int32(codes.OK)},
+		Events:  protoEvents(out),
+		Status:  &generated.Status{Code: int32(codes.OK)},
+		LastSeq: last,
 	}, nil
 }
 

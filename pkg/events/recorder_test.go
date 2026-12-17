@@ -2,6 +2,8 @@ package events
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -97,24 +99,128 @@ func TestRecorder_FoldBreaksOnUID(t *testing.T) {
 	assert.Len(t, got, 2, "different UIDs do not fold")
 }
 
-func TestRecorder_ListSince(t *testing.T) {
-	r := newTestRecorder(t)
+func emitN(t *testing.T, r *Recorder, namespace string, n int) {
+	t.Helper()
+	for i := range n {
+		e := mkEvent("R", fmt.Sprint(n, i)) // a repeated event would keep its number
+		e.Namespace, e.Name = namespace, fmt.Sprintf("api-%d", i%7)
+		require.NoError(t, r.Emit(context.Background(), e))
+	}
+}
+
+func seqsOf(evs []types.Event) []int64 {
+	var out []int64
+	for _, e := range evs {
+		out = append(out, e.Seq)
+	}
+	return out
+}
+
+func TestRecorder_ListLatest(t *testing.T) {
 	ctx := context.Background()
-
-	require.NoError(t, r.Emit(ctx, mkEvent("A", "1")))
-	require.NoError(t, r.Emit(ctx, mkEvent("B", "2")))
-	require.NoError(t, r.Emit(ctx, mkEvent("C", "3")))
-
-	all, err := r.ListSince(ctx, 0, 10)
+	r := newTestRecorder(t)
+	evs, last, err := r.ListLatest(ctx, "", 5)
 	require.NoError(t, err)
-	require.Len(t, all, 3)
-	assert.Equal(t, int64(1), all[0].Seq)
-	assert.Equal(t, int64(3), all[2].Seq)
+	assert.Empty(t, evs)
+	assert.Zero(t, last)
 
-	tail, err := r.ListSince(ctx, 1, 10)
+	emitN(t, r, "quiet", 2)  // 1, 2
+	emitN(t, r, "quiet2", 1) // 3
+	emitN(t, r, "busy", 300) // 4 to 303, so more than one byte of the number changes
+	for ns, want := range map[string][]int64{
+		"": {303, 302, 301}, "busy": {303, 302, 301}, "quiet": {2, 1}, "quiet2": {3}, "none": nil,
+	} {
+		evs, last, err := r.ListLatest(ctx, ns, 3)
+		require.NoError(t, err)
+		assert.Equal(t, want, seqsOf(evs), ns)
+		assert.Equal(t, int64(303), last)
+	}
+}
+
+func TestRecorder_ListSince(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRecorder(t)
+	emitN(t, r, "a", 2) // 1, 2
+	emitN(t, r, "b", 2) // 3, 4
+	emitN(t, r, "a", 1) // 5
+	emitN(t, r, "b", 1) // 6
+	for _, tt := range []struct {
+		namespace string
+		cursor    int64
+		limit     int
+		want      []int64
+		last      int64
+	}{
+		{"", 0, 10, []int64{1, 2, 3, 4, 5, 6}, 6},
+		{"", 4, 10, []int64{5, 6}, 6},
+		{"a", 0, 10, []int64{1, 2, 5}, 6},
+		{"a", 0, 2, []int64{1, 2}, 2}, // the rest comes with the next call
+		{"a", 2, 2, []int64{5}, 6},
+		{"b", 6, 10, nil, 6},
+		{"none", 0, 10, nil, 6},
+		{"a", 7, 10, []int64{1, 2, 5}, 6}, // from before the numbers started again
+	} {
+		evs, last, err := r.ListSince(ctx, tt.namespace, tt.cursor, tt.limit)
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, seqsOf(evs), "%+v", tt)
+		assert.Equal(t, tt.last, last, "%+v", tt)
+	}
+}
+
+// One call reads a bounded number of events, and the next one goes on there.
+func TestRecorder_ListSinceContinues(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRecorder(t)
+	emitN(t, r, "busy", maxScan)
+	emitN(t, r, "quiet", 1)
+
+	evs, last, err := r.ListSince(ctx, "quiet", 0, 10)
 	require.NoError(t, err)
-	require.Len(t, tail, 2)
-	assert.Equal(t, int64(2), tail[0].Seq)
+	assert.Empty(t, evs)
+	require.Equal(t, int64(maxScan), last)
+	evs, last, err = r.ListSince(ctx, "quiet", last, 10)
+	require.NoError(t, err)
+	assert.Len(t, evs, 1)
+	assert.Equal(t, int64(maxScan+1), last)
+}
+
+// Following events while others are written misses none.
+func TestRecorder_ListSinceWhileWriting(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRecorder(t)
+	const n = 3000
+	var writers sync.WaitGroup
+	for _, ns := range []string{"a", "b"} {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for i := range n {
+				e := mkEvent("R", fmt.Sprint(i))
+				e.Namespace = ns
+				assert.NoError(t, r.Emit(ctx, e))
+			}
+		}()
+	}
+	done := make(chan struct{})
+	go func() { writers.Wait(); close(done) }()
+
+	var got []types.Event
+	var cursor int64
+	for finished := false; !finished; {
+		select {
+		case <-done:
+			finished = true // one more read, for the last events
+		default:
+		}
+		evs, last, err := r.ListSince(ctx, "a", cursor, 2*n)
+		require.NoError(t, err)
+		got = append(got, evs...)
+		cursor = last
+	}
+	require.Len(t, got, n)
+	for i, e := range got {
+		require.Equal(t, fmt.Sprint(i), e.Message)
+	}
 }
 
 func TestRecorder_Cursors(t *testing.T) {
@@ -147,7 +253,7 @@ func TestRecorder_SeqResumesAcrossRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r2.Emit(context.Background(), mkEvent("C", "3")))
 
-	all, err := r2.ListSince(context.Background(), 0, 10)
+	all, _, err := r2.ListSince(context.Background(), "", 0, 10)
 	require.NoError(t, err)
 	require.Len(t, all, 3)
 	assert.Equal(t, int64(3), all[2].Seq, "new emit lands above the persisted max")

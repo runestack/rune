@@ -19,11 +19,14 @@
 package events
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,6 +42,10 @@ const (
 	cursorKeyPrefix   = "eventcursors/"
 	byResourcePrefix  = "events/"
 	bySeqPrefix       = "eventseq/"
+
+	// maxScan is how many events one ListSince reads at most. The caller gets
+	// the rest with the next call.
+	maxScan = 10000
 )
 
 // EventLog is the contract controllers and consumers depend on. It
@@ -47,7 +54,8 @@ const (
 type EventLog interface {
 	Emit(ctx context.Context, e types.Event) error
 	ListByResource(ctx context.Context, namespace, kind, name string, limit int) ([]types.Event, error)
-	ListSince(ctx context.Context, cursor int64, limit int) ([]types.Event, error)
+	ListLatest(ctx context.Context, namespace string, limit int) (evs []types.Event, last int64, err error)
+	ListSince(ctx context.Context, namespace string, cursor int64, limit int) (evs []types.Event, last int64, err error)
 	LoadCursor(ctx context.Context, consumerID string) (int64, error)
 	SaveCursor(ctx context.Context, consumerID string, seq int64) error
 }
@@ -247,33 +255,99 @@ func (r *Recorder) ListByResource(ctx context.Context, ns, kind, name string, li
 	return out, err
 }
 
-// ListSince returns up to limit events with Seq > cursor, in ascending
-// Seq order. This is the outbox view RUNE-0XX consumers use; see
-// RUNE-126 §5.6.
-func (r *Recorder) ListSince(ctx context.Context, cursor int64, limit int) ([]types.Event, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	startSeq := cursor + 1
-	if startSeq < 0 {
-		startSeq = 0
-	}
-	seekKey := seqKey(startSeq)
-	prefix := []byte(bySeqPrefix)
-	out := make([]types.Event, 0, limit)
-	err := r.db.View(func(txn *badger.Txn) error {
-		it := txn.NewIterator(badger.IteratorOptions{Prefix: prefix, PrefetchValues: true, PrefetchSize: limit})
-		defer it.Close()
-		for it.Seek(seekKey); it.ValidForPrefix(prefix) && len(out) < limit; it.Next() {
-			var ev types.Event
-			if err := it.Item().Value(func(v []byte) error { return json.Unmarshal(v, &ev) }); err != nil {
+// ListLatest returns up to limit events of namespace, or of all when it is
+// empty, newest first. last is the highest Seq given out so far.
+func (r *Recorder) ListLatest(ctx context.Context, namespace string, limit int) (evs []types.Event, last int64, err error) {
+	last = r.lastSeq()
+	err = r.db.View(func(txn *badger.Txn) error {
+		seqs, err := latestSeqs(txn, namespace, limit)
+		if err != nil {
+			return err
+		}
+		for _, seq := range seqs {
+			item, err := txn.Get(seqKey(seq))
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				continue // expired since
+			}
+			if err != nil {
 				return err
 			}
-			out = append(out, ev)
+			ev, err := decodeEvent(item)
+			if err != nil {
+				return err
+			}
+			evs = append(evs, ev)
 		}
 		return nil
 	})
-	return out, err
+	return evs, last, err
+}
+
+// latestSeqs returns the limit highest Seqs of namespace, or of all when it is
+// empty, in descending order. It reads keys only, and for one namespace only
+// the keys of that one, so it needs no bound that a busy namespace could use up.
+func latestSeqs(txn *badger.Txn, namespace string, limit int) ([]int64, error) {
+	if namespace == "" {
+		prefix := []byte(bySeqPrefix)
+		it := txn.NewIterator(badger.IteratorOptions{Prefix: prefix, Reverse: true})
+		defer it.Close()
+		var seqs []int64
+		for it.Seek(seqKey(math.MaxInt64)); it.Valid() && len(seqs) < limit; it.Next() {
+			seqs = append(seqs, keySeq(it.Item().Key()))
+		}
+		return seqs, nil
+	}
+
+	it := txn.NewIterator(badger.IteratorOptions{Prefix: []byte(byResourcePrefix + namespace + "/")})
+	defer it.Close()
+	var seqs []int64
+	for it.Rewind(); it.Valid(); it.Next() {
+		seqs = append(seqs, keySeq(it.Item().Key()))
+	}
+	slices.SortFunc(seqs, func(a, b int64) int { return cmp.Compare(b, a) })
+	return seqs[:min(limit, len(seqs))], nil
+}
+
+// ListSince returns up to limit events of namespace, or of all when it is
+// empty, with Seq > cursor, in ascending Seq order. last is how far it has read,
+// also past events of other namespaces: the cursor for the next call.
+func (r *Recorder) ListSince(ctx context.Context, namespace string, cursor int64, limit int) (evs []types.Event, last int64, err error) {
+	// Taken before the scan, so that an event emitted meanwhile isn't skipped.
+	last = r.lastSeq()
+	if cursor > last {
+		// The numbers started again, as a restart found no events to continue
+		// from. So all there are came after the cursor.
+		cursor = 0
+	}
+	err = r.db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.IteratorOptions{Prefix: []byte(bySeqPrefix), PrefetchValues: true, PrefetchSize: 100})
+		defer it.Close()
+		scanned := 0
+		for it.Seek(seqKey(cursor + 1)); it.Valid(); it.Next() {
+			ev, err := decodeEvent(it.Item())
+			if err != nil {
+				return err
+			}
+			if namespace == "" || ev.Namespace == namespace {
+				evs = append(evs, ev)
+			}
+			if scanned++; len(evs) >= limit || scanned >= maxScan {
+				last = ev.Seq
+				return nil
+			}
+			last = max(last, ev.Seq)
+		}
+		return nil
+	})
+	return evs, last, err
+}
+
+// lastSeq returns the highest Seq given out so far. Every event up to it is
+// stored, as Emit holds the lock until then.
+func (r *Recorder) lastSeq() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.nextSeq - 1
 }
 
 // LoadCursor returns the last-delivered Seq for the consumer, or 0 if
@@ -325,6 +399,14 @@ func resourceKey(ns, kind, name string, seq int64) []byte {
 	out = append(out, prefix...)
 	out = append(out, encodeSeq(seq)...)
 	return out
+}
+
+// keySeq returns the Seq of a key of either index.
+func keySeq(key []byte) int64 { return decodeSeq(key[max(0, len(key)-8):]) }
+
+func decodeEvent(item *badger.Item) (ev types.Event, err error) {
+	err = item.Value(func(v []byte) error { return json.Unmarshal(v, &ev) })
+	return ev, err
 }
 
 func seqKey(seq int64) []byte {
