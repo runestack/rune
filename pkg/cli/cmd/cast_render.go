@@ -186,6 +186,12 @@ func renderCastBytes(rc *resolvedCast, opts *castOptions) ([][]byte, error) {
 // renderRunesetRelease renders a runeset directory into a renderedRelease,
 // reusing the manifest/values/casts pipeline from cast_runeset.go.
 func renderRunesetRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease, error) {
+	return renderRunesetValues(rc, opts, nil)
+}
+
+// renderRunesetValues is renderRunesetRelease with the merged values already
+// known; nil merges them from the runeset and opts.
+func renderRunesetValues(rc *resolvedCast, opts *castOptions, values map[string]interface{}) (*renderedRelease, error) {
 	root := rc.runesetRoot
 	mf, err := types.ParseRunesetManifest(filepath.Join(root, "runeset.yaml"))
 	if err != nil {
@@ -199,15 +205,17 @@ func renderRunesetRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease
 	if !utils.IsDirectory(castsDir) {
 		return nil, fmt.Errorf("runeset %s missing required 'casts/' directory", root)
 	}
-	mergedValues, err := mergeRunesetValuesTemplated(mf, root, ctx.GetValues(), opts)
-	if err != nil {
-		return nil, err
+	if values == nil {
+		values, err = mergeRunesetValuesTemplated(mf, root, ctx.GetValues(), opts)
+		if err != nil {
+			return nil, err
+		}
 	}
 	castFiles, err := gatherRunesetCasts(castsDir)
 	if err != nil {
 		return nil, err
 	}
-	rendered, err := renderRunesetCasts(root, castFiles, mergedValues, ctx.GetValues())
+	rendered, err := renderRunesetCasts(root, castFiles, values, ctx.GetValues())
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +223,7 @@ func renderRunesetRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease
 	out := &renderedRelease{
 		namespace: ctx.Namespace,
 		manifest:  mf,
-		values:    mergedValues,
+		values:    values,
 		payloads:  newCastPayloads(),
 	}
 	names := make([]string, len(castFiles))
