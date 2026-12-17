@@ -60,7 +60,8 @@ func (r *Reconciler) takeRepairTurn(ctx context.Context, service *types.Service)
 	if t.holder != "" && (t.replacing || !r.isServing(ctx, t.holder)) {
 		if t.holder != key && now.Before(t.until) {
 			r.waitForTurn(key)
-			return "waiting for the repair of " + t.holder
+			// The same for every holder, so that it is logged only once.
+			return "waiting for other services to be repaired"
 		}
 		if now.Before(t.until) {
 			t.take(service, now)
@@ -209,6 +210,10 @@ func (r *Reconciler) pickStale(service *types.Service, views []instanceView, cre
 	}
 	if pick == nil {
 		for _, v := range stale {
+			why := why
+			if v.Terminating {
+				why = "it is already being stopped"
+			}
 			r.logHeldBack(service, v.Instance, v.Reason+"; "+why)
 		}
 	}

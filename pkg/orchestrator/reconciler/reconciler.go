@@ -64,6 +64,7 @@ type Reconciler struct {
 	reconcileInterval time.Duration
 	queue             *queue.Queue
 	repairs           repairTurn
+	createdAt         time.Time
 	mu                sync.Mutex
 	isRunning         bool
 	ctx               context.Context
@@ -86,6 +87,7 @@ func New(
 		logger:             logger.WithComponent("reconciler"),
 		reconcileInterval:  30 * time.Second,
 		queue:              queue.New("service-reconcile", queue.DefaultRateLimiter()),
+		createdAt:          time.Now(),
 		mu:                 sync.Mutex{},
 		wg:                 sync.WaitGroup{},
 	}

@@ -225,11 +225,13 @@ func (r *Reconciler) gcFailedInstances(ctx context.Context, instances []types.In
 // from every candidate list, so it can be neither retired nor replaced, and
 // the service runs permanently below scale.
 //
-// Re-entering DeleteInstance is idempotent (it tolerates an already-stopped or
+// Tearing down again is idempotent (it tolerates an already-stopped or
 // already-absent container), so the repair is simply to finish the teardown.
-func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) {
+func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData,
+	teardown func(context.Context, *types.Instance) error) {
 	// Generous: the drain plus the runner stop timeout plus slack. Anything
 	// older than this is not a teardown in flight, it is an abandoned one.
+	// So is one from before this process started, and a drain can take an hour.
 	deadline := service.DrainWindow() + 30*time.Second
 	now := time.Now()
 
@@ -239,7 +241,7 @@ func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Se
 			continue
 		}
 		stuckFor := now.Sub(inst.UpdatedAt)
-		if stuckFor < deadline {
+		if stuckFor < deadline && !inst.UpdatedAt.Before(r.createdAt) {
 			continue // a teardown genuinely in progress
 		}
 		r.logger.Warn("Re-driving instance stranded in Terminating",
@@ -247,7 +249,7 @@ func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Se
 			log.Str("instance", inst.Name),
 			log.Duration("stuck_for", stuckFor))
 		r.healthController.RemoveInstance(inst.ID)
-		if err := r.instanceController.DeleteInstance(ctx, inst); err != nil {
+		if err := teardown(ctx, inst); err != nil {
 			r.logger.Error("Failed to re-drive stranded instance",
 				log.Str("instance", inst.ID), log.Err(err))
 		}

@@ -219,7 +219,7 @@ func TestRepairs_TheLimitStartsOnceTheOldInstanceIsGone(t *testing.T) {
 	services[0].DrainSeconds = &drain
 	require.Empty(t, r.takeRepairTurn(ctx, services[0]))
 	assert.WithinDuration(t, time.Now().Add(time.Hour+repairTurnLimit), r.repairs.until, time.Minute)
-	assert.Contains(t, r.takeRepairTurn(ctx, services[1]), "default/s0")
+	assert.Contains(t, r.takeRepairTurn(ctx, services[1]), "waiting for other services")
 	r.repairs.tornDown(services[0])
 	assert.WithinDuration(t, time.Now().Add(repairTurnLimit), r.repairs.until, time.Minute)
 
@@ -241,4 +241,16 @@ func TestRepairs_TheTurnEndsWithoutAnyoneWaiting(t *testing.T) {
 	settle(t, ctx, st, sr)
 	reconcileAll(t, ctx, r, services)
 	assert.Empty(t, r.repairs.holder)
+}
+
+// Each change of turn would otherwise log a line for every service that waits.
+func TestRepairs_LogWaitingOnce(t *testing.T) {
+	ctx, st, sr, r, services := staleServices(t, 3)
+	reconcileAll(t, ctx, r, services)
+	why := r.repairs.held["default/s2"]["s2-0"]
+	require.Contains(t, why, "waiting")
+	settle(t, ctx, st, sr)
+	reconcileAll(t, ctx, r, services)
+	require.Equal(t, 1, staleLeft(t, ctx, st, sr), "s1 had its turn")
+	assert.Equal(t, why, r.repairs.held["default/s2"]["s2-0"])
 }
