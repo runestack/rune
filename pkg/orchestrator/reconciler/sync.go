@@ -199,6 +199,7 @@ func (r *Reconciler) scaleDownService(ctx context.Context, service *types.Servic
 		r.logger.Info("Removing excess instance",
 			log.Str("service", service.Name),
 			log.Str("instance", instance.ID))
+		r.recordFailure(ctx, service, &instance)
 
 		// Always remove from health monitoring
 		// (regardless of current service.Health configuration)
@@ -290,6 +291,8 @@ func (r *Reconciler) recreateInstance(ctx context.Context, service *types.Servic
 	r.logger.Info("Instance requires recreation",
 		log.Str("service", service.Name),
 		log.Str("instance", instanceName))
+
+	r.instanceController.RecordFailure(ctx, instance)
 
 	// First remove from health monitoring if applicable
 	if service.Health != nil {

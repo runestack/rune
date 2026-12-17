@@ -41,6 +41,7 @@ func (r *Reconciler) emitService(ctx context.Context, service *types.Service, le
 		Namespace: service.Namespace,
 		Kind:      "Service",
 		Name:      service.Name,
+		Service:   service.Name,
 		UID:       service.ID,
 		Level:     level,
 		Reason:    reason,

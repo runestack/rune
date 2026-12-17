@@ -381,6 +381,9 @@ func (c *FakeController) BindsVolumes() bool { return false }
 func (c *FakeController) RepublishServiceByInstance(_ context.Context, _ *types.Instance) {
 }
 
+// RecordFailure is a no-op on the fake.
+func (c *FakeController) RecordFailure(context.Context, *types.Instance) {}
+
 // EmitInstanceEvent is a no-op on the fake.
 func (c *FakeController) EmitInstanceEvent(types.EventLevel, *types.Instance, string, string) {}
 
