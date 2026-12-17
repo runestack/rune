@@ -13,6 +13,9 @@ import (
 // maxStall is how long data may wait for a receiver that takes none of it.
 var maxStall = 10 * time.Second
 
+// maxPoll is the longest time between two looks at what is still waiting.
+const maxPoll = 100 * time.Millisecond
+
 // pipe copies both ways until both sides have ended. Each side sees the other
 // end the way it did: a normal close, possibly of one direction only, or a
 // reset. Closing both connections ends it; cut says that this has happened.
@@ -67,7 +70,9 @@ func (s *side) broken() bool {
 // awaitDelivery returns once to has acknowledged everything sent to it, or
 // has stopped taking any of it.
 func awaitDelivery(cut context.Context, to *side) {
-	tick := time.NewTicker(5 * time.Millisecond)
+	// Most wait for a moment. Many that have stopped reading can wait at once.
+	interval := 5 * time.Millisecond
+	tick := time.NewTimer(interval)
 	defer tick.Stop()
 	left, progress := undelivered(to.Conn), time.Now()
 	for left > 0 && time.Since(progress) < maxStall && !to.broken() {
@@ -75,6 +80,8 @@ func awaitDelivery(cut context.Context, to *side) {
 		case <-cut.Done():
 			return
 		case <-tick.C:
+			interval = min(interval*3/2, maxPoll)
+			tick.Reset(interval)
 		}
 		if now := undelivered(to.Conn); now != left {
 			left, progress = now, time.Now()

@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/runestack/rune/pkg/types"
 )
 
 // proxied returns both ends of a connection through a service.
@@ -88,6 +90,62 @@ func TestPipe_DeliversWhatCameBeforeAReset(t *testing.T) {
 			t.Errorf("got %d of %d bytes", got.Len(), len(sent))
 		}
 	})
+}
+
+// While the last data is being delivered the connection is still open, so what
+// changes about its service must not cut it, until a drain runs out.
+func TestPipe_DeliversWhileItsServiceChanges(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("other kernels drop received data when a reset arrives")
+	}
+	for _, tc := range []struct {
+		name   string
+		drain  time.Duration
+		change func(dp *Subsystem, svc *types.Service)
+		cut    bool
+	}{
+		{"its instance is removed", 10 * time.Second, func(dp *Subsystem, _ *types.Service) { dp.cache.Set("id-a", nil) }, false},
+		{"its policy refuses new ones", 10 * time.Second, func(dp *Subsystem, svc *types.Service) {
+			stricter := *svc
+			stricter.NetworkPolicy = &types.ServiceNetworkPolicy{
+				Ingress: []types.IngressRule{{From: []types.NetworkPolicyPeer{{CIDR: "10.0.0.0/8"}}}},
+			}
+			dp.syncPolicy(&stricter)
+		}, false},
+		{"it is deleted", 10 * time.Second, func(dp *Subsystem, _ *types.Service) { go dp.UnregisterService("id-a") }, false},
+		{"it is deleted and the drain runs out", 200 * time.Millisecond, func(dp *Subsystem, _ *types.Service) { dp.UnregisterService("id-a") }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, upstreams := startUpstream(t)
+			dp, svc := startDraining(t, target, tc.drain)
+			client := dialPort(t, svc.Ports[0].Port).(*net.TCPConn)
+			upstream := (<-upstreams).(*net.TCPConn)
+			_ = client.SetReadBuffer(32 << 10)
+			sent := bytes.Repeat([]byte("x"), 256<<10)
+			if _, err := upstream.Write(sent); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "the proxy has all of it", func() bool { return undelivered(upstream) == 0 })
+			reset(upstream)
+			time.Sleep(50 * time.Millisecond)
+
+			start := time.Now()
+			tc.change(dp, svc)
+			if took := time.Since(start); took > 2*time.Second {
+				t.Errorf("the change took %s", took)
+			}
+			time.Sleep(50 * time.Millisecond)
+
+			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+			got, err := io.ReadAll(client)
+			if !errors.Is(err, syscall.ECONNRESET) {
+				t.Errorf("got %v, want a reset", err)
+			}
+			if cut := len(got) < len(sent); cut != tc.cut {
+				t.Errorf("got %d of %d bytes", len(got), len(sent))
+			}
+		})
+	}
 }
 
 // Some protocols end one direction and keep using the other.
