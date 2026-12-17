@@ -32,11 +32,14 @@ type staleRunner struct {
 	gone bool
 	// stops counts the attempts to stop one.
 	stops int
+	// onList runs before the containers are listed.
+	onList func() error
 }
 
 func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Duration) error {
 	r.stops++
 	if r.gone {
+		delete(r.Instances, inst.ID) // no longer listed either
 		return fmt.Errorf("stop: %w", errdefs.ErrNotFound)
 	}
 	if r.stuck {
@@ -47,13 +50,27 @@ func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Dur
 
 func (r *staleRunner) Remove(ctx context.Context, inst *types.Instance, force bool) error {
 	if r.gone {
-		delete(r.Instances, inst.ID) // no longer listed either
 		return fmt.Errorf("remove: %w", errdefs.ErrNotFound)
 	}
 	if r.stuck || r.unremovable {
 		return errors.New("daemon busy")
 	}
 	return r.TestRunner.Remove(ctx, inst, force)
+}
+
+func (r *staleRunner) List(ctx context.Context, namespace string) ([]*types.Instance, error) {
+	if r.onList != nil {
+		if err := r.onList(); err != nil {
+			return nil, err
+		}
+	}
+	return r.TestRunner.List(ctx, namespace)
+}
+
+// stopped makes a container look stopped however it is asked for.
+func (r *staleRunner) stopped(id string) {
+	r.StatusResults[id] = types.InstanceStatusStopped
+	r.Instances[id].Status = types.InstanceStatusStopped
 }
 
 func (r *staleRunner) StaleSettings(_ context.Context, inst *types.Instance) (string, error) {
@@ -404,6 +421,7 @@ func TestReconcile_LeavesARunningTeardownAlone(t *testing.T) {
 		assert.Len(t, sr.CreatedInstances, 3)
 		assert.Contains(t, r.repairs.held["default/api"]["api-1"], "its teardown has not finished")
 		assert.Contains(t, r.repairs.held["default/api"]["api-0"], "not all other instances")
+		sr.stopped("api-1")
 		return nil
 	}
 	ic := r.instanceController.(*instancectl.Controller)
@@ -431,8 +449,10 @@ func TestReconcile_KeepsTheSlotUntilTheOldContainerIsGone(t *testing.T) {
 	ctx, st, sr, r, svc := repairFixture(t, true)
 	leave(t, ctx, st, "api-1")
 	sr.stuck = true
+	require.NoError(t, r.reconcileService(ctx, svc))
 	before, err := st.GetInstanceByID(ctx, "default", "api-1")
 	require.NoError(t, err)
+	assert.Contains(t, before.StatusMessage, "can be neither stopped nor removed")
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Len(t, sr.CreatedInstances, 3)
 	after, err := st.GetInstanceByID(ctx, "default", "api-1")

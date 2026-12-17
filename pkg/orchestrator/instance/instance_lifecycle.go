@@ -38,7 +38,7 @@ func (c *Controller) ListInstances(ctx context.Context, namespace string) ([]*ty
 }
 
 func (c *Controller) ListRunningInstances(ctx context.Context, namespace string) ([]*types.Instance, error) {
-	runningInstances, err := c.CollectRunningInstances(ctx)
+	runningInstances, _, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list running instances: %w", err)
 	}
@@ -732,6 +732,7 @@ func (c *Controller) RetireInstance(ctx context.Context, instance *types.Instanc
 	if !current.CountsTowardScale() {
 		return nil
 	}
+	*instance = *current
 	mode := deleteAnyway
 	if keepIfRunning {
 		mode = leaveTerminating
@@ -810,6 +811,8 @@ func (c *Controller) deleteInstance(ctx context.Context, instance *types.Instanc
 	if stillRunning != deleteAnyway && failedToStop && failedToRemove {
 		if stillRunning == putBack {
 			c.undoTeardown(ctx, owningService, instance, prevStatus, prevMessage)
+		} else {
+			c.explainKept(ctx, instance)
 		}
 		return ErrInstanceKept
 	}
@@ -889,6 +892,24 @@ func (c *Controller) stopAndRemove(ctx context.Context, instance *types.Instance
 		failedToRemove = true
 	}
 	return failedToStop, failedToRemove, nil
+}
+
+// explainKept says on the instance what its replacement is waiting for. It
+// writes that only once, as each write makes the service reconcile again.
+func (c *Controller) explainKept(ctx context.Context, instance *types.Instance) {
+	const why = "Waiting to be replaced: its container can be neither stopped nor removed. Trying again."
+	var fresh types.Instance
+	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
+		if fresh.Status != types.InstanceStatusTerminating || fresh.StatusMessage == why {
+			return store.ErrSkipUpdate
+		}
+		fresh.StatusMessage = why
+		fresh.UpdatedAt = time.Now()
+		return nil
+	}); err != nil {
+		c.logger.Warn("Failed to record why an instance is kept",
+			log.Str("instance", instance.ID), log.Err(err))
+	}
 }
 
 // undoTeardown puts an instance marked Terminating back into service.
@@ -1083,18 +1104,21 @@ func (c *Controller) rearm(ctx context.Context, instance *types.Instance) error 
 	return nil
 }
 
-// CollectRunningInstances gathers all running instances from all runners
-func (c *Controller) CollectRunningInstances(ctx context.Context) (map[string]*RunningInstance, error) {
+// CollectRunningInstances gathers all running instances from all runners, and
+// says which runners could not tell.
+func (c *Controller) CollectRunningInstances(ctx context.Context) (map[string]*RunningInstance, []types.RunnerType, error) {
 	instances := make(map[string]*RunningInstance)
+	var unknown []types.RunnerType
 
 	// Collect instances from docker runner
 	dockerRunner, err := c.runnerManager.GetDockerRunner()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get docker runner: %w", err)
+		return nil, nil, fmt.Errorf("failed to get docker runner: %w", err)
 	}
 	dockerInstances, err := dockerRunner.List(ctx, "")
 	if err != nil {
 		c.logger.Error("Failed to list docker instances", log.Err(err))
+		unknown = append(unknown, types.RunnerTypeDocker)
 		// Continue with other runners even if one fails
 	} else {
 		for _, instance := range dockerInstances {
@@ -1109,11 +1133,12 @@ func (c *Controller) CollectRunningInstances(ctx context.Context) (map[string]*R
 	// Collect instances from process runner
 	processRunner, err := c.runnerManager.GetProcessRunner()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get process runner: %w", err)
+		return nil, nil, fmt.Errorf("failed to get process runner: %w", err)
 	}
 	processInstances, err := processRunner.List(ctx, "")
 	if err != nil {
 		c.logger.Error("Failed to list process instances", log.Err(err))
+		unknown = append(unknown, types.RunnerTypeProcess)
 		// Continue with other runners even if one fails
 	} else {
 		for _, instance := range processInstances {
@@ -1125,5 +1150,5 @@ func (c *Controller) CollectRunningInstances(ctx context.Context) (map[string]*R
 		}
 	}
 
-	return instances, nil
+	return instances, unknown, nil
 }

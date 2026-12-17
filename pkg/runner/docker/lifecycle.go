@@ -323,6 +323,9 @@ func (r *DockerRunner) List(ctx context.Context, namespace string) ([]*runetypes
 			} else {
 				instance.Status = runetypes.InstanceStatusStopped
 			}
+		case "dead", "removing":
+			// Its process has ended. Docker can fail to remove it for good.
+			instance.Status = runetypes.InstanceStatusStopped
 		case "created":
 			instance.Status = runetypes.InstanceStatusPending
 		default:

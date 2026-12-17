@@ -48,7 +48,7 @@ func stoppedForRestart(inst *types.Instance, now time.Time) (time.Time, bool) {
 	switch {
 	case inst.Status == types.InstanceStatusTerminating:
 		return now, true
-	case inst.Status == types.InstanceStatusFailed && inst.FailedAt != nil:
+	case inst.FailedAt != nil: // it may have been deleted since, long after
 		return *inst.FailedAt, true
 	case inst.Status == types.InstanceStatusDeleted && inst.Metadata != nil && inst.Metadata.DeletionTimestamp != nil:
 		return *inst.Metadata.DeletionTimestamp, true

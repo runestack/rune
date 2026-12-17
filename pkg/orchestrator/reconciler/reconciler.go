@@ -42,7 +42,7 @@ type InstanceOps interface {
 	WithdrawServiceInstances(ctx context.Context, service *types.Service, instances []*types.Instance)
 	RepublishService(ctx context.Context, service *types.Service)
 	ClassifyInstance(ctx context.Context, instance *types.Instance, service *types.Service) instancectl.CompatVerdict
-	CollectRunningInstances(ctx context.Context) (map[string]*instancectl.RunningInstance, error)
+	CollectRunningInstances(ctx context.Context) (map[string]*instancectl.RunningInstance, []types.RunnerType, error)
 }
 
 // Reconciler ensures the actual state of instances matches the desired state
@@ -259,6 +259,7 @@ func (r *Reconciler) Stop() {
 type ServiceInstanceData struct {
 	Instances         []types.Instance
 	OrphanedInstances []*types.Instance // Actual orphaned instance objects
+	Unknown           bool              // the runner couldn't list its containers, so there may be orphans
 }
 
 // listInstancesForService lists all instances for a service
