@@ -133,6 +133,7 @@ func TestReleaseRollback(t *testing.T) {
 		"rebuilt":   rollbackRefusesRebuiltPackage,
 		"atomic":    rollbackAfterFailedAtomic,
 		"prune":     rollbackAsksBeforePruning,
+		"dropped":   rollbackToOneThatPruned,
 		"first":     rollbackRefusesFirstRevision,
 		"directory": rollbackRefusesDirectory,
 		"reinstall": rollbackAfterDelete,
@@ -207,6 +208,20 @@ func rollbackAsksBeforePruning(c rollbackCase) {
 	if res := c.cli.Run(c.T, "get", "service", c.release+"-db"); res.ExitCode == 0 {
 		c.Errorf("%s-db is still there:\n%s", c.release, res.Stdout)
 	}
+}
+
+func rollbackToOneThatPruned(c rollbackCase) {
+	c.cast(c.pkg("one", "one", "configmap:\n  name: dropped\n  data:\n    - key: k\n      value: v\n"))
+	c.cast(c.pkg("two", "two"))
+	c.cast(c.pkg("three", "three"))
+	c.rollback()
+	c.live("two")
+	if res := c.cli.Run(c.T, "get", "configmap", "dropped"); res.ExitCode == 0 {
+		c.Errorf("rolling back to a revision without the configmap brought it back:\n%s", res.Stdout)
+	}
+	c.rollback()
+	c.live("one")
+	c.cli.MustRun(c.T, "get", "configmap", "dropped")
 }
 
 func rollbackRefusesFirstRevision(c rollbackCase) {
