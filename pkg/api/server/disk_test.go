@@ -2,16 +2,21 @@ package server
 
 import (
 	"context"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/generated"
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -42,6 +47,38 @@ func TestMethodDiskUse_Complete(t *testing.T) {
 			require.Equal(t, diskWrites, use, "%s must work while the disk is nearly full", key)
 		}
 	}
+}
+
+// A real server, so that leaving out the interceptor or the warning fails.
+func TestServer_RefusesAndWarnsOnANearlyFullDisk(t *testing.T) {
+	var free atomic.Uint64
+	free.Store(300)
+	st := store.NewTestStore()
+	st.SetDiskGuard(store.NewTestDiskGuard(&free))
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := lis.Addr().String()
+	require.NoError(t, lis.Close())
+	s, err := New(WithStore(st), WithLogger(log.NewTestLogger()), WithGRPCAddr(addr),
+		WithOrchestrator(orchestrator.NewFakeOrchestrator()))
+	require.NoError(t, err)
+	require.NoError(t, s.Start(wiring.Node{}))
+	defer s.Stop()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	ctx := context.Background()
+
+	namespaces := generated.NewNamespaceServiceClient(conn)
+	_, err = namespaces.CreateNamespace(ctx, &generated.CreateNamespaceRequest{Namespace: &generated.Namespace{Name: "a"}})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	_, err = namespaces.ListNamespaces(ctx, &generated.ListNamespacesRequest{})
+	require.NoError(t, err)
+
+	health, err := generated.NewHealthServiceClient(conn).GetHealth(ctx, &generated.GetHealthRequest{ComponentType: "warnings"})
+	require.NoError(t, err)
+	require.Len(t, health.Warnings, 1)
+	require.Equal(t, "disk-nearly-full", health.Warnings[0].Code)
 }
 
 func TestDiskUnaryInterceptor(t *testing.T) {

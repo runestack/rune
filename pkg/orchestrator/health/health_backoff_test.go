@@ -231,6 +231,24 @@ func TestBackoffShiftCapped(t *testing.T) {
 		"shift overflow produced a zero backoff and let the restart through")
 }
 
+func TestHealthController_ItsWritesWaitForSpace(t *testing.T) {
+	_, _, _, hc := setupHealthController(t)
+	c := hc.(*healthController)
+	require.NoError(t, hc.Start(context.Background()))
+	defer func() { _ = hc.Stop() }()
+	var free atomic.Uint64
+	g := store.NewTestDiskGuard(&free)
+	done := make(chan error, 1)
+	go func() { done <- g.AwaitWrite(c.ctx) }()
+	select {
+	case err := <-done:
+		t.Fatalf("did not wait: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	free.Store(2000)
+	require.NoError(t, <-done)
+}
+
 // While nothing can be written, the restart would fail after the instance has
 // left the monitor, and nothing would look at it again.
 func TestRestartWaitsWhileTheDiskIsFull(t *testing.T) {

@@ -140,6 +140,9 @@ func (s *APIServer) refreshHandler() http.HandlerFunc {
 			}
 			http.Error(w, "invalid refresh token", http.StatusUnauthorized)
 
+		case session.ResultNoSpace:
+			http.Error(w, "the server's disk is full", http.StatusInsufficientStorage)
+
 		default:
 			http.Error(w, "refresh failed", http.StatusInternalServerError)
 		}

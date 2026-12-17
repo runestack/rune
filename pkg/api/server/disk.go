@@ -51,7 +51,7 @@ var methodDiskUse = map[string]diskUse{
 	"AuthService/WhoAmI":           diskReads,
 	"AuthService/CreateToken":      diskWrites,
 	"AuthService/RevokeToken":      diskWrites,
-	"AuthService/Refresh":          diskWrites,
+	"AuthService/Refresh":          diskReads, // writes, but less than others may; see session.Manager
 	"AuthService/Enroll":           diskWrites,
 	"AuthService/RedeemEnrollment": diskWrites,
 

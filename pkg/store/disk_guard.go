@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/types"
 )
 
 // DefaultMinFreeDiskMB is the free space below which nothing new is accepted.
@@ -27,8 +28,14 @@ func defaultMinFree(total uint64) uint64 {
 	return min(DefaultMinFreeDiskMB<<20, max(160<<20, total/10))
 }
 
-const howToFreeSpace = "Free some space on the server: `docker system df` shows what Docker uses, " +
-	"and `docker image prune` removes leftover images."
+// diskSpace is replaced in tests.
+var diskSpace = readDiskSpace
+
+const (
+	howToFreeSpace = "free some space on the server: `docker system df` shows what Docker uses, " +
+		"and `docker image prune` removes leftover images"
+	howToSetLimit = "min_free_disk_mb at the top of the runefile sets the limit"
+)
 
 // ErrDiskSpace is wrapped by every refusal of the disk guard.
 var ErrDiskSpace = errors.New("not enough disk space")
@@ -57,6 +64,15 @@ func WaitForDisk(ctx context.Context, stop <-chan struct{}) context.Context {
 func WithCancelWaitingForDisk(parent context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
 	return WaitForDisk(ctx, ctx.Done()), cancel
+}
+
+type smallWritesKey struct{}
+
+// SmallWrites returns a context whose writes go on until half of the space is
+// left at which all others stop. It is for the few small records without which
+// nobody could look at a server whose disk is full, such as a renewed login.
+func SmallWrites(ctx context.Context) context.Context {
+	return context.WithValue(ctx, smallWritesKey{}, true)
 }
 
 // DiskLevel is how close the store's disk is to being full.
@@ -130,7 +146,7 @@ func checkDiskForOpen(path string, minFreeMB *int, logger log.Logger) error {
 		return nil
 	}
 	if free < minFreeToOpen {
-		return fmt.Errorf("%w: the disk of %s is full. %s", ErrDiskSpace, path, howToFreeSpace)
+		return fmt.Errorf("%w: the disk of %s is full; %s", ErrDiskSpace, path, howToFreeSpace)
 	}
 	// Opening writes what is only in Badger's logs to new files. Compressed,
 	// so it may well fit, and refusing would be worse than trying.
@@ -140,7 +156,7 @@ func checkDiskForOpen(path string, minFreeMB *int, logger log.Logger) error {
 		pending += allocated(f)
 	}
 	if free < pending {
-		logger.Warn("The disk may be too full to open the store. If runed crashes now, that is why. "+howToFreeSpace,
+		logger.Warn("The disk may be too full to open the store. If runed crashes now, that is why: "+howToFreeSpace,
 			log.Str("path", path), log.Int64("free_mb", int64(free>>20)), log.Int64("needed_mb", int64(pending>>20))) //nolint:gosec // far below the limit
 	}
 	return nil
@@ -191,23 +207,25 @@ func (g *DiskGuard) CheckAdd() error {
 		return g.refuseAll(free)
 	}
 	return fmt.Errorf("%w: %d MB free on the disk of %s, and creating or changing something needs %d MB. "+
-		"Deleting still works. `docker system df` shows what Docker uses; min_free_disk_mb in the runefile sets the limit",
-		ErrDiskSpace, free>>20, g.path, g.minAdd>>20)
+		"Delete something you don't need, or %s. %s",
+		ErrDiskSpace, free>>20, g.path, g.minAdd>>20, howToFreeSpace, howToSetLimit)
 }
 
 // CheckWrite refuses every write to the store.
-func (g *DiskGuard) CheckWrite() error {
+func (g *DiskGuard) CheckWrite() error { return g.checkWrite(context.Background()) }
+
+func (g *DiskGuard) checkWrite(ctx context.Context) error {
 	free, ok := g.free()
-	if !ok || free >= g.minAll {
+	if !ok || free >= g.minAll || ctx.Value(smallWritesKey{}) != nil && free >= g.minAll/2 {
 		return nil
 	}
 	return g.refuseAll(free)
 }
 
 // AwaitWrite is CheckWrite, except that it waits for free space if ctx comes
-// from WaitForDisk.
+// from WaitForDisk, until the store closes.
 func (g *DiskGuard) AwaitWrite(ctx context.Context) error {
-	err := g.CheckWrite()
+	err := g.checkWrite(ctx)
 	if err == nil {
 		return nil
 	}
@@ -223,8 +241,10 @@ func (g *DiskGuard) AwaitWrite(ctx context.Context) error {
 			return errors.Join(err, ctx.Err())
 		case <-stop:
 			return errors.Join(err, context.Canceled)
+		case <-g.stop:
+			return err
 		case <-t.C:
-			if err = g.CheckWrite(); err == nil {
+			if err = g.checkWrite(ctx); err == nil {
 				return nil
 			}
 		}
@@ -232,27 +252,30 @@ func (g *DiskGuard) AwaitWrite(ctx context.Context) error {
 }
 
 func (g *DiskGuard) refuseAll(free uint64) error {
-	return fmt.Errorf("%w: %d MB free on the disk of %s, and runed stops writing below %d MB. "+
-		"%s runed goes on by itself after that",
-		ErrDiskSpace, free>>20, g.path, g.minAll>>20, howToFreeSpace)
+	return fmt.Errorf("%w: %d MB free on the disk of %s, and runed writes nothing below %d MB. "+
+		"To go on, %s. %s",
+		ErrDiskSpace, free>>20, g.path, g.minAll>>20, howToFreeSpace, howToSetLimit)
 }
 
-// Status returns the current level and, unless it is DiskOK, what it means.
-func (g *DiskGuard) Status() (DiskLevel, string) {
+// Warnings reports a disk that is filling up or full, for `rune status`.
+func (g *DiskGuard) Warnings() []types.Warning {
 	free, ok := g.free()
 	if !ok {
-		return DiskOK, ""
+		return nil
 	}
-	level := g.levelOf(free)
-	switch level {
+	w := types.Warning{Action: howToFreeSpace + ". " + howToSetLimit}
+	switch g.levelOf(free) {
 	case DiskLow:
-		return level, fmt.Sprintf("disk filling up: %d MB free, changes are refused below %d MB", free>>20, g.minAdd>>20)
+		w.Code, w.Message = "disk-low", fmt.Sprintf("the disk is filling up: %d MB free, and below %d MB nothing can be created or changed", free>>20, g.minAdd>>20)
 	case DiskNoAdd:
-		return level, fmt.Sprintf("disk nearly full: %d MB free, only deletions until there are %d MB", free>>20, g.minAdd>>20)
+		w.Code, w.Message = "disk-nearly-full", fmt.Sprintf("the disk is nearly full: %d MB free, and creating or changing something needs %d MB", free>>20, g.minAdd>>20)
 	case DiskNoSave:
-		return level, fmt.Sprintf("disk full: %d MB free, no changes until there are %d MB", free>>20, g.minAll>>20)
+		w.Code, w.Error = "disk-full", true
+		w.Message = fmt.Sprintf("the disk is full: %d MB free, and until there are %d MB nothing can be changed or deleted and no container is restarted", free>>20, g.minAll>>20)
+	default:
+		return nil
 	}
-	return level, ""
+	return []types.Warning{w}
 }
 
 // free reports ok=false if there is nothing to check against. A failed read

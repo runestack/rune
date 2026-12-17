@@ -337,7 +337,19 @@ func (r *records) Get(ctx context.Context, namespace, name string) (*types.Relea
 	}
 }
 
+// Save records rel. If a cast's time is up while the disk is full, its result
+// is recorded once there is space: without it, the release stays pending.
 func (r *records) Save(ctx context.Context, rel *types.Release, expect int) error {
+	err := r.save(ctx, rel, expect)
+	if errors.Is(err, store.ErrDiskSpace) && rel.Status != types.ReleaseStatusPending {
+		late := deepCopy(rel)
+		// Refused if another cast or uninstall has taken the release since.
+		go func() { _ = r.save(store.WaitForDisk(context.Background(), nil), late, expect) }()
+	}
+	return err
+}
+
+func (r *records) save(ctx context.Context, rel *types.Release, expect int) error {
 	if expect == 0 {
 		err := r.repo.Create(ctx, rel)
 		if err == nil {

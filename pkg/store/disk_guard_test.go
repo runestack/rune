@@ -39,15 +39,25 @@ func TestDiskGuard_Levels(t *testing.T) {
 		{0, DiskNoSave, false, false},
 	} {
 		free.Store(tc.free)
-		level, text := g.Status()
-		require.Equal(t, tc.level, level, "%d MB", tc.free)
-		require.Equal(t, tc.level == DiskOK, text == "", "%d MB", tc.free)
+		require.Equal(t, tc.level, g.levelOf(tc.free*testMB), "%d MB", tc.free)
+		var codes []string
+		for _, w := range g.Warnings() {
+			codes = append(codes, w.Code)
+			require.Equal(t, tc.level == DiskNoSave, w.Error, "%d MB", tc.free)
+			require.Contains(t, w.Action, "min_free_disk_mb")
+		}
+		require.Equal(t, map[DiskLevel][]string{DiskLow: {"disk-low"}, DiskNoAdd: {"disk-nearly-full"}, DiskNoSave: {"disk-full"}}[tc.level], codes, "%d MB", tc.free)
 		require.Equal(t, tc.add, g.CheckAdd() == nil, "add at %d MB", tc.free)
 		require.Equal(t, tc.write, g.CheckWrite() == nil, "write at %d MB", tc.free)
 	}
 	require.ErrorIs(t, g.CheckAdd(), ErrDiskSpace)
 	require.ErrorContains(t, g.CheckWrite(), "0 MB free on the disk of /data")
-	require.ErrorContains(t, g.CheckWrite(), "docker system df")
+	for _, text := range []string{"docker system df", "min_free_disk_mb"} {
+		require.ErrorContains(t, g.CheckWrite(), text)
+		free.Store(300)
+		require.ErrorContains(t, g.CheckAdd(), text)
+		free.Store(0)
+	}
 }
 
 func TestDiskGuard_AllowsWhatItCannotJudge(t *testing.T) {
@@ -187,4 +197,69 @@ func TestDiskGuard_StartAndStop(t *testing.T) {
 		t.Fatal("Close waits for the guard")
 	}
 	require.Nil(t, DiskGuardOf(NewTestStore()))
+}
+
+// fakeDisk replaces the size and free space of every disk.
+func fakeDisk(t *testing.T, space func() (free, total uint64, err error)) {
+	t.Helper()
+	old := diskSpace
+	diskSpace = func(string) (uint64, uint64, error) { return space() }
+	t.Cleanup(func() { diskSpace = old })
+}
+
+func TestBadgerStore_DoesNotOpenOnAFullDisk(t *testing.T) {
+	free := uint64(minFreeToOpen - 1)
+	fakeDisk(t, func() (uint64, uint64, error) { return free, 10 << 30, nil })
+	dir := t.TempDir()
+	s := NewBadgerStore(log.NewTestLogger())
+	require.ErrorIs(t, s.Open(dir), ErrDiskSpace)
+
+	free = minFreeToOpen
+	require.NoError(t, s.Open(dir))
+	require.NoError(t, s.Close())
+}
+
+func TestBadgerStore_OpensOnADiskOfUnknownSize(t *testing.T) {
+	fakeDisk(t, func() (uint64, uint64, error) { return 0, 0, errors.New("reports no size") })
+	s := NewBadgerStore(log.NewTestLogger())
+	require.NoError(t, s.Open(t.TempDir()))
+	require.Nil(t, s.Disk())
+	require.NoError(t, s.Close())
+}
+
+// Badger writes what it has in memory when it closes.
+func TestBadgerStore_LeavesBadgerOpenOnAFullDisk(t *testing.T) {
+	var free atomic.Uint64
+	free.Store(100)
+	s := OpenTestBadgerStore(t, &free)
+	require.NoError(t, s.Close())
+	require.False(t, s.db.IsClosed())
+
+	free.Store(2000)
+	require.NoError(t, s.Close())
+	require.True(t, s.db.IsClosed())
+}
+
+func TestDiskGuard_SmallWritesGoOnLonger(t *testing.T) {
+	var free atomic.Uint64
+	g := NewTestDiskGuard(&free)
+	for mb, ok := range map[uint64]bool{255: true, 128: true, 127: false, 0: false} {
+		free.Store(mb)
+		require.Equal(t, ok, g.AwaitWrite(SmallWrites(context.Background())) == nil, "%d MB", mb)
+		require.Error(t, g.AwaitWrite(context.Background()), "%d MB", mb)
+	}
+}
+
+func TestDiskGuard_WaitingEndsWhenTheStoreCloses(t *testing.T) {
+	var free atomic.Uint64
+	g := NewTestDiskGuard(&free)
+	done := make(chan error, 1)
+	go func() { done <- g.AwaitWrite(WaitForDisk(context.Background(), nil)) }()
+	g.Stop()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrDiskSpace)
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting")
+	}
 }
