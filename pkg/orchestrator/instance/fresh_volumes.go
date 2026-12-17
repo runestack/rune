@@ -161,7 +161,7 @@ func (f *freshVolumes) begin(ctx context.Context, m *initMount) error {
 	if err := f.c.store.Get(ctx, types.ResourceTypeVolume, m.ns, m.VolumeName, &vol); err != nil {
 		return fmt.Errorf("read volume %s: %w", m.volume(), err)
 	}
-	m.shared = vol.AccessMode == types.AccessModeRWX || vol.AccessMode == types.AccessModeROX
+	m.shared = isShared(&vol)
 	before, err := f.recordBefore(ctx, m, &vol)
 	if err != nil {
 		return err
@@ -377,11 +377,29 @@ func (f *freshVolumes) unreadable(ctx context.Context, m *initMount) error {
 			return nil
 		}
 	}
-	dir, group := closedDir(m.Source, m.sub()), runedGroup()
-	// Only to the group: Postgres won't start if everybody can read its directory.
-	return fmt.Errorf("can't tell whether %s holds data that a freshVolume init step could erase: "+
-		"runed isn't allowed to read %s. Let its group read it for the next attempt: chgrp %s %s && chmod g+rx %s. %s",
-		m.place(), dir, group, dir, dir, f.afterwards())
+	return fmt.Errorf("can't tell whether %s holds data that a freshVolume init step could erase: %s. %s",
+		m.place(), letGroupRead(m.closed()), f.afterwards())
+}
+
+// closed returns the directory that keeps runed from looking inside m. The
+// volume's own counts only if runed can't let itself in: fsMode closes it again
+// at each start.
+func (m *initMount) closed() string {
+	dir := closedDir(m.Source, m.sub())
+	if !m.shared && dir == m.Source {
+		if err := letIn(m.Source, func() { dir = closedDir(m.Source, m.sub()) }); err != nil {
+			return m.Source
+		}
+	}
+	return dir
+}
+
+// letGroupRead says how to open dir to runed. Only to its group: Postgres won't
+// start if everybody can read its directory.
+func letGroupRead(dir string) string {
+	group := runedGroup()
+	return fmt.Sprintf("runed isn't allowed to read %s. Let its group read it for the next attempt: chgrp %s %s && chmod g+rx %s",
+		dir, group, dir, dir)
 }
 
 func runedGroup() string {
@@ -392,8 +410,14 @@ func runedGroup() string {
 	return gid
 }
 
-func (f *freshVolumes) afterwards() string {
-	return fmt.Sprintf("If it is Stalled by then, run: rune restart %s -n %s", f.service.Name, f.service.Namespace)
+func (f *freshVolumes) afterwards() string { return afterwards(f.service) }
+
+func afterwards(service *types.Service) string {
+	return fmt.Sprintf("If it is Stalled by then, run: rune restart %s -n %s", service.Name, service.Namespace)
+}
+
+func isShared(vol *types.Volume) bool {
+	return vol.AccessMode == types.AccessModeRWX || vol.AccessMode == types.AccessModeROX
 }
 
 // closedDir returns the directory on the way from root to sub that runed can't

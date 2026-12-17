@@ -1685,3 +1685,32 @@ func TestFreshVolume_AVolumeItCannotRead(t *testing.T) {
 		assert.Zero(t, calls())
 	})
 }
+
+// fsMode closes the volume again at each start, so opening it wouldn't help.
+func TestInit_NamesTheClosedDirectory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		step    types.InitStep
+		subPath string
+	}{
+		"freshVolume": {step: types.InitStep{Name: "format", Image: "x", Command: "x"}, subPath: "pg"},
+		"fileMissing": {step: initdb},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, start, calls := newFileMissing(t, tc.step)
+			f.write("pg/PG_VERSION")
+			f.inst.Metadata.VolumeMounts[0].SubPath = tc.subPath
+			f.svc.Volumes = []types.VolumeMount{{Name: "data", FSMode: "0200"}}
+			f.lock("pg", 0)
+			f.lock(".", 0o200)
+			for range 2 {
+				require.ErrorContains(t, start(), "isn't allowed to read "+filepath.Join(f.dir, "pg")+". ")
+				require.Equal(t, os.FileMode(0o200), f.mode())
+			}
+			require.NoError(t, os.Chmod(f.dir, 0o700))
+			f.lock("pg", 0o750)
+			require.NoError(t, os.Chmod(f.dir, 0o200))
+			require.NoError(t, start())
+			assert.Empty(t, calls())
+		})
+	}
+}

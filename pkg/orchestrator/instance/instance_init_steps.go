@@ -9,10 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -43,8 +40,8 @@ var initStepOnFailureBackoff = 1 * time.Second
 //
 // runIf evaluation:
 //   - always       → always run
-//   - fileMissing  → stat the path against parent volume host paths;
-//     run iff absent in every matching mount
+//   - fileMissing  → run iff the file is certain to be absent in every
+//     matching mount, see skipFileMissing
 //   - freshVolume  → see freshVolumes
 func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runner, service *types.Service, instance *types.Instance) error {
 	if len(service.InitSteps) == 0 {
@@ -97,6 +94,10 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 	if err != nil {
 		return fail(service.InitSteps[0].Name, err.Error(), err)
 	}
+	files, err := c.beforeInit(ctx, service, instance)
+	if err != nil {
+		return fail(service.InitSteps[0].Name, err.Error(), err)
+	}
 	// Only now, as it can lock runed out of the volumes.
 	if err := applyVolumeOwnership(service, instance); err != nil {
 		fresh.stopped(ctx)
@@ -113,7 +114,9 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 				return fail(step.Name, err.Error(), err)
 			}
 		} else {
-			_, skipReason = c.evaluateRunIf(step, instance)
+			if skipReason, err = c.skipFileMissing(ctx, service, instance, step, files[i]); err != nil {
+				return fail(step.Name, err.Error(), err)
+			}
 		}
 		if skipReason != "" {
 			state.Status = types.InitStepStatusSkipped
@@ -144,9 +147,16 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 		if err := fresh.done(ctx, step); err != nil {
 			return fail(step.Name, err.Error(), err)
 		}
+		if err := c.fileStepDone(ctx, service, step, files[i]); err != nil {
+			return fail(step.Name, err.Error(), err)
+		}
 	}
 
-	if err := fresh.finish(ctx); err != nil {
+	err = c.filesInitialized(ctx, service, files)
+	if err == nil {
+		err = fresh.finish(ctx)
+	}
+	if err != nil {
 		return fail(service.InitSteps[len(service.InitSteps)-1].Name, err.Error(), err)
 	}
 	return nil
@@ -286,53 +296,6 @@ func (c *Controller) persistInitStates(ctx context.Context, instance *types.Inst
 		c.logger.Warn("Failed to persist init step state",
 			log.Str("instance", instance.ID),
 			log.Err(err))
-	}
-}
-
-// evaluateRunIf returns (run, skipReason) for a step that isn't freshVolume.
-//
-// fileMissing  — stat runIf.path, an absolute container path, against
-//
-//	every parent volume permitted by step.Volumes (or all parents if
-//	the filter is nil). The path is translated through the mount:
-//	<Source>/<SubPath>/<path relative to MountPath>. Mounts that do
-//	not contain the path are skipped; validation rejects a path that
-//	is outside every mount. Run iff the file is absent in every
-//	matching mount. A nil/empty step.RunIf.Volume considers all
-//	permitted mounts; a non-empty one restricts to that single name.
-//
-// always       — always run.
-func (c *Controller) evaluateRunIf(step types.InitStep, instance *types.Instance) (bool, string) {
-	switch step.RunIf.Type {
-	case types.RunIfAlways:
-		return true, ""
-
-	case types.RunIfFileMissing:
-		mounts := selectInitVolumes(instance, step, step.RunIf.Volume)
-		if len(mounts) == 0 {
-			// No matching mount on the instance — nothing to check, so
-			// the file is trivially missing. Run.
-			return true, ""
-		}
-		for _, m := range mounts {
-			if m.Source == "" || m.MountPath == "" {
-				continue
-			}
-			rel, err := filepath.Rel(filepath.Clean(m.MountPath), filepath.Clean(step.RunIf.Path))
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				continue
-			}
-			full := filepath.Join(m.Source, m.SubPath, rel)
-			if _, err := os.Stat(full); err == nil {
-				return false, fmt.Sprintf("fileMissing: %s exists in volume %q", step.RunIf.Path, m.Name)
-			}
-		}
-		return true, ""
-
-	default:
-		// Validation should reject this; treat unknown as "run" to fail
-		// loudly in the runner rather than silently skip.
-		return true, ""
 	}
 }
 

@@ -152,6 +152,10 @@ type Volume struct {
 	// freshVolume ones don't run there again. The key without a directory is
 	// for older versions, which know no other and would run the steps. Its time
 	// is zero if nothing was initialized, only skipped.
+	//
+	// "<namespace>/<service ID>#<file>" records that the file of a fileMissing
+	// step was there, or that all steps finished, and with " by <step>" that
+	// only this one did.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
 
 	// InitReported holds, under the keys of InitializedFor, the init steps that
