@@ -130,8 +130,13 @@ func secretForms(opctx OpContext) []secretForm {
 		if literal {
 			continue
 		}
-		trimmed := strings.TrimSpace(value)
-		candidates := []string{value, trimmed, strings.Trim(strconv.Quote(value), `"`), url.QueryEscape(trimmed), url.PathEscape(trimmed)}
+		var candidates []string
+		for _, text := range append(partsOf(value), value, strings.TrimSpace(value)) {
+			quoted := strconv.Quote(text)
+			asJSON, _ := json.Marshal(text)
+			candidates = append(candidates, text, quoted[1:len(quoted)-1], string(asJSON[1:len(asJSON)-1]),
+				url.QueryEscape(text), url.PathEscape(text))
+		}
 		if abs, err := filepath.Abs(value); err == nil {
 			candidates = append(candidates, abs)
 		}
@@ -147,6 +152,40 @@ func secretForms(opctx OpContext) []secretForm {
 		return cmp.Or(len(b.value)-len(a.value), strings.Compare(a.value, b.value), strings.Compare(a.shown, b.shown))
 	})
 	return forms
+}
+
+// partsOf returns what a message may repeat on its own of a key file: its lines
+// and, if it's JSON, the strings in it. Short ones are often ordinary words.
+func partsOf(value string) []string {
+	var parts []string
+	add := func(text string) {
+		for line := range strings.Lines(text) {
+			if line = strings.TrimSpace(line); len(line) >= minAnywhere {
+				parts = append(parts, line)
+			}
+		}
+	}
+	add(value)
+	var walk func(any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case string:
+			add(v)
+		case []any:
+			for _, e := range v {
+				walk(e)
+			}
+		case map[string]any:
+			for _, e := range v {
+				walk(e)
+			}
+		}
+	}
+	var decoded any
+	if json.Unmarshal([]byte(value), &decoded) == nil {
+		walk(decoded)
+	}
+	return parts
 }
 
 // asWritten returns a parameter as it stands in the volume or its class, and

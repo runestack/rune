@@ -128,6 +128,13 @@ func TestWithoutSecrets(t *testing.T) {
 		{"quoted", "%q refused", "line one\nline two", `"[` + ref + `]" refused`},
 		{"with a newline at the end", "got %.13s here", "hunter2 val/e\n", "got [" + ref + "] here"},
 		{"in a URL", "GET /?t=hunter2%%2Fval%%2B%.0s: 401", "hunter2/val+", "GET /?t=[" + ref + "]: 401"},
+		{"in a URL's path", "GET /hunter2%%20val%.0s: 404", "hunter2 val", "GET /[" + ref + "]: 404"},
+		{"in JSON", `sent {"t":"hunter2\u0026\u003cval\u003e"}%.0s`, "hunter2&<val>", `sent {"t":"[` + ref + `]"}`},
+		{"one line of it", "bad %.0s\"line-two&x\"", "{\n  \"line-two&x\"\n}\n", "bad [" + ref + "]"},
+		{"one line of it, in JSON", `bad %.0s\"line-two\u0026x\"`, "{\n  \"line-two&x\"\n}\n", "bad [" + ref + "]"},
+		{"a string in it", "Post \"https://a/token\"%.0s", `{"uris": [{"token_uri": "https://a/token"}]}`, `Post "[` + ref + `]"`},
+		{"a field's name", "token_uri is missing%.0s", `{"token_uri": ""}`, "token_uri is missing"},
+		{"a short string in it", `zone "ams3" is full%.0s`, `{"zone": "ams3"}`, `zone "ams3" is full`},
 		{"as a path", "\"/srv/data\" isn't allowed%.0s", "/srv/x/../data", `"[` + ref + `]" isn't allowed`},
 		{"as a relative path", "\"" + relative + "\" isn't allowed%.0s", "a/b", `"[` + ref + `]" isn't allowed`},
 		{"short, quoted", "%q refused", "pw$1", `"[` + ref + `]" refused`},
@@ -160,6 +167,14 @@ func TestWithoutSecrets(t *testing.T) {
 	old := withToken("hunter2-value")
 	old.Volume.Message = "hunter2-value refused"
 	assert.EqualError(t, withoutSecrets(errors.New("hunter2-value refused"), old), "["+ref+"] refused", "an earlier message isn't public")
+
+	named := withToken("data-class")
+	named.StorageClass = &types.StorageClass{Name: "data-class"}
+	assert.EqualError(t, withoutSecrets(errors.New("data-class refused"), named), "data-class refused", "also the class's name")
+
+	both := withToken("hunter2-value")
+	both.StorageClass = &types.StorageClass{Parameters: map[string]string{"token": "secret:class.default.rune/token"}}
+	assert.EqualError(t, withoutSecrets(errors.New("hunter2-value refused"), both), "["+ref+"] refused", "the volume's goes before the class's")
 
 	two := OpContext{
 		Volume:     &types.Volume{Parameters: map[string]string{"token": ref, "long": "secret:b.default.rune/k"}},
