@@ -386,6 +386,7 @@ type listener struct {
 	log         log.Logger
 	cache       *Cache
 	metrics     *Metrics
+	denied      deniedLog
 	fresh       freshFn
 	eval        policyEvalFn
 	localNode   string
@@ -514,19 +515,7 @@ func (l *listener) handleTCP(client net.Conn) {
 			return // the policy may already have been dropped
 		}
 		if res.Decision == policy.DecisionDeny {
-			deniedBy := l.deniedBy(res)
-			l.metrics.incTotal(l.service, "tcp", "policy_denied")
-			l.metrics.incPolicyDrop(l.service, deniedBy, string(res.Direction), string(res.Reason))
-			l.log.Warn("connection dropped by network policy",
-				log.Str("service_id", l.serviceID),
-				log.Str("namespace", l.service.Namespace),
-				log.Str("direction", string(res.Direction)),
-				log.Str("denied_by", deniedBy),
-				log.Str("src", src.String()),
-				log.Int("port", l.servicePort),
-				log.Str("protocol", "tcp"),
-				log.Str("reason", string(res.Reason)),
-			)
+			l.recordDenied(res, src, "tcp")
 			return
 		}
 		if res.Decision == policy.DecisionAllow {
@@ -660,22 +649,7 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 			return // the policy may already have been dropped
 		}
 		if res.Decision == policy.DecisionDeny {
-			deniedBy := l.deniedBy(res)
-			l.metrics.incTotal(l.service, "udp", "policy_denied")
-			l.metrics.incPolicyDrop(l.service, deniedBy, string(res.Direction), string(res.Reason))
-			// Debug, not Warn: a denied UDP flow re-sends, and one
-			// warn per datagram lets a workload fill the disk.
-			// rune_policy_drops_total is the durable signal.
-			l.log.Debug("datagram dropped by network policy",
-				log.Str("service_id", l.serviceID),
-				log.Str("namespace", l.service.Namespace),
-				log.Str("direction", string(res.Direction)),
-				log.Str("denied_by", deniedBy),
-				log.Str("src", src.String()),
-				log.Int("port", l.servicePort),
-				log.Str("protocol", "udp"),
-				log.Str("reason", string(res.Reason)),
-			)
+			l.recordDenied(res, src, "udp")
 			return
 		}
 		if res.Decision == policy.DecisionAllow {

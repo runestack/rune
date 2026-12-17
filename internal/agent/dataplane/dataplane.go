@@ -167,6 +167,7 @@ type Subsystem struct {
 	// its instance cleanup.
 	retired        map[string]bool
 	localInstances *policy.LocalInstancesTable
+	outside        func(src net.IP) (bool, error) // see nodeNetworks
 
 	mu      sync.Mutex
 	started bool
@@ -233,6 +234,7 @@ func New(cfg Config) (*Subsystem, error) {
 		localInstances: policy.NewLocalInstancesTable(nodeID),
 		vipHost:        newLocalVIPHost(cfg.ServiceRange),
 		svcRegistered:  make(map[string]string),
+		outside:        newNodeNetworks().outside,
 	}
 	s.proxy = newProxyManager(cfg, cache, m, gauges, s.fresh, s.evaluatePolicy)
 	return s, nil
@@ -522,7 +524,24 @@ func (s *Subsystem) evaluatePolicy(serviceID string, srcIP, dstIP net.IP, port i
 			return res
 		}
 	}
-	return dstPolicy.EvaluateIngress(peer, port, proto)
+	res := dstPolicy.EvaluateIngress(peer, port, proto)
+	if res.Decision != policy.DecisionNoPolicy || peer.Identity != nil {
+		return res
+	}
+	// A service takes callers on other machines only if its policy says so:
+	// anyone on the node's network can send packets for a service address to
+	// the node.
+	denied := policy.Result{Decision: policy.DecisionDeny, MatchedRule: -1, Direction: policy.DirectionIngress}
+	outside, err := s.outside(srcIP)
+	switch {
+	case err != nil:
+		denied.Reason, denied.Err = policy.ReasonDeniedOriginUnknown, err
+	case outside:
+		denied.Reason = policy.ReasonDeniedOutsideNode
+	default:
+		return res
+	}
+	return denied
 }
 
 // PolicyFor returns the compiled policy for serviceID for diagnostics.

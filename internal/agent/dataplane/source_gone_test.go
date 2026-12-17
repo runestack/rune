@@ -23,7 +23,7 @@ func (unreadableServices) Get(context.Context, types.ResourceType, string, strin
 // A container can outlive its service if it failed to stop. Nothing is left
 // to say what it may dial, so it may dial nothing.
 func TestEvaluatePolicy_SourceWithNoService(t *testing.T) {
-	const sourceIP = "10.0.0.9"
+	const sourceIP = "127.0.0.9" // on this node, unlike most made-up addresses
 	source := types.InstanceIdentity{InstanceID: "web-0", Namespace: "prod", Service: "web"}
 	for _, tc := range []struct {
 		name       string
