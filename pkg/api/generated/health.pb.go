@@ -418,7 +418,9 @@ func (x *NodeResources) GetMemUsedBytes() int64 {
 // GetHealthRequest requests health information.
 type GetHealthRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Component type to check (e.g., "service", "instance", "node", "api-server")
+	// Component type to check (e.g., "service", "instance", "node", "api-server").
+	// "warnings" returns what the operator should act on, one component each
+	// with a message to show as it is, and none if all is well.
 	ComponentType string `protobuf:"bytes,1,opt,name=component_type,json=componentType,proto3" json:"component_type,omitempty"`
 	// Component name to check (optional)
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`

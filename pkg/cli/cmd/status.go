@@ -156,6 +156,35 @@ type clusterReport struct {
 	// clean probe, so renderCluster emits no line at all rather than
 	// "GPUs: none".
 	GPUs map[string]string `json:"gpus,omitempty" yaml:"gpus,omitempty"`
+
+	// Warnings are what the server wants the operator to act on.
+	Warnings []warningBrief `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+}
+
+type warningBrief struct {
+	Name     string `json:"name" yaml:"name"`
+	Severity string `json:"severity" yaml:"severity"` // "warning" or "error"
+	Message  string `json:"message" yaml:"message"`
+}
+
+// collectWarnings returns nothing for an older server, which refuses the
+// component type.
+func collectWarnings(api *client.Client, hc generated.HealthServiceClient) []warningBrief {
+	ctx, cancel := api.Context()
+	defer cancel()
+	resp, err := hc.GetHealth(ctx, &generated.GetHealthRequest{ComponentType: "warnings"})
+	if err != nil {
+		return nil
+	}
+	var out []warningBrief
+	for _, c := range resp.GetComponents() {
+		severity := "warning"
+		if c.Status == generated.HealthStatus_HEALTH_STATUS_UNHEALTHY {
+			severity = "error"
+		}
+		out = append(out, warningBrief{Name: c.Name, Severity: severity, Message: c.Message})
+	}
+	return out
 }
 
 // nodeUsageBrief is live node pressure: CPU as a percent of capacity
@@ -376,6 +405,7 @@ func collectCluster(api *client.Client) *clusterReport {
 		}
 		cancel()
 	}
+	cr.Warnings = collectWarnings(api, hc)
 	// Live node pressure (CPU%/mem). Single-node today, so "node" == host.
 	if ctx, cancel := api.Context(); true {
 		if resp, err := hc.GetHealth(ctx, &generated.GetHealthRequest{ComponentType: "node"}); err == nil && resp != nil && len(resp.Components) > 0 {
@@ -687,6 +717,9 @@ func renderCluster(w *os.File, c *clusterReport) {
 		return
 	}
 	fmt.Fprintln(w, format.Highlight("Cluster"))
+	for _, warning := range c.Warnings {
+		fmt.Fprintf(w, "  %-11s %s\n", "Warning:", warning.Message)
+	}
 	if c.ServerVersion != "" {
 		fmt.Fprintf(w, "  %-11s %s\n", "Server:", c.ServerVersion)
 	}

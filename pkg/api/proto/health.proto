@@ -91,7 +91,9 @@ message NodeResources {
 
 // GetHealthRequest requests health information.
 message GetHealthRequest {
-  // Component type to check (e.g., "service", "instance", "node", "api-server")
+  // Component type to check (e.g., "service", "instance", "node", "api-server").
+  // "warnings" returns what the operator should act on, one component each
+  // with a message to show as it is, and none if all is well.
   string component_type = 1;
   
   // Component name to check (optional)

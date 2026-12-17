@@ -41,6 +41,54 @@ type HealthService struct {
 	capacityCPU float64
 	capacityMem int64
 	hasCapacity bool
+
+	warnings []namedWarning
+}
+
+// WarningFunc reports something the operator should act on, or ok=true if
+// there is nothing. The message is shown as it is in `rune status` and the
+// dashboard, to everyone who may read health: no secrets in it.
+type WarningFunc func() (st generated.HealthStatus, message string, ok bool)
+
+type namedWarning struct {
+	name string
+	fn   WarningFunc
+}
+
+// AddWarning adds a source for the "warnings" component type. Not safe once
+// the server is running.
+func (s *HealthService) AddWarning(name string, fn WarningFunc) {
+	s.warnings = append(s.warnings, namedWarning{name, fn})
+}
+
+func (s *HealthService) getWarnings() *generated.GetHealthResponse {
+	resp := &generated.GetHealthResponse{Status: &generated.Status{Code: int32(codes.OK), Message: "warnings"}}
+	for _, w := range s.warnings {
+		st, msg, ok := w.fn()
+		if ok {
+			continue
+		}
+		resp.Components = append(resp.Components, &generated.ComponentHealth{
+			ComponentType: "warnings",
+			Id:            w.name,
+			Name:          w.name,
+			Status:        st,
+			Message:       msg,
+			Timestamp:     time.Now().Format(time.RFC3339),
+		})
+	}
+	return resp
+}
+
+// diskWarning is degraded while something still works, unhealthy once nothing
+// can be written.
+func (s *HealthService) diskWarning() (st generated.HealthStatus, message string, ok bool) {
+	level, text := store.DiskGuardOf(s.store).Status()
+	st = generated.HealthStatus_HEALTH_STATUS_DEGRADED
+	if level == store.DiskNoSave {
+		st = generated.HealthStatus_HEALTH_STATUS_UNHEALTHY
+	}
+	return st, text, level == store.DiskOK
 }
 
 // NewHealthService creates a new HealthService. runners may be nil (the
@@ -53,6 +101,7 @@ func NewHealthService(store store.Store, runners RunnerHealthReporter, logger lo
 	}
 	// Best-effort capacity detection at construction
 	hs.DetectAndSetCapacity()
+	hs.AddWarning("disk", hs.diskWarning)
 	return hs
 }
 
@@ -258,6 +307,8 @@ func (s *HealthService) GetHealth(ctx context.Context, req *generated.GetHealthR
 		return s.getStoreHealth(ctx, req)
 	case "gpu":
 		return s.getGPUHealth(ctx, req)
+	case "warnings":
+		return s.getWarnings(), nil
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unknown component type: %s", req.ComponentType)
 	}
@@ -305,9 +356,6 @@ func (s *HealthService) getStoreHealth(ctx context.Context, _ *generated.GetHeal
 	if err := s.store.List(probeCtx, types.ResourceTypeNamespace, "", &nss); err != nil {
 		hs = generated.HealthStatus_HEALTH_STATUS_UNHEALTHY
 		msg = err.Error()
-	} else if level, text := store.DiskGuardOf(s.store).Status(); level != store.DiskOK {
-		hs = generated.HealthStatus_HEALTH_STATUS_DEGRADED
-		msg = text
 	}
 	return &generated.GetHealthResponse{
 		Components: []*generated.ComponentHealth{{

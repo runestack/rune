@@ -332,6 +332,8 @@ export interface OverviewData {
     namespaces: number; cpu: number; mem: number; cpuCores: string; memGi: string;
   };
   nodes: Node[];
+  /** What the server wants the operator to act on, worded by the server. */
+  warnings: { name: string; message: string }[];
   services: Service[];
   events: FeedItem[];
   cpuHistory: number[];
@@ -345,18 +347,21 @@ export function useOverview(): Query<OverviewData> {
     cluster: { name: "rune", context: "", version: "", uptime: "—", nodes: 0 },
     totals: { services: 0, healthy: 0, instances: 0, runningInstances: 0, namespaces: 0, cpu: 0, mem: 0, cpuCores: "—", memGi: "—" },
     nodes: [],
+    warnings: [],
     services: [],
     events: [],
     cpuHistory: [],
     memHistory: [],
   };
   return useQuery<OverviewData>(empty, async (signal) => {
-    const [healthRes, svcRes, instRes, nsRes, verRes] = await Promise.all([
+    const [healthRes, svcRes, instRes, nsRes, verRes, warnRes] = await Promise.all([
       clients.health.getHealth({ componentType: "node", includeChecks: false }, { signal }),
       clients.services.listServices({ namespace: ALL_NS }, { signal }),
       clients.instances.listInstances({ namespace: ALL_NS }, { signal }),
       clients.namespaces.listNamespaces({}, { signal }),
       clients.health.getServerVersion({}, { signal }).catch(() => null),
+      // An older server refuses the component type.
+      clients.health.getHealth({ componentType: "warnings", includeChecks: false }, { signal }).catch(() => null),
     ]);
 
     const services = svcRes.services.map(mapService);
@@ -409,6 +414,7 @@ export function useOverview(): Query<OverviewData> {
         cpuCores, memGi,
       },
       nodes,
+      warnings: (warnRes?.components ?? []).map((c) => ({ name: c.name, message: c.message })),
       services,
       events: [],
       cpuHistory: flat(cpu),
