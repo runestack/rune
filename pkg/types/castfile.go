@@ -439,6 +439,22 @@ func extractNameNamespace(m *yaml.Node) (name, namespace string) {
 	return name, namespace
 }
 
+// SetNamespace puts every resource in namespace, whichever one it names.
+func (cf *CastFile) SetNamespace(namespace string) {
+	for i := range cf.Services {
+		cf.Services[i].Namespace = namespace
+	}
+	for i := range cf.Secrets {
+		cf.Secrets[i].Namespace = namespace
+	}
+	for i := range cf.Configmaps {
+		cf.Configmaps[i].Namespace = namespace
+	}
+	for i := range cf.Volumes {
+		cf.Volumes[i].Namespace = namespace
+	}
+}
+
 // GetSpecs returns all specs defined in the cast file.
 func (cf *CastFile) GetSpecs() []Spec {
 	return cf.Specs

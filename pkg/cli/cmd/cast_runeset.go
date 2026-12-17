@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -319,11 +320,16 @@ func castMode(opts *castOptions) string {
 
 // renderCastFileBytes runs file's bytes through the same template
 // engine the runeset path uses, with the supplied values + a minimal
-// ctx (just namespace/mode). Returns the file's bytes unchanged when there
-// are no values and it doesn't refer to the context.
+// ctx (just namespace/mode). Without values, it only fills in that ctx.
 func renderCastFileBytes(filePath string, content []byte, values map[string]interface{}, namespace, mode string) ([]byte, error) {
-	if len(values) == 0 && !contextRef.Match(content) {
-		return content, nil
+	if len(values) == 0 {
+		// Not the full engine, which changes more than the references.
+		return contextRef.ReplaceAllFunc(content, func(ref []byte) []byte {
+			if bytes.Contains(ref, []byte("namespace")) {
+				return []byte(namespace)
+			}
+			return []byte(mode)
+		}), nil
 	}
 	ctx := map[string]interface{}{
 		"namespace": namespace,

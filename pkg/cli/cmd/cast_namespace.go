@@ -10,8 +10,8 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// contextRef matches a reference to the cast's own context, such as {{ context:namespace }}.
-var contextRef = regexp.MustCompile(`\{\{\s*context:`)
+// contextRef matches what a loose file can say about its own cast.
+var contextRef = regexp.MustCompile(`\{\{\s*context:(namespace|mode)\s*\}\}`)
 
 // releaseHome is the namespace a release belongs to, and the one for its
 // resources that don't name one. fromManifest is the one in runeset.yaml, if any.
@@ -22,21 +22,32 @@ func (o *castOptions) releaseHome(fromManifest string) string {
 	return fromManifest
 }
 
-// allIn returns an error if a resource names a namespace other than given,
-// which came from -n. Picking either one would surprise somebody.
-func (r *renderedRelease) allIn(given string) error {
+// outside lists the resources that name a namespace other than ns.
+func (r *renderedRelease) outside(ns string) []string {
 	var others []string
 	for _, res := range r.resources {
-		if ns := res.Ref.Namespace; ns != "" && ns != given {
-			others = append(others, fmt.Sprintf("%s %s is in %s", res.Ref.ResourceType, res.Ref.Name, ns))
+		if its := res.Ref.Namespace; its != "" && its != ns {
+			others = append(others, fmt.Sprintf("%s %s is in %s", res.Ref.ResourceType, res.Ref.Name, its))
 		}
 	}
+	return others
+}
+
+// refuseContradiction returns an error if a resource names a namespace other
+// than given, which came from -n. Picking either one would surprise somebody.
+func refuseContradiction(rcl releaseGetter, name, given string, r *renderedRelease) error {
+	others := r.outside(given)
 	if len(others) == 0 {
 		return nil
 	}
-	return fmt.Errorf("-n %s doesn't match the namespace in the file, nothing was applied:\n  - %s\n"+
-		"Leave out -n to use the file's. To choose it with -n, remove it from the file or use {{ context:namespace }}",
-		given, strings.Join(others, "\n  - "))
+	advice := fmt.Sprintf("To use the file's, leave out -n. To put everything in %s, add --override-namespace", given)
+	// Only to give better advice, so it doesn't matter why it isn't found.
+	if there, _ := releaseInstalled(rcl, given, name); there {
+		advice = fmt.Sprintf("Release %[1]s is already in %[2]s. To keep its resources there, add --override-namespace. "+
+			"Earlier versions of rune always did that.\nLeaving out -n would start a second release next to it", name, given)
+	}
+	return fmt.Errorf("-n %s doesn't match the namespace in the file, nothing was applied:\n  - %s\n%s",
+		given, strings.Join(others, "\n  - "), advice)
 }
 
 // unresolvedNamespaces returns an error for each resource in cf whose namespace
@@ -95,21 +106,42 @@ func refuseMove(plan *client.Plan) error {
 	return fmt.Errorf("this would move resources to another namespace, nothing was applied:\n  - %s\n"+
 		"The old ones would be deleted, and their data isn't moved. Earlier versions of rune ignored the namespace "+
 		"in the file, so it may never have been used.\n"+
-		"To keep them where they are, change the namespace in the file. To move them, cast with --move",
-		strings.Join(moves, "\n  - "))
+		"To keep them where they are, %s. To move them, cast with --move",
+		strings.Join(moves, "\n  - "), keepAdvice(plan))
+}
+
+// keepAdvice says how to cast without moving anything.
+func keepAdvice(plan *client.Plan) string {
+	for _, ch := range plan.Changes {
+		// Overriding would move these.
+		if (ch.Action == "prune" || ch.Action == "update") && ch.Namespace != plan.Namespace {
+			return "change the namespace in the file"
+		}
+	}
+	return fmt.Sprintf("cast with -n %s --override-namespace, or change the namespace in the file", plan.Namespace)
 }
 
 // refuseSecondRelease returns an error if the namespace in runeset.yaml would
 // start a new release next to one of the same name in usual, where the release
 // would be without it. Versions that ignored runeset.yaml put it there.
-func refuseSecondRelease(rcl releaseGetter, name, usual, home string) error {
+func refuseSecondRelease(rcl releaseGetter, name, usual string, r *renderedRelease) error {
+	home := r.namespace
 	if home == usual {
 		return nil
 	}
-	if found, err := releaseInstalled(rcl, home, name); err != nil || found {
+	update := "-n " + usual
+	if len(r.outside(usual)) > 0 {
+		update += " --override-namespace"
+	}
+	found, err := releaseInstalled(rcl, home, name)
+	if errors.Is(err, client.ErrPermissionDenied) {
+		return fmt.Errorf("runeset.yaml puts release %s in namespace %s: %w.\n"+
+			"Earlier versions of rune ignored that namespace. To cast to %s, use %s", name, home, err, usual, update)
+	}
+	if err != nil || found {
 		return err
 	}
-	found, err := releaseInstalled(rcl, usual, name)
+	found, err = releaseInstalled(rcl, usual, name)
 	if errors.Is(err, client.ErrPermissionDenied) {
 		return nil // a token for home only
 	}
@@ -118,8 +150,9 @@ func refuseSecondRelease(rcl releaseGetter, name, usual, home string) error {
 	}
 	return fmt.Errorf("runeset.yaml puts release %[1]s in namespace %[2]s, but it is already in %[3]s, nothing was applied.\n"+
 		"Earlier versions of rune ignored that namespace. Casting now would start a second release and leave the first one running.\n"+
-		"To update the one in %[3]s, cast with -n %[3]s. To have both, cast with another --release name. "+
-		"To start over in %[2]s, run 'rune release uninstall %[1]s -n %[3]s' first, which deletes its resources, volumes included", name, home, usual)
+		"To update the one in %[3]s, cast with %[4]s. To have both, cast with another --release name. "+
+		"To start over in %[2]s, run 'rune release uninstall %[1]s -n %[3]s' first, which deletes its resources, volumes included",
+		name, home, usual, update)
 }
 
 type releaseGetter interface {

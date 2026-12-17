@@ -69,7 +69,7 @@ func TestCastNamespace_WhichWins(t *testing.T) {
 			}
 			require.NoError(t, r.lint())
 			if tc.given {
-				require.NoError(t, r.allIn("usual"))
+				require.Empty(t, r.outside("usual"))
 			}
 		})
 	}
@@ -85,15 +85,37 @@ func TestCastNamespace_SameNameInTwo(t *testing.T) {
 }
 
 func TestCastNamespace_FlagContradictsFile(t *testing.T) {
-	r, err := renderIn(t, "", fmt.Sprintf(everyKind, "namespace: prod,")+"\n---\nstorageclass: {name: fast, driver: local}\n",
-		optsNS("staging", &castOptions{releaseName: "app", namespaceGiven: true}))
+	cast := fmt.Sprintf(everyKind, "namespace: prod,") + "\n---\nstorageclass: {name: fast, driver: local}\n"
+	opts := optsNS("staging", &castOptions{releaseName: "app", namespaceGiven: true})
+	r, err := renderIn(t, "", cast, opts)
 	require.NoError(t, err)
-	err = r.allIn("staging")
-	for _, want := range []string{"-n staging", "service web is in prod", "volume data2 is in prod", "nothing was applied"} {
+	err = refuseContradiction(fakeReleases{}, "app", "staging", r)
+	for _, want := range []string{"-n staging", "service web is in prod", "volume data2 is in prod", "nothing was applied", "leave out -n"} {
 		require.ErrorContains(t, err, want)
 	}
 	require.NotContains(t, err.Error(), "fast", "a storage class has no namespace")
-	require.NoError(t, r.allIn("prod"))
+	err = refuseContradiction(fakeReleases{"staging": types.ReleaseStatusDeployed}, "app", "staging", r)
+	require.ErrorContains(t, err, "add --override-namespace")
+	require.ErrorContains(t, err, "start a second release")
+	require.NoError(t, refuseContradiction(fakeReleases{}, "app", "prod", r))
+
+	opts.overrideNamespace = true
+	r, err = renderIn(t, "", cast, opts)
+	require.NoError(t, err)
+	require.NoError(t, refuseContradiction(fakeReleases{}, "app", "staging", r))
+	require.Len(t, r.resources, 9)
+}
+
+func TestCastNamespace_InvalidInRuneset(t *testing.T) {
+	r, err := renderIn(t, "name: app\nversion: 1.0.0\nnamespace: My_NS\n", fmt.Sprintf(everyKind, "namespace: prod,"), optsNS("usual", &castOptions{}))
+	require.NoError(t, err)
+	require.ErrorContains(t, r.lint(), `the release's namespace "My_NS" is invalid`)
+}
+
+func TestLooseFile_OnlyContextIsFilledIn(t *testing.T) {
+	out, err := renderCastFileBytes("f.yaml", []byte("a: {{ context:namespace }}\n\nb: {{context:mode}} {{secret:x/y}}\n"), nil, "prod", "apply")
+	require.NoError(t, err)
+	require.Equal(t, "a: prod\n\nb: apply {{secret:x/y}}\n", string(out))
 }
 
 func TestCastNamespace_UnresolvedTemplate(t *testing.T) {
@@ -113,6 +135,12 @@ func TestRefuseMove(t *testing.T) {
 		require.ErrorContains(t, err, "volume data: default → prod")
 		require.ErrorContains(t, err, "--move")
 	}
+	in := func(home string, changes ...client.PlannedChange) error {
+		return refuseMove(&client.Plan{Namespace: home, Changes: append(changes, change("create", "volume", "prod", "data"), old)})
+	}
+	require.ErrorContains(t, in("default"), "cast with -n default --override-namespace")
+	require.NotContains(t, in("home").Error(), "--override-namespace", "the old one isn't in the release's namespace")
+	require.NotContains(t, in("default", change("update", "service", "x", "y")).Error(), "--override-namespace", "it would move y")
 	for name, other := range map[string]client.PlannedChange{
 		"another name":     change("create", "volume", "prod", "other"),
 		"another kind":     change("create", "service", "prod", "data"),
@@ -151,9 +179,10 @@ func TestRefuseSecondRelease(t *testing.T) {
 		"the usual one was uninstalled": {fakeReleases{"default": types.ReleaseStatusUninstalled}, "demo", ""},
 		"not allowed to look":           {fakeReleases{"default": fmt.Errorf("%w", client.ErrPermissionDenied)}, "demo", ""},
 		"can't tell":                    {fakeReleases{"default": broken}, "demo", "server gone"},
+		"only allowed in the usual one": {fakeReleases{"demo": fmt.Errorf("%w", client.ErrPermissionDenied)}, "demo", "use -n default"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := refuseSecondRelease(tc.releases, "app", "default", tc.home)
+			err := refuseSecondRelease(tc.releases, "app", "default", &renderedRelease{namespace: tc.home})
 			if tc.want == "" {
 				require.NoError(t, err)
 				return
@@ -161,4 +190,17 @@ func TestRefuseSecondRelease(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
+}
+
+func TestRefuseSecondRelease_AdviceWorks(t *testing.T) {
+	r, err := renderIn(t, "name: app\nversion: 1.0.0\nnamespace: demo\n", fmt.Sprintf(everyKind, "namespace: demo,"), optsNS("default", &castOptions{}))
+	require.NoError(t, err)
+	err = refuseSecondRelease(fakeReleases{"default": types.ReleaseStatusDeployed}, "app", "default", r)
+	require.ErrorContains(t, err, "cast with -n default --override-namespace")
+}
+
+func TestCast_OverrideNamespaceNeedsN(t *testing.T) {
+	cmd := newCastCmd()
+	cmd.SetArgs([]string{"nothing.yaml", "--override-namespace"})
+	require.ErrorContains(t, cmd.Execute(), "--override-namespace needs -n")
 }

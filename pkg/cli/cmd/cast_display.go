@@ -189,6 +189,7 @@ type castJSONOutput struct {
 	Status    string             `json:"status,omitempty"`
 	DryRun    bool               `json:"dryRun"`
 	Applyable bool               `json:"applyable"`
+	Refused   string             `json:"refused,omitempty"` // why not, if it isn't a conflict in the plan
 	Plan      []castJSONChange   `json:"plan"`
 	Counts    map[string]int     `json:"counts"`
 	Owns      []castJSONResource `json:"owns,omitempty"`

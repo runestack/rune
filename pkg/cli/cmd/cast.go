@@ -31,6 +31,9 @@ type castOptions struct {
 	namespaceGiven  bool // namespace comes from -n, not from the context or default
 	move            bool // let resources change namespace (--move)
 
+	// Put everything in the release's namespace, whatever the file says.
+	overrideNamespace bool
+
 	// Runeset / release flags
 	valuesFiles []string
 	setValues   []string
@@ -81,6 +84,9 @@ func newCastCmd() *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.namespaceGiven = opts.namespace != ""
+			if opts.overrideNamespace && !opts.namespaceGiven {
+				return errors.New("--override-namespace needs -n, to say which namespace to use")
+			}
 			opts.namespace = releaseNamespace(opts.namespace)
 			return runCast(cmd.Context(), args, opts)
 		},
@@ -108,6 +114,7 @@ func newCastCmd() *cobra.Command {
 
 	// Stateful-release flags (CAST_REFACTOR_PLAN §7)
 	cmd.Flags().BoolVar(&opts.adopt, "adopt", false, "Take over resources that are unmanaged or owned by another release")
+	cmd.Flags().BoolVar(&opts.overrideNamespace, "override-namespace", false, "Put every resource in the namespace given with -n, also those that name another one")
 	cmd.Flags().BoolVar(&opts.move, "move", false, "Let resources move to another namespace: the old ones are deleted, and their data isn't moved")
 	cmd.Flags().BoolVar(&opts.atomic, "atomic", false, "Roll back this cast's changes if it fails (note: a verify timeout also triggers rollback)")
 	cmd.Flags().BoolVar(&opts.yes, "yes", false, "Skip the confirmation prompt for plans that prune or adopt")
@@ -171,11 +178,6 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	if err := rendered.lint(); err != nil {
 		return err
 	}
-	if opts.namespaceGiven {
-		if err := rendered.allIn(opts.namespace); err != nil {
-			return err
-		}
-	}
 
 	spec := rendered.toReleaseSpec(rc.releaseName, rc.source, opts)
 
@@ -188,7 +190,12 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	defer apiClient.Close()
 	rcl := client.NewReleaseClient(apiClient)
 
-	if err := refuseSecondRelease(rcl, rc.releaseName, opts.namespace, rendered.namespace); err != nil {
+	if opts.namespaceGiven {
+		err = refuseContradiction(rcl, rc.releaseName, opts.namespace, rendered)
+	} else {
+		err = refuseSecondRelease(rcl, rc.releaseName, opts.namespace, rendered)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -212,7 +219,11 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).
 	if opts.dryRun {
 		if opts.outputJSON {
-			return errors.Join(writeCastJSON(buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)), moveErr)
+			out := buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)
+			if moveErr != nil {
+				out.Applyable, out.Refused = false, moveErr.Error()
+			}
+			return writeCastJSON(out)
 		}
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)

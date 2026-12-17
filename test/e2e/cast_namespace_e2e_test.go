@@ -4,6 +4,7 @@
 package e2e
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,8 +112,72 @@ func TestCastNamespace(t *testing.T) {
 			t.Errorf("not rolled back:\n%s", res)
 		}
 		cli.MustRun(t, "cast", pack("three", "home", "afar", "three"), "--yes", "--move")
-		refused(t, "service multi: afar → away", "release", "rollback", "multi", "-n", "home", "--yes")
+		back := []string{"release", "rollback", "multi", "-n", "home", "--yes"}
+		refused(t, "service multi: afar → away", back...)
 		lives(t, "service", "multi", "afar", true)
+		cli.MustRun(t, append(back, "--move")...)
+		lives(t, "service", "multi", "away", true)
+	})
+
+	// Casts that ignored the namespaces in the file, as earlier versions did.
+	// Each error's advice is followed to the letter.
+	asBefore := func(t *testing.T, ns string, args ...string) {
+		t.Helper()
+		cli.MustRun(t, append([]string{"cast", "--yes", "-n", ns, "--override-namespace"}, args...)...)
+	}
+	releases := func(t *testing.T, name string, want int) {
+		t.Helper()
+		out := cli.MustRun(t, "release", "list", "-A").Stdout
+		if got := strings.Count(out, " "+name+" "); got != want {
+			t.Errorf("%d releases named %s, want %d:\n%s", got, name, want, out)
+		}
+	}
+
+	t.Run("upgrade with -n", func(t *testing.T) {
+		app := []string{writeManifest(t, inNamespace("elsewhere")), "--release", "withflag"}
+		asBefore(t, "staging", app...)
+		refused(t, "To keep its resources there, add --override-namespace", append([]string{"cast", "-n", "staging"}, app...)...)
+		cli.MustRun(t, append([]string{"cast", "-n", "staging", "--override-namespace"}, app...)...)
+		lives(t, "volume", "data", "staging", true)
+		lives(t, "volume", "data", "elsewhere", false)
+		releases(t, "withflag", 1)
+	})
+
+	t.Run("upgrade without -n", func(t *testing.T) {
+		app := []string{writeManifest(t, strings.ReplaceAll(inNamespace("elsewhere"), "api", "api2")), "--release", "noflag"}
+		asBefore(t, "default", app...)
+		want := "cast with -n default --override-namespace"
+		refused(t, want, append([]string{"cast"}, app...)...)
+		res := cli.MustRun(t, append([]string{"cast", "--dry-run", "-o", "json"}, app...)...)
+		var out struct {
+			Applyable bool
+			Refused   string
+		}
+		if err := json.Unmarshal([]byte(res.Stdout), &out); err != nil || out.Applyable || !strings.Contains(out.Refused, want) {
+			t.Errorf("dry run as JSON: %v\n%s", err, res)
+		}
+		cli.MustRun(t, append([]string{"cast", "-n", "default", "--override-namespace"}, app...)...)
+		releases(t, "noflag", 1)
+	})
+
+	t.Run("upgrade a runeset", func(t *testing.T) {
+		dir := t.TempDir()
+		pack := func(ver, ns string) string {
+			return namespacePackage(t, filepath.Join(dir, ver+".runeset.tgz"), "name: old\nversion: 0.1.0\nnamespace: demo\n",
+				"service:\n  name: old\n  namespace: "+ns+"\n  image: nginx:alpine\n  scale: 0\n  env: {VERSION: \""+ver+"\"}\n")
+		}
+		asBefore(t, "default", pack("one", "demo"))
+		two := pack("two", "demo")
+		refused(t, "cast with -n default --override-namespace", "cast", two)
+		cli.MustRun(t, "cast", two, "-n", "default", "--override-namespace")
+		releases(t, "old", 1)
+
+		cli.MustRun(t, "cast", pack("three", "default"), "-n", "default")
+		cli.MustRun(t, "release", "rollback", "old")
+		if res := cli.MustRun(t, "get", "service", "old", "-o", "yaml"); !res.StdoutContains("VERSION: two") {
+			t.Errorf("not rolled back:\n%s", res)
+		}
+		lives(t, "service", "old", "demo", false)
 	})
 }
 

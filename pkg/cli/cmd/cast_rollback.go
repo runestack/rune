@@ -231,9 +231,9 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
 	}
-	if moves := movedResources(plan); len(moves) > 0 {
+	if moves := movedResources(plan); len(moves) > 0 && !opts.move {
 		return fmt.Errorf("it would move resources to another namespace, which deletes the old ones and doesn't move their data:\n  - %s\n"+
-			"If you want that, cast the old version again with --move", strings.Join(moves, "\n  - "))
+			"If you want that, roll back with --move", strings.Join(moves, "\n  - "))
 	}
 	if dryRun {
 		return nil
@@ -444,6 +444,13 @@ func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOp
 			"It has probably changed since. Otherwise this version of rune reads it differently", rev.final.Source.Location))
 	}
 	if !rendered.matches(rev.intent) {
+		// The revision may have put everything in the release's namespace.
+		// Earlier versions of rune always did.
+		override := *opts
+		override.overrideNamespace = true
+		if again, err := renderRunesetValues(rc, &override, values); err == nil && again.matches(rev.intent) {
+			return again, rc.cleanup, nil
+		}
 		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer gives what the revision deployed. "+
 			"It has probably changed since. Otherwise another version of rune rendered it, or it uses a value that isn't "+
 			"stored exactly, such as a date", rev.final.Source.Location))
