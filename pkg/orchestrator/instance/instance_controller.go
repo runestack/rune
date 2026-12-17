@@ -69,9 +69,9 @@ type Controller struct {
 	publishedMu   sync.Mutex
 	lastPublished map[string]string
 
-	// localInstancesMu lets one caller at a time publish this node's
-	// instance table.
-	localInstancesMu sync.Mutex
+	// localInstancesTurn lets one caller at a time publish this node's
+	// instance table. A channel, so that waiting for it ends with the context.
+	localInstancesTurn chan struct{}
 
 	teardowns teardowns
 
@@ -168,11 +168,12 @@ func NewController(store store.Store, runnerManager manager.IRunnerManager, logg
 	secretRepo := repos.NewSecretRepo(store)
 	configRepo := repos.NewConfigRepo(store)
 	c := &Controller{
-		store:         store,
-		runnerManager: runnerManager,
-		logger:        logger.WithComponent("instance-controller"),
-		env:           newEnvResolver(secretRepo, configRepo),
-		lastPublished: map[string]string{},
+		store:              store,
+		runnerManager:      runnerManager,
+		logger:             logger.WithComponent("instance-controller"),
+		env:                newEnvResolver(secretRepo, configRepo),
+		lastPublished:      map[string]string{},
+		localInstancesTurn: make(chan struct{}, 1),
 	}
 	// The binder reads mountResolver and nodeID through the controller at
 	// each use — never captured — because both arrive when the

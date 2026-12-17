@@ -75,6 +75,9 @@ func TestRepublishLocalInstances_KeepsTheNewestListing(t *testing.T) {
 	case <-second:
 	case <-time.After(100 * time.Millisecond): // it waits for the first
 	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	c.republishLocalInstances(cancelled) // doesn't wait
 	close(docker.released)
 	wg.Wait()
 	assert.Contains(t, published.last, "10.0.0.2")

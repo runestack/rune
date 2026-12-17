@@ -284,8 +284,12 @@ func (c *Controller) republishLocalInstances(ctx context.Context) {
 	}
 	// Held from the listing to the publish, so that an older listing never
 	// replaces a newer one and drops a container that has started since.
-	c.localInstancesMu.Lock()
-	defer c.localInstancesMu.Unlock()
+	select {
+	case c.localInstancesTurn <- struct{}{}:
+		defer func() { <-c.localInstancesTurn }()
+	case <-ctx.Done():
+		return
+	}
 	running, _, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		c.logger.Warn("republishLocalInstances: collectRunning failed", log.Err(err))
