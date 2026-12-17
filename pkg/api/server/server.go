@@ -375,6 +375,7 @@ func (s *APIServer) startGRPCServer() error {
 		s.authUnaryInterceptor(),
 		s.adminUnaryInterceptor(),
 		s.rbacUnaryInterceptor(),
+		s.diskUnaryInterceptor(),
 		grpc_recovery.UnaryServerInterceptor(),
 		grpc_validator.UnaryServerInterceptor(),
 	)))

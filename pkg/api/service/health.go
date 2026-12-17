@@ -305,6 +305,9 @@ func (s *HealthService) getStoreHealth(ctx context.Context, _ *generated.GetHeal
 	if err := s.store.List(probeCtx, types.ResourceTypeNamespace, "", &nss); err != nil {
 		hs = generated.HealthStatus_HEALTH_STATUS_UNHEALTHY
 		msg = err.Error()
+	} else if level, text := store.DiskGuardOf(s.store).Status(); level != store.DiskOK {
+		hs = generated.HealthStatus_HEALTH_STATUS_DEGRADED
+		msg = text
 	}
 	return &generated.GetHealthResponse{
 		Components: []*generated.ComponentHealth{{

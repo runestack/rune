@@ -1,0 +1,154 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/require"
+)
+
+const testMB = 1 << 20
+
+func testGuard(freeMB *atomic.Uint64, logger log.Logger) *DiskGuard {
+	g := NewTestDiskGuard(freeMB)
+	g.logger = logger
+	return g
+}
+
+func TestDiskGuard_Levels(t *testing.T) {
+	var free atomic.Uint64
+	g := testGuard(&free, log.NewLogger())
+	for _, tc := range []struct {
+		free       uint64
+		level      DiskLevel
+		add, write bool // allowed
+	}{
+		{1024, DiskOK, true, true},
+		{1023, DiskLow, true, true},
+		{512, DiskLow, true, true},
+		{511, DiskNoAdd, false, true},
+		{256, DiskNoAdd, false, true},
+		{255, DiskNoSave, false, false},
+		{0, DiskNoSave, false, false},
+	} {
+		free.Store(tc.free)
+		level, text := g.Status()
+		require.Equal(t, tc.level, level, "%d MB", tc.free)
+		require.Equal(t, tc.level == DiskOK, text == "", "%d MB", tc.free)
+		require.Equal(t, tc.add, g.CheckAdd() == nil, "add at %d MB", tc.free)
+		require.Equal(t, tc.write, g.CheckWrite() == nil, "write at %d MB", tc.free)
+	}
+	require.ErrorIs(t, g.CheckAdd(), ErrDiskSpace)
+	require.ErrorContains(t, g.CheckWrite(), "0 MB free on the disk of /data")
+	require.ErrorContains(t, g.CheckWrite(), "docker system df")
+}
+
+func TestDiskGuard_AllowsWhatItCannotJudge(t *testing.T) {
+	var none *DiskGuard
+	none.Start()
+	require.NoError(t, none.CheckAdd())
+	require.NoError(t, none.CheckWrite())
+	none.Stop()
+
+	var free atomic.Uint64
+	g := testGuard(&free, log.NewLogger())
+	g.active.Store(false)
+	require.NoError(t, g.CheckWrite(), "before Start")
+
+	g.active.Store(true)
+	g.space = func(string) (uint64, uint64, error) { return 0, 0, errors.New("unreadable") }
+	require.NoError(t, g.CheckWrite(), "free space unreadable")
+}
+
+func TestNewDiskGuard_Limits(t *testing.T) {
+	off, set := 0, 100
+	logger := log.NewLogger()
+	require.Nil(t, newDiskGuard(t.TempDir(), &off, logger))
+	require.Nil(t, newDiskGuard("/does/not/exist", nil, logger))
+
+	g := newDiskGuard(t.TempDir(), &set, logger)
+	require.Equal(t, []uint64{100 * testMB, 50 * testMB, 200 * testMB}, []uint64{g.minAdd, g.minAll, g.warn})
+
+	_, total, err := diskSpace(t.TempDir())
+	require.NoError(t, err)
+	require.Equal(t, min(512*testMB, total/10), newDiskGuard(t.TempDir(), nil, logger).minAdd)
+}
+
+// At a full disk every poll would otherwise log, and so would free space that
+// moves a little around a limit.
+func TestDiskGuard_LogsEachLevelOnce(t *testing.T) {
+	var out bytes.Buffer
+	var free atomic.Uint64
+	free.Store(2000)
+	g := testGuard(&free, log.NewLogger(log.WithOutput(log.NewConsoleOutput(log.WithCustomWriter(&out), log.WithCustomErrorWriter(&out)))))
+	steps := []uint64{2000, 400, 400, 513, 510, 520, 100, 100, 260, 250, 400, 600, 2000, 2000}
+	for _, f := range steps {
+		free.Store(f)
+		g.poll()
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "}{")
+	require.Len(t, lines, 5, out.String())
+	for i, want := range []string{"nearly full", "is full", "nearly full", "filling up", "space again"} {
+		require.Contains(t, lines[i], want)
+	}
+}
+
+func TestBadgerStore_RefusesEveryWriteOnAFullDisk(t *testing.T) {
+	ctx := context.Background()
+	s := NewBadgerStore(log.NewLogger())
+	require.NoError(t, s.Open(t.TempDir()))
+	defer s.Close()
+	var free atomic.Uint64
+	free.Store(2000)
+	s.disk = NewTestDiskGuard(&free)
+	cm := &types.Configmap{Name: "a", Namespace: "default", Data: map[string]string{"k": "v"}}
+	require.NoError(t, s.Create(ctx, types.ResourceTypeConfigmap, "default", "a", cm))
+
+	free.Store(255)
+	kind := types.ResourceTypeConfigmap
+	var got types.Configmap
+	ok := func() error { return nil }
+	for name, err := range map[string]error{
+		"Create":     s.Create(ctx, kind, "default", "b", cm),
+		"Update":     s.Update(ctx, kind, "default", "a", cm),
+		"UpdateFunc": s.UpdateFunc(ctx, kind, "default", "a", &got, func() error { got.Data = nil; return nil }),
+		"DeleteFunc": s.DeleteFunc(ctx, kind, "default", "a", &got, ok),
+		"Delete":     s.Delete(ctx, kind, "default", "a"),
+		"Transaction": s.Transaction(ctx, func(tx Transaction) error {
+			return tx.Delete(kind, "default", "a")
+		}),
+	} {
+		require.ErrorIs(t, err, ErrDiskSpace, name)
+	}
+	require.NoError(t, s.UpdateFunc(ctx, kind, "default", "a", &got, func() error { return ErrSkipUpdate }),
+		"nothing to write is no error")
+
+	var kept types.Configmap
+	require.NoError(t, s.Get(ctx, kind, "default", "a", &kept))
+	require.Equal(t, cm.Data, kept.Data)
+
+	free.Store(256)
+	require.NoError(t, s.Delete(ctx, kind, "default", "a"), "goes on without a restart")
+}
+
+func TestDiskGuard_StartAndStop(t *testing.T) {
+	s := NewBadgerStore(log.NewLogger())
+	require.NoError(t, s.Open(t.TempDir()))
+	require.NotNil(t, DiskGuardOf(s))
+	s.Disk().Start()
+	done := make(chan struct{})
+	go func() { _ = s.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close waits for the guard")
+	}
+	require.Nil(t, DiskGuardOf(NewTestStore()))
+}

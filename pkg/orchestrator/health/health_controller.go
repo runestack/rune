@@ -888,6 +888,11 @@ func (c *healthController) restartInstanceWithBackoff(instanceID string, ih *ins
 			errRestartBackoff, backoff-(now.Sub(ih.lastRestartTime)))
 	}
 
+	// The restart would be refused, and the instance no longer monitored.
+	if err := store.DiskGuardOf(c.store).CheckWrite(); err != nil {
+		return fmt.Errorf("%w: %w", errRestartBackoff, err)
+	}
+
 	// Log the restart attempt
 	c.logger.Info("Restarting unhealthy instance",
 		log.Str("instance", instanceID),

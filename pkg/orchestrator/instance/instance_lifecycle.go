@@ -274,6 +274,11 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Update instance with pending status
 	instance.Status = types.InstanceStatusStarting
 	if err := c.store.Update(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
+		// The disk may have filled up since the attempt began. A container
+		// created now could not be recorded.
+		if errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
 		c.logger.Error("Failed to update instance status",
 			log.Str("instance", instance.ID),
 			log.Err(err))

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -40,6 +41,9 @@ const (
 // AFTER its instances and owned volumes are gone, so a store-orphan instance
 // (or a leaked claimTemplate volume) can no longer exist by construction.
 func (r *Reconciler) runHousekeeping(ctx context.Context) {
+	if store.DiskGuardOf(r.store).CheckWrite() != nil {
+		return // see syncService
+	}
 	r.logger.Debug("Starting housekeeping sweep")
 
 	var services []types.Service
@@ -92,6 +96,9 @@ func (r *Reconciler) cleanUpOrphanedInstances(ctx context.Context, orphanedInsta
 // runGarbageCollection removes instances that have been marked as deleted
 // after a specified retention period has passed
 func (r *Reconciler) runGarbageCollection(ctx context.Context) error {
+	if store.DiskGuardOf(r.store).CheckWrite() != nil {
+		return nil // see syncService
+	}
 	r.logger.Debug("Running garbage collection")
 
 	// Get all instances

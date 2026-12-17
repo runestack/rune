@@ -60,6 +60,9 @@ func (b *BadgerBackend) pruneOnce(ctx context.Context) error {
 		// Keep everything; nothing to do.
 		return nil
 	}
+	if b.opts.CheckWrite != nil && b.opts.CheckWrite() != nil {
+		return nil // pruning writes too; the next run catches up
+	}
 	// Walk event keys < floor and delete in batches.
 	const batchSize = 1024
 	for {

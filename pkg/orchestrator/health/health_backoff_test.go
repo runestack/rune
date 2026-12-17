@@ -2,9 +2,11 @@ package health
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -227,4 +229,22 @@ func TestBackoffShiftCapped(t *testing.T) {
 	err := c.restartInstanceWithBackoff(instance.ID, ih)
 	require.ErrorIs(t, err, errRestartBackoff,
 		"shift overflow produced a zero backoff and let the restart through")
+}
+
+// While nothing can be written, the restart would fail after the instance has
+// left the monitor, and nothing would look at it again.
+func TestRestartWaitsWhileTheDiskIsFull(t *testing.T) {
+	_, st, _, hc := setupHealthController(t)
+	c := hc.(*healthController)
+	var free atomic.Uint64
+	st.SetDiskGuard(store.NewTestDiskGuard(&free))
+	instance := &types.Instance{ID: "a", Name: "web-0", Namespace: "default", Status: types.InstanceStatusRunning, CreatedAt: time.Now()}
+	require.NoError(t, hc.AddInstance(&types.Service{Name: "web", Namespace: "default"}, instance))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ih := c.instances[instance.ID]
+	require.ErrorIs(t, c.restartInstanceWithBackoff(instance.ID, ih), errRestartBackoff)
+	require.Contains(t, c.instances, instance.ID)
+	require.Zero(t, ih.healthRestartCount)
 }

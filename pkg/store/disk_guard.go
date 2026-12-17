@@ -1,0 +1,239 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/runestack/rune/pkg/log"
+)
+
+// DefaultMinFreeDiskMB is the free space below which nothing new is accepted.
+//
+// Writes stop altogether at half of it. Badger needs that room after the last
+// write: it flushes 64 MB at a time and merges files by writing new ones
+// first. With data that doesn't compress, it survived with 256 MB free and
+// crashed with 160. On a disk smaller than 5 GB the default is a tenth of it.
+const DefaultMinFreeDiskMB = 512
+
+// ErrDiskSpace is wrapped by every refusal of the disk guard.
+var ErrDiskSpace = errors.New("not enough disk space")
+
+const diskPollInterval = 5 * time.Second
+
+// DiskLevel is how close the store's disk is to being full.
+type DiskLevel int32
+
+const (
+	DiskOK     DiskLevel = iota
+	DiskLow              // warn only
+	DiskNoAdd            // refuse what adds something
+	DiskNoSave           // refuse every write
+)
+
+// DiskGuard refuses writes while the store's disk is nearly full. Badger
+// writes to memory-mapped files, so on a full disk a write is no error but a
+// signal that kills the process.
+//
+// It refuses in two steps: first whatever adds something, then every write.
+// In between, deletions still work, so people can free space with Rune itself.
+//
+// A nil guard allows everything.
+type DiskGuard struct {
+	path   string
+	logger log.Logger
+	space  func(path string) (free, total uint64, err error)
+	minAdd uint64 // below this, CheckAdd refuses
+	minAll uint64 // below this, CheckWrite refuses
+	warn   uint64
+
+	active    atomic.Bool
+	level     atomic.Int32
+	stop      chan struct{}
+	done      sync.WaitGroup
+	startOnce sync.Once
+	stopOnce  sync.Once
+}
+
+// newDiskGuard returns the guard for the disk that holds path. minFreeMB nil
+// means the default. The guard is nil if minFreeMB is 0 or less, or the free
+// space can't be read.
+func newDiskGuard(path string, minFreeMB *int, logger log.Logger) *DiskGuard {
+	if minFreeMB != nil && *minFreeMB <= 0 {
+		return nil
+	}
+	g := &DiskGuard{path: path, logger: logger, space: diskSpace, stop: make(chan struct{})}
+	_, total, err := g.space(path)
+	if err != nil {
+		logger.Warn("Cannot read the free disk space; runed won't stop writing when the disk is nearly full",
+			log.Str("path", path), log.Err(err))
+		return nil
+	}
+	minFree := min(uint64(DefaultMinFreeDiskMB)<<20, total/10)
+	if minFreeMB != nil {
+		minFree = uint64(*minFreeMB) << 20 //nolint:gosec // positive, checked above
+	}
+	g.minAdd, g.minAll, g.warn = minFree, minFree/2, 2*minFree
+	return g
+}
+
+// minFreeToOpen is what opening the store and starting runed write at least.
+const minFreeToOpen = 1 << 20
+
+// checkDiskForOpen replaces the crash of a store that is opened on a full disk
+// with an error. It is no limit to stay above: the ingress, DNS and service
+// addresses need runed, so it starts whenever it can.
+func checkDiskForOpen(path string, minFreeMB *int) error {
+	if minFreeMB != nil && *minFreeMB <= 0 {
+		return nil
+	}
+	if free, _, err := diskSpace(path); err == nil && free < minFreeToOpen {
+		return fmt.Errorf("%w: the disk of %s is full. Free some space on the server; `docker system df` shows what Docker uses",
+			ErrDiskSpace, path)
+	}
+	return nil
+}
+
+// Start turns the guard on. Until then it allows everything: the few records
+// runed writes while starting must not keep it from starting.
+func (g *DiskGuard) Start() {
+	if g == nil {
+		return
+	}
+	g.startOnce.Do(func() {
+		g.active.Store(true)
+		g.poll()
+		g.done.Add(1)
+		go func() {
+			defer g.done.Done()
+			t := time.NewTicker(diskPollInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-g.stop:
+					return
+				case <-t.C:
+					g.poll()
+				}
+			}
+		}()
+	})
+}
+
+// Stop ends the polling.
+func (g *DiskGuard) Stop() {
+	if g == nil {
+		return
+	}
+	g.stopOnce.Do(func() { close(g.stop) })
+	g.done.Wait()
+}
+
+// CheckAdd refuses what adds something or makes it bigger.
+func (g *DiskGuard) CheckAdd() error {
+	free, ok := g.free()
+	if !ok || free >= g.minAdd {
+		return nil
+	}
+	if free < g.minAll {
+		return g.refuseAll(free)
+	}
+	return fmt.Errorf("%w: %d MB free on the disk of %s, and creating or changing something needs %d MB. "+
+		"Deleting still works. `docker system df` shows what Docker uses; min_free_disk_mb in the runefile sets the limit",
+		ErrDiskSpace, free>>20, g.path, g.minAdd>>20)
+}
+
+// CheckWrite refuses every write to the store.
+func (g *DiskGuard) CheckWrite() error {
+	free, ok := g.free()
+	if !ok || free >= g.minAll {
+		return nil
+	}
+	return g.refuseAll(free)
+}
+
+func (g *DiskGuard) refuseAll(free uint64) error {
+	return fmt.Errorf("%w: %d MB free on the disk of %s, and runed stops writing below %d MB. "+
+		"Free some space on the server; `docker system df` shows what Docker uses. runed goes on by itself after that",
+		ErrDiskSpace, free>>20, g.path, g.minAll>>20)
+}
+
+// Status returns the current level and, unless it is DiskOK, what it means.
+func (g *DiskGuard) Status() (DiskLevel, string) {
+	free, ok := g.free()
+	if !ok {
+		return DiskOK, ""
+	}
+	level := g.levelOf(free)
+	switch level {
+	case DiskLow:
+		return level, fmt.Sprintf("disk filling up: %d MB free, changes are refused below %d MB", free>>20, g.minAdd>>20)
+	case DiskNoAdd:
+		return level, fmt.Sprintf("disk nearly full: %d MB free, only deletions until there are %d MB", free>>20, g.minAdd>>20)
+	case DiskNoSave:
+		return level, fmt.Sprintf("disk full: %d MB free, no changes until there are %d MB", free>>20, g.minAll>>20)
+	}
+	return level, ""
+}
+
+// free reports ok=false if there is nothing to check against. A failed read
+// counts as that: an unreadable disk must not stop the server.
+func (g *DiskGuard) free() (bytes uint64, ok bool) {
+	if g == nil || !g.active.Load() {
+		return 0, false
+	}
+	free, _, err := g.space(g.path)
+	return free, err == nil
+}
+
+func (g *DiskGuard) levelOf(free uint64) DiskLevel {
+	switch {
+	case free < g.minAll:
+		return DiskNoSave
+	case free < g.minAdd:
+		return DiskNoAdd
+	case free < g.warn:
+		return DiskLow
+	}
+	return DiskOK
+}
+
+// poll logs when the level changes. Refused writes aren't logged one by one,
+// so this is where the log says why they fail.
+func (g *DiskGuard) poll() {
+	free, ok := g.free()
+	if !ok {
+		return
+	}
+	old, level := DiskLevel(g.level.Load()), g.levelOf(free)
+	// Leaving a level takes a tenth more than entering it, or free space
+	// close to a limit would log at every poll.
+	if level < old && g.levelOf(free-free/10) >= old {
+		return
+	}
+	if level == old {
+		return
+	}
+	g.level.Store(int32(level))
+	fields := []log.Field{log.Str("path", g.path), log.Int64("free_mb", int64(free>>20))} //nolint:gosec // far below the limit
+	switch level {
+	case DiskOK:
+		g.logger.Info("Enough disk space again", fields...)
+	case DiskLow:
+		g.logger.Warn("The disk is filling up", fields...)
+	case DiskNoAdd:
+		g.logger.Error("The disk is nearly full: creating and changing things is refused, deleting still works", fields...)
+	case DiskNoSave:
+		g.logger.Error("The disk is full: runed writes nothing and starts no containers until there is space", fields...)
+	}
+}
+
+// DiskGuardOf returns the store's guard, or nil for a store without one.
+func DiskGuardOf(s Store) *DiskGuard {
+	if b, ok := s.(interface{ Disk() *DiskGuard }); ok {
+		return b.Disk()
+	}
+	return nil
+}

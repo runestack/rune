@@ -26,6 +26,7 @@ type BadgerStore struct {
 
 	// options
 	opts StoreOptions
+	disk *DiskGuard
 }
 
 // NewBadgerStore creates a new BadgerDB-backed store.
@@ -57,15 +58,32 @@ func (s *BadgerStore) Open(path string) error {
 	opts := badger.DefaultOptions(path)
 	opts.Logger = &badgerLogAdapter{logger: s.logger}
 
+	if err := checkDiskForOpen(path, s.opts.MinFreeDiskMB); err != nil {
+		return err
+	}
+
 	// Open the BadgerDB database
 	db, err := badger.Open(opts)
 	if err != nil {
 		return fmt.Errorf("failed to open badger db: %w", err)
 	}
 	s.db = db
+	s.disk = newDiskGuard(path, s.opts.MinFreeDiskMB, s.logger)
 
 	s.logger.Info("Rune store opened", log.Str("path", path))
 	return nil
+}
+
+// Disk returns the guard that refuses writes while the disk is nearly full. It
+// is nil if turned off, and allows everything until started.
+func (s *BadgerStore) Disk() *DiskGuard { return s.disk }
+
+// commit checks the free space right before writing.
+func (s *BadgerStore) commit(txn *badger.Txn) error {
+	if err := s.disk.CheckWrite(); err != nil {
+		return err
+	}
+	return txn.Commit()
 }
 
 // GetOpts returns the configured store options
@@ -83,6 +101,7 @@ func (s *BadgerStore) GetLimits() (Limits, Limits) { return s.opts.SecretLimits,
 
 // Close closes the BadgerDB database.
 func (s *BadgerStore) Close() error {
+	s.disk.Stop()
 	if s.db != nil {
 		s.logger.Info("Closing Rune store", log.Str("path", s.path))
 
@@ -97,6 +116,13 @@ func (s *BadgerStore) Close() error {
 		s.watchConns = nil
 		s.watchMu.Unlock()
 
+		// Closing writes what is in memory to a new file, which on a full disk
+		// kills the process. It is all in Badger's log too, and the next start
+		// reads it from there.
+		if err := s.disk.CheckWrite(); err != nil {
+			s.logger.Warn("Not closing the store", log.Err(err))
+			return nil
+		}
 		return s.db.Close()
 	}
 	return nil
@@ -191,7 +217,7 @@ func (s *BadgerStore) Create(ctx context.Context, resourceType types.ResourceTyp
 	}
 
 	// Commit the transaction
-	if err := txn.Commit(); err != nil {
+	if err := s.commit(txn); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -302,7 +328,7 @@ func (s *BadgerStore) Update(ctx context.Context, resourceType types.ResourceTyp
 	}
 
 	// Commit the transaction
-	if err := txn.Commit(); err != nil {
+	if err := s.commit(txn); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -377,7 +403,7 @@ func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 				return fmt.Errorf("failed to store version: %w", err)
 			}
 
-			return txn.Commit()
+			return s.commit(txn)
 		}()
 
 		if err == nil {
@@ -448,7 +474,7 @@ func (s *BadgerStore) deleteFuncAttempt(key []byte, resourceType types.ResourceT
 	if err := txn.Delete(key); err != nil {
 		return nil, fmt.Errorf("failed to delete resource: %w", err)
 	}
-	return resource, txn.Commit()
+	return resource, s.commit(txn)
 }
 
 // Delete deletes a resource.
@@ -491,7 +517,7 @@ func (s *BadgerStore) Delete(ctx context.Context, resourceType types.ResourceTyp
 	// Note: We don't delete versions to maintain history
 
 	// Commit the transaction
-	if err := txn.Commit(); err != nil {
+	if err := s.commit(txn); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -562,7 +588,7 @@ func (s *BadgerStore) Transaction(ctx context.Context, fn func(tx Transaction) e
 	}
 
 	// Commit the transaction
-	return txn.Commit()
+	return s.commit(txn)
 }
 
 // GetHistory retrieves historical versions of a resource.

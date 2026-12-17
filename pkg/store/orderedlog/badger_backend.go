@@ -59,6 +59,9 @@ type BackendOptions struct {
 	// Defaults to 5 minutes.
 	RetentionInterval time.Duration
 
+	// CheckWrite, if set, is asked before every write and can refuse it.
+	CheckWrite func() error
+
 	// Logger is the structured logger to use. Defaults to the global
 	// "orderedlog" logger.
 	Logger log.Logger
@@ -289,6 +292,11 @@ func (b *BadgerBackend) Propose(ctx context.Context, op Op) (uint64, error) {
 
 	if b.closed.Load() {
 		return 0, ErrClosed
+	}
+	if b.opts.CheckWrite != nil {
+		if err := b.opts.CheckWrite(); err != nil {
+			return 0, err
+		}
 	}
 
 	nextSeq := b.lastSeq.Load() + 1
