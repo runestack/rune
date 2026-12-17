@@ -16,59 +16,78 @@ Rune is a lightweight, powerful orchestration platform designed to simplify the 
 - **Web dashboard**: Embedded browser dashboard for live cluster ops — services, logs, exec, secrets, RBAC
 - **Interactive debugging**: Exec into running services for real-time debugging
 - **Health monitoring**: Built-in health checks and probes
-- **Rollback support**: Version history and instant rollbacks
 - **Structured logging**: Comprehensive logging with multiple outputs
 
-## Quick Start
+## Quick start
 
-### Prerequisites
-
-- Go 1.19 or later
-- Docker (for container-based services)
-
-### Installation
-
-#### Quick Install (Recommended)
+On a fresh Linux server (for example Ubuntu 24.04), as a user with `sudo`:
 
 ```bash
-# CLI (your machine) — latest release, no root needed
-curl -fsSL https://get.runestack.io | bash
+# 1. Install: Docker, runed (the server) and rune (the CLI)
+VER=v0.0.1-dev.152
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-server.sh" \
+  | sudo bash -s -- --version "$VER"
 
-# Server (a node) — Docker + runed + systemd; latest release, requires root
-curl -fsSL https://install.runestack.io | sudo bash
+# 2. Log in
+mkdir -p -m 700 ~/.rune
+rune admin bootstrap --out-file ~/.rune/token
+rune login local --server localhost:7863 --token-file ~/.rune/token
+
+# 3. Deploy a service
+cat > hello.yaml <<EOF
+service:
+  name: hello
+  image: nginx:alpine
+  scale: 1
+  ports:
+    - name: http
+      port: 80
+EOF
+rune cast hello.yaml
+
+# 4. See it running: hello shows Running, 1/1
+rune get services
 ```
 
-Both default to the latest release. Pin a version or tweak options by passing
-flags after `-s --`:
+The token in `~/.rune/token` has full admin rights. Next:
+[quick start guide](https://docs.runestack.io/start/quick-start).
+
+## Installation
+
+The quick start installs a server. Find the latest tag on the
+[releases page](https://github.com/runestack/rune/releases); the examples use
+`v0.0.1-dev.152`.
+
+For an edge node, also pass `--edge` to the server installer, and
+`--acme-email you@example.com` for your Let's Encrypt contact. Other server
+options (e.g. `--http-port 7861`) go after `-s --`.
+
+To install only the CLI, on your own machine (`/usr/local/bin` with sudo,
+`~/.local/bin` without):
 
 ```bash
-# Pin the CLI to a specific release, or install somewhere on your PATH
-curl -fsSL https://get.runestack.io | bash -s -- --version v0.0.1-dev.116
-curl -fsSL https://get.runestack.io | bash -s -- --install-dir ~/.local/bin
-
-# Pin the server version / set ports
-curl -fsSL https://install.runestack.io | sudo bash -s -- --version v0.0.1-dev.116 --http-port 7861
+VER=v0.0.1-dev.152
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-cli.sh" \
+  | sudo bash -s -- --version "$VER"
 ```
 
-> The one-liners are served from `get.runestack.io` / `install.runestack.io`,
-> which front `scripts/install-cli.sh` and `scripts/install.sh` in this repo.
-> You can always pipe those raw URLs directly instead.
+> `get.runestack.io` / `install.runestack.io` still serve older scripts, so use
+> the URLs above.
 
-#### From Source
+### From source
+
+Needs Go 1.25.8 or later.
 
 ```bash
-# Clone and build
 git clone https://github.com/runestack/rune.git
 cd rune
 make setup
-make build
-
-# Install from source
-go install github.com/runestack/rune/cmd/rune@latest
-
-# Verify installation
-rune version
+make build        # bin/rune and bin/runed
+bin/rune version
 ```
+
+`runed` needs a runefile to start: `bin/runed --config=/path/to/runefile.toml`
+(see [Configuration](#configuration)).
 
 ### Upgrade runed
 
@@ -76,19 +95,19 @@ rune version
 ```bash
 # Swaps the binaries, restarts runed, and rolls back if it doesn't stay up.
 # Keeps config and data.
-VER=v0.0.1-dev.151
+VER=v0.0.1-dev.152
 curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/upgrade-server.sh" \
 | sudo bash -s -- --version "$VER"
 ```
 
 #### Manual binary swap
 ```bash
-VER=v0.0.1-dev.10
+VER=v0.0.1-dev.152
 ARCH=$(uname -m); case "$ARCH" in x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) echo "Unsupported arch"; exit 1 ;; esac
 
 sudo systemctl stop runed
 curl -L -o /tmp/rune.tgz "https://github.com/runestack/rune/releases/download/$VER/rune_linux_${ARCH}.tar.gz"
-sudo tar -C /usr/local/bin -xzf /tmp/rune.tgz rune runed
+sudo tar --no-same-owner -C /usr/local/bin -xzf /tmp/rune.tgz rune runed  # root owns the files
 sudo systemctl start runed
 ```
 
@@ -97,87 +116,6 @@ sudo systemctl start runed
 runed --version
 sudo systemctl status runed --no-pager | cat
 ```
-
-## First Run & Bootstrap
-
-After installing the Rune server (`runed`), you need to bootstrap the system and create your first user. Here are the essential steps:
-
-### 1. Start the Server
-
-```bash
-# Start the server; auto-discovers runefile.{toml,yaml,yml} in cwd or /etc/rune
-runed
-
-# Or with an explicit config path
-runed --config=/path/to/runefile.toml
-```
-
-### 2. Bootstrap the System
-
-From another terminal, bootstrap the system to create the initial admin user:
-
-```bash
-# Bootstrap the system and save the token
-rune admin bootstrap > ~/rune_bootstrap_token.txt
-
-# This creates the server-admin user and generates a bootstrap token
-```
-
-### 3. Login as Server Admin
-
-Use the bootstrap token to authenticate as the server admin:
-
-```bash
-# Login using the bootstrap token
-rune login server-admin --token-file ~/rune_bootstrap_token.txt
-
-# Verify you're logged in
-rune whoami
-# Should show: server-admin
-```
-
-### 4. Create Additional Users
-
-Now you can create additional users with appropriate policies:
-
-```bash
-# Create a regular user with admin policy
-rune admin token create --name github-actions --policy readwrite --out-file github_actions_token.txt
-rune admin token create --name user123 --policy admin --out-file user123_token.txt
-
-# Create a user with limited permissions
-rune admin user create developer --password=devpass
-rune admin policy create developer-policy.yaml
-rune admin token create --name developer --policy developer-policy --out-file dev_token.txt
-```
-
-### 5. Switch to Regular User (Optional)
-
-```bash
-# Login as the new user
-rune login developer --password=devpass
-
-# Or use the token
-rune login developer --token-file dev_token.txt
-
-# Verify the switch
-rune whoami
-# Should show: developer
-```
-
-### Bootstrap Complete!
-
-You now have a fully configured Rune system with:
-- ✅ Server running and accessible
-- ✅ Initial admin user (server-admin) created
-- ✅ Bootstrap token for initial access
-- ✅ Additional users and policies configured
-- ✅ Ready for service deployment
-
-**Important Security Notes:**
-- Keep bootstrap tokens secure - they have full admin access
-- Delete bootstrap tokens after creating regular users
-- Implement least-privilege policies for production use
 
 ## Dashboard
 
@@ -192,7 +130,7 @@ rune ui
 
 For ports, the `ui.*` config (`require_tls` and friends), accessing a remote
 server, and `rune ui --url` for TLS-fronted deployments, see
-**[The web dashboard](https://docs.runestack.io/guides/dashboard/)**.
+**[The web dashboard](https://docs.runestack.io/guides/dashboard)**.
 
 ## Core Concepts
 
@@ -205,7 +143,8 @@ service:
   name: "api"
   image: "my-api:latest"
   ports:
-    - 8080:80
+    - name: http
+      port: 8080
   scale: 3
   health:
     liveness:
@@ -252,8 +191,8 @@ rune cast service.yaml
 # Scale a service
 rune scale api 5
 
-# Check service status
-rune status api
+# Check service health
+rune health service api
 
 # View logs
 rune logs api --follow
@@ -269,10 +208,10 @@ rune delete api
 rune cast runeset/
 
 # Deploy with specific values
-rune cast runeset/ --values=production
+rune cast runeset/ --values=runeset/values/prod.yaml
 
 # Preview rendered YAML
-rune cast runeset/ --render-only
+rune cast runeset/ --render
 ```
 
 ### Interactive Debugging
@@ -287,7 +226,7 @@ rune exec api ps aux
 
 # Commands with flags: use '--' so rune doesn't try to parse them
 rune exec api -- ls -la /app
-rune exec api -- bash -c "echo $HOSTNAME"
+rune exec api -- sh -c 'echo $HOSTNAME'
 
 # Set working directory and environment
 rune exec api --workdir=/app --env=DEBUG=true -- python debug.py
@@ -301,87 +240,67 @@ rune restart api
 
 # Stop service (scale to 0)
 rune stop api
-
-# Check health status
-rune health api
-
-# Rollback to previous version
-rune rollback api
 ```
+
+To go back to an older version, cast it again. Don't use `rune release rollback`:
+it can delete services ([#468](https://github.com/runestack/rune/issues/468)).
 
 ### Validation and Quality
 
 ```bash
-# Validate YAML files
+# Validate a YAML file
 rune lint service.yaml
-rune lint runeset/
 
 # Check service dependencies
-rune deps api
+rune deps validate api
+rune deps graph api
 ```
 
 ## Authentication & Security
 
-Rune provides built-in authentication and security features.
+Every API call needs a token. Built-in policies are `admin`, `readwrite`, `cast`
+and `readonly`.
 
-### User Management
+**Turn on TLS before anything logs in over a network.** gRPC is plaintext by
+default, so a token sent to a remote server can be read on the way. See
+[Security](https://docs.runestack.io/operations/security#tls), then give the
+address as `grpcs://<host>:7863`.
+
+Then run `rune context trust local` on the server.
+
+`rune admin user` and `rune admin policy` commands run on the server.
 
 ```bash
-# Create admin user
-rune admin user create admin --password=secret
+# On the server: a read-only token for a teammate. Use a new name, because
+# --policy is ignored for a user that already exists.
+rune admin token create --name alice --policy readonly --ttl 720h --out-file alice.token
 
-# Create regular user
-rune admin user create developer --password=devpass
+# On their machine
+rune login dev --server grpcs://<host>:7863 --token-file alice.token
+rune whoami
 
-# List users
+# Manage users, tokens and policies
 rune admin user list
-```
-
-### Policy Management
-
-```yaml
-# policy.yaml
-name: "developer-policy"
-description: "Developer access policy"
-rules:
-  - resource: "services"
-    actions: ["get", "logs", "exec"]
-    namespaces: ["dev", "staging"]
-```
-
-```bash
-# Create policy
-rune admin policy create policy.yaml
-
-# List policies
+rune admin token list
 rune admin policy list
 ```
 
-### API Tokens
+For narrower access, write a policy as JSON. Resource names are plural, and
+`rune login` needs the `auth` rule:
 
-```bash
-# Generate token for user
-rune admin token generate --user=developer
-
-# List tokens
-rune admin token list
+```json
+{
+  "name": "default-viewer",
+  "rules": [
+    { "resource": "auth", "verbs": ["get"] },
+    { "resource": "services", "verbs": ["get", "list"], "namespace": "default" }
+  ]
+}
 ```
 
-### Authentication Flow
-
 ```bash
-# Login interactively
-rune login
-
-# Login with credentials
-rune login --username=developer --password=devpass
-
-# Check current user
-rune whoami
-
-# Use token for API access
-export RUNE_API_TOKEN="your-token-here"
-rune get services
+rune admin policy create --file policy.json
+rune admin token create --name viewer --policy default-viewer --ttl 720h --out-file viewer.token
 ```
 
 ## Configuration
@@ -423,51 +342,33 @@ docker:
 log:
   level: "info"
   format: "json"
-  outputs:
-    - "console"
-    - "file:/var/log/rune.log"
 ```
 
-### Client Configuration (`$HOME/.rune/config.yaml`)
+### Client configuration
 
-Client configuration manages connections to Rune servers:
-
-```yaml
-# $HOME/.rune/config.yaml
-current-context: production
-contexts:
-  production:
-    server: "https://rune.company.com:7863"
-    token: "your-auth-token"
-    defaultNamespace: "production"
-  development:
-    server: "localhost:7863"
-    token: "dev-token"
-    defaultNamespace: "dev"
-```
-
-**Client config locations:**
-- **`$HOME/.rune/config.yaml`** - User's home directory
-- **`$RUNE_CLI_CONFIG`** - Environment variable override
-
-### CLI Configuration
-
-Manage CLI settings and preferences:
+`rune login` saves a context (server and token) in `~/.rune/config.yaml`;
+`RUNE_CLI_CONFIG` points somewhere else.
 
 ```bash
-# Set API server
-rune config set api-server localhost:8080
-
-# Get configuration
-rune config get api-server
-
-# List all settings
-rune config list
+rune login production --server grpcs://<host>:7863 --token-file token
+rune context list
+rune context use production
 ```
 
 ## CI/CD with GitHub Actions
 
-Deploy services automatically using the Rune CLI in GitHub Actions:
+**Turn on TLS first.** The runner sends the deploy token over the internet, and
+gRPC is plaintext by default. Use a certificate the runner trusts
+([Security](https://docs.runestack.io/operations/security#tls)).
+
+Create a token for the pipeline:
+
+```bash
+rune admin service create ci --namespace production --permissions cast --ttl 2160h --out-file ci.token
+```
+
+Store it as the `RUNE_TOKEN` secret, then use
+[`rune-cast-action`](https://github.com/runestack/rune-cast-action):
 
 ```yaml
 # .github/workflows/rune-deploy.yml
@@ -479,13 +380,18 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - name: Deploy to Rune
-        run: |
-          rune cast runeset/ --values=production
+      - uses: actions/checkout@v4
+      - uses: runestack/rune-cast-action@v1
+        with:
+          server: ${{ vars.RUNED_HOST }} # grpcs://host:7863
+          token: ${{ secrets.RUNE_TOKEN }}
+          source: runeset
+          values: runeset/values/prod.yaml
+          namespace: production
 ```
 
-See the [CI/CD guide on docs.runestack.io](https://docs.runestack.io/guides/ci-deployments/) for complete setup instructions.
+See the [CI/CD guide](https://docs.runestack.io/guides/ci-deployments) for the
+whole setup.
 
 ## Development
 
@@ -521,8 +427,7 @@ make coverage-summary   # Test coverage report
 make build              # Build rune and runed
 make install            # Install to $GOPATH/bin
 
-# Development environment
-make dev                # Start development environment
+# Development
 make proto              # Generate protobuf files
 
 # Testing
@@ -533,7 +438,6 @@ make coverage-summary   # Coverage report
 
 # Code quality
 make lint               # Linting
-make fmt                # Format code
 ```
 
 ### Project Structure
@@ -576,11 +480,11 @@ CLI → Client → API → Orchestrator → Store + Runner
 
 User-facing documentation lives at **[docs.runestack.io](https://docs.runestack.io)** (source: [runestack/docs](https://github.com/runestack/docs)).
 
-- [Quick start](https://docs.runestack.io/start/quick-start/)
-- [Service spec reference](https://docs.runestack.io/reference/service-spec/)
-- [Init steps](https://docs.runestack.io/guides/init-steps/)
-- [Identity & RBAC](https://docs.runestack.io/concepts/identity-rbac/)
-- [CLI reference](https://docs.runestack.io/cli/overview/)
+- [Quick start](https://docs.runestack.io/start/quick-start)
+- [Service spec reference](https://docs.runestack.io/reference/service-spec)
+- [Init steps](https://docs.runestack.io/guides/init-steps)
+- [Identity & RBAC](https://docs.runestack.io/concepts/identity-rbac)
+- [CLI reference](https://docs.runestack.io/cli/overview)
 
 Repo-local references:
 

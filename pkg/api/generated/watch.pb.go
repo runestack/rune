@@ -78,9 +78,10 @@ const (
 	// CODE_COMPACTED: from_seq is below the retained window. Client
 	// must take a fresh Snapshot and resume from snapshot.Seq + 1.
 	WatchStatus_CODE_COMPACTED WatchStatus_Code = 1
-	// CODE_SLOW_CONSUMER: the client failed to drain the stream
-	// within the server's send-buffer window. The stream is being
-	// closed; the client should reconnect with the last seq it saw.
+	// CODE_SLOW_CONSUMER: there were more events than the server buffers
+	// for one stream, because the client fell behind or asked for a long
+	// replay. The stream is being closed; the client should reconnect with
+	// the last seq it saw.
 	WatchStatus_CODE_SLOW_CONSUMER WatchStatus_Code = 2
 	// CODE_SHUTTING_DOWN: server is gracefully closing watches;
 	// client should reconnect.

@@ -309,7 +309,10 @@ type Release struct {
 	// without disclosing it. Rollback uses it to decide whether it needs to call
 	// RevealReleaseValues at all, so rolling back a values-free release does not
 	// require releases:reveal.
-	HasValues     bool `protobuf:"varint,14,opt,name=has_values,json=hasValues,proto3" json:"has_values,omitempty"`
+	HasValues bool `protobuf:"varint,14,opt,name=has_values,json=hasValues,proto3" json:"has_values,omitempty"`
+	// rollback_of is the revision this one restored, or 0 if it isn't a rollback.
+	// Without it the next rollback would return to the version this one left.
+	RollbackOf    int32 `protobuf:"varint,15,opt,name=rollback_of,json=rollbackOf,proto3" json:"rollback_of,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -435,6 +438,13 @@ func (x *Release) GetHasValues() bool {
 	return false
 }
 
+func (x *Release) GetRollbackOf() int32 {
+	if x != nil {
+		return x.RollbackOf
+	}
+	return 0
+}
+
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()
 // ("type/namespace/name"). Each is a JSON-encoded rendered resource so the
 // proto need not mirror every workload type field-for-field.
@@ -517,11 +527,12 @@ type ReleaseSpec struct {
 	Manifest       *RunesetManifest       `protobuf:"bytes,4,opt,name=manifest,proto3" json:"manifest,omitempty"`
 	ValuesJson     string                 `protobuf:"bytes,5,opt,name=values_json,json=valuesJson,proto3" json:"values_json,omitempty"`
 	RenderedDigest string                 `protobuf:"bytes,6,opt,name=rendered_digest,json=renderedDigest,proto3" json:"rendered_digest,omitempty"`
-	Resources      []*OwnerRef            `protobuf:"bytes,7,rep,name=resources,proto3" json:"resources,omitempty"` // desired resource refs
-	Adopt          bool                   `protobuf:"varint,8,opt,name=adopt,proto3" json:"adopt,omitempty"`        // take over unmanaged / foreign-owned resources
-	Detach         bool                   `protobuf:"varint,9,opt,name=detach,proto3" json:"detach,omitempty"`      // create/update-only async completion (C3)
-	Payloads       *RenderedPayloads      `protobuf:"bytes,10,opt,name=payloads,proto3" json:"payloads,omitempty"`  // populated for Cast; ignored by Plan
-	Atomic         bool                   `protobuf:"varint,11,opt,name=atomic,proto3" json:"atomic,omitempty"`     // roll back this revision's changes on failure (D3)
+	Resources      []*OwnerRef            `protobuf:"bytes,7,rep,name=resources,proto3" json:"resources,omitempty"`                       // desired resource refs
+	Adopt          bool                   `protobuf:"varint,8,opt,name=adopt,proto3" json:"adopt,omitempty"`                              // take over unmanaged / foreign-owned resources
+	Detach         bool                   `protobuf:"varint,9,opt,name=detach,proto3" json:"detach,omitempty"`                            // create/update-only async completion (C3)
+	Payloads       *RenderedPayloads      `protobuf:"bytes,10,opt,name=payloads,proto3" json:"payloads,omitempty"`                        // populated for Cast; ignored by Plan
+	Atomic         bool                   `protobuf:"varint,11,opt,name=atomic,proto3" json:"atomic,omitempty"`                           // roll back this revision's changes on failure (D3)
+	RollbackOf     int32                  `protobuf:"varint,12,opt,name=rollback_of,json=rollbackOf,proto3" json:"rollback_of,omitempty"` // the revision this cast restores, if it is a rollback
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -631,6 +642,13 @@ func (x *ReleaseSpec) GetAtomic() bool {
 		return x.Atomic
 	}
 	return false
+}
+
+func (x *ReleaseSpec) GetRollbackOf() int32 {
+	if x != nil {
+		return x.RollbackOf
+	}
+	return 0
 }
 
 // PlannedChange pairs a resource ref with its planned action and, when the
@@ -1562,7 +1580,7 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x12\x1c\n" +
 	"\tnamespace\x18\x04 \x01(\tR\tnamespace\x12#\n" +
-	"\rdefaults_json\x18\x05 \x01(\tR\fdefaultsJson\"\xdc\x03\n" +
+	"\rdefaults_json\x18\x05 \x01(\tR\fdefaultsJson\"\xfd\x03\n" +
 	"\aRelease\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
@@ -1582,7 +1600,9 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\r \x01(\tR\tupdatedAt\x12\x1d\n" +
 	"\n" +
-	"has_values\x18\x0e \x01(\bR\thasValuesJ\x04\b\b\x10\tR\vvalues_json\"\x9e\x04\n" +
+	"has_values\x18\x0e \x01(\bR\thasValues\x12\x1f\n" +
+	"\vrollback_of\x18\x0f \x01(\x05R\n" +
+	"rollbackOfJ\x04\b\b\x10\tR\vvalues_json\"\x9e\x04\n" +
 	"\x10RenderedPayloads\x12D\n" +
 	"\bservices\x18\x01 \x03(\v2(.rune.api.RenderedPayloads.ServicesEntryR\bservices\x12A\n" +
 	"\asecrets\x18\x02 \x03(\v2'.rune.api.RenderedPayloads.SecretsEntryR\asecrets\x12J\n" +
@@ -1601,7 +1621,7 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
 	"\fVolumesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa1\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc2\x03\n" +
 	"\vReleaseSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12/\n" +
@@ -1615,7 +1635,9 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x06detach\x18\t \x01(\bR\x06detach\x126\n" +
 	"\bpayloads\x18\n" +
 	" \x01(\v2\x1a.rune.api.RenderedPayloadsR\bpayloads\x12\x16\n" +
-	"\x06atomic\x18\v \x01(\bR\x06atomic\"\x9e\x01\n" +
+	"\x06atomic\x18\v \x01(\bR\x06atomic\x12\x1f\n" +
+	"\vrollback_of\x18\f \x01(\x05R\n" +
+	"rollbackOf\"\x9e\x01\n" +
 	"\rPlannedChange\x12$\n" +
 	"\x03ref\x18\x01 \x01(\v2\x12.rune.api.OwnerRefR\x03ref\x12(\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x10.rune.api.ActionR\x06action\x12'\n" +

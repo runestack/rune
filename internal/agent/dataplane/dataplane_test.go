@@ -3,7 +3,6 @@ package dataplane
 import (
 	"context"
 	"io"
-	"math/rand"
 	"net"
 	"path/filepath"
 	"testing"
@@ -71,10 +70,9 @@ func TestSelectEndpointLocalityModes(t *testing.T) {
 		{IP: "10.0.0.1", Healthy: true, Metadata: map[string]string{metaNodeID: "nodeA"}},
 		{IP: "10.0.0.2", Healthy: true, Metadata: map[string]string{metaNodeID: "nodeB"}},
 	}
-	rng := rand.New(rand.NewSource(1))
 
 	// none: returns one of the two
-	got, ok := selectEndpoint(eps, LocalityNone, "nodeA", rng)
+	got, ok := selectEndpoint(eps, LocalityNone, "nodeA")
 	if !ok {
 		t.Fatal("none: ok=false")
 	}
@@ -83,18 +81,18 @@ func TestSelectEndpointLocalityModes(t *testing.T) {
 	}
 
 	// local-only on nodeA: must return nodeA's endpoint
-	got, ok = selectEndpoint(eps, LocalityLocalOnly, "nodeA", rng)
+	got, ok = selectEndpoint(eps, LocalityLocalOnly, "nodeA")
 	if !ok || got.IP != "10.0.0.1" {
 		t.Errorf("local-only: expected nodeA, got %+v ok=%v", got, ok)
 	}
 
 	// local-only on nodeC: must return ok=false
-	if _, ok := selectEndpoint(eps, LocalityLocalOnly, "nodeC", rng); ok {
+	if _, ok := selectEndpoint(eps, LocalityLocalOnly, "nodeC"); ok {
 		t.Error("local-only on missing node should fail")
 	}
 
 	// prefer-local on nodeC: degrades to any healthy
-	got, ok = selectEndpoint(eps, LocalityPreferLocal, "nodeC", rng)
+	got, ok = selectEndpoint(eps, LocalityPreferLocal, "nodeC")
 	if !ok {
 		t.Error("prefer-local should fall back when no local")
 	}
