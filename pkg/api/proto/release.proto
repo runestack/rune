@@ -67,6 +67,9 @@ message Release {
   // RevealReleaseValues at all, so rolling back a values-free release does not
   // require releases:reveal.
   bool has_values = 14;
+  // rollback_of is the revision this one restored, or 0 if it isn't a rollback.
+  // Without it the next rollback would return to the version this one left.
+  int32 rollback_of = 15;
 }
 
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()
@@ -94,6 +97,10 @@ message ReleaseSpec {
   bool detach = 9;                 // create/update-only async completion (C3)
   RenderedPayloads payloads = 10;  // populated for Cast; ignored by Plan
   bool atomic = 11;                // roll back this revision's changes on failure (D3)
+  int32 rollback_of = 12;          // the revision this cast restores, if it is a rollback
+  // The plan the caller was shown. If set and the server's own plan differs,
+  // Cast changes nothing and returns ABORTED. Ignored by Plan.
+  Plan expected_plan = 13;
 }
 
 // Action mirrors release.Action — the reconcile verb for a single resource.
@@ -115,6 +122,7 @@ message PlannedChange {
   // Caveats about the change, e.g. parts of a service update that running
   // instances only pick up when they are next replaced.
   repeated string notes = 4;
+  string owner = 5; // the release an adopted resource belongs to now, if any
 }
 
 // Plan is the full set of changes a cast revision would make, in apply order.
@@ -123,6 +131,8 @@ message Plan {
   string namespace = 2;
   repeated PlannedChange changes = 3;
   bool applyable = 4; // false if any change carries a conflict_reason
+  int32 revision = 5; // the release's revision this was planned against, 0 if it has none
+  string created_at = 6; // when that release was created; a purged one starts over at revision 1
 }
 
 message CastRequest {

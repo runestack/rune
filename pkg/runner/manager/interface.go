@@ -25,9 +25,9 @@ type IRunnerManager interface {
 	// SetDNSInjection configures the cluster DNS servers + search
 	// domains injected into every subsequently-created container.
 	// Containers without injection inherit the host's /etc/resolv.conf
-	// and therefore cannot resolve `<service>.<namespace>.rune` —
-	// the entire Rune service-discovery layer hinges on this call
-	// firing once after the agent's embedded DNS subsystem is up.
+	// and therefore cannot resolve `<service>.<namespace>.rune`, for as
+	// long as they live. The orchestrator calls this before it starts
+	// reconciling, which is before any container is created.
 	// No-op on runners that don't support DNS injection (process
 	// runner).
 	SetDNSInjection(servers []string, search []string)

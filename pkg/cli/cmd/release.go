@@ -3,11 +3,13 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 	"github.com/spf13/cobra"
 )
 
@@ -34,7 +36,14 @@ func newReleaseCmd() *cobra.Command {
 }
 
 func addReleaseNamespaceFlag(cmd *cobra.Command, ns *string) {
-	cmd.Flags().StringVarP(ns, "namespace", "n", "default", "Namespace")
+	cmd.Flags().StringVarP(ns, "namespace", "n", "", "Namespace (default: the context's default namespace, else \"default\")")
+	cmd.PreRun = func(*cobra.Command, []string) { *ns = releaseNamespace(*ns) }
+}
+
+// releaseNamespace is where cast puts a release, and the release commands look
+// for it: the namespace given, else the context's default, else "default".
+func releaseNamespace(given string) string {
+	return utils.PickFirstNonEmpty(effectiveCmdNS(given), "default")
 }
 
 func addReleaseOutputFlag(cmd *cobra.Command, out *string) {
@@ -223,23 +232,29 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 func newReleaseRollbackCmd() *cobra.Command {
 	var ns string
 	var revision int
-	var yes bool
+	var yes, dryRun bool
 	cmd := &cobra.Command{
 		Use:   "rollback <name>",
-		Short: "Roll a release forward to a prior revision",
-		Long: `Rollback re-applies a prior revision's rendered set as a new revision
-(forward-rolling, never mutating history).
+		Short: "Cast an earlier revision of a release again",
+		Long: `Rollback casts an earlier revision of a release again, as a new revision.
 
-It re-renders the target revision's stored source + values and casts it forward
-through the same plan→apply→verify→prune pipeline as a normal cast. This works
-for reproducible sources (tgz, github, url). A revision whose source was a local
-directory is no longer reproducible and fails with a clear error — re-cast from
-the runeset source instead.
+Without --to it picks the last revision deployed before the current one. If the
+current revision is itself a rollback, it counts back from the one that restored.
 
-  --to <rev>   target revision (0 = the immediately-preceding revision)`,
+It fetches the revision's package again and renders it with the values recorded
+at the time. If the result isn't exactly what that revision deployed, for example
+because the package was rebuilt at the same path, it refuses and changes nothing.
+Revisions cast from a directory or loose files can't be rolled back to. In both
+cases, cast the old version again instead.
+
+The release's secrets go back too. A secret built from others outside the release
+gets their current values.
+
+It shows the plan, and asks first if that would prune anything. With --dry-run it
+stops there.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := &castOptions{yes: yes}
+			opts := &castOptions{yes: yes, dryRun: dryRun}
 			opts.namespace = ns
 			// Matches the cast default; must outlast the update stall
 			// deadline or a rollback's own rolling update is cut short.
@@ -248,8 +263,9 @@ the runeset source instead.
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
-	cmd.Flags().IntVar(&revision, "to", 0, "Target revision to roll back to (0 = previous revision)")
-	cmd.Flags().BoolVar(&yes, "yes", false, "Skip the confirmation prompt for plans that prune or adopt")
+	cmd.Flags().IntVar(&revision, "to", 0, "Revision to roll back to (default: the last one deployed before the current one)")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Skip the confirmation prompt for plans that prune")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show what would be rolled back, without doing it")
 	return cmd
 }
 
@@ -318,9 +334,13 @@ func renderReleaseHistory(revs []*types.Release, format string) error {
 		return writeYAML(releaseListView(revs))
 	case "", "table":
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "REVISION\tSTATUS\tRESOURCES\tUPDATED")
+		fmt.Fprintln(w, "REVISION\tSTATUS\tRESOURCES\tUPDATED\tROLLBACK OF")
 		for _, r := range revs {
-			fmt.Fprintf(w, "%d\t%s\t%d\t%s\n", r.Revision, r.Status, len(r.Owns), formatTime(r.UpdatedAt))
+			rollbackOf := "-"
+			if r.RollbackOf != 0 {
+				rollbackOf = strconv.Itoa(r.RollbackOf)
+			}
+			fmt.Fprintf(w, "%d\t%s\t%d\t%s\t%s\n", r.Revision, r.Status, len(r.Owns), formatTime(r.UpdatedAt), rollbackOf)
 		}
 		return w.Flush()
 	default:
@@ -362,6 +382,7 @@ func releaseView(rel *types.Release) map[string]interface{} {
 		"name":       rel.Name,
 		"status":     rel.Status,
 		"revision":   rel.Revision,
+		"rollbackOf": rel.RollbackOf,
 		"source":     rel.Source,
 		"owns":       rel.Owns,
 		"references": rel.References,

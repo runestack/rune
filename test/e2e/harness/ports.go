@@ -39,13 +39,15 @@ func pickServerAddrs(t *testing.T) serverAddrs {
 	return serverAddrs{grpc: a[0], http: a[1], ingressHTTP: a[2], ingressHTTPS: a[3]}
 }
 
-// takenIn reports whether a runed log says one of these addresses was
-// already in use.
-func (a serverAddrs) takenIn(log string) bool {
-	for _, addr := range []string{a.grpc, a.http, a.ingressHTTP, a.ingressHTTPS} {
-		if strings.Contains(log, addr+": bind: address already in use") {
-			return true
+// takenIn returns which of these ports a runed log says was already in use,
+// or "" if none was.
+func (a serverAddrs) takenIn(log string) string {
+	for _, port := range []struct{ name, addr string }{
+		{"gRPC", a.grpc}, {"HTTP", a.http}, {"ingress HTTP", a.ingressHTTP}, {"ingress HTTPS", a.ingressHTTPS},
+	} {
+		if strings.Contains(log, port.addr+": bind: address already in use") {
+			return port.name
 		}
 	}
-	return false
+	return ""
 }

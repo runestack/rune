@@ -54,7 +54,9 @@ type PlannedChange struct {
 	Name         string
 	Action       string
 	Conflict     string
-	Notes        []string
+	// Owner is the release an adopted resource belongs to now, if any.
+	Owner string
+	Notes []string
 }
 
 // Plan is the render-friendly projection of a reconcile plan (diff).
@@ -62,6 +64,11 @@ type Plan struct {
 	Release   string
 	Namespace string
 	Applyable bool
+	// Revision is the release's revision this was planned against. It is 0 if
+	// the release has none, or the server is too old to say.
+	Revision int
+	// CreatedAt is when that release was created.
+	CreatedAt time.Time
 	Changes   []PlannedChange
 }
 
@@ -98,7 +105,7 @@ func (c *ReleaseClient) GetRelease(namespace, name string) (*types.Release, erro
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("release not found: %s/%s", namespace, name)
+			return nil, fmt.Errorf("release %w: %s/%s", ErrNotFound, namespace, name)
 		}
 		return nil, convertGRPCError("get release", err)
 	}
@@ -156,11 +163,44 @@ func (c *ReleaseClient) RevealValues(namespace, name string, revision int) (map[
 	if vj == "" {
 		return nil, nil
 	}
+	return decodeValues(vj)
+}
+
+// decodeValues keeps whole numbers as integers. As floats, large ones would
+// render in a template as 1e+06, not as they did when the revision was cast.
+func decodeValues(valuesJSON string) (map[string]interface{}, error) {
+	dec := json.NewDecoder(strings.NewReader(valuesJSON))
+	dec.UseNumber()
 	var values map[string]interface{}
-	if err := json.Unmarshal([]byte(vj), &values); err != nil {
+	if err := dec.Decode(&values); err != nil {
 		return nil, fmt.Errorf("decode release values: %w", err)
 	}
+	for k, v := range values {
+		values[k] = plainNumbers(v)
+	}
 	return values, nil
+}
+
+func plainNumbers(v interface{}) interface{} {
+	switch t := v.(type) {
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return i
+		}
+		if f, err := t.Float64(); err == nil {
+			return f
+		}
+		return t.String()
+	case map[string]interface{}:
+		for k, e := range t {
+			t[k] = plainNumbers(e)
+		}
+	case []interface{}:
+		for i, e := range t {
+			t[i] = plainNumbers(e)
+		}
+	}
+	return v
 }
 
 // Diff computes the reconcile plan for a release without applying it. Today the
@@ -191,6 +231,23 @@ func (c *ReleaseClient) Diff(namespace, name string, resources []types.OwnerRef)
 // ErrDetachWouldPrune mirrors release.ErrDetachWouldPrune for callers that want
 // to detect a refused-detach precondition without string matching.
 var ErrDetachWouldPrune = release.ErrDetachWouldPrune
+
+// ErrPlanChanged means the server changed nothing, because the cast would no
+// longer do what its Expected plan says.
+var ErrPlanChanged = release.ErrPlanChanged
+
+// Expected is p in the form a cast's spec takes.
+func (p *Plan) Expected() *release.Plan {
+	out := &release.Plan{Release: p.Release, Namespace: p.Namespace, Revision: p.Revision, CreatedAt: p.CreatedAt}
+	for _, ch := range p.Changes {
+		out.Changes = append(out.Changes, release.PlannedChange{
+			Ref:    types.OwnerRef{ResourceType: types.ResourceType(ch.ResourceType), Namespace: ch.Namespace, Name: ch.Name},
+			Action: release.Action(ch.Action),
+			Owner:  ch.Owner,
+		})
+	}
+	return out
+}
 
 // Cast runs a server-side reconcile for a fully-rendered release spec + payloads
 // (C1: client renders, server plans+applies). It returns the recorded Release
@@ -249,6 +306,9 @@ func classifyCastError(op string, err error) error {
 		if st.Code() == codes.FailedPrecondition && strings.Contains(st.Message(), "detach") && strings.Contains(st.Message(), "prune") {
 			return ErrDetachWouldPrune
 		}
+		if st.Code() == codes.Aborted {
+			return ErrPlanChanged
+		}
 		if st.Code() == codes.FailedPrecondition {
 			return errors.New(st.Message())
 		}
@@ -265,6 +325,7 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		Source:         sourceToProto(spec.Source),
 		Manifest:       manifestToProto(spec.Manifest),
 		RenderedDigest: spec.RenderedDigest,
+		RollbackOf:     int32(spec.RollbackOf), //nolint:gosec // revision is a small monotonic counter
 		Adopt:          spec.Options.Adopt,
 		Detach:         spec.Detach,
 		Atomic:         spec.Atomic,
@@ -279,6 +340,31 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 			ResourceType: string(d.Ref.ResourceType),
 			Namespace:    d.Ref.Namespace,
 			Name:         d.Ref.Name,
+		})
+	}
+	out.ExpectedPlan = expectedPlanToProto(spec.Expected)
+	return out
+}
+
+func expectedPlanToProto(p *release.Plan) *generated.Plan {
+	if p == nil {
+		return nil
+	}
+	out := &generated.Plan{
+		Release:   p.Release,
+		Namespace: p.Namespace,
+		Revision:  int32(p.Revision), //nolint:gosec // revision is a small monotonic counter
+		CreatedAt: p.CreatedAt.Format(time.RFC3339),
+	}
+	for _, ch := range p.Changes {
+		out.Changes = append(out.Changes, &generated.PlannedChange{
+			Ref: &generated.OwnerRef{
+				ResourceType: string(ch.Ref.ResourceType),
+				Namespace:    ch.Ref.Namespace,
+				Name:         ch.Ref.Name,
+			},
+			Action: actionToProto(string(ch.Action)),
+			Owner:  ch.Owner,
 		})
 	}
 	return out
@@ -394,6 +480,7 @@ func protoToRelease(p *generated.Release) (*types.Release, error) {
 		Status:         types.ReleaseStatus(p.GetStatus()),
 		Revision:       int(p.GetRevision()),
 		RenderedDigest: p.GetRenderedDigest(),
+		RollbackOf:     int(p.GetRollbackOf()),
 	}
 	if src := p.GetSource(); src != nil {
 		rel.Source = types.ReleaseSource{
@@ -450,12 +537,16 @@ func protoToPlan(p *generated.Plan) *Plan {
 		Release:   p.GetRelease(),
 		Namespace: p.GetNamespace(),
 		Applyable: p.GetApplyable(),
+		Revision:  int(p.GetRevision()),
 	}
+	// Older servers send none, and don't compare it either.
+	out.CreatedAt, _ = time.Parse(time.RFC3339, p.GetCreatedAt())
 	for _, ch := range p.GetChanges() {
 		pc := PlannedChange{
 			Action:   actionString(ch.GetAction()),
 			Conflict: ch.GetConflictReason(),
 			Notes:    ch.GetNotes(),
+			Owner:    ch.GetOwner(),
 		}
 		if ref := ch.GetRef(); ref != nil {
 			pc.ResourceType = ref.GetResourceType()
@@ -465,6 +556,15 @@ func protoToPlan(p *generated.Plan) *Plan {
 		out.Changes = append(out.Changes, pc)
 	}
 	return out
+}
+
+func actionToProto(action string) generated.Action {
+	for n := range generated.Action_name {
+		if a := generated.Action(n); actionString(a) == action {
+			return a
+		}
+	}
+	return generated.Action_ACTION_UNSPECIFIED
 }
 
 func actionString(a generated.Action) string {

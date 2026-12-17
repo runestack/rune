@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -224,5 +225,68 @@ func TestRenderer_ContextUsage(t *testing.T) {
 	}
 	if strings.TrimSpace(out) != "note: example-app" {
 		t.Fatalf("unexpected context render: %q", out)
+	}
+}
+
+func TestRenderer_LimitsOutput(t *testing.T) {
+	old := maxRendered
+	t.Cleanup(func() { maxRendered = old })
+	maxRendered = 64 << 10
+	root := t.TempDir()
+	twice := func(next string) string { return strings.Repeat("{{ template: "+next+" }}\n", 2) }
+	for i := range 10 {
+		writeFile(t, root, fmt.Sprintf("t%d", i), twice(fmt.Sprintf("t%d", i+1)))
+	}
+	writeFile(t, root, "t10", "")
+	writeFile(t, root, "list", strings.Repeat("x\n", 20))
+	writeFile(t, root, "blank", strings.Repeat("\n", 10<<10))
+	writeFile(t, root, "gone", "# a\n"+strings.Repeat("{{values:empty}}\n", 600))
+	values := map[string]interface{}{
+		"empty": "", "big": strings.Repeat("x", 10<<10), "list": []interface{}{strings.Repeat("y", 10<<10)},
+	}
+	for name, input := range map[string]string{
+		"nested includes": twice("t0"),
+		"one long line":   "a: " + strings.Repeat("{{ values:big }}", 20) + "!",
+		"many lines":      strings.Repeat("a: {{ values:big }}\n", 7),
+		"whole nodes":     strings.Repeat("a: {{ values:list }}\n", 7),
+		"indented":        strings.Repeat(" ", 10<<10) + "{{ template: list }}",
+		"lines that go":   strings.Repeat("{{ template: gone }}\n", 7),
+		"spaces":          strings.Repeat("{{ template: t10 }}"+strings.Repeat(" ", 10<<10)+"\n", 7),
+		"blank lines":     strings.Repeat("{{ template: blank }}\n", 7),
+		"indented file":   strings.Repeat(" ", 10<<10) + "a: {{ file: list }}",
+		"file includes":   strings.Repeat("a: {{ file: t10 }}\n", 70),
+	} {
+		r := NewRenderer(root, values, nil)
+		_, err := r.RenderString(input, 0)
+		if err == nil || !strings.Contains(err.Error(), "too much text") {
+			t.Errorf("%s: got error %v", name, err)
+		}
+		if r.written > 2*maxRendered {
+			t.Errorf("%s: wrote %d bytes before it stopped", name, r.written)
+		}
+	}
+
+	shared := strings.Repeat("z", 1<<10)
+	list, numbered := make([]interface{}, 100), map[interface{}]interface{}{}
+	for i := range list {
+		list[i], numbered[i] = shared, shared
+	}
+	var deep interface{} = make([]interface{}, 300)
+	for range 100 {
+		deep = map[string]interface{}{"k": deep}
+	}
+	r := NewRenderer(root, nil, nil)
+	_, err := r.RenderString("# a{{values:no | default: [&a "+shared+strings.Repeat(", *a", 100)+"]}}", 0)
+	if err == nil || !strings.Contains(err.Error(), "too much text") || r.written > maxRendered+8<<10 {
+		t.Errorf("aliases in a default: got error %v after %d bytes", err, r.written)
+	}
+	for name, v := range map[string]interface{}{"aliases": list, "number keys": numbered, "deep nesting": deep} {
+		r := NewRenderer(root, nil, nil)
+		if err := r.RenderValuesMapFixpoint(map[string]interface{}{"v": v}, 3); err == nil || !strings.Contains(err.Error(), "too much text") {
+			t.Errorf("%s: got error %v", name, err)
+		}
+	}
+	if _, err := NewRenderer(root, values, nil).RenderString(strings.Repeat("a: {{ values:big }}\n", 3)+twice("t8"), 0); err != nil {
+		t.Errorf("within the limit: %v", err)
 	}
 }

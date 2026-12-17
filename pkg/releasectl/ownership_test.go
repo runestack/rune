@@ -115,8 +115,12 @@ func TestApply_ServiceThatChangedHandsAfterThePlanIsRefused(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no longer owned by this release")
 
-	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt}),
-		"an adopt is allowed to take it")
+	for _, planned := range []string{"", "default/third"} {
+		err = a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt, Owner: planned})
+		require.ErrorContains(t, err, "another owner than when this was planned", "planned as owned by %q", planned)
+	}
+	require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt, Owner: "default/other"}),
+		"an adopt is allowed to take it from the owner in the plan")
 }
 
 // An --atomic rollback cannot bring back storage that a delete-policy prune
@@ -150,8 +154,8 @@ func TestRevert_DoesNotRecreateADeletePolicyVolume(t *testing.T) {
 }
 
 // A secret, configmap or volume that changed hands after the plan is not
-// overwritten: the write re-checks the owner in its transaction. An adopt may
-// still take it.
+// overwritten: the write re-checks the owner in its transaction. An adopt only
+// takes it from the owner in the plan.
 func TestApply_NonServiceThatChangedHandsAfterThePlanIsRefused(t *testing.T) {
 	c, _ := newTestController(t)
 	ctx := context.Background()
@@ -178,7 +182,9 @@ func TestApply_NonServiceThatChangedHandsAfterThePlanIsRefused(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, other, state.OwnedBy, "%s must be untouched", ref.Key())
 
-		require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt}), ref.Key())
+		require.ErrorContains(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt}),
+			"another owner than when this was planned", ref.Key())
+		require.NoError(t, a.Apply(ctx, release.PlannedChange{Ref: ref, Action: release.ActionAdopt, Owner: "default/other"}), ref.Key())
 		state, err = (&liveLookup{c: c}).Lookup(ref)
 		require.NoError(t, err)
 		assert.True(t, state.OwnedBy.IsRelease("app", "default"), "%s adopted", ref.Key())

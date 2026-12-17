@@ -267,6 +267,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		drain:       pm.cfg.DrainTimeout,
 		stop:        make(chan struct{}),
 	}
+	l.cut, l.cutOpen = context.WithCancel(context.Background())
 	l.dial.Store(dialSpecOf(svc, p))
 	if proto == "udp" {
 		pc, err := net.ListenPacket("udp", addr)
@@ -363,6 +364,11 @@ type listener struct {
 	stopOnce sync.Once
 	stop     chan struct{}
 
+	// cut is cancelled when the drain runs out, which ends every connection
+	// still open.
+	cut     context.Context
+	cutOpen context.CancelFunc
+
 	active int64 // active connections (atomic)
 	// wg counts the accept loop too, so shutdown can't miss a connection it
 	// accepted just before closing.
@@ -371,8 +377,8 @@ type listener struct {
 
 func (l *listener) activeConns() int64 { return atomic.LoadInt64(&l.active) }
 
-// shutdown closes the listener and waits up to drain for in-flight
-// goroutines to finish.
+// shutdown closes the listener, waits up to drain for its connections to
+// finish, and then closes the ones still open.
 func (l *listener) shutdown(drain time.Duration) {
 	l.stopOnce.Do(func() {
 		close(l.stop)
@@ -391,10 +397,28 @@ func (l *listener) shutdown(drain time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(drain):
-		l.log.Warn("listener drain timeout, forcing close",
+		l.log.Warn("listener drain timeout, closing the connections still open",
 			log.Str("addr", l.addr),
 			log.F("active", atomic.LoadInt64(&l.active)),
 		)
+	}
+	// Wait for them: the caller may take the VIP off this node next, and then
+	// nobody hears that their connection was closed.
+	l.cutOpen()
+	<-done
+}
+
+// reset closes conns so that their peers see an error. After a normal close, a
+// half-finished download can look complete. Whoever closes one first, it's a
+// reset, because all of them are marked before any is closed.
+func reset(conns ...net.Conn) {
+	for _, c := range conns {
+		if tcp, ok := c.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0)
+		}
+	}
+	for _, c := range conns {
+		_ = c.Close()
 	}
 }
 
@@ -475,7 +499,7 @@ func (l *listener) handleTCP(client net.Conn) {
 
 	target := net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port)))
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	upstream, err := dialer.Dial("tcp", target)
+	upstream, err := dialer.DialContext(l.cut, "tcp", target)
 	if err != nil {
 		l.metrics.incTotal(l.service, "tcp", "dial_failed")
 		l.log.Warn("upstream dial failed",
@@ -486,9 +510,11 @@ func (l *listener) handleTCP(client net.Conn) {
 		return
 	}
 	defer upstream.Close()
+	stopCut := context.AfterFunc(l.cut, func() { reset(client, upstream) })
+	defer stopCut()
 
 	l.metrics.incTotal(l.service, "tcp", "ok")
-	pipe(client, upstream)
+	pipe(l.cut, client, upstream)
 }
 
 // deniedBy names the service whose policy produced res — the source
@@ -504,17 +530,22 @@ func (l *listener) deniedBy(res policy.Result) string {
 }
 
 // pipe shuttles bytes both directions until either side closes. Each
-// half-close is propagated to the other side.
-func pipe(a, b net.Conn) {
+// half-close is propagated to the other side, unless cut is done: then one
+// side's reset would reach the other as a normal close.
+func pipe(cut context.Context, a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	go func() {
 		_, _ = io.Copy(a, b)
-		_ = closeWrite(a)
+		if cut.Err() == nil {
+			_ = closeWrite(a)
+		}
 		done <- struct{}{}
 	}()
 	go func() {
 		_, _ = io.Copy(b, a)
-		_ = closeWrite(b)
+		if cut.Err() == nil {
+			_ = closeWrite(b)
+		}
 		done <- struct{}{}
 	}()
 	<-done
@@ -618,6 +649,8 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 		return
 	}
 	defer upstream.Close()
+	stopCut := context.AfterFunc(l.cut, func() { _ = upstream.Close() })
+	defer stopCut()
 	if _, err := upstream.Write(payload); err != nil {
 		l.metrics.incTotal(l.service, "udp", "write_failed")
 		return

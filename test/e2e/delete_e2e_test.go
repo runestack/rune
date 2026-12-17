@@ -121,3 +121,22 @@ func TestDelete_Idempotent(t *testing.T) {
 		return status.Code(err) == codes.NotFound
 	})
 }
+
+// Without a terminal nothing can answer the prompt, and a script must not take
+// that for a delete that worked.
+func TestDelete_FailsWhenNothingCanConfirm(t *testing.T) {
+	ctx := harness.New(t)
+	ctx.CLI.MustRun(t, "cast", writeManifest(t, "service:\n  name: kept\n  image: nginx:alpine\n  scale: 0\n"), "--yes")
+	for _, args := range [][]string{
+		{"delete", "service", "kept"},
+		{"service", "delete", "kept"},
+		{"delete", "kept"},
+		{"delete", "kept", "--ignore-not-found"},
+		{"delete", "service", "kept", "--abandon-finalizers"},
+	} {
+		if r := ctx.CLI.Run(t, args...); r.Succeeded() || !r.Contains("nothing was deleted") {
+			t.Errorf("deleting without a way to confirm did not fail:\n%s", r)
+		}
+	}
+	ctx.CLI.MustRun(t, "get", "service", "kept")
+}
