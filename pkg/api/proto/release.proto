@@ -132,6 +132,7 @@ message Plan {
   repeated PlannedChange changes = 3;
   bool applyable = 4; // false if any change carries a conflict_reason
   int32 revision = 5; // the release's revision this was planned against, 0 if it has none
+  string created_at = 6; // when that release was created; a purged one starts over at revision 1
 }
 
 message CastRequest {

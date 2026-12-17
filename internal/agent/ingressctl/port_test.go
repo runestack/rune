@@ -22,6 +22,7 @@ func TestExposedPortReachesTheService(t *testing.T) {
 		name   string
 		expose string
 		ports  []types.ServicePort
+		own    []types.ServicePort // the instance's, if not the same
 		noVIP  bool
 		want   string
 	}{
@@ -40,6 +41,7 @@ func TestExposedPortReachesTheService(t *testing.T) {
 		{name: "second port, reserved", expose: "http", ports: []types.ServicePort{admin, {Name: "http", Port: 80, TargetPort: 3000}}, want: container + ":3000"},
 		{name: "second port, no VIP yet", expose: "http", ports: []types.ServicePort{admin, {Name: "http", Port: 8080, TargetPort: 3000}}, noVIP: true, want: container + ":3000"},
 		{name: "same number over UDP first", expose: "http", ports: []types.ServicePort{{Name: "quic", Port: 443, TargetPort: 4433, Protocol: "UDP"}, {Name: "http", Port: 443, TargetPort: 3000}}, want: container + ":3000"},
+		{name: "instance from before targetPort changed", expose: "http", ports: []types.ServicePort{{Name: "http", Port: 80, TargetPort: 4000}}, own: []types.ServicePort{{Name: "http", Port: 80, TargetPort: 3000}}, want: container + ":3000"},
 		{name: "no such port", expose: "gone", ports: []types.ServicePort{{Name: "http", Port: 8080, TargetPort: 3000}}, want: vip + ":8080"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -55,7 +57,7 @@ func TestExposedPortReachesTheService(t *testing.T) {
 			seedService(t, st, svc)
 			// The orchestrator publishes the first port's targetPort.
 			cache := dataplane.NewCache()
-			cache.Set("svc-1", []types.Endpoint{{IP: container, Port: tc.ports[0].TargetPort, Healthy: true}})
+			cache.Set("svc-1", []types.Endpoint{{IP: container, Port: tc.ports[0].TargetPort, Ports: tc.own, Healthy: true}})
 			router := ingress.NewRouter()
 			c := New(Config{Store: st, Cache: cache, Router: router, ReservedHostPorts: []int{80, 443}})
 

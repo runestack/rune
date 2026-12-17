@@ -747,8 +747,9 @@ type Plan struct {
 	Release       string                 `protobuf:"bytes,1,opt,name=release,proto3" json:"release,omitempty"`
 	Namespace     string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	Changes       []*PlannedChange       `protobuf:"bytes,3,rep,name=changes,proto3" json:"changes,omitempty"`
-	Applyable     bool                   `protobuf:"varint,4,opt,name=applyable,proto3" json:"applyable,omitempty"` // false if any change carries a conflict_reason
-	Revision      int32                  `protobuf:"varint,5,opt,name=revision,proto3" json:"revision,omitempty"`   // the release's revision this was planned against, 0 if it has none
+	Applyable     bool                   `protobuf:"varint,4,opt,name=applyable,proto3" json:"applyable,omitempty"`                 // false if any change carries a conflict_reason
+	Revision      int32                  `protobuf:"varint,5,opt,name=revision,proto3" json:"revision,omitempty"`                   // the release's revision this was planned against, 0 if it has none
+	CreatedAt     string                 `protobuf:"bytes,6,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"` // when that release was created; a purged one starts over at revision 1
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -816,6 +817,13 @@ func (x *Plan) GetRevision() int32 {
 		return x.Revision
 	}
 	return 0
+}
+
+func (x *Plan) GetCreatedAt() string {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return ""
 }
 
 type CastRequest struct {
@@ -1670,13 +1678,15 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x06action\x18\x02 \x01(\x0e2\x10.rune.api.ActionR\x06action\x12'\n" +
 	"\x0fconflict_reason\x18\x03 \x01(\tR\x0econflictReason\x12\x14\n" +
 	"\x05notes\x18\x04 \x03(\tR\x05notes\x12\x14\n" +
-	"\x05owner\x18\x05 \x01(\tR\x05owner\"\xab\x01\n" +
+	"\x05owner\x18\x05 \x01(\tR\x05owner\"\xca\x01\n" +
 	"\x04Plan\x12\x18\n" +
 	"\arelease\x18\x01 \x01(\tR\arelease\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x121\n" +
 	"\achanges\x18\x03 \x03(\v2\x17.rune.api.PlannedChangeR\achanges\x12\x1c\n" +
 	"\tapplyable\x18\x04 \x01(\bR\tapplyable\x12\x1a\n" +
-	"\brevision\x18\x05 \x01(\x05R\brevision\"8\n" +
+	"\brevision\x18\x05 \x01(\x05R\brevision\x12\x1d\n" +
+	"\n" +
+	"created_at\x18\x06 \x01(\tR\tcreatedAt\"8\n" +
 	"\vCastRequest\x12)\n" +
 	"\x04spec\x18\x01 \x01(\v2\x15.rune.api.ReleaseSpecR\x04spec\"\x89\x01\n" +
 	"\fCastResponse\x12+\n" +

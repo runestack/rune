@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -172,8 +171,7 @@ func confirmApply(plan *client.Plan, opts *castOptions) (bool, error) {
 		return false, fmt.Errorf("plan requires confirmation (it prunes or adopts resources) but stdin is not a terminal; re-run with --yes to proceed")
 	}
 	fmt.Fprint(os.Stderr, "\nApply this plan? Only 'yes' will be accepted: ")
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
+	line, err := readLine(os.Stdin)
 	if err != nil && err != io.EOF {
 		return false, err
 	}

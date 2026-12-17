@@ -256,12 +256,17 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 		TemplateGeneration: templateGen,
 		Desired:            service.Scale,
 	}
+	views := make([]instanceView, 0, len(instanceData.Instances))
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
-		verdict := r.instanceController.ClassifyInstance(ctx, inst, service)
-		v := newInstanceView(inst, verdict.Class, params.MinReady, now)
+		class := r.instanceController.ClassifyInstance(ctx, inst, service).Class
+		if class == instancectl.CompatStale {
+			class = instancectl.CompatOK // replacing it is not an update
+		}
+		v := newInstanceView(inst, class, params.MinReady, now)
+		views = append(views, v)
 
-		if verdict.Class == instancectl.CompatOutdated && !v.Terminating {
+		if class == instancectl.CompatOutdated && !v.Terminating {
 			// Mirror the planner, which excludes Terminating instances from
 			// liveOutdated. Counting one here without the planner being able
 			// to retire it means Outdated can never reach zero: the update
@@ -271,7 +276,7 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 			// (runed killed mid-teardown) is reaped by reapStuckTerminating
 			// instead.
 			next.Outdated++
-		} else if verdict.Class == instancectl.CompatOK {
+		} else if class == instancectl.CompatOK {
 			// "Updated" counts instances at the current template. A repaired
 			// instance lands there too — CreateInstance stamps the current
 			// TemplateGeneration — so converging through crash-replacements
@@ -326,12 +331,6 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 	// for replacements to become ready", "retiring 1 instance(s)"), so reuse
 	// it rather than inventing a second vocabulary.
 	if next.Message == "" {
-		views := make([]instanceView, 0, len(instanceData.Instances))
-		for i := range instanceData.Instances {
-			inst := &instanceData.Instances[i]
-			verdict := r.instanceController.ClassifyInstance(ctx, inst, service)
-			views = append(views, newInstanceView(inst, verdict.Class, params.MinReady, now))
-		}
 		plan := planUpdate(updateInput{Scale: service.Scale, Params: params, Instances: views, Now: now})
 		next.Message = plan.Reason
 	}
