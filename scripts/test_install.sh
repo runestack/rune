@@ -33,6 +33,9 @@ mkdir "$work/brokenbins" && cp "$bins/rune" "$work/brokenbins/"
 printf '#!/bin/sh\necho "ERR this build is broken" >&2; sleep 2; exit 1\n' > "$work/brokenbins/runed"
 chmod +x "$work/brokenbins/runed"
 release "$broken" "$work/brokenbins"
+silent=v0.0.1-dev.902 # a release whose runed exits without a word
+printf '#!/bin/sh\n[ "$1" = --version ] || { sleep 2; exit 1; }\n' > "$work/brokenbins/runed"
+release "$silent" "$work/brokenbins"
 rel=$work/rel/$version
 # Docker lowers this inside containers, which hides a runed without
 # CAP_NET_BIND_SERVICE. Real hosts have 1024.
@@ -43,7 +46,8 @@ for s in install-server.sh install.sh install-cli.sh upgrade-server.sh; do
   grep -q "file://$work/" "$work/$s" || { echo "$s: download URL not found; the test would hit GitHub" >&2; exit 2; }
 done
 
-pass=0 fail=0
+pass=0 fail=0 began=$(date +%s) shown=""
+: > "$out"
 check() { # check <name> <command...>
   local name=$1; shift
   if "$@"; then echo "  ok   $name"; pass=$((pass + 1)); return; fi
@@ -150,15 +154,28 @@ check "prints the error" said "Failed to read runefile"
 check "does not claim success" not said "completed successfully"
 
 echo "--- install-server.sh says who has a port that runed needs"
-wipe; python3 -c 'import signal, socket; s = socket.create_server(("", 80)); signal.pause()' & holder=$!
-sleep 1; run install-server.sh --edge
+hold() { # hold <address> <port>; sets holder
+  python3 -c 'import signal, socket, sys; s = socket.create_server((sys.argv[1], int(sys.argv[2]))); signal.pause()' "$@" &
+  holder=$!; sleep 1
+}
+release_port() { kill "$holder"; wait "$holder" 2>/dev/null; }
+wipe; hold "" 80; run install-server.sh --edge
 check "exits non-zero" test "$rc" -ne 0
 check "names the process" said "port 80 is already in use by python3 (pid $holder)"
 check "installed nothing" not test -e /usr/local/bin/runed -o -e /etc/rune
 mkdir -p /etc/rune; printf 'data_dir = "/var/lib/rune"\n[node]\nrole = "edge"\n' > "$runefile"; run install-server.sh
-kill "$holder"; wait "$holder" 2>/dev/null
+release_port
 check "exits non-zero, with an existing runefile" test "$rc" -ne 0
 check "names the process in the last line" eval 'tail -n 1 "$out" | grep -qF "Port 80 is already in use by python3 (pid $holder)."'
+use=$silent run install-server.sh
+check "exits non-zero, when a later build doesn't start" test "$rc" -ne 0
+check "doesn't blame a port that is free by now" not said "already in use"
+wipe; hold 127.0.0.1 7861; run install-server.sh; release_port
+check "refuses a taken HTTP port" said "port 7861 is already in use by python3 (pid $holder)"
+hold "$(hostname -I | cut -d' ' -f1)" 7861; run install-server.sh; release_port
+check "exits zero when only another address has it" test "$rc" -eq 0
+run install-server.sh --http-port 127.0.0.1:7963
+check "wants only the number of a port" said "take only the number"
 
 echo "--- install-server.sh uses an existing runefile.yaml"
 wipe; mkdir -p /etc/rune
