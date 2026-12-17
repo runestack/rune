@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/runestack/rune/pkg/cli/format"
@@ -16,52 +17,61 @@ type lintUnit struct {
 }
 
 // lintUnits turns files into what to lint, each once. A runeset.yaml stands for
-// its whole runeset, so the files that are rendered with it are left out: they
-// mean nothing on their own.
-func lintUnits(files []string, opts *castOptions) []lintUnit {
+// its whole runeset, as the files in it may mean nothing on their own. The ones
+// that aren't known to be a part of it are returned as skipped.
+func lintUnits(files []string, opts *castOptions) (units []lintUnit, skipped []string) {
 	roots, seen := map[string]bool{}, map[string]bool{}
 	for _, f := range files {
 		if filepath.Base(f) == "runeset.yaml" {
-			roots[filepath.Dir(f)] = true
+			roots[filepath.Dir(absPath(f))] = true
 		}
 	}
-	var units []lintUnit
 	for _, f := range files {
-		if seen[filepath.Clean(f)] {
+		if seen[absPath(f)] {
 			continue
 		}
-		seen[filepath.Clean(f)] = true
-		switch {
-		case filepath.Base(f) == "runeset.yaml":
+		seen[absPath(f)] = true
+		if filepath.Base(f) == "runeset.yaml" {
 			units = append(units, lintRuneset(filepath.Dir(f), opts)...)
-		case renderedWith(roots, f):
-		default:
-			units = append(units, lintUnit{path: f, lint: func() (*format.ErrorFormatter, int, error) {
-				data, err := os.ReadFile(f)
-				if err != nil {
-					return nil, 0, err
-				}
-				formatter, fixes := lintFile(f, data)
-				return formatter, fixes, nil
-			}})
+			continue
 		}
+		if inside, known := inRuneset(roots, absPath(f)); inside {
+			if !known {
+				skipped = append(skipped, f)
+			}
+			continue
+		}
+		units = append(units, lintUnit{path: f, lint: func() (*format.ErrorFormatter, int, error) {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				return nil, 0, err
+			}
+			formatter, fixes := lintFile(f, data)
+			return formatter, fixes, nil
+		}})
 	}
-	return units
+	return units, skipped
 }
 
-// renderedWith reports whether file is a part of a runeset in roots. Cast only
-// takes casts from the top of casts/, so others there are not.
-func renderedWith(roots map[string]bool, file string) bool {
-	dir := filepath.Dir(file)
-	if filepath.Base(dir) == "casts" && roots[filepath.Dir(dir)] {
-		return true
+func absPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
 	}
-	for ; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-		if name := filepath.Base(dir); (name == "values" || name == "templates") && roots[filepath.Dir(dir)] {
-			return true
+	return filepath.Clean(p)
+}
+
+// inRuneset reports whether file is inside a runeset, and in a place where cast
+// looks for files. That is only the top of casts/.
+func inRuneset(roots map[string]bool, file string) (inside, known bool) {
+	root := filepath.Dir(file)
+	for !roots[root] {
+		if root == filepath.Dir(root) {
+			return false, false
 		}
+		root = filepath.Dir(root)
 	}
-	return false
+	rel := strings.Split(strings.TrimPrefix(file, root+string(filepath.Separator)), string(filepath.Separator))
+	return true, rel[0] == "values" || rel[0] == "templates" || (rel[0] == "casts" && len(rel) == 2)
 }
 
 // lintRuneset renders the runeset in root as cast does, and lints each cast as
@@ -72,20 +82,24 @@ func lintRuneset(root string, opts *castOptions) []lintUnit {
 	units := []lintUnit{{path: manifest, lint: func() (*format.ErrorFormatter, int, error) {
 		formatter := newLintFormatter(manifest, nil)
 		if err != nil {
-			formatter.PrintError(err.Error(), 0)
+			formatter.PrintError(withoutValues(err.Error()), 0)
 		}
-		return formatter, 0, nil
+		return notFixable(formatter), 0, nil
 	}}}
 	for _, cast := range casts {
 		units = append(units, lintUnit{path: cast, lint: func() (*format.ErrorFormatter, int, error) {
-			formatter := lintRunesetCast(ctx, cast, values)
-			for i := range formatter.Errors {
-				formatter.Errors[i].AutoFixable = false // it would have to edit the template
-			}
-			return formatter, 0, nil
+			return notFixable(lintRunesetCast(ctx, cast, values)), 0, nil
 		}})
 	}
 	return units
+}
+
+// notFixable is for errors in what a runeset renders to, as --fix can't edit that.
+func notFixable(f *format.ErrorFormatter) *format.ErrorFormatter {
+	for i := range f.Errors {
+		f.Errors[i].AutoFixable = false
+	}
+	return f
 }
 
 func prepareRuneset(root string, opts *castOptions) (types.RunesetContext, []string, map[string]interface{}, error) {
@@ -148,8 +162,16 @@ func lintRunesetCast(ctx types.RunesetContext, cast string, values map[string]in
 
 // asRendered keeps a line number in err from being looked up in the source file.
 func asRendered(err error) string {
-	if msg := err.Error(); strings.Contains(msg, "line ") {
-		return msg + " (in the rendered cast, see 'rune cast --render')"
+	msg := withoutValues(err.Error())
+	if strings.Contains(msg, "line ") {
+		msg += " (in the rendered cast, see 'rune cast --render')"
 	}
-	return err.Error()
+	return msg
+}
+
+var quotedByYAML = regexp.MustCompile("(!!\\w+) `[^`]*`|(unknown (?:anchor|top-level key)) '[^']*'")
+
+// withoutValues removes what YAML errors quote, which can be a secret value.
+func withoutValues(msg string) string {
+	return quotedByYAML.ReplaceAllString(msg, "$1$2")
 }

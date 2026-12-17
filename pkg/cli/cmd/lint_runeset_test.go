@@ -15,7 +15,8 @@ import (
 func lintAll(t *testing.T, dir string, files []string, opts *castOptions) map[string][]string {
 	t.Helper()
 	got := map[string][]string{}
-	for _, unit := range lintUnits(files, opts) {
+	units, _ := lintUnits(files, opts)
+	for _, unit := range units {
 		rel, err := filepath.Rel(dir, unit.path)
 		require.NoError(t, err)
 		formatter, _, err := unit.lint()
@@ -92,7 +93,7 @@ func TestLintRuneset_CantBeRendered(t *testing.T) {
 		tree map[string]string
 		want string
 	}{
-		"broken manifest": {map[string]string{"runeset.yaml": "name: [\n", "casts/web.yaml": lintWeb}, "failed to parse runeset.yaml"},
+		"broken manifest": {map[string]string{"runeset.yaml": "name: a\n b: c\n", "casts/web.yaml": lintWeb}, "failed to parse runeset.yaml"},
 		"no name":         {map[string]string{"runeset.yaml": "version: 1.0.0\n", "casts/web.yaml": lintWeb}, "no manifest name"},
 		"no casts":        {map[string]string{"runeset.yaml": "name: app\n"}, "casts"},
 		"bad values":      {map[string]string{"runeset.yaml": "name: app\n", "values/v.yaml": "a: [\n", "casts/web.yaml": lintWeb}, "values"},
@@ -118,21 +119,20 @@ func TestLintUnits_FilesNextToRunesets(t *testing.T) {
 		"app/values/values.yaml":       "a: b\n",
 		"app/templates/part/part.yaml": "a: b\n",
 		"app/extra/values.yaml":        "service:\n  name: noimage\n",
+		"app/extra/inner/runeset.yaml": "name: inner\ndefaults: {image: nginx}\n",
+		"app/extra/inner/casts/a.yaml": lintWeb,
 		"app2/runeset.yaml":            "name: app2\ndefaults: {image: nginx}\n",
 		"app2/casts/web.yaml":          lintWeb,
 		"app-loose/casts/service.yaml": loose,
 	})
 	// Files named twice are still linted once.
-	files = append(files, filepath.Join(dir, "app/casts/web.yaml"), dir+"//app/runeset.yaml", dir+"//app/extra/values.yaml")
-	require.Len(t, lintUnits(files, &castOptions{}), 7)
-	got := lintAll(t, dir, files, &castOptions{})
-	require.Len(t, got, 7)
-	for file, errs := range got {
-		if file == "app/extra/values.yaml" {
-			require.NotEmpty(t, errs, "cast doesn't render it, so it's linted as it is")
-		} else {
-			require.Empty(t, errs, file)
-		}
+	t.Chdir(dir)
+	files = append(files, "app/casts/web.yaml", dir+"//app/runeset.yaml", "app-loose/casts/service.yaml")
+	units, skipped := lintUnits(files, &castOptions{})
+	require.Len(t, units, 7)
+	require.ElementsMatch(t, []string{filepath.Join(dir, "app/casts/more/skipped.yaml"), filepath.Join(dir, "app/extra/values.yaml")}, skipped)
+	for file, errs := range lintAll(t, dir, files, &castOptions{}) {
+		require.Empty(t, errs, file)
 	}
 }
 
@@ -146,18 +146,21 @@ func TestLintRuneset_DoesNotShowValues(t *testing.T) {
 	oldFormat, oldOut := lintOutputFormat, color.Output
 	t.Cleanup(func() { lintOutputFormat, color.Output = oldFormat, oldOut })
 	for _, lintOutputFormat = range []string{"text", "json"} {
-		for _, set := range [][]string{{"password=@hunter2", "user=u"}, {"password=hunter2", "user=a: b"}} {
+		for _, set := range [][]string{{"password=@hunter2", "user=u"}, {"password=hunter2", "user=a: b"},
+			{"password=*hunter2", "user=u"}, {"password=!!int hunter2", "user=u"}, {"password=a\nhunter2: b", "user=u"}} {
 			var shown bytes.Buffer
 			color.Output = &shown
 			shown.WriteString(captureStdout(t, func() {
-				for _, unit := range lintUnits(files, &castOptions{setValues: set}) {
+				units, _ := lintUnits(files, &castOptions{setValues: set})
+				for _, unit := range units {
 					formatter, _, err := unit.lint()
 					require.NoError(t, err)
 					require.NoError(t, json.NewEncoder(&shown).Encode(formatter.Errors))
 				}
 			}))
-			require.Contains(t, shown.String(), "failed to parse YAML")
+			require.Contains(t, shown.String(), `"message":`)
 			require.NotContains(t, shown.String(), "hunter2")
+			require.NotContains(t, shown.String(), `"auto_fixable":true`)
 		}
 	}
 }
@@ -195,4 +198,16 @@ func TestLint_JSONStaysJSONWithWarnings(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &got), out)
 	require.Len(t, got.Files, 5)
 	require.True(t, got.Success)
+}
+
+func TestLint_WithoutValues(t *testing.T) {
+	for in, want := range map[string]string{
+		"yaml: line 3: cannot unmarshal !!str `hunter2` into int": "yaml: line 3: cannot unmarshal !!str into int",
+		"yaml: cannot decode !!str `hunter2` as a !!int":          "yaml: cannot decode !!str as a !!int",
+		"unknown top-level key 'hunter2' at line 6":               "unknown top-level key at line 6",
+		"unknown anchor 'hunter2' referenced":                     "unknown anchor referenced",
+		"invalid data value for key \"password\"":                 "invalid data value for key \"password\"",
+	} {
+		require.Equal(t, want, withoutValues(in))
+	}
 }

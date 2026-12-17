@@ -89,7 +89,12 @@ func runLintCmd(cmd *cobra.Command, args []string) error {
 		!slices.ContainsFunc(filesToLint, func(f string) bool { return filepath.Base(f) == "runeset.yaml" }) {
 		return fmt.Errorf("--values, --set and --release are for runesets, and there is none to lint")
 	}
-	units := lintUnits(filesToLint, opts)
+	units, skipped := lintUnits(filesToLint, opts)
+	if !lintQuiet {
+		for _, f := range skipped {
+			fmt.Fprintf(os.Stderr, "%s not linted, as it's in a runeset but not one of its casts: %s\n", format.Dim("⚠"), f)
+		}
+	}
 	totalErrorCount := 0
 	totalFixCount := 0
 	hasErrors := false
