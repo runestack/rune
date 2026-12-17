@@ -217,7 +217,8 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	taken := make(map[string]bool, len(views))
 	for i := range views {
 		inst := views[i].Instance
-		if retired[inst.ID] || views[i].Class == instancectl.CompatBroken {
+		if retired[inst.ID] || views[i].Class == instancectl.CompatBroken ||
+			views[i].Terminating { // step 4 replaces it
 			continue
 		}
 		if err := r.reconcileExistingInstance(ctx, service, inst); err != nil {

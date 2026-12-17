@@ -238,9 +238,11 @@ func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Se
 			r.logger.Error("Failed to finish an abandoned teardown",
 				log.Str("service", service.Name), log.Str("instance", inst.Name), log.Err(err))
 		}
-		if abandoned && inst.Status == types.InstanceStatusDeleted {
+		if abandoned && err == nil {
 			r.logger.Warn("Finished an abandoned teardown",
 				log.Str("service", service.Name), log.Str("instance", inst.Name))
+		}
+		if abandoned && inst.Status == types.InstanceStatusDeleted {
 			r.healthController.RemoveInstance(inst.ID)
 		}
 	}

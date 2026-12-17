@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -330,26 +331,37 @@ func leave(t *testing.T, ctx context.Context, st *store.TestStore, id string) *t
 // long ago that was, and how long a drain may take, makes no difference.
 func TestReconcile_FinishesAnAbandonedTeardown(t *testing.T) {
 	for _, stateful := range []bool{true, false} {
-		for _, stale := range []string{"no DNS", ""} {
-			ctx, st, sr, r, svc := repairFixture(t, stateful)
-			hour := 3600
-			svc.DrainSeconds = &hour
-			require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
-			leave(t, ctx, st, "api-1")
-			for id := range sr.stale {
-				sr.stale[id] = stale
-			}
+		for name, tc := range map[string]struct {
+			container types.InstanceStatus
+			stale     string
+		}{
+			"running, stale": {types.InstanceStatusRunning, "no DNS"},
+			"running":        {types.InstanceStatusRunning, ""},
+			"stopped":        {types.InstanceStatusStopped, "no DNS"},
+			"killed":         {types.InstanceStatusFailed, "no DNS"},
+		} {
+			t.Run(fmt.Sprintf("stateful=%v/%s", stateful, name), func(t *testing.T) {
+				ctx, st, sr, r, svc := repairFixture(t, stateful)
+				hour := 3600
+				svc.DrainSeconds = &hour
+				require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+				leave(t, ctx, st, "api-1")
+				sr.StatusResults["api-1"] = tc.container
+				for id := range sr.stale {
+					sr.stale[id] = tc.stale
+				}
 
-			require.NoError(t, r.reconcileService(ctx, svc))
-			old, err := st.GetInstanceByID(ctx, "default", "api-1")
-			require.NoError(t, err)
-			assert.Equal(t, types.InstanceStatusDeleted, old.Status)
-			assert.Contains(t, sr.RemovedInstances, "api-1")
-			assert.Len(t, sr.CreatedInstances, 4, "only the one that was leaving is created again")
-			assert.Len(t, liveInstances(t, ctx, st), 3)
-			if stateful {
-				assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
-			}
+				require.NoError(t, r.reconcileService(ctx, svc))
+				old, err := st.GetInstanceByID(ctx, "default", "api-1")
+				require.NoError(t, err)
+				assert.Equal(t, types.InstanceStatusDeleted, old.Status)
+				assert.Contains(t, sr.RemovedInstances, "api-1")
+				assert.Len(t, sr.CreatedInstances, 4, "only the one that was leaving is created again")
+				assert.Len(t, liveInstances(t, ctx, st), 3)
+				if stateful {
+					assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
+				}
+			})
 		}
 	}
 }
