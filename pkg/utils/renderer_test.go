@@ -275,6 +275,11 @@ func TestRenderer_LimitsOutput(t *testing.T) {
 	for range 100 {
 		deep = map[string]interface{}{"k": deep}
 	}
+	r := NewRenderer(root, nil, nil)
+	_, err := r.RenderString("# a{{values:no | default: [&a "+shared+strings.Repeat(", *a", 100)+"]}}", 0)
+	if err == nil || !strings.Contains(err.Error(), "too much text") || r.written > maxRendered+8<<10 {
+		t.Errorf("aliases in a default: got error %v after %d bytes", err, r.written)
+	}
 	for name, v := range map[string]interface{}{"aliases": list, "number keys": numbered, "deep nesting": deep} {
 		r := NewRenderer(root, nil, nil)
 		if err := r.RenderValuesMapFixpoint(map[string]interface{}{"v": v}, 3); err == nil || !strings.Contains(err.Error(), "too much text") {

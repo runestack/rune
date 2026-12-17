@@ -499,6 +499,14 @@ func (r *Renderer) processLine(line, indent string, depth int) (*string, error) 
 			if !ok {
 				return nil, fmt.Errorf("missing %s:%s", map[refType]string{refValues: "values", refContext: "context"}[exp.rt], exp.path)
 			}
+			switch val.(type) {
+			case nil, string, bool, int, int64, float64:
+			default:
+				// Sprintf writes out every alias before the text can be counted.
+				if _, err := r.marshal(val); err != nil {
+					return nil, err
+				}
+			}
 			text := fmt.Sprintf("%v", val)
 			if err := r.spend(len(text)); err != nil {
 				return nil, err
