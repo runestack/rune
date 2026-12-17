@@ -341,6 +341,12 @@ func (s *Service) HasClaimTemplateVolume() bool {
 	return false
 }
 
+// WritesToVolume reports whether an instance may write to a volume that its
+// replacement gets too, so that the two must never run at the same time.
+func (s *Service) WritesToVolume() bool {
+	return s.HasClaimTemplateVolume() || s.HasWritableClaimVolume()
+}
+
 // HasWritableClaimVolume reports whether the service mounts a shared claim
 // volume without readOnly.
 func (s *Service) HasWritableClaimVolume() bool {

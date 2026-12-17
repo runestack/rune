@@ -520,6 +520,11 @@ func (c *FakeController) TryDeleteInstance(ctx context.Context, instance *types.
 	return c.DeleteInstance(ctx, instance)
 }
 
+// RetireInstance is DeleteInstance, as with TryDeleteInstance.
+func (c *FakeController) RetireInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error {
+	return c.DeleteInstance(ctx, instance)
+}
+
 // FinishTeardown is DeleteInstance for a Terminating instance.
 func (c *FakeController) FinishTeardown(ctx context.Context, instance *types.Instance, keepIfRunning bool) (bool, error) {
 	if instance.Status != types.InstanceStatusTerminating {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/client"
@@ -152,16 +153,14 @@ func (r *DockerRunner) Start(ctx context.Context, instance *runetypes.Instance) 
 
 // Stop stops a running container.
 func (r *DockerRunner) Stop(ctx context.Context, instance *runetypes.Instance, timeout time.Duration) error {
-	containerID, err := r.getContainerID(ctx, instance)
-	if err != nil {
-		return fmt.Errorf("failed to get container ID: %w", err)
-	}
-
 	// Convert timeout to seconds
 	timeoutSeconds := int(timeout.Seconds())
 
 	// Stop the container
-	if err := r.client.ContainerStop(ctx, containerID, container.StopOptions{Timeout: &timeoutSeconds}); err != nil {
+	containerID, err := r.onContainer(ctx, instance, func(id string) error {
+		return r.client.ContainerStop(ctx, id, container.StopOptions{Timeout: &timeoutSeconds})
+	})
+	if err != nil {
 		return fmt.Errorf("failed to stop container: %w", err)
 	}
 
@@ -174,17 +173,15 @@ func (r *DockerRunner) Stop(ctx context.Context, instance *runetypes.Instance, t
 
 // Remove removes a container.
 func (r *DockerRunner) Remove(ctx context.Context, instance *runetypes.Instance, force bool) error {
-	containerID, err := r.getContainerID(ctx, instance)
-	if err != nil {
-		return fmt.Errorf("failed to get container ID: %w", err)
-	}
-
 	// Remove the container
 	options := container.RemoveOptions{
 		Force: force,
 	}
 
-	if err := r.client.ContainerRemove(ctx, containerID, options); err != nil {
+	containerID, err := r.onContainer(ctx, instance, func(id string) error {
+		return r.client.ContainerRemove(ctx, id, options)
+	})
+	if err != nil {
 		return fmt.Errorf("failed to remove container: %w", err)
 	}
 	r.forgetDNS(containerID)
@@ -352,6 +349,29 @@ func (r *DockerRunner) getContainerID(ctx context.Context, instance *runetypes.I
 	return r.lookupContainerByInstanceLabel(ctx, instance)
 }
 
+// onContainer calls do with the ID of the instance's container, and returns the
+// ID. An error that satisfies errdefs.IsNotFound means that the instance has no
+// container: callers then let another one use its volumes, so a stale
+// ContainerID isn't enough to say that.
+func (r *DockerRunner) onContainer(ctx context.Context, instance *runetypes.Instance, do func(id string) error) (string, error) {
+	id, err := r.getContainerID(ctx, instance)
+	if err != nil {
+		return "", fmt.Errorf("failed to get container ID: %w", err)
+	}
+	if err = do(id); !errdefs.IsNotFound(err) {
+		return id, err
+	}
+	// Docker can also list a container that it then doesn't find.
+	live, lerr := r.lookupContainerByInstanceLabel(ctx, instance)
+	if lerr != nil {
+		return "", fmt.Errorf("container %s is gone: %w", id, lerr)
+	}
+	if live == id {
+		return id, err
+	}
+	return live, do(live)
+}
+
 // lookupContainerByInstanceLabel resolves an instance's container through
 // the rune.instance.id label — the authoritative identity every rune
 // container carries. Used on first creation, after a server restart that
@@ -376,7 +396,7 @@ func (r *DockerRunner) lookupContainerByInstanceLabel(ctx context.Context, insta
 	}
 
 	if len(containers) == 0 {
-		return "", fmt.Errorf("no container found for instance ID: %s", instance.ID)
+		return "", fmt.Errorf("no container found for instance ID: %s: %w", instance.ID, errdefs.ErrNotFound)
 	}
 
 	if len(containers) > 1 {

@@ -231,11 +231,9 @@ func TestRestartInstance_WithdrawsBeforeStop(t *testing.T) {
 	assert.Less(t, lg.indexOf("publish:0"), lg.indexOf("stop"),
 		"restart must withdraw before stopping: %v", lg.snapshot())
 
-	// The old record is tombstoned and a replacement exists.
 	stored, err := st.GetInstanceByID(ctx, "default", inst.ID)
 	require.NoError(t, err)
 	assert.Equal(t, types.InstanceStatusFailed, stored.Status, "old record becomes the tombstone")
-	assert.NotEmpty(t, tr.CreatedInstances, "a replacement instance must be created")
 }
 
 // TestDrainWindow_ComesFromServiceSpec: once the RUNE-042 spec surface landed
@@ -280,4 +278,32 @@ func TestDrainWindow_ZeroIsFlooredNotHonoured(t *testing.T) {
 	assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond,
 		"0 must be floored at MinDrainSeconds, not skipped")
 	assert.Less(t, elapsed, 3*time.Second, "but must not use the default either")
+}
+
+// The service can be deleted while one of its instances restarts. The record
+// must not come back as a failed one.
+func TestRestartInstance_DoesNotReviveADeletedInstance(t *testing.T) {
+	ctx, st, tr, c, _, insts := setupDrainFixture(t, 1, time.Millisecond)
+	deleted := *insts[0]
+	tr.StopFunc = func(context.Context, *types.Instance, time.Duration) error {
+		tr.StopFunc = nil
+		return c.DeleteInstance(ctx, &deleted)
+	}
+	require.NoError(t, c.RestartInstance(ctx, insts[0], RestartReasonHealthCheckFailure))
+	stored, err := st.GetInstanceByID(ctx, "default", deleted.ID)
+	require.NoError(t, err)
+	assert.Equal(t, types.InstanceStatusDeleted, stored.Status)
+}
+
+// The old container may still run, with the volume the new one would get.
+func TestRecreateInstance_WaitsUntilTheOldContainerIsGone(t *testing.T) {
+	ctx, st, tr, c, _, insts := setupDrainFixture(t, 1, time.Millisecond)
+	svc, err := st.GetService(ctx, "default", insts[0].ServiceName)
+	require.NoError(t, err)
+	tr.ErrorToReturn = errors.New("daemon busy")
+	_, err = c.RecreateInstance(ctx, svc, insts[0])
+	require.ErrorIs(t, err, ErrInstanceKept)
+	all, err := st.ListInstances(ctx, "default")
+	require.NoError(t, err)
+	assert.Len(t, all, 1)
 }

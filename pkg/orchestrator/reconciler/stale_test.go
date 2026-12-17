@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator/health"
 	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
@@ -27,9 +28,17 @@ type staleRunner struct {
 	stuck bool
 	// unremovable lets them stop, but not be removed.
 	unremovable bool
+	// gone is what the runner says once somebody else has removed them.
+	gone bool
+	// stops counts the attempts to stop one.
+	stops int
 }
 
 func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Duration) error {
+	r.stops++
+	if r.gone {
+		return fmt.Errorf("stop: %w", errdefs.ErrNotFound)
+	}
 	if r.stuck {
 		return errors.New("daemon busy")
 	}
@@ -37,6 +46,10 @@ func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Dur
 }
 
 func (r *staleRunner) Remove(ctx context.Context, inst *types.Instance, force bool) error {
+	if r.gone {
+		delete(r.Instances, inst.ID) // no longer listed either
+		return fmt.Errorf("remove: %w", errdefs.ErrNotFound)
+	}
 	if r.stuck || r.unremovable {
 		return errors.New("daemon busy")
 	}
@@ -387,6 +400,7 @@ func TestReconcile_LeavesARunningTeardownAlone(t *testing.T) {
 	}
 	ic := r.instanceController.(*instancectl.Controller)
 	require.NoError(t, ic.RestartInstance(ctx, inst, instancectl.RestartReasonHealthCheckFailure))
+	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
 }
 

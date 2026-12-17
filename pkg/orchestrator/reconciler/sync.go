@@ -6,11 +6,14 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"slices"
+
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -127,6 +130,14 @@ func (r *Reconciler) getServiceInstances(ctx context.Context, service *types.Ser
 			continue
 		}
 		if !instance.CountsTowardScale() {
+			// A stopped container is kept for its logs until the retention of
+			// its failed instance ends. It can have been listed just before it
+			// stopped.
+			if run := runningInstances[instance.ID]; instance.Status == types.InstanceStatusFailed &&
+				run != nil && run.Instance != nil &&
+				(!mayBeRunning(run.Instance) || time.Since(*instance.FailedAt) < time.Minute) {
+				serviceRunningInstances[instance.ID] = true
+			}
 			continue
 		}
 		serviceInstances = append(serviceInstances, instance)
@@ -162,6 +173,32 @@ func (r *Reconciler) getServiceInstances(ctx context.Context, service *types.Ser
 		Instances:         serviceInstances,
 		OrphanedInstances: orphanedInstances,
 	}, nil
+}
+
+// restartedNames returns the names of the service's instances that were stopped
+// for a restart and that nothing has replaced yet.
+func (r *Reconciler) restartedNames(ctx context.Context, service *types.Service) []string {
+	var all []types.Instance
+	if err := r.store.List(ctx, types.ResourceTypeInstance, service.Namespace, &all); err != nil {
+		r.logger.Warn("Failed to look up restarted instances",
+			log.Str("service", service.Name), log.Err(err))
+		return nil
+	}
+	all = slices.DeleteFunc(all, func(inst types.Instance) bool { return inst.ServiceID != service.ID })
+	var names []string
+	for _, inst := range instancectl.Restarted(all, time.Now()) {
+		names = append(names, inst.Name)
+	}
+	return names
+}
+
+// mayBeRunning is for an instance as the runner lists it.
+func mayBeRunning(listed *types.Instance) bool {
+	switch listed.Status {
+	case types.InstanceStatusFailed, types.InstanceStatusStopped, types.InstanceStatusExited, types.InstanceStatusPending:
+		return false
+	}
+	return true
 }
 
 // scaleDownService removes excess instances when the desired scale is lower than current
