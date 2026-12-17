@@ -31,6 +31,9 @@ func InstallApplier(stagingDir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	if err := os.Chmod(dir, 0o755); err != nil { // the umask may have hidden it from runed
+		return err
+	}
 	if err := checkRootOwned(dir); err != nil {
 		return err
 	}

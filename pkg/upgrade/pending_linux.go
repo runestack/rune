@@ -150,15 +150,18 @@ func (p *pending) keep(paths ...string) error {
 func (p *pending) restore() error {
 	var errs []error
 	for _, k := range p.Files {
-		var err error
 		if k.Backup == "" {
-			if err = os.Remove(k.Path); os.IsNotExist(err) {
-				err = nil
+			if err := os.Remove(k.Path); !os.IsNotExist(err) {
+				errs = append(errs, err)
 			}
-		} else {
-			err = copySynced(k.Backup, k.Path, k.Mode)
+			continue
 		}
-		errs = append(errs, err)
+		// A full disk must not fail a rollback that has nothing to put back.
+		now, err := SHA256File(k.Path)
+		old, berr := SHA256File(k.Backup)
+		if err != nil || berr != nil || now != old {
+			errs = append(errs, copySynced(k.Backup, k.Path, k.Mode))
+		}
 	}
 	return errors.Join(errs...)
 }

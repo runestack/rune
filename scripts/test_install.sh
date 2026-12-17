@@ -177,6 +177,7 @@ check "kept that runefile" not test -e "$runefile"
 echo "--- install-server.sh under a strict umask"
 wipe; (umask 077; run install-server.sh; exit "$rc")
 check "exits zero" test $? -eq 0
+check "the host is ready for rune upgrade" ready_for_upgrade
 
 echo "--- install.sh, piped into dash, does the same"
 wipe; run install.sh
