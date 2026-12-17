@@ -1011,6 +1011,30 @@ func TestFreshVolume_Directories(t *testing.T) {
 			{mounts: []string{"v1"}, steps: []string{"v1:format"}, touch: func(f *freshVolume) { f.forget("v2") }, err: "was changed"},
 			{mounts: []string{"v2"}, steps: []string{"v2:format"}, ran: []string{"v2:format"}},
 		},
+		"killed, then another one is used": {
+			{mounts: []string{"17"}, steps: []string{"17:format"}, fails: "17:format", ran: []string{"17:format"}, err: "non-zero"},
+			{mounts: []string{"16"}, steps: []string{"16:format"}, touch: func(f *freshVolume) { f.forget("17") }, ran: []string{"16:format"}},
+			{mounts: []string{"17"}, steps: []string{"17:format"}, touch: func(f *freshVolume) { remove("17")(f); f.write("17/backup") }, err: "was changed"},
+		},
+		"killed, then one with data is used again": {
+			{mounts: []string{"16"}, steps: []string{"16:format"}, ran: []string{"16:format"}},
+			{mounts: []string{"17"}, steps: []string{"17:format"}, fails: "17:format", ran: []string{"17:format"}, err: "non-zero"},
+			{mounts: []string{"16"}, steps: []string{"16:format"}, touch: func(f *freshVolume) { f.forget("17") }},
+			{mounts: []string{"17"}, steps: []string{"17:format"}, touch: func(f *freshVolume) { remove("17")(f); f.write("17/backup") }, err: "was changed"},
+		},
+		"emptied as told, and one inside left empty": {
+			{mounts: []string{"."}, steps: []string{".:format"}, touch: write("rows"), skipped: []string{".:format"}},
+			{mounts: []string{"pg"}, steps: []string{"-pg:format"}, touch: func(f *freshVolume) {
+				remove("rows")(f)
+				require.NoError(f.t, os.Mkdir(filepath.Join(f.dir, "pg"), 0o755))
+			}, fails: "-pg:format", ran: []string{"-pg:format"}, err: "non-zero"},
+			{mounts: []string{"."}, steps: []string{".:format"}, skipped: []string{".:format"}},
+		},
+		"emptied as told, and closed by a step on the whole volume": {
+			{mounts: []string{"pg"}, steps: []string{"pg:format"}, touch: write("pg/rows"), skipped: []string{"pg:format"}},
+			{mounts: []string{"."}, steps: []string{".:format"}, touch: remove("pg"), fails: ".:format", ran: []string{".:format"}, err: "non-zero"},
+			{mounts: []string{"pg"}, steps: []string{"pg:format"}, touch: func(f *freshVolume) { f.write("pg/half"); f.lock("pg", 0o300) }, err: "can't tell"},
+		},
 		"nothing written in the wrong one": {
 			{mounts: []string{"typo"}, steps: []string{"-typo:format"}, touch: write("rows"), fails: "-typo:format", ran: []string{"-typo:format"}, err: "non-zero"},
 			{mounts: []string{"."}, steps: []string{".:format"}, skipped: []string{".:format"}},
@@ -1183,7 +1207,8 @@ func (f *freshVolume) addVolume(name, dir string) {
 }
 
 // A database closes its directory each time it starts. That must not keep the
-// service from starting again.
+// service from starting again. But somebody can have emptied the directory, as
+// the first warning said, so each start on an unread one warns.
 func TestFreshVolume_AServiceClosesItsDirectory(t *testing.T) {
 	initdb := types.InitStep{Name: "initdb", Image: "x", Command: "x", Volumes: []string{"pg"}}
 	both := types.InitStep{Name: "warm", Image: "x", Command: "x", Volumes: []string{"pg", "cache"}}
@@ -1194,8 +1219,8 @@ func TestFreshVolume_AServiceClosesItsDirectory(t *testing.T) {
 		events int
 	}{
 		"initialized":                          {steps: []types.InitStep{initdb}},
-		"with data from before":                {steps: []types.InitStep{initdb}, holds: []string{"pg/rows"}, events: 1},
-		"next to another with data":            {steps: []types.InitStep{initdb, both}, holds: []string{"cache/rows"}, events: 1},
+		"with data from before":                {steps: []types.InitStep{initdb}, holds: []string{"pg/rows"}, events: 3},
+		"next to another with data":            {steps: []types.InitStep{initdb, both}, holds: []string{"cache/rows"}, events: 5},
 		"older version":                        {steps: []types.InitStep{both}, holds: []string{"pg/rows", "cache/rows"}, older: true},
 		"older version, next to an empty one":  {steps: []types.InitStep{both}, holds: []string{"pg/rows"}, older: true, events: 1},
 		"older version, one mounted read-only": {steps: []types.InitStep{{Name: "all", Image: "x", Command: "x"}}, holds: []string{"pg/rows"}, older: true, events: 1},
@@ -1248,6 +1273,44 @@ func TestFreshVolume_MountedTwiceOnceReadOnly(t *testing.T) {
 	tr.InitCalls = nil
 	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
 	assert.Contains(t, stepNames(tr.InitCalls), "format")
+}
+
+// Two mounts of one directory have one record of what was reported.
+func TestFreshVolume_MountedTwiceWarnsOnce(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	rec := &seenEvents{}
+	c.events = rec
+	f := newFreshVolume(t, ts,
+		types.InitStep{Name: "s1", Image: "x", Command: "x", Volumes: []string{"a"}},
+		types.InitStep{Name: "s2", Image: "x", Command: "x", Volumes: []string{"b", "cache"}})
+	mount := f.inst.Metadata.VolumeMounts[0]
+	f.inst.Metadata.VolumeMounts = nil
+	for name, dir := range map[string]string{"a": "pg", "b": "pg", "cache": "cache"} {
+		mount.Name, mount.SubPath = name, dir
+		f.inst.Metadata.VolumeMounts = append(f.inst.Metadata.VolumeMounts, mount)
+	}
+	f.write("cache/rows")
+	for range 3 {
+		require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+		f.inst.InitStates = nil
+		f.write("pg/rows")
+	}
+	assert.Len(t, rec.all, 1)
+}
+
+// Another instance's step is writing to a directory inside of what this one
+// mounts: that isn't data from before, and the step hasn't been killed.
+func TestFreshVolume_AnotherInstanceIsInitializing(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x"})
+	other := &types.Instance{ID: "db-1", Name: "db-1", Namespace: "default", ServiceID: f.svc.ID, ServiceName: "db", Status: types.InstanceStatusInitializing}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeInstance, "default", other.ID, other))
+	v := f.volume()
+	v.Initializing = map[string]types.VolumeInit{"default/db": {Dirs: map[string]types.DirInit{"pg": {Left: nothingLeft, Running: []string{"db-1"}}}}}
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
+	f.write("pg/half")
+	require.ErrorContains(t, c.runInitSteps(ctx, tr, f.svc, f.inst), "holds what init steps left")
+	assert.Equal(t, []string{"db-1"}, f.volume().Initializing["default/db"].Dirs["pg"].Running)
 }
 
 // forget makes the record what it is while a step runs.
