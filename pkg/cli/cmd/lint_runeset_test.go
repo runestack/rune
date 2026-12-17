@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/fatih/color"
 	"github.com/stretchr/testify/require"
 )
 
@@ -141,26 +143,21 @@ func TestLintRuneset_DoesNotShowValues(t *testing.T) {
 		"casts/a.yaml":     "secret:\n  name: s\n  data:\n    password: {{ values:password }}\n    user: {{ values:user }}\n",
 		"casts/other.yaml": "secret:\n  name: other\n  data:\n    password: {{ values:password }}\n    n: 1\n",
 	})
-	for _, format := range []string{"text", "json"} {
+	oldFormat, oldOut := lintOutputFormat, color.Output
+	t.Cleanup(func() { lintOutputFormat, color.Output = oldFormat, oldOut })
+	for _, lintOutputFormat = range []string{"text", "json"} {
 		for _, set := range [][]string{{"password=@hunter2", "user=u"}, {"password=hunter2", "user=a: b"}} {
-			old := lintOutputFormat
-			lintOutputFormat = format
-			var got map[string][]string
-			var units []lintUnit
-			out := captureStdout(t, func() {
-				units = lintUnits(files, &castOptions{setValues: set})
-				got = lintAll(t, dir, files, &castOptions{setValues: set})
-			})
-			lintOutputFormat = old
-			require.NotEmpty(t, got["casts/a.yaml"])
-			require.NotContains(t, out, "hunter2")
-			for _, u := range units {
-				formatter, _, err := u.lint()
-				require.NoError(t, err)
-				b, err := json.Marshal(formatter.Errors)
-				require.NoError(t, err)
-				require.NotContains(t, string(b), "hunter2")
-			}
+			var shown bytes.Buffer
+			color.Output = &shown
+			shown.WriteString(captureStdout(t, func() {
+				for _, unit := range lintUnits(files, &castOptions{setValues: set}) {
+					formatter, _, err := unit.lint()
+					require.NoError(t, err)
+					require.NoError(t, json.NewEncoder(&shown).Encode(formatter.Errors))
+				}
+			}))
+			require.Contains(t, shown.String(), "failed to parse YAML")
+			require.NotContains(t, shown.String(), "hunter2")
 		}
 	}
 }
