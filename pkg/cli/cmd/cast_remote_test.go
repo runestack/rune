@@ -508,6 +508,7 @@ func TestResolveCastSource_HidesWhatMayHoldCredentials(t *testing.T) {
 	for _, source := range []string{
 		"hunter2@github.com/org/repo", "host/a.runeset.tgz?token=hunter2", "//user:hunter2@host/a.runeset.tgz",
 		" https://user:hunter2@host/a.runeset.tgz", "user:hunter2@host/a.yaml", "host?hunter2/[",
+		"host/app.runeset.tgz#token=hunter2", "user:hunter2%40host/app.yaml", "github.com/user:hunter2@org/repo",
 	} {
 		for _, args := range [][]string{{source}, {source, "b.yaml"}, {"b.yaml", source}} {
 			_, err := resolveCastSource(args, &castOptions{releaseName: "app"})

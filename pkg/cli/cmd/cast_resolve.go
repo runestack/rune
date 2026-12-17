@@ -207,13 +207,16 @@ func refuseOtherURLs(source string) error {
 	if scheme := urlScheme.FindString(source); scheme != "" {
 		return fmt.Errorf("unsupported source %q: a URL must start with https://", scheme+"…")
 	}
-	if strings.HasPrefix(source, "github.com/") || !strings.ContainsAny(source, "@?") {
+	if beforeAt, _, _ := strings.Cut(source, "@"); strings.HasPrefix(source, "github.com/") && !strings.Contains(beforeAt, ":") {
+		return nil
+	}
+	if !strings.ContainsAny(source, "@?#%") {
 		return nil
 	}
 	if files, err := filepath.Glob(source); err == nil && len(files) > 0 {
 		return nil
 	}
-	return errors.New("source not found. It isn't shown here, because with an @ or ? in it, it could be a URL " +
+	return errors.New("source not found. It isn't shown here, because with an @, ?, # or % in it, it could be a URL " +
 		"with credentials. A URL must start with https://")
 }
 

@@ -239,6 +239,7 @@ func TestRenderer_LimitsOutput(t *testing.T) {
 	}
 	writeFile(t, root, "t10", "")
 	writeFile(t, root, "list", strings.Repeat("x\n", 20))
+	writeFile(t, root, "blank", strings.Repeat("\n", 10<<10))
 	values := map[string]interface{}{
 		"big": strings.Repeat("x", 10<<10), "list": []interface{}{strings.Repeat("y", 10<<10)},
 	}
@@ -248,6 +249,8 @@ func TestRenderer_LimitsOutput(t *testing.T) {
 		"many lines":      strings.Repeat("a: {{ values:big }}\n", 7),
 		"whole nodes":     strings.Repeat("a: {{ values:list }}\n", 7),
 		"indented":        strings.Repeat(" ", 10<<10) + "{{ template: list }}",
+		"blank lines":     strings.Repeat("{{ template: blank }}\n", 7),
+		"indented file":   strings.Repeat(" ", 10<<10) + "a: {{ file: list }}",
 		"file includes":   strings.Repeat("a: {{ file: t10 }}\n", 70),
 	} {
 		r := NewRenderer(root, values, nil)
@@ -258,6 +261,16 @@ func TestRenderer_LimitsOutput(t *testing.T) {
 		if r.written > 2*maxRendered {
 			t.Errorf("%s: wrote %d bytes before it stopped", name, r.written)
 		}
+	}
+
+	shared := map[string]interface{}{"v": strings.Repeat("z", 1<<10)}
+	list := make([]interface{}, 100)
+	for i := range list {
+		list[i] = shared
+	}
+	r := NewRenderer(root, nil, nil)
+	if err := r.RenderValuesMapFixpoint(map[string]interface{}{"list": list}, 3); err == nil || !strings.Contains(err.Error(), "too much text") {
+		t.Errorf("YAML aliases: got error %v", err)
 	}
 	if _, err := NewRenderer(root, values, nil).RenderString(strings.Repeat("a: {{ values:big }}\n", 3)+twice("t8"), 0); err != nil {
 		t.Errorf("within the limit: %v", err)
