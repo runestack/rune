@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/cli/format"
+	"github.com/runestack/rune/pkg/types"
 	"github.com/runestack/rune/pkg/utils"
 	"github.com/spf13/cobra"
 )
@@ -134,6 +137,10 @@ func runScale(cmd *cobra.Command, args []string) error {
 	if _, err := serviceClient.ScaleServiceWithRequest(req); err != nil {
 		return fmt.Errorf("failed to scale service: %w", err)
 	}
+	currentService.Scale = replicas
+	if vols, err := client.NewVolumeClient(apiClient).ListVolumes(scaleNamespace, nil, nil); err == nil {
+		printKeptMounts(os.Stdout, currentService, vols)
+	}
 
 	if scaleDetach {
 		// Fire-and-forget: print a short note and exit.
@@ -149,6 +156,18 @@ func runScale(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	return nil
+}
+
+// printKeptMounts names the volumes of svc that are kept on purpose. Scaling
+// doesn't change that.
+func printKeptMounts(w io.Writer, svc *types.Service, vols []*types.Volume) {
+	for _, m := range svc.MountedVolumes() {
+		for _, v := range vols {
+			if v.Kept != nil && v.Name == m.Name && v.Namespace == m.Namespace {
+				fmt.Fprintf(w, "  %s uses volume %s, which stays kept on purpose (since %s)\n", format.Dim("→"), v, v.Kept.SinceText())
+			}
+		}
+	}
 }
 
 // waitOptions tunes auto-detach heuristics for waitForScalingComplete.

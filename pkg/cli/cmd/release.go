@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -189,10 +190,10 @@ reverse dependency order, then keeps a soft 'uninstalled' tombstone record by
 default (Decision D4) so the release stays visible in 'release list --all' and
 can be reinstalled or rolled back.
 
-  --keep-volumes  keep the release's volumes. Refuses if its services made
-                  volumes that would be destroyed, or if the release is
-                  deleted already. If a delete was interrupted, repeat it
-                  with this flag
+  --keep-volumes  keep all of the release's volumes with their data, whatever
+                  their reclaimPolicy. They stay until a cast that uses them
+                  is deployed, or 'rune volume delete'. If a delete was
+                  interrupted, repeat it with this flag to keep what is left
   --purge         remove the release record entirely (forget it)
 
 Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
@@ -212,7 +213,8 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 				return err
 			}
 			defer api.Close()
-			if err := client.NewReleaseClient(api).DeleteRelease(ns, name, keepVolumes, purge); err != nil {
+			kept, marked, err := client.NewReleaseClient(api).DeleteRelease(ns, name, keepVolumes, purge)
+			if err != nil {
 				return err
 			}
 			if purge {
@@ -220,14 +222,30 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 			} else {
 				fmt.Printf("Release %s/%s uninstalled (tombstone retained; use --purge to forget)\n", ns, name)
 			}
+			printKeptVolumes(os.Stdout, kept, marked)
 			return nil
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
-	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Keep the release's volumes, or refuse if that isn't possible")
+	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Keep the release's volumes with their data, whatever their reclaimPolicy")
 	cmd.Flags().BoolVar(&purge, "purge", false, "Remove the release record entirely")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm destructive operation")
 	return cmd
+}
+
+// printKeptVolumes names the volumes that a delete left. marked says if it was
+// told to keep all, and would name them.
+func printKeptVolumes(w io.Writer, kept []*types.Volume, marked bool) {
+	if len(kept) == 0 {
+		if marked {
+			fmt.Fprintln(w, "It had no volumes to keep.")
+		}
+		return
+	}
+	fmt.Fprintln(w, "These volumes are kept, with their data, until a cast that uses them is deployed or you delete them with 'rune volume delete':")
+	for _, v := range kept {
+		fmt.Fprintf(w, "  - %s (kept since %s)\n", v, v.Kept.SinceText())
+	}
 }
 
 // --- rollback (wired to the server stub) ---

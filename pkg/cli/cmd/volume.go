@@ -114,42 +114,6 @@ func newVolumeGetCmd() *cobra.Command {
 	return cmd
 }
 
-// --- delete ---
-
-func newVolumeDeleteCmd() *cobra.Command {
-	var ns string
-	var force bool
-	cmd := &cobra.Command{
-		Use:     "delete <name>",
-		Aliases: []string{"remove", "rm"},
-		Short:   "Delete a volume by name",
-		Long: `Delete the named Volume row. The driver's reclaimPolicy then determines
-whether the underlying storage is destroyed (delete) or left in place
-(retain). Operator-owned volumes (no OwnerService) follow the row's own
-reclaimPolicy.
-
-Deleting unmounts the volume, so it is refused while an instance that may
-be running uses it. Pass --force to delete it anyway (data-loss risk).`,
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ns = effectiveCmdNS(ns)
-			api, err := newAPIClient("", "")
-			if err != nil {
-				return err
-			}
-			defer api.Close()
-			if err := client.NewVolumeClient(api).DeleteVolume(ns, args[0], force); err != nil {
-				return err
-			}
-			fmt.Printf("Volume %s/%s deleted\n", ns, args[0])
-			return nil
-		},
-	}
-	cmd.Flags().StringVarP(&ns, "namespace", "n", "default", "Namespace")
-	cmd.Flags().BoolVar(&force, "force", false, "Delete even while an instance uses the volume (data-loss risk)")
-	return cmd
-}
-
 // --- detach ---
 
 func newVolumeDetachCmd() *cobra.Command {
@@ -315,6 +279,9 @@ func renderVolume(v *types.Volume, format string) error {
 		fmt.Fprintf(w, "Size:\t%s\n", emptyDash(v.Size))
 		fmt.Fprintf(w, "AccessMode:\t%s\n", emptyDash(string(v.AccessMode)))
 		fmt.Fprintf(w, "ReclaimPolicy:\t%s\n", emptyDash(string(v.ReclaimPolicy)))
+		if v.Kept != nil {
+			fmt.Fprintf(w, "Kept:\ton purpose since %s; reclaimPolicy without that: %s\n", v.Kept.SinceText(), emptyDash(string(v.Kept.ReclaimPolicy)))
+		}
 		fmt.Fprintf(w, "Status:\t%s\n", v.Status)
 		if v.StatusReason != "" {
 			fmt.Fprintf(w, "Reason:\t%s\n", v.StatusReason)

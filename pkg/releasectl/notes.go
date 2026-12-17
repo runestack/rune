@@ -138,8 +138,9 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 			// An empty class means the default, which the volume records
 			// under its resolved name.
 			classDiffers := m.ClaimTemplate.StorageClassName != "" && v.StorageClassName != m.ClaimTemplate.StorageClassName
+			// A kept volume takes the template's policy.
 			if classDiffers || v.AccessMode != m.ClaimTemplate.AccessMode ||
-				v.ReclaimPolicy != m.ClaimTemplate.ReclaimPolicy || !maps.Equal(v.Parameters, m.ClaimTemplate.Parameters) {
+				(v.Kept == nil && v.ReclaimPolicy != m.ClaimTemplate.ReclaimPolicy) || !maps.Equal(v.Parameters, m.ClaimTemplate.Parameters) {
 				otherDiff = true
 			}
 		}

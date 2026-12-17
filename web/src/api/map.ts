@@ -262,6 +262,7 @@ export function mapVolume(v: PbVolume): Volume {
     svc: v.ownerService || v.boundClaim || "—",
     mode,
     age: ageFrom(v.createdAt),
+    keptSince: v.kept?.since ?? "",
   };
 }
 

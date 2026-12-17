@@ -108,6 +108,8 @@ export interface Volume {
   svc: string;
   mode: string;
   age: string;
+  // When it was marked as kept on purpose, or empty.
+  keptSince: string;
 }
 export interface StorageClass {
   name: string;

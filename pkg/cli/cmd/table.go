@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -443,12 +444,17 @@ func (t *ResourceTable) RenderVolumes(volumes []*types.Volume) error {
 		return nil
 	}
 
+	anyKept := slices.ContainsFunc(volumes, func(v *types.Volume) bool { return v.Kept != nil })
+
 	// Set default headers if not provided
 	if len(t.Headers) == 0 {
 		if t.AllNamespaces {
 			t.Headers = []string{"NAMESPACE", "NAME", "STATUS", "CLASS", "SIZE", "ACCESS", "BOUND", "AGE"}
 		} else {
 			t.Headers = []string{"NAME", "STATUS", "CLASS", "SIZE", "ACCESS", "BOUND", "AGE"}
+		}
+		if anyKept {
+			t.Headers = append(t.Headers, "KEPT SINCE")
 		}
 	}
 
@@ -494,6 +500,13 @@ func (t *ResourceTable) RenderVolumes(volumes []*types.Volume) error {
 				bound,
 				age,
 			}
+		}
+		if anyKept {
+			kept := "-"
+			if volume.Kept != nil {
+				kept = volume.Kept.SinceText()
+			}
+			row = append(row, kept)
 		}
 		rows = append(rows, row)
 	}

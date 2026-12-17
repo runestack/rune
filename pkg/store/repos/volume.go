@@ -110,8 +110,8 @@ func (r *VolumeRepo) ListAll(ctx context.Context) ([]*types.Volume, error) {
 	return out, nil
 }
 
-// Update writes an updated Volume, preserving CreatedAt/ID and refreshing
-// UpdatedAt.
+// Update writes an updated Volume, preserving CreatedAt/ID and the mark of a
+// kept volume, and refreshing UpdatedAt.
 func (r *VolumeRepo) Update(ctx context.Context, v *types.Volume, opts ...store.UpdateOption) error {
 	if v == nil || v.Namespace == "" || v.Name == "" {
 		return fmt.Errorf("volume: namespace and name are required")
@@ -138,6 +138,7 @@ func (r *VolumeRepo) Update(ctx context.Context, v *types.Volume, opts ...store.
 		}
 		v.CreatedAt = stored.CreatedAt
 		v.UpdatedAt = time.Now()
+		types.CarryVolumeKept(&stored, v)
 		stored = *v
 		return nil
 	}, opts...)
@@ -212,6 +213,47 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	}
 	return err
+}
+
+// Keep marks the volume as kept on purpose, unless it is already, and returns it
+// as stored.
+func (r *VolumeRepo) Keep(ctx context.Context, namespace, name string) (*types.Volume, error) {
+	return r.change(ctx, namespace, name, func(stored *types.Volume) error {
+		if !stored.Keep(time.Now()) {
+			return store.ErrSkipUpdate
+		}
+		return nil
+	})
+}
+
+// EndKeep removes the mark of a kept volume. If policy is set, it replaces the
+// volume's own.
+func (r *VolumeRepo) EndKeep(ctx context.Context, namespace, name string, policy types.ReclaimPolicy) error {
+	_, err := r.change(ctx, namespace, name, func(stored *types.Volume) error {
+		if stored.Kept == nil {
+			return store.ErrSkipUpdate
+		}
+		stored.EndKeep()
+		if policy != "" {
+			stored.ReclaimPolicy = policy
+		}
+		stored.UpdatedAt = time.Now()
+		return nil
+	})
+	return err
+}
+
+func (r *VolumeRepo) change(ctx context.Context, namespace, name string, mutate func(*types.Volume) error) (*types.Volume, error) {
+	var stored types.Volume
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeVolume, namespace, name, &stored, func() error {
+		entered = true
+		return mutate(&stored)
+	})
+	if err != nil && !entered && errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return &stored, err
 }
 
 // Delete removes a Volume row. The orchestrator's VolumeController watches

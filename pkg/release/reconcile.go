@@ -46,7 +46,10 @@ type ReleaseSpec struct {
 	// RollbackOf is the revision this cast restores, or 0.
 	RollbackOf int
 	Resources  []DesiredResource
-	Options    Options
+	// Mounts lists the volumes that each service mounts, by the service's key.
+	// Only planning needs it: a cast has the services themselves.
+	Mounts  map[string][]types.OwnerRef
+	Options Options
 
 	// Expected is the plan the caller was shown, or nil. Prepare returns
 	// ErrPlanChanged if its own plan is not the same.
@@ -63,6 +66,20 @@ type ReleaseSpec struct {
 	// The release is still recorded `failed` (the rollback is noted in the
 	// cause); the default (false) keeps today's leave-as-failed behavior.
 	Atomic bool
+}
+
+// Mounts lists the volumes that each of services mounts, by the service's key.
+func Mounts(services map[string]*types.Service) map[string][]types.OwnerRef {
+	out := map[string][]types.OwnerRef{}
+	for key, svc := range services {
+		if svc == nil {
+			continue
+		}
+		for _, v := range svc.MountedVolumes() {
+			out[key] = append(out[key], v.Ref())
+		}
+	}
+	return out
 }
 
 // Applier executes individual plan actions against the cluster. Implemented

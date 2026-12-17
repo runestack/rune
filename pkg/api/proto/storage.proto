@@ -128,6 +128,17 @@ message Volume {
   // spec size when the driver cannot report it).
   uint64 used_bytes = 20;
   uint64 capacity_bytes = 21;
+
+  // Set while the volume is kept on purpose. Ignored on writes.
+  VolumeKept kept = 22;
+}
+
+// VolumeKept is the mark on a volume that is kept on purpose: until a cast that
+// uses it is deployed, or someone deletes it by name.
+message VolumeKept {
+  string since = 1;
+  // The volume's own reclaim policy, which applies again without the mark.
+  string reclaim_policy = 2;
 }
 
 message CreateVolumeRequest {
@@ -151,6 +162,12 @@ message DeleteVolumeRequest {
   string name = 1;
   string namespace = 2;
   bool force = 3;
+  // Someone confirmed that a volume that is kept on purpose may go. Without it,
+  // the server refuses, also with force.
+  bool confirm_kept = 4;
+  // Deletes only the record, whatever the reclaim policy. Servers whose
+  // VolumeResponse lacks can_abandon_storage ignore it.
+  bool abandon_storage = 5;
 }
 
 message ListVolumesRequest {
@@ -163,6 +180,8 @@ message ListVolumesRequest {
 message VolumeResponse {
   Volume volume = 1;
   Status status = 2;
+  // GetVolume sets it if this server knows DeleteVolumeRequest.abandon_storage.
+  bool can_abandon_storage = 3;
 }
 
 message ListVolumesResponse {

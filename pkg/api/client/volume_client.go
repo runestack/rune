@@ -2,6 +2,7 @@
 package client
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -78,12 +79,32 @@ func (c *VolumeClient) UpdateVolume(v *types.Volume) error {
 	return nil
 }
 
-// DeleteVolume deletes a volume. Without force the server refuses while an
-// instance uses it.
-func (c *VolumeClient) DeleteVolume(namespace, name string, force bool) error {
+// DeleteVolumeOptions tune the delete of a volume.
+type DeleteVolumeOptions struct {
+	// Force deletes it even while an instance uses it.
+	Force bool
+	// ConfirmKept deletes it even if it is kept on purpose.
+	ConfirmKept bool
+	// AbandonStorage deletes only the record, whatever the reclaim policy.
+	AbandonStorage bool
+}
+
+// DeleteVolume deletes a volume. The server refuses what opts don't allow.
+func (c *VolumeClient) DeleteVolume(namespace, name string, opts DeleteVolumeOptions) error {
 	ctx, cancel := c.client.Context()
 	defer cancel()
-	resp, err := c.svc.DeleteVolume(ctx, &generated.DeleteVolumeRequest{Name: name, Namespace: namespace, Force: force})
+	if opts.AbandonStorage {
+		resp, err := c.svc.GetVolume(ctx, &generated.GetVolumeRequest{Name: name, Namespace: namespace})
+		if err != nil {
+			return convertGRPCError("get volume", err)
+		}
+		if !resp.CanAbandonStorage {
+			return errors.New("nothing was deleted: this server is too old to leave the storage of a deleted volume")
+		}
+	}
+	resp, err := c.svc.DeleteVolume(ctx, &generated.DeleteVolumeRequest{
+		Name: name, Namespace: namespace, Force: opts.Force, ConfirmKept: opts.ConfirmKept, AbandonStorage: opts.AbandonStorage,
+	})
 	if err != nil {
 		return convertGRPCError("delete volume", err)
 	}
@@ -170,6 +191,9 @@ func VolumeToProto(v *types.Volume) *generated.Volume {
 		CreatedAt:        v.CreatedAt.Format(time.RFC3339),
 		UpdatedAt:        v.UpdatedAt.Format(time.RFC3339),
 	}
+	if v.Kept != nil {
+		out.Kept = &generated.VolumeKept{Since: v.Kept.Since.Format(time.RFC3339), ReclaimPolicy: string(v.Kept.ReclaimPolicy)}
+	}
 	if v.SnapshotSchedule != nil {
 		ret := v.SnapshotSchedule.Retention
 		if ret < 0 {
@@ -207,6 +231,10 @@ func ProtoToVolume(p *generated.Volume) *types.Volume {
 		Status:           types.VolumeStatus(p.Status),
 		StatusReason:     p.StatusReason,
 		Message:          p.Message,
+	}
+	if p.Kept != nil {
+		v.Kept = &types.VolumeKept{ReclaimPolicy: types.ReclaimPolicy(p.Kept.ReclaimPolicy)}
+		v.Kept.Since, _ = time.Parse(time.RFC3339, p.Kept.Since)
 	}
 	if t, err := time.Parse(time.RFC3339, p.CreatedAt); err == nil {
 		v.CreatedAt = t

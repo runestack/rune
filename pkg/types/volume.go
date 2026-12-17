@@ -90,6 +90,11 @@ type Volume struct {
 	// volume only. Empty defers to the StorageClass.
 	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
 
+	// Kept is set while the volume is kept on purpose, e.g. by 'rune release
+	// delete --keep-volumes': until a cast that uses it is deployed, or someone
+	// deletes it by name. Whatever else deletes volumes leaves it alone.
+	Kept *VolumeKept `json:"kept,omitempty" yaml:"kept,omitempty"`
+
 	// Parameters are driver-specific overrides merged on top of
 	// StorageClass.Parameters. Example: hostPath for the local-host driver.
 	Parameters map[string]string `json:"parameters,omitempty" yaml:"parameters,omitempty"`
@@ -171,6 +176,90 @@ type Volume struct {
 
 	// Last update timestamp.
 	UpdatedAt time.Time `json:"updatedAt" yaml:"updatedAt"`
+}
+
+// VolumeKept is the mark on a volume that is kept on purpose.
+type VolumeKept struct {
+	Since time.Time `json:"since" yaml:"since"`
+
+	// ReclaimPolicy is the volume's own, which applies again without the mark.
+	// With it, Volume.ReclaimPolicy is retain, for versions that don't know the
+	// mark.
+	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
+}
+
+// SinceText is Since as messages give it.
+func (k *VolumeKept) SinceText() string { return k.Since.UTC().Format("2006-01-02 15:04 UTC") }
+
+// Keep marks v as kept on purpose, and reports whether it wasn't already.
+func (v *Volume) Keep(at time.Time) bool {
+	if v.Kept != nil {
+		return false
+	}
+	v.Kept = &VolumeKept{Since: at, ReclaimPolicy: v.ReclaimPolicy}
+	v.ReclaimPolicy = ReclaimPolicyRetain
+	if v.Status == VolumeStatusReleased { // about to be deleted, which the mark stops
+		v.Status = VolumeStatusPending
+		if v.Handle != "" {
+			v.Status = VolumeStatusAvailable
+		}
+		v.StatusReason, v.Message = "", ""
+	}
+	v.UpdatedAt = at
+	return true
+}
+
+// EndKeep removes the mark, after which the volume's own reclaim policy applies.
+func (v *Volume) EndKeep() {
+	if v.Kept != nil {
+		v.ReclaimPolicy, v.Kept = v.Kept.ReclaimPolicy, nil
+	}
+}
+
+// OwnReclaimPolicy is the reclaim policy that v has without the mark.
+func (v *Volume) OwnReclaimPolicy() ReclaimPolicy {
+	if v.Kept != nil {
+		return v.Kept.ReclaimPolicy
+	}
+	return v.ReclaimPolicy
+}
+
+// ClaimTemplateVolumeName names the volume that a replica of service makes from
+// the claimTemplate of a mount, or finds again.
+func ClaimTemplateVolumeName(mount, service string, ordinal int) string {
+	return fmt.Sprintf("%s-%s-%d", mount, service, ordinal)
+}
+
+// ServiceVolume is a volume that a service mounts.
+type ServiceVolume struct {
+	Namespace, Name string
+	// Template is what it is made from, or nil for a claim.
+	Template *VolumeClaimTemplate
+}
+
+// Ref points to the volume.
+func (v ServiceVolume) Ref() OwnerRef {
+	return OwnerRef{ResourceType: ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
+}
+
+// MountedVolumes lists the volumes that s mounts at its scale.
+func (s *Service) MountedVolumes() []ServiceVolume {
+	var out []ServiceVolume
+	if s.Scale < 1 {
+		return nil
+	}
+	for _, m := range s.Volumes {
+		switch {
+		case m.ClaimTemplate != nil:
+			for i := range s.Scale {
+				out = append(out, ServiceVolume{NS(s.Namespace), ClaimTemplateVolumeName(m.Name, s.Name, i), m.ClaimTemplate})
+			}
+		case m.Claim != nil:
+			ns, name := m.Claim.Volume(s.Namespace)
+			out = append(out, ServiceVolume{NS(ns), name, nil})
+		}
+	}
+	return out
 }
 
 // GetID implements NamespacedResource.
@@ -308,6 +397,14 @@ type VolumeClaim struct {
 	// Name is the bare name (resolved in the service's namespace) or
 	// "<namespace>/<name>" for cross-namespace claims.
 	Name string `json:"name" yaml:"name"`
+}
+
+// Volume names the claimed volume, for a service in namespace ns.
+func (c *VolumeClaim) Volume(ns string) (namespace, name string) {
+	if before, after, ok := strings.Cut(c.Name, "/"); ok && before != "" {
+		return before, after
+	}
+	return ns, c.Name
 }
 
 // VolumeClaimTemplate causes the controller to auto-provision one Volume per
@@ -571,6 +668,7 @@ func ValidateProcessRuntimeVolumes(owner string, runtime RuntimeType, vols []Vol
 //   - OwnedBy is the release-ownership stamp; a direct client write must not
 //     claim release ownership. The release applier re-stamps it after these
 //     helpers run.
+//   - Kept protects the volume's data, so only the commands for it end it.
 //   - The binding and driver-output fields travel with them.
 //
 // Timestamps are handled by the repo (CreatedAt stamped unconditionally on
@@ -595,6 +693,7 @@ func ZeroServerOwnedVolumeFields(v *Volume) {
 	v.InitializedFor = nil
 	v.Initializing = nil
 	v.InitReported = nil
+	v.Kept = nil
 	v.OwnedBy = nil
 }
 
@@ -620,6 +719,21 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 	v.Initializing = stored.Initializing
 	v.InitReported = stored.InitReported
 	v.OwnedBy = stored.OwnedBy
+	CarryVolumeKept(stored, v)
+}
+
+// CarryVolumeKept copies the mark from the stored volume onto an incoming
+// update. The update's reclaim policy then applies once the mark is gone.
+func CarryVolumeKept(stored, v *Volume) {
+	policy := v.ReclaimPolicy
+	if v.Kept != nil && policy == ReclaimPolicyRetain { // v was read while kept
+		policy = v.Kept.ReclaimPolicy
+	}
+	v.Kept, v.ReclaimPolicy = nil, policy
+	if stored.Kept != nil {
+		v.Kept = &VolumeKept{Since: stored.Kept.Since, ReclaimPolicy: policy}
+		v.ReclaimPolicy = ReclaimPolicyRetain
+	}
 }
 
 // ErrStorageClassImmutable is what a write gets for changing the storage class

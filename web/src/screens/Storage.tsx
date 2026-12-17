@@ -31,7 +31,9 @@ export function Storage() {
             <tbody>
               {shownVolumes.map((v) => (
                 <tr key={`${v.ns}/${v.name}`}>
-                  <td><div className="cell-name"><Icon name="storage" size={15} style={{ color: "var(--text-3)" }} />{v.name}</div></td>
+                  <td><div className="cell-name"><Icon name="storage" size={15} style={{ color: "var(--text-3)" }} />{v.name}
+                    {v.keptSince && <span title={`Kept on purpose since ${v.keptSince}, until a cast that uses it is deployed or it is deleted by name`}><Tag>kept</Tag></span>}
+                  </div></td>
                   <td><Tag>{v.ns}</Tag></td>
                   <td className="cell-sub">{v.svc}</td>
                   <td className="num">{v.size}</td>

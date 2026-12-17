@@ -1,0 +1,57 @@
+package repos
+
+import (
+	"context"
+	"testing"
+
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/require"
+)
+
+func TestVolumeRepo_Keep(t *testing.T) {
+	ctx := context.Background()
+	r := NewVolumeRepo(store.NewTestStore())
+	require.NoError(t, r.Create(ctx, &types.Volume{Name: "data", Namespace: "default", StorageClassName: "a", ReclaimPolicy: types.ReclaimPolicyDelete}))
+	get := func() *types.Volume {
+		t.Helper()
+		v, err := r.Get(ctx, "default", "data")
+		require.NoError(t, err)
+		return v
+	}
+
+	kept, err := r.Keep(ctx, "default", "data")
+	require.NoError(t, err)
+	require.NotNil(t, kept.Kept)
+	first := get()
+	require.Equal(t, types.ReclaimPolicyRetain, first.ReclaimPolicy)
+	require.Equal(t, types.ReclaimPolicyDelete, first.Kept.ReclaimPolicy)
+	again, err := r.Keep(ctx, "default", "data")
+	require.NoError(t, err)
+	require.True(t, again.Kept.Since.Equal(first.Kept.Since))
+
+	// No write to the volume ends it.
+	write := *first
+	write.Kept, write.ReclaimPolicy, write.Size = nil, types.ReclaimPolicyDelete, "2Gi"
+	require.NoError(t, r.Update(ctx, &write))
+	require.NotNil(t, get().Kept)
+	write = *first
+	write.Kept, write.ReclaimPolicy = nil, types.ReclaimPolicyDelete
+	require.NoError(t, r.UpdateIf(ctx, &write, func(*types.Volume) error { return nil }))
+	require.NotNil(t, get().Kept)
+	require.Equal(t, types.ReclaimPolicyRetain, get().ReclaimPolicy)
+
+	require.NoError(t, r.EndKeep(ctx, "default", "data", ""))
+	require.Nil(t, get().Kept)
+	require.Equal(t, types.ReclaimPolicyDelete, get().ReclaimPolicy)
+	require.NoError(t, r.EndKeep(ctx, "default", "data", types.ReclaimPolicyRetain))
+	require.Equal(t, types.ReclaimPolicyDelete, get().ReclaimPolicy, "only a kept volume takes the policy")
+	_, err = r.Keep(ctx, "default", "data")
+	require.NoError(t, err)
+	require.NoError(t, r.EndKeep(ctx, "default", "data", types.ReclaimPolicyRetain))
+	require.Equal(t, types.ReclaimPolicyRetain, get().ReclaimPolicy)
+
+	_, err = r.Keep(ctx, "default", "none")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	require.ErrorIs(t, r.EndKeep(ctx, "default", "none", ""), store.ErrNotFound)
+}

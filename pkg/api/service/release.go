@@ -137,7 +137,9 @@ func (s *ReleaseService) GetRelease(ctx context.Context, req *generated.GetRelea
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "get release: %v", err)
 	}
-	return &generated.ReleaseResponse{Release: toProtoRelease(rel), Status: &generated.Status{Code: int32(codes.OK)}}, nil
+	return &generated.ReleaseResponse{
+		Release: toProtoRelease(rel), Status: &generated.Status{Code: int32(codes.OK)}, CanKeepVolumes: true,
+	}, nil
 }
 
 // History returns the revision log of a release, newest first.
@@ -220,13 +222,21 @@ func (s *ReleaseService) releaseAtRevision(ctx context.Context, namespace, name 
 }
 
 // DeleteRelease uninstalls a release (soft by default, --purge to forget — D4).
-func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.DeleteReleaseRequest) (*generated.Status, error) {
+func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.DeleteReleaseRequest) (*generated.DeleteReleaseResponse, error) {
 	if req == nil || req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
+	out := &generated.DeleteReleaseResponse{Code: int32(codes.OK)}
 	err := s.ctl.Uninstall(ctx, req.Namespace, req.Name, releasectl.UninstallOptions{
 		KeepVolumes: req.GetKeepVolumes(),
 		Purge:       req.GetPurge(),
+		OnKept: func(vols []*types.Volume) {
+			for _, v := range vols {
+				out.KeptVolumes = append(out.KeptVolumes, &generated.KeptVolume{
+					Namespace: v.Namespace, Name: v.Name, Since: v.Kept.Since.Format(time.RFC3339),
+				})
+			}
+		},
 	})
 	if err != nil {
 		if authz.IsDenied(err) {
@@ -240,7 +250,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		}
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}
-	return &generated.Status{Code: int32(codes.OK)}, nil
+	return out, nil
 }
 
 // Rollback rolls a release forward to a prior revision.
@@ -282,6 +292,15 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 	}
 	for _, ref := range p.GetResources() {
 		spec.Resources = append(spec.Resources, release.DesiredResource{Ref: protoToOwnerRef(ref)})
+	}
+	for _, m := range p.GetMounts() {
+		if spec.Mounts == nil {
+			spec.Mounts = map[string][]types.OwnerRef{}
+		}
+		for _, v := range m.GetVolumes() {
+			key := protoToOwnerRef(m.GetService()).Key()
+			spec.Mounts[key] = append(spec.Mounts[key], protoToOwnerRef(v))
+		}
 	}
 	return spec, nil
 }

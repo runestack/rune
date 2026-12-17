@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -92,6 +93,7 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 		}
 		fmt.Fprintln(w, "  pass --adopt to take ownership.")
 	}
+	printPlanNotes(w, plan)
 	return destructive
 }
 
@@ -111,6 +113,28 @@ func printPlanNotes(w io.Writer, plan *client.Plan) {
 			fmt.Fprintf(w, "  %s %s/%s: %s\n", format.Dim("⚠"), ch.ResourceType, ch.Name, n)
 		}
 	}
+}
+
+// withoutNotes returns plan without the notes that shown, an earlier version of
+// it, already had.
+func withoutNotes(plan, shown *client.Plan) *client.Plan {
+	if plan == nil || shown == nil {
+		return plan
+	}
+	seen := map[string]bool{}
+	for _, ch := range shown.Changes {
+		for _, n := range ch.Notes {
+			seen[ch.ResourceType+"/"+ch.Namespace+"/"+ch.Name+"/"+n] = true
+		}
+	}
+	out := *plan
+	out.Changes = slices.Clone(plan.Changes)
+	for i, ch := range out.Changes {
+		out.Changes[i].Notes = slices.DeleteFunc(slices.Clone(ch.Notes), func(n string) bool {
+			return seen[ch.ResourceType+"/"+ch.Namespace+"/"+ch.Name+"/"+n]
+		})
+	}
+	return &out
 }
 
 // classSuffix preserves "storageclass" display for the storage_class type.
