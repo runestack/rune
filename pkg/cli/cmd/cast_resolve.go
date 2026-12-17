@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -231,8 +232,12 @@ func resolveRunesetDir(root string, opts *castOptions) (*resolvedCast, error) {
 	}, nil
 }
 
-func resolveRemoteArchive(url string, opts *castOptions) (*resolvedCast, error) {
-	tmpFile, err := downloadRunesetArchive(url)
+func resolveRemoteArchive(location string, opts *castOptions) (*resolvedCast, error) {
+	u, err := url.Parse(location)
+	if err != nil {
+		return nil, err
+	}
+	tmpFile, err := downloadRunesetArchive(location)
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +252,9 @@ func resolveRemoteArchive(url string, opts *castOptions) (*resolvedCast, error) 
 		return nil, err
 	}
 	rc.source.Type = types.RunesetSourceTypeRemoteArchive
-	rc.source.Location = url
+	// The release records this, and anyone who can see the release can see it.
+	u.User = nil
+	rc.source.Location = u.String()
 	rc.cleanup = func() { _ = os.RemoveAll(tmpDir) }
 	return rc, nil
 }
@@ -268,20 +275,24 @@ func resolvePackageArchive(path string, opts *castOptions) (*resolvedCast, error
 	return rc, nil
 }
 
-func resolveGitHub(ref string, opts *castOptions) (*resolvedCast, error) {
-	root, err := resolveGitHubRuneset(ref)
+func resolveGitHub(source string, opts *castOptions) (*resolvedCast, error) {
+	gh, err := parseGitHubSource(source)
+	if err != nil {
+		return nil, err
+	}
+	root, tmpDir, err := gh.fetch()
 	if err != nil {
 		return nil, err
 	}
 	rc, err := resolveRunesetDir(root, opts)
 	if err != nil {
-		_ = os.RemoveAll(root)
+		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	rc.source.Type = types.RunesetSourceTypeGitHub
-	rc.source.Location = ref
-	rc.source.Ref = githubRef(ref)
-	rc.cleanup = func() { _ = os.RemoveAll(root) }
+	rc.source.Location = source
+	rc.source.Ref = gh.ref
+	rc.cleanup = func() { _ = os.RemoveAll(tmpDir) }
 	return rc, nil
 }
 
@@ -305,14 +316,4 @@ func resolveInlineFiles(args []string, name string, derived bool, opts *castOpti
 		},
 		inlineFiles: files,
 	}, nil
-}
-
-// githubRef extracts the ref portion (after @) of a github shorthand, defaulting
-// to main — mirrors resolveGitHubRuneset's parsing so the recorded source is
-// reproducible.
-func githubRef(ref string) string {
-	if i := strings.LastIndex(ref, "@"); i >= 0 && i+1 < len(ref) {
-		return ref[i+1:]
-	}
-	return "main"
 }

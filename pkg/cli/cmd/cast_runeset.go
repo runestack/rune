@@ -3,6 +3,7 @@ package cmd
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -517,8 +518,22 @@ func extractRunesetArchive(archivePath string) (string, error) {
 	return tmpDir, nil
 }
 
-func downloadRunesetArchive(url string) (string, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
+// httpsOnly refuses a redirect to plain http, which cast doesn't accept as a
+// source either: anyone on the way could change the package.
+func httpsOnly(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing to be redirected from https to %s", req.URL.Scheme)
+	}
+	return nil
+}
+
+// downloadRunesetArchive saves the archive at url to a temp file, which the
+// caller removes.
+func downloadRunesetArchive(url string) (path string, err error) {
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: httpsOnly}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return "", err
@@ -539,56 +554,80 @@ func downloadRunesetArchive(url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer tmpFile.Close()
-	// Use io.CopyN with size limit to prevent decompression bombs
-	if _, err := io.CopyN(tmpFile, resp.Body, utils.MAX_FILE_SIZE); err != nil {
-		return "", err
+	defer func() {
+		err = errors.Join(err, tmpFile.Close())
+		if err != nil {
+			_ = os.Remove(tmpFile.Name())
+		}
+	}()
+	if err := copyAtMost(tmpFile, resp.Body, utils.MAX_FILE_SIZE); err != nil {
+		return "", fmt.Errorf("download failed: %w", err)
 	}
 	return tmpFile.Name(), nil
 }
 
-// resolveGitHubRuneset supports github.com/org/repo/path@ref or full URLs returning archives.
-// It downloads the tarball for the given ref and extracts the specified subdirectory.
-func resolveGitHubRuneset(ref string) (string, error) {
-	// Expected form: github.com/org/repo/path/to/runeset@ref
-	parts := strings.Split(ref, "@")
-	repoPath := parts[0]
-	refName := "main"
-	if len(parts) > 1 && parts[1] != "" {
-		refName = parts[1]
-	}
-	segments := strings.Split(repoPath, "/")
-	if len(segments) < 3 {
-		return "", fmt.Errorf("invalid github ref: %s (expected github.com/org/repo/path@ref)", ref)
-	}
-	org := segments[1]
-	repo := segments[2]
-	subdir := ""
-	if len(segments) > 3 {
-		subdir = strings.Join(segments[3:], "/")
-	}
-
-	archiveURL := fmt.Sprintf("https://codeload.github.com/%s/%s/tar.gz/%s", org, repo, refName)
-	tmp, err := downloadRunesetArchive(archiveURL)
+// copyAtMost copies src to dst, and fails if src has more than limit bytes.
+func copyAtMost(dst io.Writer, src io.Reader, limit int64) error {
+	n, err := io.Copy(dst, io.LimitReader(src, limit+1))
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer os.Remove(tmp)
+	if n > limit {
+		return fmt.Errorf("larger than the limit of %d bytes", limit)
+	}
+	return nil
+}
 
-	root, err := extractRunesetArchive(tmp)
-	if err != nil {
-		return "", err
+// githubSource is a runeset in a GitHub repository, written as
+// github.com/org/repo/path@ref, with or without https:// in front.
+type githubSource struct {
+	org, repo, path, ref string
+}
+
+func parseGitHubSource(source string) (githubSource, error) {
+	location, ref, _ := strings.Cut(strings.TrimPrefix(source, "https://"), "@")
+	if ref == "" {
+		ref = "main"
 	}
-	entries, _ := os.ReadDir(root)
-	if len(entries) == 1 && entries[0].IsDir() {
+	parts := strings.SplitN(location, "/", 4)
+	if len(parts) < 3 || parts[0] != "github.com" || parts[1] == "" || parts[2] == "" {
+		return githubSource{}, fmt.Errorf("invalid GitHub source %q (expected github.com/org/repo/path@ref)", source)
+	}
+	gh := githubSource{org: parts[1], repo: parts[2], ref: ref}
+	if len(parts) == 4 {
+		gh.path = parts[3]
+	}
+	return gh, nil
+}
+
+// githubArchives serves repositories as archives. Tests replace it.
+var githubArchives = "https://codeload.github.com"
+
+// fetch downloads the repository into tmpDir, which the caller removes, and
+// returns the runeset's directory in it.
+func (gh githubSource) fetch() (root, tmpDir string, err error) {
+	archive, err := downloadRunesetArchive(fmt.Sprintf("%s/%s/%s/tar.gz/%s", githubArchives, gh.org, gh.repo, gh.ref))
+	if err != nil {
+		return "", "", fmt.Errorf("github.com/%s/%s at %s: %w", gh.org, gh.repo, gh.ref, err)
+	}
+	defer os.Remove(archive)
+
+	tmpDir, err = extractRunesetArchive(archive)
+	if err != nil {
+		return "", "", err
+	}
+	// GitHub puts everything in one directory named after the repo and ref.
+	root = tmpDir
+	if entries, _ := os.ReadDir(root); len(entries) == 1 && entries[0].IsDir() {
 		root = filepath.Join(root, entries[0].Name())
 	}
-	if subdir != "" {
-		root = filepath.Join(root, subdir)
+	root, err = utils.SafePath(root, gh.path)
+	if err == nil && !utils.FileExists(filepath.Join(root, "runeset.yaml")) {
+		err = fmt.Errorf("no runeset.yaml in %q of github.com/%s/%s at %s", "/"+gh.path, gh.org, gh.repo, gh.ref)
 	}
-	if !utils.FileExists(filepath.Join(root, "runeset.yaml")) {
-		_ = os.RemoveAll(root)
-		return "", fmt.Errorf("runeset.yaml not found under %s (check path/ref)", root)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", "", err
 	}
-	return root, nil
+	return root, tmpDir, nil
 }
