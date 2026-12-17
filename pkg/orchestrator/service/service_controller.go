@@ -1030,10 +1030,10 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		}
 		if fresh.Metadata.DeletionTimestamp != nil {
 			joined = true
-			if request.ByRelease || fresh.Metadata.DeletionRequested {
+			if request.ByCast || fresh.Metadata.DeletionRequested {
 				return store.ErrSkipUpdate
 			}
-			// The teardown may be a release's, whose rollback would undo it.
+			// The teardown may be a cast's, whose rollback would undo it.
 			fresh.Metadata.DeletionRequested = true
 			return nil
 		}
@@ -1044,7 +1044,7 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		}
 		now := time.Now()
 		fresh.Metadata.DeletionTimestamp = &now
-		fresh.Metadata.DeletionRequested = !request.ByRelease
+		fresh.Metadata.DeletionRequested = !request.ByCast
 		// The finalizers the reconciler will run, in order, from the spec
 		// being marked: one read earlier may have had no claim template yet.
 		// ServiceDeregister is NOT a finalizer — record removal is the
@@ -1068,8 +1068,8 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		// record it, or failed to.
 	}
 
-	// What the CLI and dashboard poll. Best effort: the service being deleted
-	// is what drives the teardown.
+	// What clients poll. The service being deleted drives the teardown, so it
+	// goes on without one, with the exception below.
 	op := &types.DeletionOperation{
 		ID:             fmt.Sprintf("delete-%s-%s-%d", service.Namespace, service.Name, time.Now().UnixNano()),
 		Namespace:      service.Namespace,
@@ -1083,6 +1083,12 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 	}
 	if err := sc.store.Create(ctx, types.ResourceTypeDeletionOperation, service.Namespace, op.ID, op); err != nil {
 		sc.logger.Error("Failed to store deletion operation", log.Err(err))
+		if joined && !request.ByCast {
+			// Once the service is gone this is the only sign that someone
+			// besides the cast wanted it deleted. Without it the cast's
+			// rollback could bring it back, so don't accept the delete.
+			return nil, fmt.Errorf("failed to record the delete of %s/%s: %w", service.Namespace, service.Name, err)
+		}
 	}
 	sc.rec.SettleDeletionOps(ctx, service.Namespace, service.Name)
 

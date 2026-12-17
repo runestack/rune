@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ func deletionRequested(t *testing.T, st store.Store) bool {
 // service while it exists and on the operation after that.
 func TestDeleteService_JoiningAReleasesTeardownIsRemembered(t *testing.T) {
 	ctx, st, controller := setupPreconditionTest(t)
-	release := &types.DeletionRequest{Namespace: "default", Name: "svc", ByRelease: true}
+	release := &types.DeletionRequest{Namespace: "default", Name: "svc", ByCast: true}
 	operator := &types.DeletionRequest{Namespace: "default", Name: "svc"}
 
 	first, err := controller.DeleteService(ctx, release)
@@ -63,7 +64,7 @@ func TestDeleteService_ADirectDeleteIsRequested(t *testing.T) {
 
 func TestAbandonFinalizers_CountsAsAskingForTheDelete(t *testing.T) {
 	ctx, st, controller := setupPreconditionTest(t)
-	_, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc", ByRelease: true})
+	_, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc", ByCast: true})
 	require.NoError(t, err)
 	var svc types.Service
 	require.NoError(t, st.UpdateFunc(ctx, types.ResourceTypeService, "default", "svc", &svc, func() error {
@@ -79,10 +80,14 @@ func TestAbandonFinalizers_CountsAsAskingForTheDelete(t *testing.T) {
 type slowOps struct {
 	*store.TestStore
 	beforeCreate func()
+	refuse       error
 }
 
 func (s *slowOps) Create(ctx context.Context, rt types.ResourceType, ns, name string, v interface{}) error {
 	if rt == types.ResourceTypeDeletionOperation {
+		if s.refuse != nil {
+			return s.refuse
+		}
 		s.beforeCreate()
 	}
 	return s.TestStore.Create(ctx, rt, ns, name, v)
@@ -103,6 +108,23 @@ func TestDeleteService_AnOperationRecordedTooLateStillEnds(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, types.DeletionOperationStatusCompleted, op.Status)
 	require.True(t, op.Requested)
+}
+
+// Without an operation nothing would remember an operator's delete after the
+// service is gone, so one that joins a cast's teardown must not succeed. A
+// cast's own, or a first delete, loses nothing.
+func TestDeleteService_AJoiningDeleteThatCannotBeRecordedFails(t *testing.T) {
+	ctx := context.Background()
+	st := &slowOps{TestStore: store.NewTestStore(), refuse: errors.New("disk is full")}
+	controller, err := NewController(st, instancectl.NewFakeController(), health.NewFakeController(), log.NewLogger())
+	require.NoError(t, err)
+	createTestService(ctx, t, st.TestStore, "svc")
+	for range 2 {
+		_, err = controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc", ByCast: true})
+		require.NoError(t, err)
+	}
+	_, err = controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc"})
+	require.ErrorContains(t, err, "disk is full")
 }
 
 // The operation of an earlier delete says nothing about this one.

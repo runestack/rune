@@ -133,6 +133,22 @@ func TestDeletionOps_SettledAtStartup(t *testing.T) {
 	}
 }
 
+// A stuck teardown retries for as long as it is stuck, and every write is kept.
+func TestDeletionOps_RetriesDoNotRewriteTheOperation(t *testing.T) {
+	ctx := context.Background()
+	st := setupStore(t)
+	svc := tombstonedService("default", "web", 0, false)
+	putOp(t, st, types.DeletionOperation{ID: "op", ServiceID: "web"})
+	writes, err := st.Watch(ctx, types.ResourceTypeDeletionOperation, "default")
+	require.NoError(t, err)
+	r := reconcilerOver(st)
+	for range 5 {
+		r.setDeletionOpStatus(ctx, svc, types.DeletionOperationStatusRunningFinalizers)
+	}
+	time.Sleep(50 * time.Millisecond)
+	require.Len(t, writes, 1)
+}
+
 // Progress on a later delete must not reopen a finished operation.
 func TestDeletionOps_ProgressLeavesFinishedOnesAlone(t *testing.T) {
 	ctx := context.Background()

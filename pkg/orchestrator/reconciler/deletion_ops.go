@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -11,9 +12,10 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// Clients poll a DeletionOperation record to follow a delete. It only reports:
-// the service being deleted is what drives the teardown, so a failed write
-// here never blocks one.
+// Clients poll a DeletionOperation record to follow a delete. The service being
+// deleted is what drives the teardown, so a failed progress update never blocks
+// one. Who asked for the delete has to be recorded, though: a rollback reads it
+// here once the service is gone.
 
 // UnfinishedDeletionOps returns the operations following this service's
 // deletion. Deletes that race each record one.
@@ -47,14 +49,20 @@ func (r *Reconciler) updateDeletionOps(ctx context.Context, service *types.Servi
 	return errors.Join(errs...)
 }
 
-// updateDeletionOp leaves an operation that finished in the meantime alone.
+// updateDeletionOp leaves an operation that finished in the meantime alone. It
+// writes only a real change: a teardown that is stuck comes through here on
+// every retry, and the store keeps every version.
 func (r *Reconciler) updateDeletionOp(ctx context.Context, op *types.DeletionOperation, change func(*types.DeletionOperation)) error {
 	var fresh types.DeletionOperation
 	return r.store.UpdateFunc(ctx, types.ResourceTypeDeletionOperation, op.Namespace, op.ID, &fresh, func() error {
 		if fresh.Status.Finished() {
 			return store.ErrSkipUpdate
 		}
+		before := fresh
 		change(&fresh)
+		if reflect.DeepEqual(before, fresh) {
+			return store.ErrSkipUpdate
+		}
 		return nil
 	})
 }

@@ -186,9 +186,10 @@ type DeletionRequest struct {
 	// never sets it.
 	Precondition func(*Service) error `json:"-"`
 
-	// ByRelease marks a release removing a service it no longer lists, which
-	// its rollback may undo. In-process callers only, like Precondition.
-	ByRelease bool `json:"-"`
+	// ByCast marks a delete made by a cast, which its rollback may undo.
+	// Anyone else's delete, an uninstall's included, stands. In-process
+	// callers only, like Precondition.
+	ByCast bool `json:"-"`
 }
 
 // DeletionResponse represents the response from a deletion request

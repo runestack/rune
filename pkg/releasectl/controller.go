@@ -429,6 +429,8 @@ type applier struct {
 	// op is the Operation this cast or uninstall stamped on the release
 	// record. Empty skips the holder check.
 	op string
+	// uninstall is set when this removes a release, which nothing rolls back.
+	uninstall bool
 	// started is when the cast began. A teardown that started later is an
 	// operator's delete racing the cast, which the cast must not undo.
 	started time.Time
@@ -840,7 +842,7 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 		resp, err = a.c.orch.DeleteService(ctx, &types.DeletionRequest{
 			Namespace: ref.Namespace,
 			Name:      ref.Name,
-			ByRelease: true,
+			ByCast:    !a.uninstall,
 			Precondition: func(cur *types.Service) error {
 				var owner *types.OwnedBy
 				if cur.Metadata != nil {
@@ -882,7 +884,7 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 	return outcomeDeleted, err
 }
 
-// deletionRequested reports whether someone other than a release asked for the
+// deletionRequested reports whether someone other than a cast asked for the
 // deletion that removed this service.
 func (a *applier) deletionRequested(ctx context.Context, ref types.OwnerRef, serviceID string) (bool, error) {
 	ops, err := a.c.orch.ListDeletionOperations(ctx, ref.Namespace)

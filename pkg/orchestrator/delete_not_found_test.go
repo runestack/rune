@@ -120,7 +120,7 @@ func TestUpdateServiceFunc_LiftingADeleteEndsItsOperation(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, o.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default", Image: "img"}))
-	resp, err := o.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "web", ByRelease: true})
+	resp, err := o.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "web", ByCast: true})
 	require.NoError(t, err)
 
 	update := func(mutate func(*types.ServiceMetadata)) types.DeletionOperationStatus {
