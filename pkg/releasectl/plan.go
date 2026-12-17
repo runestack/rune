@@ -93,7 +93,11 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 
 	// Admit every prune before touching anything: uninstall deletes what the
 	// release owns, so it needs the same delete verbs a direct delete would.
-	order := reverseDependencyOrder(rel.Owns)
+	dropped, err := c.dropped(ctx, rel)
+	if err != nil {
+		c.log.Warn("Cannot tell if the release leaves volumes behind", log.Str("release", name), log.Err(err))
+	}
+	order := reverseDependencyOrder(slices.Concat(rel.Owns, dropped))
 	prunes := make([]release.PlannedChange, 0, len(order))
 	for _, ref := range order {
 		if opts.KeepVolumes && ref.ResourceType == types.ResourceTypeVolume {

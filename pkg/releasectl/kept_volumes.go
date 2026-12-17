@@ -86,11 +86,45 @@ func (c *Controller) addStamped(ctx context.Context, rel *types.Release, makers,
 	return more, nil
 }
 
+// dropped returns the volumes that rel's services made and rel declared later,
+// but that its record doesn't list, as a failed cast dropped them. They still
+// have rel's stamp, so they don't go with their service.
+func (c *Controller) dropped(ctx context.Context, rel *types.Release) ([]types.OwnerRef, error) {
+	makers := map[string]bool{}
+	for _, ref := range rel.Owns {
+		if ref.ResourceType == types.ResourceTypeService {
+			makers[ref.Namespace+"/"+ref.Name] = true
+		}
+	}
+	// This also takes out the services that another release has taken over.
+	if _, err := c.addStamped(ctx, rel, makers, map[string]bool{}); err != nil {
+		return nil, err
+	}
+	var out []types.OwnerRef
+	for _, svc := range rel.Owns {
+		if svc.ResourceType != types.ResourceTypeService || !makers[svc.Namespace+"/"+svc.Name] {
+			continue
+		}
+		vols, err := c.listVolumes(ctx, svc.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range vols {
+			ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
+			if v.OwnerService == svc.Namespace+"/"+svc.Name && v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && !slices.Contains(rel.Owns, ref) {
+				out = append(out, ref)
+			}
+		}
+	}
+	return out, nil
+}
+
 // keep marks vols as kept on purpose, and returns those that still exist.
+// leftover is for VolumeKept.Leftover of those that no release declares.
 func (c *Controller) keep(ctx context.Context, vols []*types.Volume, leftover bool) ([]*types.Volume, error) {
 	var out []*types.Volume
 	for _, v := range vols {
-		stored, err := c.volumes.Keep(ctx, v.Namespace, v.Name, leftover)
+		stored, err := c.volumes.Keep(ctx, v.Namespace, v.Name, leftover && v.OwnedBy == nil)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}
@@ -172,9 +206,13 @@ func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef) erro
 		if tmpl == nil {
 			continue
 		}
-		err := a.giveBack(ctx, v, svc)
+		goes, err := a.giveBack(ctx, v, svc)
 		if err == nil && v.Kept != nil {
-			err = a.endKeepOf(ctx, v.Namespace, v.Name, &tmpl.ReclaimPolicy)
+			policy := &tmpl.ReclaimPolicy
+			if !goes { // then the template doesn't decide on it either
+				policy = nil
+			}
+			err = a.endKeepOf(ctx, v.Namespace, v.Name, policy)
 		}
 		errs = append(errs, err)
 	}
@@ -183,14 +221,14 @@ func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef) erro
 
 // giveBack lets v go with svc again, which made it and has it from a
 // claimTemplate, once no release declares it any more. Otherwise nothing would
-// ever delete it.
-func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Service) error {
+// ever delete it. It reports whether v goes with svc.
+func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Service) (bool, error) {
 	if v.OwnedBy == nil || v.OwnerService != svc.Namespace+"/"+svc.Name {
-		return nil
+		return v.MadeBy(svc.Namespace + "/" + svc.Name), nil
 	}
 	releases, err := a.c.releases.ListAll(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
 	for _, rel := range releases {
@@ -198,17 +236,18 @@ func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Serv
 		// with the volume, which its record doesn't list then.
 		settled := rel.Status == types.ReleaseStatusDeployed || rel.Status == types.ReleaseStatusUninstalled
 		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Owns, ref)) {
-			return nil
+			return false, nil
 		}
 	}
 	next := deepCopy(v)
 	next.OwnedBy = nil
-	return a.c.volumes.UpdateIf(ctx, next, func(cur *types.Volume) error {
+	err = a.c.volumes.UpdateIf(ctx, next, func(cur *types.Volume) error {
 		if !cur.UpdatedAt.Equal(v.UpdatedAt) {
 			return fmt.Errorf("volume %s changed meanwhile", v)
 		}
 		return nil
 	})
+	return err == nil, err
 }
 
 func (a *applier) endKeepOf(ctx context.Context, namespace, name string, policy *types.ReclaimPolicy) error {

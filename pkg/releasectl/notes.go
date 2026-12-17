@@ -162,7 +162,7 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 				"volume %s: the claim template change applies only to replicas without a volume yet", m.Name))
 		}
 		if keptTakePolicy {
-			notes = append(notes, fmt.Sprintf("volume %s: volumes that were kept get its reclaimPolicy, %s",
+			notes = append(notes, fmt.Sprintf("volume %s: volumes that were kept get its reclaimPolicy, %s, unless a release declares them",
 				m.Name, cmp.Or(m.ClaimTemplate.ReclaimPolicy, types.ReclaimPolicyRetain)))
 		}
 	}

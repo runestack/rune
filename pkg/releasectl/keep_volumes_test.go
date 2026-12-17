@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -447,7 +448,7 @@ func TestCast_TakesThePolicyFromTheFile(t *testing.T) {
 		svc.Volumes[0].ClaimTemplate.ReclaimPolicy, vol.ReclaimPolicy = policy, policy
 		plan, err := f.cast("app", nil, svc, vol)
 		require.NoError(t, err)
-		note := "volume data: volumes that were kept get its reclaimPolicy, retain"
+		note := "volume data: volumes that were kept get its reclaimPolicy, retain, unless a release declares them"
 		if policy == types.ReclaimPolicyDelete {
 			require.NotContains(t, notesOf(plan, svcRef("default", "db")), note, "nothing changes")
 		} else {
@@ -806,7 +807,8 @@ func TestGiveBack_OnlyWhatItRead(t *testing.T) {
 		return nil
 	}))
 	a := &applier{c: f.c}
-	require.ErrorContains(t, a.giveBack(f.ctx, v, f.service("db", 1)), "changed meanwhile")
+	_, err = a.giveBack(f.ctx, v, f.service("db", 1))
+	require.ErrorContains(t, err, "changed meanwhile")
 	got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
 	require.NoError(t, err)
 	require.Equal(t, "new", got.OwnedBy.Release)
@@ -835,7 +837,9 @@ func TestGiveBack_OnlyIfTheReleaseIsDoneWithIt(t *testing.T) {
 					v.OwnedBy = &types.OwnedBy{Release: "vols", Namespace: namespace}
 					return nil
 				}))
-				require.NoError(t, (&applier{c: f.c}).giveBack(f.ctx, &v, f.service("db", 1)))
+				goes, err := (&applier{c: f.c}).giveBack(f.ctx, &v, f.service("db", 1))
+				require.NoError(t, err)
+				require.Equal(t, back && !listed, goes)
 				got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
 				require.NoError(t, err)
 				require.Equal(t, back && !listed, got.MadeBy("default/db"), "%s, stamp in %q, listed: %v", status, namespace, listed)
@@ -873,11 +877,145 @@ func TestCast_LeftoverThatSomeoneDecidedOn(t *testing.T) {
 			f.orch.failed = ""
 			plan, err := f.cast("app", nil, svc())
 			require.NoError(t, err)
-			require.Contains(t, notesOf(plan, svcRef("default", "db")), "volume data: volumes that were kept get its reclaimPolicy, retain")
+			require.Contains(t, notesOf(plan, svcRef("default", "db")), "volume data: volumes that were kept get its reclaimPolicy, retain, unless a release declares them")
 			got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
 			require.NoError(t, err)
 			require.Nil(t, got.Kept)
 			require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
 		})
 	}
+}
+
+// The cast that declares the volume also creates the service, after the volume.
+func TestCast_ADeclaredVolumeIsNoLeftover(t *testing.T) {
+	f := newKeptFixture(t)
+	f.made("data-db-0", "default/db")
+	f.orch.failed = "db"
+	_, err := f.cast("app", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, f.service("db", 1), declaredVolume("data-db-0"))
+	require.Error(t, err)
+	v, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+	require.NoError(t, err)
+	require.NotNil(t, v.Kept)
+	require.False(t, v.Kept.Leftover)
+}
+
+// The service has the volume from its claimTemplate too, with another policy.
+func TestCast_TheDeclaredPolicyWins(t *testing.T) {
+	for _, volumeFirst := range []bool{false, true} {
+		f := newKeptFixture(t)
+		f.made("data-db-0", "default/db")
+		_, err := f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
+		require.NoError(t, err)
+		declared := declaredVolume("data-db-0")
+		declared.ReclaimPolicy = types.ReclaimPolicyRetain
+		resources := []any{f.service("db", 1), declared}
+		if volumeFirst {
+			slices.Reverse(resources)
+		}
+		_, err = f.cast("app", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, resources...)
+		require.NoError(t, err)
+		got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+		require.NoError(t, err)
+		require.Nil(t, got.Kept)
+		require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
+	}
+}
+
+// A failed cast dropped the volume from the record but didn't prune it, and its
+// service no longer takes it along.
+func TestUninstall_DeletesAVolumeThatAFailedCastDropped(t *testing.T) {
+	setup := func(t *testing.T) *keptFixture {
+		f := newKeptFixture(t)
+		f.made("data-db-0", "default/db")
+		_, err := f.cast("app", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, f.service("db", 1), declaredVolume("data-db-0"))
+		require.NoError(t, err)
+		f.orch.failed = "db"
+		_, err = f.cast("app", nil, f.service("db", 1))
+		require.Error(t, err)
+		require.NotContains(t, f.release("app").Owns, volRef("data-db-0"))
+		f.orch.failed = ""
+		return f
+	}
+	exists := func(f *keptFixture) bool {
+		_, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+		if err != nil {
+			require.ErrorIs(f.t, err, store.ErrNotFound)
+		}
+		return err == nil
+	}
+
+	f := setup(t)
+	_, err := f.uninstall("app", false)
+	require.NoError(t, err)
+	require.False(t, exists(f))
+
+	f = setup(t)
+	kept, err := f.uninstall("app", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"data-db-0"}, kept)
+
+	f = setup(t)
+	f.c.SetAdmission(authz.NewGate(noVolumeDeletes{}))
+	err = f.c.Uninstall(authctx.WithSubject(f.ctx, "ci"), "default", "app", UninstallOptions{})
+	require.True(t, authz.IsDenied(err), "got %v", err)
+	require.Empty(t, f.orch.asked, "it deletes nothing then")
+
+	// The service belongs to another release by now, with its volume.
+	f = setup(t)
+	_, err = f.cast("new", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, f.service("db", 1))
+	require.NoError(t, err)
+	_, err = f.uninstall("app", false)
+	require.NoError(t, err)
+	require.True(t, exists(f))
+
+	// Or another release declares the volume.
+	f = setup(t)
+	_, err = f.cast("vols", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, declaredVolume("data-db-0"))
+	require.NoError(t, err)
+	_, err = f.uninstall("app", false)
+	require.NoError(t, err)
+	require.True(t, exists(f))
+}
+
+type noVolumeDeletes struct{}
+
+func (noVolumeDeletes) Authorize(_ context.Context, _, resource, verb, _ string) (bool, error) {
+	return resource != "volumes" || verb != "delete", nil
+}
+
+func TestDropped(t *testing.T) {
+	f := newKeptFixture(t)
+	ours, theirs := &types.OwnedBy{Release: "app", Namespace: "default"}, &types.OwnedBy{Release: "vols", Namespace: "default"}
+	rel := &types.Release{Name: "app", Namespace: "default", Owns: []types.OwnerRef{svcRef("default", "db"), volRef("listed")}}
+	for _, v := range []struct {
+		name, maker string
+		stamp       *types.OwnedBy
+	}{{"dropped", "db", ours}, {"listed", "db", ours}, {"theirs", "db", theirs}, {"template", "db", nil}, {"other-service", "web", ours}, {"no-service", "", ours}} {
+		vol := declaredVolume(v.name)
+		vol.OwnedBy = v.stamp
+		if v.maker != "" {
+			vol.OwnerService = "default/" + v.maker
+		}
+		require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", v.name, vol))
+	}
+	got, err := f.c.dropped(f.ctx, rel)
+	require.NoError(t, err)
+	require.Equal(t, []types.OwnerRef{volRef("dropped")}, got)
+}
+
+// A detached volume doesn't go with the service, so the template has no say in
+// it, though the service uses it again.
+func TestCast_LeavesThePolicyOfADetachedVolume(t *testing.T) {
+	f := newKeptFixture(t)
+	v := declaredVolume("data-db-0")
+	v.ReclaimPolicy = types.ReclaimPolicyRetain
+	require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", v.Name, v))
+	_, err := f.c.volumes.Keep(f.ctx, "default", v.Name, false)
+	require.NoError(t, err)
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.NoError(t, err)
+	require.Empty(t, f.marked(v.Name))
+	got, err := f.c.volumes.Get(f.ctx, "default", v.Name)
+	require.NoError(t, err)
+	require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
 }
