@@ -73,6 +73,7 @@ func TestCleanupServiceVolumesLooksAgainBeforeADelete(t *testing.T) {
 	for name, save := range map[string]func(*types.Volume){
 		"kept":     func(v *types.Volume) { v.Keep(time.Now()) },
 		"detached": func(v *types.Volume) { v.OwnerService = "" },
+		"declared": func(v *types.Volume) { v.OwnedBy = &types.OwnedBy{Release: "app", Namespace: "default"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			ts := store.NewTestStore()
@@ -146,4 +147,20 @@ func TestCleanupServiceVolumesMarksOnlyOwnedOnes(t *testing.T) {
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", vol.Name, &got))
 	assert.Nil(t, got.Kept)
 	assert.Empty(t, got.BoundClaim)
+}
+
+// A release that declares the volume may still want it without the service.
+func TestCleanupServiceVolumesLeavesDeclaredOnes(t *testing.T) {
+	ctx := context.Background()
+	for _, keep := range []bool{false, true} {
+		ts := store.NewTestStore()
+		vol := ownedVolume("data-db-0")
+		vol.OwnedBy = &types.OwnedBy{Release: "app", Namespace: "default"}
+		require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", vol.Name, vol))
+		r := &Reconciler{logger: log.NewLogger(), store: ts}
+		require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "db", Namespace: "default"}, keep))
+		var got types.Volume
+		require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", vol.Name, &got))
+		assert.Nil(t, got.Kept)
+	}
 }

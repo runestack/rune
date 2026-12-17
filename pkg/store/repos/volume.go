@@ -226,16 +226,16 @@ func (r *VolumeRepo) Keep(ctx context.Context, namespace, name string) (*types.V
 	})
 }
 
-// EndKeep removes the mark of a kept volume. If policy is set, it replaces the
-// volume's own.
-func (r *VolumeRepo) EndKeep(ctx context.Context, namespace, name string, policy types.ReclaimPolicy) error {
+// EndKeep removes the mark of a kept volume. policy replaces the volume's own
+// unless it is nil.
+func (r *VolumeRepo) EndKeep(ctx context.Context, namespace, name string, policy *types.ReclaimPolicy) error {
 	_, err := r.change(ctx, namespace, name, func(stored *types.Volume) error {
 		if stored.Kept == nil {
 			return store.ErrSkipUpdate
 		}
 		stored.EndKeep()
-		if policy != "" {
-			stored.ReclaimPolicy = policy
+		if policy != nil {
+			stored.ReclaimPolicy = *policy
 		}
 		stored.UpdatedAt = time.Now()
 		return nil

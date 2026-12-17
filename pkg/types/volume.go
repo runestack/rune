@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -224,39 +225,49 @@ func (v *Volume) OwnReclaimPolicy() ReclaimPolicy {
 	return v.ReclaimPolicy
 }
 
+// MadeBy reports whether the service ("namespace/name") made v from a
+// claimTemplate, so that v goes with it. One that a release has declared since
+// goes with that release instead.
+func (v *Volume) MadeBy(service string) bool {
+	return v.OwnerService == service && v.OwnedBy == nil
+}
+
+// TemplateFor returns the claimTemplate that a replica of s has the volume of
+// that name from, or nil.
+func (s *Service) TemplateFor(volume string) *VolumeClaimTemplate {
+	for _, m := range s.Volumes {
+		ordinal, ok := strings.CutPrefix(volume, m.Name+"-"+s.Name+"-")
+		if i, err := strconv.Atoi(ordinal); ok && m.ClaimTemplate != nil && err == nil &&
+			i >= 0 && i < s.Scale && ClaimTemplateVolumeName(m.Name, s.Name, i) == volume {
+			return m.ClaimTemplate
+		}
+	}
+	return nil
+}
+
 // ClaimTemplateVolumeName names the volume that a replica of service makes from
 // the claimTemplate of a mount, or finds again.
 func ClaimTemplateVolumeName(mount, service string, ordinal int) string {
 	return fmt.Sprintf("%s-%s-%d", mount, service, ordinal)
 }
 
-// ServiceVolume is a volume that a service mounts.
-type ServiceVolume struct {
-	Namespace, Name string
-	// Template is what it is made from, or nil for a claim.
-	Template *VolumeClaimTemplate
-}
-
-// Ref points to the volume.
-func (v ServiceVolume) Ref() OwnerRef {
-	return OwnerRef{ResourceType: ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
-}
-
 // MountedVolumes lists the volumes that s mounts at its scale.
-func (s *Service) MountedVolumes() []ServiceVolume {
-	var out []ServiceVolume
+func (s *Service) MountedVolumes() []OwnerRef {
 	if s.Scale < 1 {
 		return nil
+	}
+	var out []OwnerRef
+	add := func(namespace, name string) {
+		out = append(out, OwnerRef{ResourceType: ResourceTypeVolume, Namespace: NS(namespace), Name: name})
 	}
 	for _, m := range s.Volumes {
 		switch {
 		case m.ClaimTemplate != nil:
 			for i := range s.Scale {
-				out = append(out, ServiceVolume{NS(s.Namespace), ClaimTemplateVolumeName(m.Name, s.Name, i), m.ClaimTemplate})
+				add(s.Namespace, ClaimTemplateVolumeName(m.Name, s.Name, i))
 			}
 		case m.Claim != nil:
-			ns, name := m.Claim.Volume(s.Namespace)
-			out = append(out, ServiceVolume{NS(ns), name, nil})
+			add(m.Claim.Volume(s.Namespace))
 		}
 	}
 	return out

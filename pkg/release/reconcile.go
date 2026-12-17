@@ -72,11 +72,8 @@ type ReleaseSpec struct {
 func Mounts(services map[string]*types.Service) map[string][]types.OwnerRef {
 	out := map[string][]types.OwnerRef{}
 	for key, svc := range services {
-		if svc == nil {
-			continue
-		}
-		for _, v := range svc.MountedVolumes() {
-			out[key] = append(out[key], v.Ref())
+		if svc != nil {
+			out[key] = svc.MountedVolumes()
 		}
 	}
 	return out

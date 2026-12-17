@@ -156,7 +156,7 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 // and the notes describe stored state.
 func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
 	notes := c.serviceNotes(ctx, p)
-	kept := c.keptNotes(ctx, refsOf(p.Volumes), release.Mounts(p.Services))
+	kept := c.keptNotes(ctx, refsOf(p.Volumes), c.keptMounts(ctx, p.Services))
 	started := time.Now()
 	rel, plan, err := c.cast(ctx, spec, p)
 	if err == nil {
@@ -289,7 +289,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		defer cancel()
 		rel, plan, err := release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 		if err == nil {
-			a.endKeep(ctx)
+			a.endKeep(ctx, plan)
 		}
 		return rel, plan, err
 	}
@@ -325,7 +325,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 				log.Err(e))
 			return
 		}
-		a.endKeep(execCtx)
+		a.endKeep(execCtx, prep.Plan)
 	}()
 	return pending, prep.Plan, nil
 }
@@ -452,6 +452,9 @@ type applier struct {
 	// could not see coming: a service planned as an update that is created
 	// after its teardown finishes. Nil admits nothing extra.
 	admitCtx context.Context
+
+	// leftovers are the volumes that keepLeftovers marked, by namespace/name.
+	leftovers map[string]bool
 
 	// pre holds the pre-image of every resource this cast has touched, keyed
 	// by OwnerRef.Key(), captured on the read-before-write each Apply/Prune
@@ -769,7 +772,7 @@ func (a *applier) applyService(ctx context.Context, change release.PlannedChange
 	}
 	sanitizeServerFields(created)
 	created.Metadata.OwnedBy = &stamp
-	if err := a.c.keepLeftovers(ctx, created); err != nil {
+	if err := a.keepLeftovers(ctx, created); err != nil {
 		return err
 	}
 	return a.c.orch.CreateService(ctx, created)
@@ -1180,7 +1183,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		}
 		// A delete-policy volume's storage went with its record, so a
 		// recreated record would point at nothing. Report it instead.
-		if pi.Volume.ReclaimPolicy == types.ReclaimPolicyDelete {
+		if pi.Volume.OwnReclaimPolicy() == types.ReclaimPolicyDelete {
 			return fmt.Errorf("volume %s was pruned with reclaimPolicy: delete, so its storage is gone; "+
 				"not recreating an empty record", ref.Key())
 		}

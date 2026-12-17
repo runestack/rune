@@ -41,7 +41,7 @@ func TestCarryVolumeKept(t *testing.T) {
 	kept := func(p ReclaimPolicy) *Volume {
 		return &Volume{ReclaimPolicy: ReclaimPolicyRetain, Kept: &VolumeKept{Since: time.Unix(1, 0), ReclaimPolicy: p}}
 	}
-	forged := &VolumeKept{Since: time.Unix(9, 0), ReclaimPolicy: ReclaimPolicyDelete}
+	forged := &VolumeKept{Since: time.Unix(9, 0), ReclaimPolicy: "forged"}
 	for name, tc := range map[string]struct {
 		stored, in *Volume
 		policy     ReclaimPolicy
@@ -61,7 +61,7 @@ func TestCarryVolumeKept(t *testing.T) {
 
 	v := &Volume{ReclaimPolicy: ReclaimPolicyRetain, Kept: forged}
 	CarryVolumeKept(&Volume{}, v)
-	require.Equal(t, &Volume{ReclaimPolicy: ReclaimPolicyDelete}, v, "a write can't set the mark")
+	require.Equal(t, &Volume{ReclaimPolicy: "forged"}, v, "a write can't set the mark")
 }
 
 func TestMountedVolumes(t *testing.T) {
@@ -69,8 +69,23 @@ func TestMountedVolumes(t *testing.T) {
 	s := &Service{Name: "db", Namespace: "a", Scale: 2, Volumes: []VolumeMount{
 		{Name: "data", ClaimTemplate: tmpl}, {Name: "x", Claim: &VolumeClaim{Name: "shared"}}, {Name: "y", Claim: &VolumeClaim{Name: "b/other"}}, {Name: "tmp"},
 	}}
-	require.Equal(t, []ServiceVolume{{"a", "data-db-0", tmpl}, {"a", "data-db-1", tmpl}, {"a", "shared", nil}, {"b", "other", nil}}, s.MountedVolumes())
-	require.Equal(t, OwnerRef{ResourceType: ResourceTypeVolume, Namespace: "b", Name: "other"}, s.MountedVolumes()[3].Ref())
+	ref := func(namespace, name string) OwnerRef {
+		return OwnerRef{ResourceType: ResourceTypeVolume, Namespace: namespace, Name: name}
+	}
+	require.Equal(t, []OwnerRef{ref("a", "data-db-0"), ref("a", "data-db-1"), ref("a", "shared"), ref("b", "other")}, s.MountedVolumes())
+	require.Same(t, tmpl, s.TemplateFor("data-db-1"))
+	for _, other := range []string{"data-db-2", "data-db--1", "data-db-+1", "data-db-01", "data-db-", "data-db", "data-d-0", "x-db-0", "shared", "tmp-db-0"} {
+		require.Nil(t, s.TemplateFor(other), other)
+	}
 	s.Scale = 0
 	require.Empty(t, s.MountedVolumes())
+	require.Nil(t, s.TemplateFor("data-db-0"))
+}
+
+func TestVolumeMadeBy(t *testing.T) {
+	v := &Volume{OwnerService: "a/db"}
+	require.True(t, v.MadeBy("a/db"))
+	require.False(t, v.MadeBy("a/web"))
+	v.OwnedBy = &OwnedBy{Release: "app"}
+	require.False(t, v.MadeBy("a/db"), "it goes with the release")
 }

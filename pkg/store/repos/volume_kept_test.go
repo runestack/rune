@@ -41,17 +41,22 @@ func TestVolumeRepo_Keep(t *testing.T) {
 	require.NotNil(t, get().Kept)
 	require.Equal(t, types.ReclaimPolicyRetain, get().ReclaimPolicy)
 
-	require.NoError(t, r.EndKeep(ctx, "default", "data", ""))
+	retain := types.ReclaimPolicyRetain
+	require.NoError(t, r.EndKeep(ctx, "default", "data", nil))
 	require.Nil(t, get().Kept)
 	require.Equal(t, types.ReclaimPolicyDelete, get().ReclaimPolicy)
-	require.NoError(t, r.EndKeep(ctx, "default", "data", types.ReclaimPolicyRetain))
+	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
 	require.Equal(t, types.ReclaimPolicyDelete, get().ReclaimPolicy, "only a kept volume takes the policy")
 	_, err = r.Keep(ctx, "default", "data")
 	require.NoError(t, err)
-	require.NoError(t, r.EndKeep(ctx, "default", "data", types.ReclaimPolicyRetain))
+	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
 	require.Equal(t, types.ReclaimPolicyRetain, get().ReclaimPolicy)
+	_, err = r.Keep(ctx, "default", "data")
+	require.NoError(t, err)
+	require.NoError(t, r.EndKeep(ctx, "default", "data", new(types.ReclaimPolicy)))
+	require.Empty(t, get().ReclaimPolicy)
 
 	_, err = r.Keep(ctx, "default", "none")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	require.ErrorIs(t, r.EndKeep(ctx, "default", "none", ""), store.ErrNotFound)
+	require.ErrorIs(t, r.EndKeep(ctx, "default", "none", nil), store.ErrNotFound)
 }

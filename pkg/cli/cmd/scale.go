@@ -138,9 +138,9 @@ func runScale(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to scale service: %w", err)
 	}
 	currentService.Scale = replicas
-	if vols, err := client.NewVolumeClient(apiClient).ListVolumes(scaleNamespace, nil, nil); err == nil {
-		printKeptMounts(os.Stdout, currentService, vols)
-	}
+	printKeptMounts(os.Stdout, currentService, func(namespace string) ([]*types.Volume, error) {
+		return client.NewVolumeClient(apiClient).ListVolumes(namespace, nil, nil)
+	})
 
 	if scaleDetach {
 		// Fire-and-forget: print a short note and exit.
@@ -160,12 +160,23 @@ func runScale(cmd *cobra.Command, args []string) error {
 
 // printKeptMounts names the volumes of svc that are kept on purpose. Scaling
 // doesn't change that.
-func printKeptMounts(w io.Writer, svc *types.Service, vols []*types.Volume) {
+func printKeptMounts(w io.Writer, svc *types.Service, list func(namespace string) ([]*types.Volume, error)) {
+	kept := map[string]map[string]*types.Volume{} // by namespace, then name
 	for _, m := range svc.MountedVolumes() {
-		for _, v := range vols {
-			if v.Kept != nil && v.Name == m.Name && v.Namespace == m.Namespace {
-				fmt.Fprintf(w, "  %s uses volume %s, which stays kept on purpose (since %s)\n", format.Dim("→"), v, v.Kept.SinceText())
+		if kept[m.Namespace] == nil {
+			kept[m.Namespace] = map[string]*types.Volume{}
+			vols, err := list(m.Namespace)
+			if err != nil {
+				continue // the caller may not read them
 			}
+			for _, v := range vols {
+				if v.Kept != nil {
+					kept[m.Namespace][v.Name] = v
+				}
+			}
+		}
+		if v := kept[m.Namespace][m.Name]; v != nil {
+			fmt.Fprintf(w, "  %s uses volume %s, which stays kept on purpose (since %s)\n", format.Dim("→"), v, v.Kept.SinceText())
 		}
 	}
 }

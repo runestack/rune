@@ -192,8 +192,9 @@ can be reinstalled or rolled back.
 
   --keep-volumes  keep all of the release's volumes with their data, whatever
                   their reclaimPolicy. They stay until a cast that uses them
-                  is deployed, or 'rune volume delete'. If a delete was
-                  interrupted, repeat it with this flag to keep what is left
+                  is deployed, or 'rune volume delete'. A service that only
+                  claims a volume doesn't count. If a delete was interrupted,
+                  repeat it with this flag to keep what is left
   --purge         remove the release record entirely (forget it)
 
 Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,

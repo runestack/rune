@@ -263,12 +263,14 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, req *generated.DeleteV
 	}
 	// Delete only the record as fenced: a write since then, which no bind
 	// makes to a Released volume, is something this delete has not checked.
-	// A forced one goes ahead, unless the volume was marked as kept meanwhile.
+	// A forced one goes ahead, unless the volume was marked as kept
+	// meanwhile, or would lose storage that has to stay.
 	var stored types.Volume
 	err = s.store.DeleteFunc(ctx, types.ResourceTypeVolume, ns, req.Name, &stored, func() error {
 		changed := stored.Status != types.VolumeStatusReleased || !stored.UpdatedAt.Equal(fencedAt)
 		if req.Force {
-			changed = stored.Kept != nil && !req.AbandonStorage
+			changed = stored.Kept != nil && !req.AbandonStorage ||
+				req.AbandonStorage && stored.ReclaimPolicy != types.ReclaimPolicyRetain
 		}
 		if changed {
 			return errDeleteRaced

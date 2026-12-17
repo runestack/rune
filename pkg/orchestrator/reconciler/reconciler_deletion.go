@@ -18,8 +18,9 @@ import (
 //
 // The service's Finalizers list is the ordered work remaining
 // (instance-cleanup, then, iff the service had claimTemplate volumes,
-// volume-cleanup, or volume-release to keep them). Each finalizer is popped only after its work is fully done; when
-// the list is empty the record is removed — the terminal transition. Because
+// volume-cleanup, or volume-release to keep them). Each finalizer is popped
+// only after its work is fully done; when the list is empty the record is
+// removed — the terminal transition. Because
 // the tombstone + finalizer list are PERSISTED, an interrupted teardown resumes
 // on the next reconcile (boot enqueue-all, the 30s resync, or the instance
 // watch firing as instances vanish) with no separate recovery path. Removing
@@ -238,7 +239,7 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 	for i := range vols {
 		v := &vols[i]
 		_, claimed := instanceNames[v.BoundClaim]
-		owned := v.OwnerService == owner
+		owned := v.MadeBy(owner)
 		if claimed || owned {
 			r.cleanupServiceVolume(ctx, v, owned, keep, others, &pass)
 		}
@@ -352,7 +353,7 @@ func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume) error {
 func (r *Reconciler) deleteOwnedVolume(ctx context.Context, v *types.Volume) (gone bool, err error) {
 	var stored types.Volume
 	err = r.store.DeleteFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
-		gone = stored.Kept == nil && stored.OwnerService == v.OwnerService
+		gone = stored.Kept == nil && stored.MadeBy(v.OwnerService)
 		if !gone {
 			return store.ErrSkipUpdate
 		}

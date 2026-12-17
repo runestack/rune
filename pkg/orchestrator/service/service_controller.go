@@ -1180,7 +1180,7 @@ func (sc *serviceController) ownedVolumes(ctx context.Context, service *types.Se
 		return nil
 	}
 	owner := service.Namespace + "/" + service.Name
-	return slices.DeleteFunc(vols, func(v types.Volume) bool { return v.OwnerService != owner })
+	return slices.DeleteFunc(vols, func(v types.Volume) bool { return !v.MadeBy(owner) })
 }
 
 func (sc *serviceController) ownedVolumeNames(ctx context.Context, service *types.Service) []string {

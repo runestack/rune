@@ -119,7 +119,8 @@ func TestKeptVolumesAreShown(t *testing.T) {
 }
 
 func TestPrintKeptMounts(t *testing.T) {
-	svc := &types.Service{Name: "db", Namespace: "default", Scale: 2, Volumes: []types.VolumeMount{{Name: "data", ClaimTemplate: &types.VolumeClaimTemplate{}}}}
+	svc := &types.Service{Name: "db", Namespace: "default", Scale: 2, Volumes: []types.VolumeMount{
+		{Name: "data", ClaimTemplate: &types.VolumeClaimTemplate{}}, {Name: "x", Claim: &types.VolumeClaim{Name: "b/shared"}}, {Name: "y", Claim: &types.VolumeClaim{Name: "secret/z"}}}}
 	vol := func(name, ns string, kept bool) *types.Volume {
 		v := testKeptVolume(types.ReclaimPolicyDelete, "")
 		v.Name, v.Namespace = name, ns
@@ -129,8 +130,17 @@ func TestPrintKeptMounts(t *testing.T) {
 		return v
 	}
 	var buf bytes.Buffer
-	printKeptMounts(&buf, svc, []*types.Volume{vol("data-db-0", "default", false), vol("data-db-1", "default", true), vol("data-db-2", "default", true), vol("data-db-0", "b", true)})
-	require.Equal(t, 1, strings.Count(buf.String(), "\n"))
+	printKeptMounts(&buf, svc, func(namespace string) ([]*types.Volume, error) {
+		switch namespace {
+		case "default":
+			return []*types.Volume{vol("data-db-0", "default", false), vol("data-db-1", "default", true), vol("data-db-2", "default", true)}, nil
+		case "b":
+			return []*types.Volume{vol("data-db-0", "b", true), vol("shared", "b", true)}, nil
+		}
+		return nil, errors.New("denied")
+	})
+	require.Equal(t, 2, strings.Count(buf.String(), "\n"))
+	require.Contains(t, buf.String(), "b/shared")
 	require.Contains(t, buf.String(), "uses volume default/data-db-1, which stays kept on purpose (since 2026-01-02 03:04 UTC)")
 }
 
