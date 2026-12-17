@@ -37,6 +37,11 @@ func (r *DockerRunner) instanceToContainerConfig(instance *runetypes.Instance) (
 		log.Str("instance", instance.ID),
 		log.Str("image", image))
 
+	env, err := formatEnvVars(instance.Environment)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// Configure the container
 	containerConfig := &container.Config{
 		Image: image,
@@ -52,7 +57,7 @@ func (r *DockerRunner) instanceToContainerConfig(instance *runetypes.Instance) (
 			"rune.service.name":  instance.ServiceName,
 			"rune.instance.name": instance.Name,
 		},
-		Env: formatEnvVars(instance.Environment),
+		Env: env,
 	}
 
 	// Apply the service's command/args to the container.
@@ -234,11 +239,17 @@ func (r *DockerRunner) instanceToContainerConfig(instance *runetypes.Instance) (
 	return containerConfig, hostConfig, nil
 }
 
-// formatEnvVars formats a map of environment variables into a slice of "key=value" strings.
-func formatEnvVars(env map[string]string) []string {
+// formatEnvVars formats a map of environment variables into a slice of
+// "key=value" strings. Docker starts no container with one of the refused
+// names, and can't say which variable is wrong. A "=" further in is left
+// alone: Docker accepts it, and a service stored with one may be running.
+func formatEnvVars(env map[string]string) ([]string, error) {
 	result := make([]string, 0, len(env))
 	for k, v := range env {
+		if k == "" || k[0] == '=' || strings.ContainsRune(k, 0) {
+			return nil, runetypes.ValidateEnvName(k)
+		}
 		result = append(result, fmt.Sprintf("%s=%s", k, v))
 	}
-	return result
+	return result, nil
 }

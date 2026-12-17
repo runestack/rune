@@ -32,6 +32,10 @@ func TestValidatePayloads(t *testing.T) {
 	noImage.Image = ""
 	assert.ErrorIs(t, check(noImage), ErrInvalidPayload, "an invalid spec is refused before planning")
 
+	noEnvName := validPayload()
+	noEnvName.Env = map[string]string{"": "x"}
+	assert.ErrorIs(t, check(noEnvName), ErrInvalidPayload)
+
 	withProcess := validPayload()
 	withProcess.Process = &types.ProcessSpec{Command: "/bin/sh", SecurityContext: &types.ProcessSecurityContext{User: "root"}}
 	err := check(withProcess)
