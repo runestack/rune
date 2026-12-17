@@ -20,6 +20,7 @@ type Renderer struct {
 	TemplateCache map[string]string
 	Stack         []string // include stack for cycle detection (absolute paths)
 	MaxDepth      int
+	written       int // bytes so far, counted again at each level of includes
 	PhRegex       *regexp.Regexp
 	Filters       map[string]func(current interface{}, args []interface{}, ok bool) (interface{}, bool, error)
 }
@@ -154,6 +155,21 @@ func (r *Renderer) RenderValuesMap(values map[string]interface{}) error {
 	return err
 }
 
+// maxRendered limits what a renderer writes in all. Tests lower it.
+var maxRendered = 64 << 20
+
+// includeCost is what an include counts for, however little it gives. Files
+// that include others several times multiply at each level.
+const includeCost = 1024
+
+// spend counts n bytes of output and fails above maxRendered.
+func (r *Renderer) spend(n int) error {
+	if r.written += n; r.written > maxRendered {
+		return fmt.Errorf("this renders to too much text (limit: %d bytes). Files that include others several times multiply it", maxRendered)
+	}
+	return nil
+}
+
 // RenderString renders a YAML text with recursion/depth guards and caching.
 func (r *Renderer) RenderString(input string, depth int) (string, error) {
 	if depth > r.MaxDepth {
@@ -173,6 +189,11 @@ func (r *Renderer) RenderString(input string, depth int) (string, error) {
 				if err != nil {
 					return "", err
 				}
+				for _, l := range rendered {
+					if err := r.spend(len(l) + 1); err != nil {
+						return "", err
+					}
+				}
 				out = append(out, rendered...)
 				continue
 			}
@@ -185,6 +206,9 @@ func (r *Renderer) RenderString(input string, depth int) (string, error) {
 		if processed == nil {
 			// line consumed (e.g., file: whole-node)
 			continue
+		}
+		if err := r.spend(len(*processed) + 1); err != nil {
+			return "", err
 		}
 		out = append(out, *processed)
 	}
@@ -430,8 +454,12 @@ func (r *Renderer) processLine(line, indent string, depth int) (*string, error) 
 			if !ok {
 				return nil, fmt.Errorf("missing %s:%s", map[refType]string{refValues: "values", refContext: "context"}[exp.rt], exp.path)
 			}
+			text := fmt.Sprintf("%v", val)
+			if err := r.spend(len(text)); err != nil {
+				return nil, err
+			}
 			builder.WriteString(before)
-			builder.WriteString(fmt.Sprintf("%v", val))
+			builder.WriteString(text)
 			restOfLine = rest
 			continue
 		}
@@ -448,6 +476,9 @@ func (r *Renderer) processLine(line, indent string, depth int) (*string, error) 
 }
 
 func (r *Renderer) readCached(absPath string) (string, error) {
+	if err := r.spend(includeCost); err != nil {
+		return "", err
+	}
 	if v, ok := r.FileCache[absPath]; ok {
 		return v, nil
 	}

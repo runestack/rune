@@ -476,3 +476,60 @@ func TestCopyAtMost(t *testing.T) {
 		}
 	}
 }
+
+// Most of an archive can be headers that tar reads without returning an entry.
+func TestExtractRunesetArchive_LimitsHeaders(t *testing.T) {
+	clean := remoteTemp(t)
+	oldBytes, oldEntries := maxUnpackedBytes, maxUnpackedEntries
+	t.Cleanup(func() { maxUnpackedBytes, maxUnpackedEntries = oldBytes, oldEntries })
+	maxUnpackedBytes, maxUnpackedEntries = 1000, 2
+
+	path := filepath.Join(t.TempDir(), "app.runeset.tgz")
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a", Format: tar.FormatPAX,
+		PAXRecords: map[string]string{"RUNE.filler": strings.Repeat("x", 20_000)}}))
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
+	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o600))
+
+	_, _, err := extractRunesetArchive(path, nil)
+	require.ErrorContains(t, err, "unpacks to more than the limit")
+	maxUnpackedBytes = 100_000
+	dir, _, err := extractRunesetArchive(path, nil)
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(dir))
+	clean()
+}
+
+func TestResolveCastSource_HidesWhatMayHoldCredentials(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, source := range []string{
+		"hunter2@github.com/org/repo", "host/a.runeset.tgz?token=hunter2", "//user:hunter2@host/a.runeset.tgz",
+		" https://user:hunter2@host/a.runeset.tgz", "user:hunter2@host/a.yaml", "host?hunter2/[",
+	} {
+		for _, args := range [][]string{{source}, {source, "b.yaml"}, {"b.yaml", source}} {
+			_, err := resolveCastSource(args, &castOptions{releaseName: "app"})
+			require.Error(t, err)
+			if args[0] == source || len(args) == 1 {
+				require.ErrorContains(t, err, "must start with https://")
+			}
+			require.NotContains(t, err.Error(), "hunter2")
+		}
+	}
+	_, err := resolveCastSource([]string{"nope.yaml"}, &castOptions{})
+	require.ErrorContains(t, err, "nope.yaml")
+
+	// They are fine in the name of a file or directory, and a ? in a pattern.
+	require.NoError(t, os.Mkdir("team@1", 0o755))
+	writeFile(t, "a?.yaml", "configmap: {name: a, data: {k: v}}\n")
+	writeFile(t, "team@1/b1.yaml", "configmap: {name: b, data: {k: v}}\n")
+	require.NoError(t, os.Mkdir("ab:", 0o755))
+	writeFile(t, "ab:/c.yaml", "configmap: {name: c, data: {k: v}}\n")
+	for _, args := range [][]string{{"a?.yaml"}, {"team@1"}, {"ab:/c.yaml"}, {"a?.yaml", "team@1/b?.yaml"}} {
+		rc, err := resolveCastSource(args, &castOptions{releaseName: "app"})
+		require.NoError(t, err, args)
+		require.Len(t, rc.inlineFiles, len(args))
+	}
+}

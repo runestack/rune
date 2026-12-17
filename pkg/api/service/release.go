@@ -291,6 +291,8 @@ func protoToExpectedPlan(p *generated.Plan) *release.Plan {
 		return nil
 	}
 	out := &release.Plan{Release: p.GetRelease(), Namespace: p.GetNamespace(), Revision: int(p.GetRevision())}
+	// A time that can't be read matches no release, so the cast is refused.
+	out.CreatedAt, _ = time.Parse(time.RFC3339, p.GetCreatedAt())
 	for _, ch := range p.GetChanges() {
 		out.Changes = append(out.Changes, release.PlannedChange{
 			Ref:    protoToOwnerRef(ch.GetRef()),
@@ -483,6 +485,7 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 		Namespace: p.Namespace,
 		Applyable: p.Applyable(),
 		Revision:  int32(p.Revision), //nolint:gosec // revision is a small monotonic counter
+		CreatedAt: p.CreatedAt.Format(time.RFC3339),
 	}
 	for i := range p.Changes {
 		ch := &p.Changes[i]
