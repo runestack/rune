@@ -181,9 +181,11 @@ func TestLintRuneset_AssumedNamespace(t *testing.T) {
 func TestLintRuneset_ReadsValuesOnce(t *testing.T) {
 	dir := t.TempDir()
 	files := writeTree(t, dir, map[string]string{
-		"runeset.yaml": "name: app\n",
-		"casts/a.yaml": "configmap:\n  name: \"{{values:n}}\"\n  data: {a: b}\n",
-		"casts/b.yaml": "configmap:\n  name: \"{{values:n}}\"\n  namespace: default\n  data: {a: b}\n",
+		"a/runeset.yaml": "name: app\n",
+		"a/casts/a.yaml": "configmap:\n  name: \"{{values:n}}\"\n  data: {a: b}\n",
+		"a/casts/b.yaml": "configmap:\n  name: \"{{values:n}}\"\n  namespace: default\n  data: {a: b}\n",
+		"b/runeset.yaml": "name: app2\n",
+		"b/casts/a.yaml": "configmap:\n  name: \"{{values:n}}\"\n  data: {a: b}\n",
 	})
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
@@ -199,6 +201,22 @@ func TestLintRuneset_ReadsValuesOnce(t *testing.T) {
 		require.Empty(t, errs, cast)
 	}
 	require.Contains(t, printed, "configmap c is there twice in namespace default if")
+}
+
+// Casts see the lists in the defaults with their templates resolved.
+func TestLintRuneset_ListFromDefaults(t *testing.T) {
+	dir := t.TempDir()
+	files := writeTree(t, dir, map[string]string{
+		"runeset.yaml": "name: app\ndefaults:\n  who: web\n  cms:\n    - {name: \"{{values:who}}-cfg\", namespace: \"{{context:namespace}}\", data: {a: b}}\n",
+		"casts/a.yaml": "configmaps: {{context:runeset.defaults.cms}}\n",
+		"casts/b.yaml": "configmap:\n  name: web-cfg\n  namespace: default\n  data: {a: b}\n",
+	})
+	var got map[string][]string
+	printed := captureStdout(t, func() { got = lintAll(t, dir, files, &castOptions{}) })
+	for cast, errs := range got {
+		require.Empty(t, errs, cast)
+	}
+	require.Contains(t, printed, "configmap web-cfg is there twice in namespace default if")
 }
 
 func TestLintRuneset_CantBeRendered(t *testing.T) {

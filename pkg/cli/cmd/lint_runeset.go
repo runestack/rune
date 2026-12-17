@@ -136,45 +136,23 @@ func prepareRuneset(root string, opts *castOptions) (*lintedRuneset, error) {
 		return nil, err
 	}
 	l := &lintedRuneset{manifest: filepath.Join(root, "runeset.yaml"), warned: map[types.OwnerRef]bool{}}
-	mf, err := types.ParseRunesetManifest(l.manifest)
-	if err != nil {
-		return nil, err
-	}
-	// Read once, as a values file can be a pipe.
-	raw, err := mergeRunesetValues(mf, root, opts)
-	if err != nil {
-		return nil, err
-	}
 	for target, namespace := range map[*lintTarget]string{&l.assumed: assumedNamespace, &l.other: otherNamespace} {
+		// Parsed for each, as resolving the values changes lists in its defaults.
+		mf, err := types.ParseRunesetManifest(l.manifest)
+		if err != nil {
+			return nil, err
+		}
 		target.ctx = buildContextFromManifest(mf, opts)
 		if target.ctx.Namespace == "" {
 			target.ctx.Namespace = namespace
 		}
-		target.values = copyValue(raw).(map[string]interface{})
-		if err := resolveRunesetValues(root, target.values, target.ctx.GetValues()); err != nil {
+		if target.values, err = mergeRunesetValuesTemplated(mf, root, target.ctx.GetValues(), opts); err != nil {
 			return nil, err
 		}
 	}
+	var err error
 	l.casts, err = gatherRunesetCasts(filepath.Join(root, "casts"))
 	return l, err
-}
-
-func copyValue(v interface{}) interface{} {
-	switch v := v.(type) {
-	case map[string]interface{}:
-		out := make(map[string]interface{}, len(v))
-		for k, e := range v {
-			out[k] = copyValue(e)
-		}
-		return out
-	case []interface{}:
-		out := make([]interface{}, len(v))
-		for i, e := range v {
-			out[i] = copyValue(e)
-		}
-		return out
-	}
-	return v
 }
 
 // add returns an error, and leaves out the resources of cast, if one of them is

@@ -237,6 +237,22 @@ func readEnvValues() map[string]interface{} {
 	return out
 }
 
+// readValuesFile reads each file once, as it can be a pipe.
+func (o *castOptions) readValuesFile(path string) ([]byte, error) {
+	if b, ok := o.valuesRead[path]; ok {
+		return b, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if o.valuesRead == nil {
+		o.valuesRead = map[string][]byte{}
+	}
+	o.valuesRead[path] = b
+	return b, nil
+}
+
 // mergeRunesetValues merges values from runeset manifest, values dir, env, values files,
 // and --set flags (in order).
 func mergeRunesetValues(mf types.RunesetManifest, root string, opts *castOptions) (map[string]interface{}, error) {
@@ -249,7 +265,7 @@ func mergeRunesetValues(mf types.RunesetManifest, root string, opts *castOptions
 	}
 	mergeInto(merged, readEnvValues())
 	for _, vf := range opts.valuesFiles {
-		b, err := os.ReadFile(vf)
+		b, err := opts.readValuesFile(vf)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read values file %s: %w", vf, err)
 		}
@@ -287,7 +303,7 @@ func mergeCastFileValues(opts *castOptions) (map[string]interface{}, error) {
 	}
 	merged := readEnvValues()
 	for _, vf := range opts.valuesFiles {
-		b, err := os.ReadFile(vf)
+		b, err := opts.readValuesFile(vf)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read values file %s: %w", vf, err)
 		}
@@ -357,15 +373,12 @@ func mergeRunesetValuesTemplated(mf types.RunesetManifest, root string, ctx map[
 	if err != nil {
 		return nil, err
 	}
-	if err := resolveRunesetValues(root, mv, ctx); err != nil {
+	// 7) Final resolve pass over merged map (handles remaining templated strings)
+	r := utils.NewRenderer(root, mv, ctx)
+	if err := r.RenderValuesMapFixpoint(mv, 3); err != nil {
 		return nil, err
 	}
 	return mv, nil
-}
-
-// resolveRunesetValues resolves templated strings in values, in place.
-func resolveRunesetValues(root string, values, ctx map[string]interface{}) error {
-	return utils.NewRenderer(root, values, ctx).RenderValuesMapFixpoint(values, 3)
 }
 
 // mergeValuesFromDir merges all YAML files in a directory into target in lexicographic order.
