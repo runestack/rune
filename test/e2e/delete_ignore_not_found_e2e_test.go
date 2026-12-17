@@ -12,20 +12,28 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Every `rune delete <kind>` that offers --ignore-not-found honours it for a
-// missing resource, and fails without it.
+// Every delete that offers --ignore-not-found honours it for a missing
+// resource, and fails without it. A service is tried with and without --force,
+// because only the confirmation that --force skips looks it up first.
 func TestDelete_IgnoreNotFoundForEveryKind(t *testing.T) {
 	ctx := harness.New(t)
-	for _, kind := range []string{"service", "secret", "configmap", "volume", "storageclass"} {
-		args := []string{"delete", kind, "ghost"}
-		if kind == "service" {
-			args = append(args, "--force") // skips a confirmation prompt
-		}
+	for _, args := range [][]string{
+		{"delete", "service", "ghost"},
+		{"delete", "service", "ghost", "--force"},
+		{"service", "delete", "ghost"},
+		{"service", "delete", "ghost", "--force"},
+		{"delete", "secret", "ghost"},
+		{"delete", "configmap", "ghost"},
+		{"configmap", "delete", "ghost"},
+		{"delete", "volume", "ghost"},
+		{"delete", "volume", "ghost", "--force"},
+		{"delete", "storageclass", "ghost"},
+	} {
 		if r := ctx.CLI.Run(t, args...); r.Succeeded() || !r.Contains("not found") {
-			t.Errorf("%s: deleting a missing one without --ignore-not-found did not fail as not found:\n%s", kind, r)
+			t.Errorf("deleting a missing one without --ignore-not-found did not fail as not found:\n%s", r)
 		}
-		if r := ctx.CLI.Run(t, append(args, "--ignore-not-found")...); !r.Succeeded() {
-			t.Errorf("%s: --ignore-not-found failed:\n%s", kind, r)
+		if r := ctx.CLI.Run(t, append(args, "--ignore-not-found")...); !r.Succeeded() || !r.Contains("not found (ignored)") {
+			t.Errorf("--ignore-not-found failed:\n%s", r)
 		}
 	}
 }
