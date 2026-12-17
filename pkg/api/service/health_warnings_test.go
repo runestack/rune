@@ -35,4 +35,11 @@ func TestWarnings(t *testing.T) {
 	require.Equal(t, generated.HealthStatus_HEALTH_STATUS_DEGRADED, got[0].Status)
 	require.Equal(t, generated.HealthStatus_HEALTH_STATUS_UNHEALTHY, got[1].Status)
 	require.Equal(t, "c", got[2].Code)
+
+	svc.AddWarnings(func() []types.Warning { panic("bug") })
+	svc.AddWarnings(func() []types.Warning { return []types.Warning{{Code: "d", Message: "last"}} })
+	got = ask()
+	require.Len(t, got, 5)
+	require.Equal(t, "warnings-incomplete", got[3].Code)
+	require.Equal(t, "d", got[4].Code)
 }
