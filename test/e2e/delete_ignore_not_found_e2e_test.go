@@ -97,3 +97,21 @@ func TestDelete_ShorthandDryRunDeletesNothing(t *testing.T) {
 		t.Fatal("a dry run deleted the secret")
 	}
 }
+
+// A prompt reads one line. The rest of a piped-in script, or the answer to the
+// next question, is not its to take.
+func TestDelete_LeavesTheRestOfStdin(t *testing.T) {
+	ctx := harness.New(t)
+	for _, name := range []string{"one", "two"} {
+		ctx.CLI.MustRun(t, "cast", writeManifest(t, "service:\n  name: "+name+"\n  image: nginx:alpine\n  scale: 0\n"), "--release", name)
+	}
+	r := ctx.CLI.RunScript(t, `set -e
+"$RUNE" delete service one
+y
+echo after the first
+printf 'y\ny\n' | { "$RUNE" delete service two; "$RUNE" delete service one --ignore-not-found; read -r left; echo "left: $left"; }
+`)
+	if !r.Succeeded() || !r.StdoutContains("after the first") || !r.StdoutContains("left: y") {
+		t.Errorf("the rest of the input was lost:\n%s", r)
+	}
+}

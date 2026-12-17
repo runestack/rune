@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -571,7 +570,7 @@ func confirmDeletion(ctx context.Context, serviceClient *client.ServiceClient, s
 // worked.
 func askYesNo(in io.Reader, question string) (bool, error) {
 	fmt.Print(question)
-	line, err := bufio.NewReader(in).ReadString('\n')
+	line, err := readLine(in)
 	answer := strings.ToLower(strings.TrimSpace(line))
 	if err != nil && answer == "" {
 		fmt.Println()

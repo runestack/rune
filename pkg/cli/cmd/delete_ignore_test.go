@@ -81,3 +81,18 @@ func TestAskYesNo(t *testing.T) {
 		require.ErrorContains(t, err, "nothing was deleted", name)
 	}
 }
+
+func TestReadLine_LeavesTheRest(t *testing.T) {
+	in := strings.NewReader("y\nyes\r\nrest\nlast")
+	for range 2 {
+		got, err := askYesNo(in, "")
+		require.NoError(t, err)
+		assert.True(t, got)
+	}
+	line, err := readLine(in)
+	require.NoError(t, err)
+	assert.Equal(t, "rest\n", line)
+	line, err = readLine(iotest.DataErrReader(in))
+	require.ErrorIs(t, err, io.EOF)
+	assert.Equal(t, "last", line)
+}
