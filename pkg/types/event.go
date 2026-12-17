@@ -22,13 +22,15 @@ const (
 //
 // See RUNE-126 §5.
 type Event struct {
-	// ID is the stable, per-resource identifier "<kind>/<name>/<resourceSeq>".
+	// ID is the stable identifier "<kind>/<name>/<seq>", with the Seq of the
+	// first occurrence.
 	// It is the idempotency key for server-side dedup at any consumer.
 	ID string `json:"id" yaml:"id"`
 
 	// Seq is a node-global monotonic sequence number. It lets an
 	// external consumer track delivery progress with a single cursor
-	// (see EventLog.ListSince) instead of a per-resource map.
+	// (see EventLog.ListSince) instead of a per-resource map. An event that
+	// repeats gets a new one and keeps its ID.
 	Seq int64 `json:"seq" yaml:"seq"`
 
 	// Namespace / Kind / Name identify the resource the event is about.

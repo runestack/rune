@@ -46,21 +46,40 @@ func TestRecorder_EmitAssignsSeqAndID(t *testing.T) {
 	assert.False(t, got[0].LastSeen.IsZero())
 }
 
-// Identical consecutive events fold: Count bumps, Seq stays put, no
-// new record in the by-resource scan.
+// Identical consecutive events fold into one record, which moves to the end of
+// the log, so that a reader who has already seen it gets it again.
 func TestRecorder_Fold(t *testing.T) {
 	r := newTestRecorder(t)
 	ctx := context.Background()
 
 	require.NoError(t, r.Emit(ctx, mkEvent("VolumeNotReady", "stalled")))
+	first, cursor, err := r.ListSince(ctx, "", 0, 10)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	emitN(t, r, "other", 1)
 	require.NoError(t, r.Emit(ctx, mkEvent("VolumeNotReady", "stalled")))
 	require.NoError(t, r.Emit(ctx, mkEvent("VolumeNotReady", "stalled")))
+
+	again, last, err := r.ListSince(ctx, "shared", cursor, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4}, seqsOf(again))
+	assert.Equal(t, int64(4), last)
+	assert.Equal(t, first[0].ID, again[0].ID)
+	assert.True(t, first[0].FirstSeen.Equal(again[0].FirstSeen))
+	all, _, err := r.ListLatest(ctx, "", 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4, 2}, seqsOf(all))
+	r.cache = map[cacheKey][]types.Event{} // read it from the store
+	stored, err := r.ListByResource(ctx, "shared", "Instance", "flo-0", 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4}, seqsOf(stored))
+	r.cache = map[cacheKey][]types.Event{{"shared", "Instance", "flo-0"}: stored}
 
 	got, err := r.ListByResource(ctx, "shared", "Instance", "flo-0", 10)
 	require.NoError(t, err)
 	require.Len(t, got, 1, "three identical events fold into one")
 	assert.Equal(t, 3, got[0].Count)
-	assert.Equal(t, int64(1), got[0].Seq)
+	assert.Equal(t, int64(4), got[0].Seq)
 }
 
 // A change in Reason breaks the fold.
@@ -135,6 +154,9 @@ func TestRecorder_ListLatest(t *testing.T) {
 		assert.Equal(t, want, seqsOf(evs), ns)
 		assert.Equal(t, int64(303), last)
 	}
+	evs, _, err = r.ListLatest(ctx, "quiet", -1)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{2}, seqsOf(evs), "at least one")
 }
 
 func TestRecorder_ListSince(t *testing.T) {
@@ -158,7 +180,8 @@ func TestRecorder_ListSince(t *testing.T) {
 		{"a", 2, 2, []int64{5}, 6},
 		{"b", 6, 10, nil, 6},
 		{"none", 0, 10, nil, 6},
-		{"a", 7, 10, []int64{1, 2, 5}, 6}, // from before the numbers started again
+		{"a", 7, 10, []int64{1, 2, 5}, 6}, // from another data directory
+		{"b", 0, 0, []int64{3}, 3},        // at least one
 	} {
 		evs, last, err := r.ListSince(ctx, tt.namespace, tt.cursor, tt.limit)
 		require.NoError(t, err)
@@ -248,6 +271,8 @@ func TestRecorder_SeqResumesAcrossRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r1.Emit(context.Background(), mkEvent("A", "1")))
 	require.NoError(t, r1.Emit(context.Background(), mkEvent("B", "2")))
+	// Versions that don't store the highest number leave only the events.
+	require.NoError(t, db.Update(func(txn *badger.Txn) error { return txn.Delete([]byte(lastSeqKey)) }))
 
 	r2, err := NewRecorder(db, log.GetDefaultLogger(), Options{})
 	require.NoError(t, err)
@@ -257,6 +282,29 @@ func TestRecorder_SeqResumesAcrossRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, all, 3)
 	assert.Equal(t, int64(3), all[2].Seq, "new emit lands above the persisted max")
+}
+
+// Expired events don't make the numbers start again: a cursor from before the
+// restart would skip the new ones.
+func TestRecorder_SeqResumesAfterEventsExpired(t *testing.T) {
+	ctx := context.Background()
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	r1, err := NewRecorder(db, log.GetDefaultLogger(), Options{TTL: time.Second})
+	require.NoError(t, err)
+	emitN(t, r1, "a", 3)
+	require.Eventually(t, func() bool {
+		evs, _, err := r1.ListLatest(ctx, "", 10)
+		return err == nil && len(evs) == 0
+	}, 10*time.Second, 50*time.Millisecond)
+
+	r2, err := NewRecorder(db, log.GetDefaultLogger(), Options{})
+	require.NoError(t, err)
+	emitN(t, r2, "a", 1)
+	evs, _, err := r2.ListSince(ctx, "", 3, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4}, seqsOf(evs))
 }
 
 // Per-key ring is bounded — older events are dropped from the cache
