@@ -635,7 +635,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 // being torn down would take the new spec with it: a green cast and no
 // service. One with an ID other than onlyID was created by someone else
 // during a teardown wait. And one that changed hands since the plan is not
-// taken over without --adopt.
+// taken over.
 func (a *applier) mayWriteOver(stored *types.Service, change release.PlannedChange, onlyID string) error {
 	ref := change.Ref
 	if stored.Metadata != nil && stored.Metadata.DeletionTimestamp != nil {
@@ -653,12 +653,18 @@ func (a *applier) mayWriteOver(stored *types.Service, change release.PlannedChan
 }
 
 // ownerCheck refuses to write over a resource that changed hands since the
-// plan, unless the change adopts it. Writers run it inside their transaction,
+// plan. An adopt only takes it from the owner the plan names. Writers run it inside their transaction,
 // so nothing can change between the check and the write.
 func (a *applier) ownerCheck(change release.PlannedChange) func(*types.OwnedBy) error {
 	return func(owner *types.OwnedBy) error {
-		if change.Action == release.ActionAdopt || owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
+		if owner.IsRelease(a.stamp.Release, a.stamp.Namespace) {
 			return nil
+		}
+		if change.Action == release.ActionAdopt {
+			if release.OwnerName(owner) == change.Owner {
+				return nil
+			}
+			return fmt.Errorf("%s has another owner than when this was planned; cast again to see who owns it", change.Ref.Key())
 		}
 		return fmt.Errorf("%s is no longer owned by this release; cast again to see who owns it", change.Ref.Key())
 	}

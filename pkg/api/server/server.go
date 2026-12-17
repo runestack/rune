@@ -20,6 +20,7 @@ import (
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/observe/alerting"
 	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/releasectl"
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/store"
@@ -97,6 +98,9 @@ type APIServer struct {
 
 	// Runner manager
 	runnerManager *manager.RunnerManager
+
+	// prepared and started record that Prepare has run and Start has begun.
+	prepared, started bool
 }
 
 // New creates a new API server with the given options.
@@ -129,8 +133,14 @@ func New(opts ...Option) (*APIServer, error) {
 	return server, nil
 }
 
-// Start starts the API server.
-func (s *APIServer) Start() error {
+// Prepare builds the orchestrator and the services without starting either:
+// nothing reconciles and nothing is served until Start. In between, the
+// caller builds the node wiring Start needs, parts of which need the
+// orchestrator to exist. Calling it again does nothing.
+func (s *APIServer) Prepare() error {
+	if s.prepared {
+		return nil
+	}
 	// Ensure we have required dependencies
 	if s.store == nil {
 		return fmt.Errorf("state store is required")
@@ -173,7 +183,6 @@ func (s *APIServer) Start() error {
 			s.options.StorageDefaultStorageClass != nil ||
 			s.options.StoragePreserveOnDelete ||
 			s.options.StorageSecretLookup != nil ||
-			s.options.InitialMountResolver != nil ||
 			s.options.NodeID != "" ||
 			s.options.EventLog != nil {
 			s.orchestrator, err = orchestrator.NewOrchestrator(orchestrator.OrchestratorOptions{
@@ -184,7 +193,6 @@ func (s *APIServer) Start() error {
 				DefaultStorageClass:     s.options.StorageDefaultStorageClass,
 				StoragePreserveOnDelete: s.options.StoragePreserveOnDelete,
 				StorageSecretLookup:     s.options.StorageSecretLookup,
-				InitialMountResolver:    s.options.InitialMountResolver,
 				NodeID:                  s.options.NodeID,
 				EventLog:                s.options.EventLog,
 			})
@@ -206,11 +214,6 @@ func (s *APIServer) Start() error {
 	if s.options.EnableAuth {
 		admissionGate = authz.NewGate(authz.NewStoreAuthorizer(s.store))
 		s.orchestrator.SetAdmission(admissionGate)
-	}
-
-	// Start the orchestrator
-	if err := s.orchestrator.Start(context.Background()); err != nil {
-		return fmt.Errorf("failed to start orchestrator: %w", err)
 	}
 
 	// Create service implementations
@@ -273,7 +276,6 @@ func (s *APIServer) Start() error {
 			Secrets:  alerting.SecretLookup(s.options.StorageSecretLookup),
 			Logger:   s.logger,
 		})
-		s.alerter.Start(context.Background())
 		s.observeService.SetAlerting(alertRules, alertChannels, s.alerter)
 	}
 
@@ -282,6 +284,28 @@ func (s *APIServer) Start() error {
 	}
 	if s.options.VIPAllocator != nil {
 		s.serviceService.SetVIPAllocator(s.options.VIPAllocator)
+	}
+
+	s.prepared = true
+	return nil
+}
+
+// Start prepares the server if Prepare has not run, starts the orchestrator
+// with node, and begins serving. node is complete by then, because the
+// orchestrator may create a container as soon as it starts, and so may an
+// API call.
+func (s *APIServer) Start(node wiring.Node) error {
+	if err := s.Prepare(); err != nil {
+		return err
+	}
+
+	s.started = true
+	if s.alerter != nil {
+		s.alerter.Start(context.Background())
+	}
+
+	if err := s.orchestrator.Start(context.Background(), node); err != nil {
+		return fmt.Errorf("failed to start orchestrator: %w", err)
 	}
 
 	// Start gRPC server
@@ -592,7 +616,7 @@ func (s *APIServer) stop() error {
 	s.logger.Info("Stopping Rune Server")
 
 	// Stop the alert evaluation loop before the stores go away.
-	if s.alerter != nil {
+	if s.alerter != nil && s.started {
 		s.alerter.Stop()
 	}
 
@@ -680,8 +704,8 @@ func (s *APIServer) GetStore() store.Store {
 	return s.store
 }
 
-// GetObserveService returns the native observability service, or nil if the
-// server has not started yet. Used by runed to wire the agent forwarder's
+// GetObserveService returns the native observability service, or nil before
+// Prepare. Used by runed to wire the agent forwarder's
 // in-process ingest path (single-node) to LogStore.Write. Returns nil when
 // observability is disabled is the caller's responsibility to check via
 // ObserveService.Enabled.
@@ -689,22 +713,10 @@ func (s *APIServer) GetObserveService() *service.ObserveService {
 	return s.observeService
 }
 
-// GetOrchestrator returns the orchestrator instance. Used by runed
-// to wire post-construction collaborators (e.g. RUNE-063 networking
-// data plane endpoint publisher).
+// GetOrchestrator returns the orchestrator instance, or nil before Prepare.
+// Used by runed as the log forwarder's source.
 func (s *APIServer) GetOrchestrator() orchestrator.Orchestrator {
 	return s.orchestrator
-}
-
-// GetRunnerManager returns the runner manager. Used by runed to
-// wire post-construction collaborators that need to talk to the
-// container runtime — notably DNS injection (RUNE-063): once the
-// agent's embedded DNS subsystem is up, runed calls
-// `runnerManager.SetDNSInjection([]string{"127.0.0.123"}, ...)`
-// so every subsequently-created container is told to ask Rune's
-// resolver for `<service>.<namespace>.rune` names.
-func (s *APIServer) GetRunnerManager() *manager.RunnerManager {
-	return s.runnerManager
 }
 
 // logStreamInterceptor returns a stream interceptor for logging.

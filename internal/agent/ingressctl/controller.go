@@ -62,9 +62,8 @@ type Config struct {
 	// route table from the store as a safety net. Defaults to 2s.
 	ReconcilePeriod time.Duration
 	// ReservedHostPorts are host ports owned by the edge ingress
-	// listener (typically 80/443). The dataplane does not open VIP
-	// listeners on these ports, so Resolve must dial container
-	// endpoints from the cache instead of the service VIP.
+	// listener (typically 80/443). Resolve dials containers directly for
+	// services on them, instead of the service VIP.
 	ReservedHostPorts []int
 }
 
@@ -148,10 +147,9 @@ func New(cfg Config) *Controller {
 // healthy cached endpoint for that ID.
 //
 // port is the service's port. The VIP listens on it; a container listens on
-// its targetPort. If the ingress owns either, the container is dialled: a
-// reserved port has no VIP listener, and a network policy can't name the
-// ingress, so sending a reserved targetPort through the VIP could cut off a
-// service that works.
+// its targetPort. If the ingress owns either, the container is dialled: those
+// services always were, and a network policy can't name the ingress, so moving
+// them to the VIP could cut off one that works.
 func (c *Controller) Resolve(namespace, service string, port int) (string, bool) {
 	if service == "" || port == 0 {
 		return "", false
@@ -166,12 +164,12 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	// already open — at worst there's a brief connection-refused
 	// window right after startup until the dataplane binds it, which
 	// is self-correcting on the client retry.
-	targetPort := port
-	if p := tcpPort(svc, port); p != nil && p.TargetPort != 0 {
-		targetPort = p.TargetPort
+	p := types.ServicePort{Port: port}
+	if declared := tcpPort(svc, port); declared != nil {
+		p = *declared
 	}
 	direct := dataplane.PortReserved(c.cfg.ReservedHostPorts, port) ||
-		dataplane.PortReserved(c.cfg.ReservedHostPorts, targetPort)
+		dataplane.PortReserved(c.cfg.ReservedHostPorts, p.TargetPort)
 	if vip := serviceVIP(svc); vip != "" && !direct {
 		return net.JoinHostPort(vip, strconv.Itoa(port)), true
 	}
@@ -186,7 +184,7 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	if ep.IP == "" {
 		return "", false
 	}
-	return net.JoinHostPort(ep.IP, strconv.Itoa(targetPort)), true
+	return net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(p))), true
 }
 
 // lookupService resolves a service by namespace+name. It serves the

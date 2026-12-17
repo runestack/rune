@@ -28,6 +28,7 @@ func TestServer_StopClosesIdleUpstreamConnections(t *testing.T) {
 	router := NewRouter()
 	router.Apply([]Route{{Host: "a.test", Service: "api", Namespace: "prod", Port: 80}})
 	sub, err := New(Config{
+		TakeConn:   takeNone,
 		Router:     router,
 		Challenges: NewMemChallengeStore(),
 		Certs:      NewCertLoader(acme.NewMemCertStore()),

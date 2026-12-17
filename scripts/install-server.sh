@@ -457,6 +457,36 @@ wait_for_runed() {
   return 1
 }
 
+# start_runed starts runed, and remembers where its log begins: lines from
+# earlier starts say nothing about this one.
+start_runed() {
+  journalctl --sync || true
+  LOG_CURSOR=$(journalctl -q -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p' || true)
+  # Not stop and start: interrupted in between, that leaves the server down.
+  systemctl restart runed || true # require_runed_up reports a failed start
+}
+# No -n for the last lines: after a cursor, journalctl counts from there.
+runed_log() { journalctl -u runed --no-pager ${LOG_CURSOR:+"--after-cursor=$LOG_CURSOR"} "$@"; }
+
+# holder says who listens on port $2 ($1: t for TCP, u for UDP), only counting
+# addresses that match $3 if given. Nothing if it's free.
+holder() {
+  ss -Hln"$1"p "sport = :$2" 2>/dev/null | grep -E "${3:-.}" |
+    sed 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/; t; s/.*/another process/' | head -n 1 || true
+}
+
+# taken_port reads runed's errors. If the last one is about a port that is
+# still taken, it prints a sentence saying by whom.
+taken_port() {
+  local proto port who
+  read -r proto port <<EOF
+$(tail -n 1 | sed -n 's/.*listen \([tu]\)[a-z0-9]* [^ ]*:\([0-9]*\): bind: address already in use.*/\1 \2/p')
+EOF
+  [ -n "$port" ] || return 0
+  who=$(holder "$proto" "$port")
+  [ -z "$who" ] || echo " Port $port is already in use by $who."
+}
+
 # require_runed_up dies, showing why, unless runed comes up and stays up.
 require_runed_up() {
   PORT=""
@@ -468,12 +498,32 @@ require_runed_up() {
   # The errors first: runed logs dozens of shutdown lines after the one that
   # says why it is stopping.
   echo "--- runed's last errors" >&2
-  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 >&2 || true
+  local errors
+  errors=$(runed_log -o cat | tail -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 || true)
+  echo "$errors" >&2
   echo "--- last journal lines (journalctl -u runed for more)" >&2
-  journalctl -u runed --no-pager -n 15 >&2 || true
-  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
+  runed_log | tail -n 15 >&2 || true
+  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
 }
 # <<< runed checks
+
+# require_free_ports dies if something else has a port that a new runefile will
+# name. With an existing one, the ports may be set elsewhere.
+require_free_ports() {
+  local ports="$HTTP_PORT $GRPC_PORT" port who addresses
+  [ -z "$RUNEFILE" ] || return 0
+  [ "$EDGE" != true ] || ports="$ports 80 443"
+  # Without TLS, HTTP stays on 127.0.0.1. The others take every address.
+  addresses=" (127\.0\.0\.1|0\.0\.0\.0|\*):$HTTP_PORT "
+  for port in $ports; do
+    who=$(holder t "$port" "$addresses")
+    addresses=""
+    case "$who" in
+      ""|"runed "*) ;;
+      *) die "port $port is already in use by $who, and runed needs it. Nothing was installed." ;;
+    esac
+  done
+}
 
 # write_runefile writes a default runefile if there is none: runed exits
 # without one.
@@ -591,9 +641,7 @@ UNIT
   set_file_caps /usr/local/bin/runed
   warn_if_no_vips
   systemctl enable runed
-  # restart, not "enable --now", which leaves an already running runed on the
-  # old binary. require_runed_up reports a failed start.
-  systemctl restart runed || true
+  start_runed
   log "Systemd service installed and enabled"
 }
 
@@ -621,6 +669,14 @@ verify_installation() {
   
 }
 
+check_port() { # check_port <flag> <value>
+  case "$2" in
+    '' | 0* | *[!0-9]* | ??????*) ;;
+    *) if [ "$2" -le 65535 ]; then return; fi ;;
+  esac
+  die "$1 takes a port from 1 to 65535, such as 7863"
+}
+
 main() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -638,9 +694,14 @@ main() {
     esac
   done
 
+  check_port --grpc-port "$GRPC_PORT"
+  check_port --http-port "$HTTP_PORT"
+
   log "Starting Rune Complete Server Installation..."
   ensure_root
-  find_runefile # first: it can refuse, and must leave the host alone
+  # First: these two can refuse, and must leave the host alone.
+  find_runefile
+  require_free_ports
   install_docker
   ensure_user
   write_runefile

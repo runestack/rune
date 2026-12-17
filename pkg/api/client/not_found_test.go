@@ -25,6 +25,12 @@ func TestConvertGRPCError_OnlyNotFoundWrapsErrNotFound(t *testing.T) {
 	assert.False(t, errors.Is(failed, ErrNotFound), "%v", failed)
 }
 
+func TestConvertGRPCError_PermissionDenied(t *testing.T) {
+	err := convertGRPCError("reveal", status.Error(codes.PermissionDenied, "needs releases:reveal"))
+	assert.ErrorIs(t, err, ErrPermissionDenied)
+	assert.Equal(t, "permission denied: needs releases:reveal", err.Error())
+}
+
 // errServiceSvc answers every service RPC with err.
 type errServiceSvc struct {
 	generated.ServiceServiceClient

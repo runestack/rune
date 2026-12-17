@@ -559,3 +559,47 @@ func TestPrepare_RecordsOnlyWhatTheRevisionDeploys(t *testing.T) {
 		t.Errorf("revision %d records %v, want revision 2 with only %v", got.Revision, got.Owns, a)
 	}
 }
+
+func TestPrepare_AppliesOnlyTheExpectedPlan(t *testing.T) {
+	a, b, c := svcRef("default", "a"), svcRef("default", "b"), svcRef("default", "c")
+	created := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
+	update, prune := PlannedChange{Ref: a, Action: ActionUpdate}, PlannedChange{Ref: b, Action: ActionPrune}
+	for name, tc := range map[string]struct {
+		revision int
+		changes  []PlannedChange
+		recast   time.Duration // how much later a purged release was cast again
+		ok       bool
+	}{
+		"purged, cast again": {revision: 3, changes: []PlannedChange{update, prune}, recast: time.Second},
+		"same plan":          {revision: 3, changes: []PlannedChange{update, prune}, ok: true},
+		"newer revision":     {revision: 2, changes: []PlannedChange{update, prune}},
+		"one prune more":     {revision: 3, changes: []PlannedChange{update}},
+		"another prune":      {revision: 3, changes: []PlannedChange{update, {Ref: c, Action: ActionPrune}}},
+		"update, not create": {revision: 3, changes: []PlannedChange{{Ref: a, Action: ActionCreate}, prune}},
+		"nothing expected":   {},
+		"another owner":      {revision: 3, changes: []PlannedChange{{Ref: a, Action: ActionUpdate, Owner: "default/other"}, prune}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recs := newFakeRecords()
+			recs.rels["default/rel"] = &types.Release{
+				Name: "rel", Namespace: "default", Revision: 3, Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b},
+				CreatedAt: created.Add(tc.recast + time.Millisecond),
+			}
+			ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default", Manager: types.ManagerRuneset}}
+			_, err := Prepare(context.Background(), ReleaseSpec{
+				Name: "rel", Namespace: "default", Resources: desired(a),
+				Expected: &Plan{Revision: tc.revision, CreatedAt: created, Changes: tc.changes},
+			}, recs, fakeLive{a.Key(): ours, b.Key(): ours}, nil)
+			want, revision := ErrPlanChanged, 3
+			if tc.ok {
+				want, revision = nil, 4
+			}
+			if !errors.Is(err, want) {
+				t.Errorf("got error %v, want %v", err, want)
+			}
+			if got := recs.rels["default/rel"].Revision; got != revision {
+				t.Errorf("the record is at revision %d, want %d", got, revision)
+			}
+		})
+	}
+}

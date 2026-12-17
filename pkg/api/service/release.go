@@ -73,6 +73,9 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 			// Unprefixed: CI logs show it as the whole failure.
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
+		if errors.Is(err, release.ErrPlanChanged) {
+			return nil, status.Error(codes.Aborted, err.Error())
+		}
 		// A conflict plan is an actionable client error, not an internal fault.
 		resp := &generated.CastResponse{Plan: toProtoPlan(plan)}
 		return resp, status.Errorf(codes.FailedPrecondition, "cast: %v", err)
@@ -265,6 +268,7 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 		Options:        release.Options{Adopt: p.GetAdopt()},
 		Detach:         p.GetDetach(),
 		Atomic:         p.GetAtomic(),
+		Expected:       protoToExpectedPlan(p.GetExpectedPlan()),
 	}
 	mf, err := protoToManifest(p.GetManifest())
 	if err != nil {
@@ -280,6 +284,34 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 		spec.Resources = append(spec.Resources, release.DesiredResource{Ref: protoToOwnerRef(ref)})
 	}
 	return spec, nil
+}
+
+func protoToExpectedPlan(p *generated.Plan) *release.Plan {
+	if p == nil {
+		return nil
+	}
+	out := &release.Plan{Release: p.GetRelease(), Namespace: p.GetNamespace(), Revision: int(p.GetRevision())}
+	// A time that can't be read matches no release, so the cast is refused.
+	out.CreatedAt, _ = time.Parse(time.RFC3339, p.GetCreatedAt())
+	for _, ch := range p.GetChanges() {
+		out.Changes = append(out.Changes, release.PlannedChange{
+			Ref:    protoToOwnerRef(ch.GetRef()),
+			Action: protoToAction(ch.GetAction()),
+			Owner:  ch.GetOwner(),
+		})
+	}
+	return out
+}
+
+func protoToAction(a generated.Action) release.Action {
+	for _, action := range []release.Action{
+		release.ActionCreate, release.ActionUpdate, release.ActionPrune, release.ActionAdopt, release.ActionReference,
+	} {
+		if toProtoAction(action) == a {
+			return action
+		}
+	}
+	return ""
 }
 
 func protoToPayloads(p *generated.RenderedPayloads) (releasectl.Payloads, error) {
@@ -452,6 +484,8 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 		Release:   p.Release,
 		Namespace: p.Namespace,
 		Applyable: p.Applyable(),
+		Revision:  int32(p.Revision), //nolint:gosec // revision is a small monotonic counter
+		CreatedAt: p.CreatedAt.Format(time.RFC3339),
 	}
 	for i := range p.Changes {
 		ch := &p.Changes[i]
@@ -459,6 +493,7 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 			Ref:    toProtoOwnerRef(ch.Ref),
 			Action: toProtoAction(ch.Action),
 			Notes:  ch.Notes,
+			Owner:  ch.Owner,
 		}
 		if ch.Conflict != nil {
 			pc.ConflictReason = ch.Conflict.Reason

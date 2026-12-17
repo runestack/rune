@@ -35,7 +35,7 @@ func (failingUpdates) UpdateFunc(context.Context, types.ResourceType, string, st
 }
 
 // A cast stores a service without a VIP, and the dataplane fills it in from
-// the Created event. By then the stored row can have moved on.
+// its own copy of the service. By then the stored row can have moved on.
 func TestVIPBackfill(t *testing.T) {
 	now := time.Now()
 	for _, tc := range []struct {
@@ -127,7 +127,7 @@ func TestVIPBackfill(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { dp.proxy.Shutdown(ctx) })
 
-			dp.handleServiceWatchEvent(ctx, store.WatchEvent{Type: store.WatchEventCreated, Resource: event})
+			require.NoError(t, dp.reconcileOneService(ctx, event, true))
 
 			var row types.Service
 			err = st.Get(ctx, types.ResourceTypeService, "prod", "api", &row)
@@ -196,7 +196,8 @@ func TestVIPBackfill_UndoneDeleteKeepsItsVIP(t *testing.T) {
 			deleted.Status = types.ServiceStatusDeleted
 			deleted.Metadata = &types.ServiceMetadata{DeletionTimestamp: &now}
 			require.NoError(t, st.Update(ctx, types.ResourceTypeService, "prod", "api", &deleted))
-			update(created) // sent before the VIP was stored
+			// Read before the VIP was stored.
+			require.NoError(t, dp.reconcileOneService(ctx, &created, true))
 			update(deleted)
 			require.NoError(t, st.Update(ctx, types.ResourceTypeService, "prod", "api", &live))
 			update(live)
@@ -227,7 +228,7 @@ func TestVIPBackfill_ReusedVIPServesOnlyItsNewService(t *testing.T) {
 	old := metricsService("id-old", "api", "prod", mustFreePort(t), 1234, "127.0.0.0/8")
 	old.Discovery = nil
 	send := func(svc *types.Service) {
-		dp.handleServiceWatchEvent(ctx, store.WatchEvent{Type: store.WatchEventUpdated, Resource: svc})
+		require.NoError(t, dp.reconcileOneService(ctx, svc, true))
 	}
 	send(old)
 	require.Equal(t, 1, openListeners(dp)["id-old"])

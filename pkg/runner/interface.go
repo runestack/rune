@@ -93,6 +93,15 @@ type IPProvider interface {
 	InstanceIP(ctx context.Context, instance *types.Instance) (string, error)
 }
 
+// SettingsChecker is implemented by runners whose instances keep settings
+// from when they were created that the node may since have changed.
+// StaleSettings says what is wrong with a running instance's, or returns ""
+// if they still work. An instance created now must always come back "", or
+// the orchestrator would replace it forever.
+type SettingsChecker interface {
+	StaleSettings(ctx context.Context, instance *types.Instance) (string, error)
+}
+
 // StatsProvider is implemented by runners that can report live resource
 // usage for a running instance (the docker runner via the daemon's stats
 // API). Runners without the capability simply don't implement it — the

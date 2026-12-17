@@ -1,153 +1,160 @@
 package startup
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/runestack/rune/internal/agent"
+	dnssub "github.com/runestack/rune/internal/agent/dns"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/networking/vip"
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/store/orderedlog"
+	"github.com/runestack/rune/pkg/types"
 )
 
-// The RUNE-313 ordering guards.
-//
-// The design's headline failure mode is a refactor that moves node wiring
-// earlier: reading node identity before the agent has started, or hoisting the
-// real mount resolver out of subsystem registration (which runs BEFORE
-// agent.Start) into the post-start wiring phase. An earlier draft of the RFC
-// proposed exactly the latter.
-//
-// Neither is caught by the e2e harness — it never runs an edge node and its
-// DNS coverage is host-dependent — and neither is expressible in the type
-// system: the package boundary stops outside callers, but inside the package
-// nothing orders one phase against another. So they are asserted here.
-//
-// Both assertions below were rebuilt after a review demonstrated that their
-// first versions passed even when the bugs they name were introduced: the
-// panic test recovered a nil-deref instead of the guard, and the resolver test
-// checked file membership, which cannot see WHERE in a file a call sits.
-
-// TestWireNodeEndpoints_RequiresStartedNode pins the runtime guard. It asserts
-// the recovered value is the guard's own message: a bare `recover() != nil`
-// passes on any nil dereference, which is precisely how the first version of
-// this test survived deletion of the guard.
-func TestWireNodeEndpoints_RequiresStartedNode(t *testing.T) {
-	cases := []struct {
-		name string
-		n    *node
-	}{
-		{"nil node", nil},
-		{"node that has not started", &node{}},
+// testBoot is what mustBuildNode needs, on a throwaway store.
+func testBoot(t *testing.T, role, acmeDirectory string) (*boot, *controlPlane) {
+	t.Helper()
+	logger := log.NewTestLogger()
+	bs := store.NewBadgerStore(logger)
+	if err := bs.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			defer func() {
-				r := recover()
-				if r == nil {
-					t.Fatal("wireNodeEndpoints must panic when the agent has not started: " +
-						"reading node identity before agent.Start is the ordering bug RUNE-313 exists to prevent")
-				}
-				msg, ok := r.(string)
-				if !ok || !strings.Contains(msg, "before the agent started") {
-					t.Fatalf("panicked for the wrong reason (%v): the guard must reject this, "+
-						"not a downstream nil dereference — a nil-deref panic means the guard is gone", r)
-				}
-			}()
-			// A real logger, so the function cannot panic incidentally on a nil
-			// logger and thereby hide a missing guard.
-			wireNodeEndpoints(&boot{logger: log.NewLogger()}, &controlPlane{}, tc.n)
-		})
+	t.Cleanup(func() { _ = bs.Close() })
+	olog := orderedlog.NewBadgerBackend(bs.DB(), orderedlog.BackendOptions{Logger: logger})
+	if err := olog.Open(); err != nil {
+		t.Fatal(err)
 	}
-}
+	t.Cleanup(func() { _ = olog.Close() })
 
-// TestMountResolverWiredInsideRegistration asserts the POSITION of the
-// SetMountResolver call, not merely which file it lives in: it must sit
-// lexically inside the registration closure passed to startAgent, because
-// startAgent invokes that closure before agent.Start. Hoisting it anywhere
-// after startAgent returns delays the swap away from notReadyMountResolver and
-// widens the window in which every volume reports "not yet mounted".
-func TestMountResolverWiredInsideRegistration(t *testing.T) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "node.go", nil, 0)
+	b := &boot{
+		ctx: t.Context(), logger: logger, identity: agent.Identity{NodeID: "node-a"},
+		flags: &Flags{DevMode: true, DataDir: t.TempDir(), GPUProvider: "none", NodeRole: role, ACMEDirectory: acmeDirectory},
+	}
+	alloc, err := vip.New(olog, vip.Options{CIDR: "10.96.0.0/16", SkipRouteCheck: true, Logger: logger})
 	if err != nil {
-		t.Fatalf("parse node.go: %v", err)
+		t.Fatal(err)
+	}
+	if err := alloc.Bootstrap(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = alloc.Close() })
+	cp := &controlPlane{store: bs, olog: olog, vip: alloc}
+	candidates := dnsBindCandidates
+	dnsBindCandidates = func(bool, log.Logger) []string { return []string{"127.0.0.1:0"} }
+	t.Cleanup(func() { dnsBindCandidates = candidates })
+	return b, cp
+}
+
+// A container keeps the settings it was created with, so the orchestrator
+// starts only with a wiring.Node, and that has to be complete. Anything
+// missing here is missing from every container created on this node: one
+// without DNSServers cannot look up services for as long as it lives.
+//
+// It fails when a field is added to wiring.Node and not set by nodeWiring,
+// and when a subsystem containers need is not on the node or not registered
+// with the agent. The agent is never started, which is how Run calls this.
+func TestNodeWiring_IsCompleteBeforeTheAgentStarts(t *testing.T) {
+	b, cp := testBoot(t, "", "")
+	n := mustBuildNode(b, cp)
+	for _, sub := range []agent.Subsystem{n.dataplane, n.dns, n.volumes} {
+		if reflect.ValueOf(sub).IsNil() {
+			t.Fatalf("mustBuildNode leaves its %T unset", sub)
+		}
+		if err := n.agent.Register(sub); err == nil {
+			t.Errorf("mustBuildNode does not register its %T", sub)
+		}
 	}
 
-	// Locate the registration closure: the func literal argument of startAgent.
-	var regClosure *ast.FuncLit
-	ast.Inspect(file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "startAgent" {
-			return true
-		}
-		for _, arg := range call.Args {
-			if lit, ok := arg.(*ast.FuncLit); ok {
-				regClosure = lit
-			}
-		}
-		return false
+	// Which bridges this machine has must not decide the test.
+	dns, err := dnssub.New(dnssub.Config{
+		Zone:      dnssub.NewStoreZone(cp.store, nil, b.logger),
+		BindAddrs: []string{"127.0.0.123:53", "172.17.0.1:53"},
+		Logger:    b.logger,
 	})
-	if regClosure == nil {
-		t.Fatal("could not find the registration closure passed to startAgent in node.go; " +
-			"if the shape changed, this guard must be rewritten, not deleted — it is the " +
-			"only check that the mount resolver is wired before agent.Start")
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	inside, outside := findCalls(file, "SetMountResolver", regClosure)
-	if inside == 0 {
-		t.Error("SetMountResolver must be called INSIDE the registration closure passed to " +
-			"startAgent: that closure runs before agent.Start, which is what makes the swap " +
-			"from notReadyMountResolver happen as early as possible (RUNE-313 D2)")
+	n.dns = dns
+	w := nodeWiring(b, cp, n)
+	v := reflect.ValueOf(w)
+	for i := range v.NumField() {
+		if v.Field(i).IsZero() {
+			t.Errorf("nodeWiring leaves %s unset", v.Type().Field(i).Name)
+		}
 	}
-	for _, pos := range outside {
-		t.Errorf("SetMountResolver called outside the registration closure at %s: "+
-			"anything after startAgent returns runs after agent.Start and widens the "+
-			"not-yet-mounted window (RUNE-313 D2)", fset.Position(pos))
-	}
-
-	// The publisher is the opposite constraint: it must NOT be in
-	// registration.
-	//
-	// STALE RATIONALE, FLAGGED NOT REWRITTEN: this guard was justified by
-	// "it needs node identity, which does not exist until the agent has
-	// started". That is no longer true — the identity load now happens
-	// before the store opens, and NewEndpointPublisher takes only the
-	// OrderedLog, which is already open by then. Whatever still pins the
-	// call to after agent.Start (op-kind registration order against the
-	// DNS subsystem is the likely candidate, see wiring.go's comment) has
-	// not been established here, so the assertion is left exactly as it
-	// was rather than re-justified on a guess. Establish the real
-	// constraint before relaxing or rewording this.
-	pubInside, _ := findCalls(file, "SetEndpointPublisher", regClosure)
-	if pubInside > 0 {
-		t.Error("SetEndpointPublisher must NOT be called inside the registration closure; " +
-			"see the note above — the original identity-based rationale is stale but the " +
-			"constraint has not been shown to be")
+	if !slices.Equal(w.DNSServers, []string{"172.17.0.1"}) {
+		t.Errorf("DNSServers = %v, want the bridge gateway only", w.DNSServers)
 	}
 }
 
-// findCalls reports how many calls to the named selector sit inside the given
-// closure, and the positions of any that sit outside it.
-func findCalls(file *ast.File, selector string, within *ast.FuncLit) (inside int, outside []token.Pos) {
-	ast.Inspect(file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+// Start order. Containers are already being created when the agent starts, so
+// DNS must not wait behind the volumes, which are mounted one after another.
+// Ingress reads the dataplane's cache.
+func TestSubsystemOrder(t *testing.T) {
+	var got []string
+	for _, register := range subsystems {
+		name := runtime.FuncForPC(reflect.ValueOf(register).Pointer()).Name()
+		got = append(got, name[strings.LastIndex(name, ".register")+len(".register"):])
+	}
+	want := []string{"NodeInfo", "Dataplane", "DNS", "Volumes", "Forwarder", "Ingress"}
+	if !slices.Equal(got, want) {
+		t.Errorf("subsystems start in order %v, want %v", got, want)
+	}
+}
+
+// Let's Encrypt checks a host by calling it on :80 and counts failed tries, so
+// nothing may ask for a certificate before ingress listens there.
+func TestCertificatesAreRequestedOnceIngressListens(t *testing.T) {
+	free := func() int {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != selector {
-			return true
+		defer l.Close()
+		return l.Addr().(*net.TCPAddr).Port
+	}
+	httpAddr := fmt.Sprintf("127.0.0.1:%d", free())
+	asked := make(chan error, 100)
+	ca := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, err := net.Dial("tcp", httpAddr)
+		if err == nil {
+			_ = conn.Close()
 		}
-		if call.Pos() >= within.Pos() && call.End() <= within.End() {
-			inside++
-		} else {
-			outside = append(outside, call.Pos())
+		asked <- err
+		http.Error(w, "no", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(ca.Close)
+	b, cp := testBoot(t, "edge", ca.URL)
+	b.flags.IngressHTTP, b.flags.IngressHTTPS = httpAddr, "127.0.0.1:0"
+	port := free() // the dataplane listens here
+	svc := &types.Service{ID: "web", Name: "web", Namespace: "default", Image: "web",
+		Ports:     []types.ServicePort{{Name: "http", Port: port}},
+		Discovery: &types.ServiceDiscovery{VIP: "127.0.0.1"},
+		Expose:    &types.ServiceExpose{Port: "http", Host: "web.example.test", TLS: &types.ExposeServiceTLS{Auto: true}}}
+	if err := cp.store.Create(t.Context(), types.ResourceTypeService, "default", "web", svc); err != nil {
+		t.Fatal(err)
+	}
+
+	n := mustBuildNode(b, cp)
+	time.Sleep(300 * time.Millisecond) // building a node takes longer in reality
+	stop := mustStartAgent(b, cp, n)
+	defer stop()
+	select {
+	case err := <-asked:
+		if err != nil {
+			t.Fatalf("asked for a certificate while ingress didn't listen: %v", err)
 		}
-		return true
-	})
-	return inside, outside
+	case <-time.After(10 * time.Second):
+		t.Fatal("never asked for a certificate")
+	}
 }
