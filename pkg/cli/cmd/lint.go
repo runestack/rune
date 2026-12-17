@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ var (
 	lintExpandContext bool
 	lintValuesFiles   []string
 	lintSetValues     []string
+	lintReleaseName   string
 )
 
 // lintCmd represents the lint command
@@ -58,6 +60,7 @@ func init() {
 	lintCmd.Flags().StringVar(&lintOutputFormat, "format", "text", "Output format (text|json)")
 	lintCmd.Flags().StringArrayVarP(&lintValuesFiles, "values", "f", nil, "Values file(s) to render a runeset with (repeatable; last wins)")
 	lintCmd.Flags().StringArrayVar(&lintSetValues, "set", nil, "Values to render a runeset with (key=value; repeatable)")
+	lintCmd.Flags().StringVar(&lintReleaseName, "release", "", "Release name to render a runeset with (default: the one in runeset.yaml)")
 	lintCmd.Flags().IntVar(&lintContextLines, "context", 1, "Number of context lines to show around errors")
 	lintCmd.Flags().BoolVar(&lintExpandContext, "expand-context", false, "Show more context around errors (equivalent to --context=3)")
 }
@@ -81,8 +84,12 @@ func runLintCmd(cmd *cobra.Command, args []string) error {
 	}
 
 	startTime := time.Now()
-	opts := &castOptions{valuesFiles: lintValuesFiles, setValues: lintSetValues}
-	units := lintUnits(filesToLint, args, opts)
+	opts := &castOptions{valuesFiles: lintValuesFiles, setValues: lintSetValues, releaseName: lintReleaseName}
+	if len(lintValuesFiles)+len(lintSetValues)+len(lintReleaseName) > 0 &&
+		!slices.ContainsFunc(filesToLint, func(f string) bool { return filepath.Base(f) == "runeset.yaml" }) {
+		return fmt.Errorf("--values, --set and --release are for runesets, and there is none to lint")
+	}
+	units := lintUnits(filesToLint, opts)
 	totalErrorCount := 0
 	totalFixCount := 0
 	hasErrors := false

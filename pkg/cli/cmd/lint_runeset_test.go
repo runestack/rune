@@ -10,10 +10,10 @@ import (
 )
 
 // lintAll lints paths and returns the messages by file, relative to dir.
-func lintAll(t *testing.T, dir string, files, args []string, opts *castOptions) map[string][]string {
+func lintAll(t *testing.T, dir string, files []string, opts *castOptions) map[string][]string {
 	t.Helper()
 	got := map[string][]string{}
-	for _, unit := range lintUnits(files, args, opts) {
+	for _, unit := range lintUnits(files, opts) {
 		rel, err := filepath.Rel(dir, unit.path)
 		require.NoError(t, err)
 		formatter, _, err := unit.lint()
@@ -41,7 +41,7 @@ const lintWeb = "service:\n  name: web\n  image: \"{{ values:image }}\"\n  scale
 
 func TestLintRuneset_Example(t *testing.T) {
 	root := "../../../examples/runesets/example-app"
-	got := lintAll(t, root, []string{root + "/runeset.yaml"}, []string{root}, &castOptions{})
+	got := lintAll(t, root, []string{root + "/runeset.yaml"}, &castOptions{})
 	require.Equal(t, map[string][]string{
 		"runeset.yaml": {}, "casts/api.service.yaml": {}, "casts/configmap.yaml": {},
 		"casts/frontend.service.yaml": {}, "casts/secret.yaml": {},
@@ -60,7 +60,7 @@ func TestLintRuneset_ReportsEveryCast(t *testing.T) {
 		"casts/notyaml.yaml":  "service: [\n",
 		"casts/nullvalue.yml": "secret:\n  name: s\n  data:\n    a: {{ values:nothing }}\n",
 	})
-	got := lintAll(t, dir, files, []string{dir}, &castOptions{})
+	got := lintAll(t, dir, files, &castOptions{})
 	require.Len(t, got, 7, "the runeset and its casts, but not its values")
 	require.Empty(t, got["runeset.yaml"])
 	require.Empty(t, got["casts/web.yaml"])
@@ -80,7 +80,7 @@ func TestLintRuneset_ReportsEveryCast(t *testing.T) {
 
 	values := filepath.Join(t.TempDir(), "v.yaml")
 	writeFile(t, values, "nothing: something\n")
-	got = lintAll(t, dir, files, []string{dir}, &castOptions{valuesFiles: []string{values}, setValues: []string{"name=n"}})
+	got = lintAll(t, dir, files, &castOptions{valuesFiles: []string{values}, setValues: []string{"name=n"}})
 	require.Empty(t, got["casts/missing.yaml"])
 	require.Empty(t, got["casts/nullvalue.yml"])
 }
@@ -98,9 +98,9 @@ func TestLintRuneset_CantBeRendered(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			got := lintAll(t, dir, writeTree(t, dir, tc.tree), []string{dir}, &castOptions{})
-			require.Len(t, got, 1)
+			got := lintAll(t, dir, writeTree(t, dir, tc.tree), &castOptions{})
 			require.Len(t, got["runeset.yaml"], 1)
+			require.NotContains(t, got, "casts/web.yaml")
 			require.Contains(t, got["runeset.yaml"][0], tc.want)
 		})
 	}
@@ -108,23 +108,80 @@ func TestLintRuneset_CantBeRendered(t *testing.T) {
 
 func TestLintUnits_FilesNextToRunesets(t *testing.T) {
 	dir := t.TempDir()
+	loose := "service:\n  name: loose\n  image: x\n  scale: 1\n"
 	files := writeTree(t, dir, map[string]string{
-		"app/runeset.yaml":       "name: app\ndefaults: {image: nginx}\n",
-		"app/casts/web.yaml":     lintWeb,
-		"app2/runeset.yaml":      "name: app2\ndefaults: {image: nginx}\n",
-		"app2/casts/web.yaml":    lintWeb,
-		"app-loose/service.yaml": "service:\n  name: loose\n  image: x\n  scale: 1\n",
+		"app/runeset.yaml":             "name: app\ndefaults: {image: nginx}\n",
+		"app/casts/web.yaml":           lintWeb,
+		"app/casts/more/skipped.yaml":  loose,
+		"app/values/values.yaml":       "a: b\n",
+		"app/templates/part/part.yaml": "a: b\n",
+		"app/extra/values.yaml":        "service:\n  name: noimage\n",
+		"app2/runeset.yaml":            "name: app2\ndefaults: {image: nginx}\n",
+		"app2/casts/web.yaml":          lintWeb,
+		"app-loose/casts/service.yaml": loose,
 	})
-	got := lintAll(t, dir, files, []string{dir}, &castOptions{})
-	require.Len(t, got, 5)
+	// Files named twice are still linted once.
+	files = append(files, filepath.Join(dir, "app/casts/web.yaml"), dir+"//app/runeset.yaml", dir+"//app/extra/values.yaml")
+	require.Len(t, lintUnits(files, &castOptions{}), 7)
+	got := lintAll(t, dir, files, &castOptions{})
+	require.Len(t, got, 7)
 	for file, errs := range got {
-		require.Empty(t, errs, file)
+		if file == "app/extra/values.yaml" {
+			require.NotEmpty(t, errs, "cast doesn't render it, so it's linted as it is")
+		} else {
+			require.Empty(t, errs, file)
+		}
 	}
+}
 
-	// Asked for by name, a cast is also linted as it is.
-	cast := filepath.Join(dir, "app/casts/web.yaml")
-	require.Len(t, lintUnits([]string{filepath.Join(dir, "app/runeset.yaml"), cast}, []string{filepath.Join(dir, "app"), cast}, &castOptions{}), 3)
-	require.Len(t, lintUnits([]string{cast}, []string{cast}, &castOptions{}), 1)
+func TestLintRuneset_DoesNotShowValues(t *testing.T) {
+	dir := t.TempDir()
+	files := writeTree(t, dir, map[string]string{
+		"runeset.yaml":     "name: app\n",
+		"casts/a.yaml":     "secret:\n  name: s\n  data:\n    password: {{ values:password }}\n    user: {{ values:user }}\n",
+		"casts/other.yaml": "secret:\n  name: other\n  data:\n    password: {{ values:password }}\n    n: 1\n",
+	})
+	for _, format := range []string{"text", "json"} {
+		for _, set := range [][]string{{"password=@hunter2", "user=u"}, {"password=hunter2", "user=a: b"}} {
+			old := lintOutputFormat
+			lintOutputFormat = format
+			var got map[string][]string
+			var units []lintUnit
+			out := captureStdout(t, func() {
+				units = lintUnits(files, &castOptions{setValues: set})
+				got = lintAll(t, dir, files, &castOptions{setValues: set})
+			})
+			lintOutputFormat = old
+			require.NotEmpty(t, got["casts/a.yaml"])
+			require.NotContains(t, out, "hunter2")
+			for _, u := range units {
+				formatter, _, err := u.lint()
+				require.NoError(t, err)
+				b, err := json.Marshal(formatter.Errors)
+				require.NoError(t, err)
+				require.NotContains(t, string(b), "hunter2")
+			}
+		}
+	}
+}
+
+func TestLint_ReleaseName(t *testing.T) {
+	dir := t.TempDir()
+	files := writeTree(t, dir, map[string]string{
+		"runeset.yaml":   "version: 1.0.0\n",
+		"casts/web.yaml": "service:\n  name: {{ context:releaseName }}_\n  image: x\n  scale: 1\n",
+	})
+	got := lintAll(t, dir, files, &castOptions{releaseName: "mine"})
+	require.Empty(t, got["runeset.yaml"])
+	require.Contains(t, got["casts/web.yaml"][0], "mine_")
+}
+
+func TestLint_ValuesNeedARuneset(t *testing.T) {
+	t.Cleanup(func() { lintSetValues = nil })
+	lintSetValues = []string{"a=b"}
+	file := filepath.Join(t.TempDir(), "a.yaml")
+	writeFile(t, file, "configmap:\n  name: a\n  data: {a: b}\n")
+	require.ErrorContains(t, runLintCmd(nil, []string{file}), "are for runesets")
 }
 
 func TestLint_JSONStaysJSONWithWarnings(t *testing.T) {

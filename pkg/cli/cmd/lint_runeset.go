@@ -3,7 +3,6 @@ package cmd
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/runestack/rune/pkg/cli/format"
@@ -16,22 +15,26 @@ type lintUnit struct {
 	lint func() (*format.ErrorFormatter, int, error)
 }
 
-// lintUnits turns files into what to lint. A runeset.yaml stands for its whole
-// runeset, whose casts and values mean nothing on their own. Its other files in
-// files are left out, unless they were asked for by name in args.
-func lintUnits(files, args []string, opts *castOptions) []lintUnit {
-	var roots []string
+// lintUnits turns files into what to lint, each once. A runeset.yaml stands for
+// its whole runeset, so the files that are rendered with it are left out: they
+// mean nothing on their own.
+func lintUnits(files []string, opts *castOptions) []lintUnit {
+	roots, seen := map[string]bool{}, map[string]bool{}
 	for _, f := range files {
 		if filepath.Base(f) == "runeset.yaml" {
-			roots = append(roots, filepath.Dir(f))
+			roots[filepath.Dir(f)] = true
 		}
 	}
 	var units []lintUnit
 	for _, f := range files {
+		if seen[filepath.Clean(f)] {
+			continue
+		}
+		seen[filepath.Clean(f)] = true
 		switch {
 		case filepath.Base(f) == "runeset.yaml":
 			units = append(units, lintRuneset(filepath.Dir(f), opts)...)
-		case !slices.Contains(args, f) && slices.ContainsFunc(roots, func(root string) bool { return isUnder(root, f) }):
+		case renderedWith(roots, f):
 		default:
 			units = append(units, lintUnit{path: f, lint: func() (*format.ErrorFormatter, int, error) {
 				data, err := os.ReadFile(f)
@@ -46,9 +49,19 @@ func lintUnits(files, args []string, opts *castOptions) []lintUnit {
 	return units
 }
 
-func isUnder(dir, file string) bool {
-	rel, err := filepath.Rel(dir, file)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+// renderedWith reports whether file is a part of a runeset in roots. Cast only
+// takes casts from the top of casts/, so others there are not.
+func renderedWith(roots map[string]bool, file string) bool {
+	dir := filepath.Dir(file)
+	if filepath.Base(dir) == "casts" && roots[filepath.Dir(dir)] {
+		return true
+	}
+	for ; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if name := filepath.Base(dir); (name == "values" || name == "templates") && roots[filepath.Dir(dir)] {
+			return true
+		}
+	}
+	return false
 }
 
 // lintRuneset renders the runeset in root as cast does, and lints each cast as
@@ -65,7 +78,11 @@ func lintRuneset(root string, opts *castOptions) []lintUnit {
 	}}}
 	for _, cast := range casts {
 		units = append(units, lintUnit{path: cast, lint: func() (*format.ErrorFormatter, int, error) {
-			return lintRunesetCast(ctx, cast, values), 0, nil
+			formatter := lintRunesetCast(ctx, cast, values)
+			for i := range formatter.Errors {
+				formatter.Errors[i].AutoFixable = false // it would have to edit the template
+			}
+			return formatter, 0, nil
 		}})
 	}
 	return units
@@ -105,17 +122,17 @@ func lintRunesetCast(ctx types.RunesetContext, cast string, values map[string]in
 		return formatter
 	}
 
-	// The rendered text, since that's what the line numbers refer to.
-	formatter := newLintFormatter(cast, rendered[0])
+	// Without the rendered lines, as they can hold secret values.
+	formatter := newLintFormatter(cast, nil)
 	// Line numbers are found by the namespace as written, so it isn't defaulted here.
 	cf, err := types.ParseCastFileFromBytes(rendered[0], "")
 	if err != nil {
-		formatter.PrintError(asRendered(err), formatter.ExtractLineNumber(err.Error()))
+		formatter.PrintError(asRendered(err), 0)
 		return formatter
 	}
 	printLintWarnings(cf)
 	for _, e := range cf.Lint() {
-		formatter.PrintError(asRendered(e), formatter.ExtractLineNumber(e.Error()))
+		formatter.PrintError(asRendered(e), 0)
 	}
 	if len(formatter.Errors) > 0 {
 		return formatter
