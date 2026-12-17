@@ -319,13 +319,15 @@ func castMode(opts *castOptions) string {
 
 // renderCastFileBytes runs file's bytes through the same template
 // engine the runeset path uses, with the supplied values + a minimal
-// ctx (just namespace/mode). Returns the file's bytes unchanged when
-// values is nil/empty so non-templated files are zero-cost.
+// ctx (just namespace/mode). Returns the file's bytes unchanged when there
+// are no values and it doesn't refer to the context.
 func renderCastFileBytes(filePath string, content []byte, values map[string]interface{}, namespace, mode string) ([]byte, error) {
-	if len(values) == 0 {
+	if len(values) == 0 && !contextRef.Match(content) {
 		return content, nil
 	}
 	ctx := map[string]interface{}{
+		"namespace": namespace,
+		"mode":      mode,
 		"Namespace": namespace,
 		"Mode":      mode,
 	}
@@ -392,7 +394,7 @@ func mergeValuesFromDir(dir string, target map[string]interface{}) error {
 // buildContextFromManifest constructs the context map used by renderer from manifest and flags.
 func buildContextFromManifest(mf types.RunesetManifest, opts *castOptions) types.RunesetContext {
 	// effective namespace
-	effectiveNS := utils.PickFirstNonEmpty(opts.namespace, mf.Namespace)
+	effectiveNS := opts.releaseHome(mf.Namespace)
 	release := utils.PickFirstNonEmpty(opts.releaseName, mf.Name)
 
 	// Build execution context map (read-only)

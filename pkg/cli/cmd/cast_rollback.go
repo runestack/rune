@@ -55,6 +55,8 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	rollbackOpts.namespace = namespace
 	// A package can use the mode, so a dry run must render as the real one would.
 	rollbackOpts.dryRun = false
+	// The release stays where it is, whatever runeset.yaml says.
+	rollbackOpts.namespaceGiven = true
 	rendered, cleanup, err := renderRevision(rcl, target, &rollbackOpts)
 	if cleanup != nil {
 		defer cleanup()
@@ -228,6 +230,10 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 	fmt.Fprintln(w)
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
+	}
+	if moves := movedResources(plan); len(moves) > 0 {
+		return fmt.Errorf("it would move resources to another namespace, which deletes the old ones and doesn't move their data:\n  - %s\n"+
+			"If you want that, cast the old version again with --move", strings.Join(moves, "\n  - "))
 	}
 	if dryRun {
 		return nil

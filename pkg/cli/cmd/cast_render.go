@@ -290,6 +290,12 @@ func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []strin
 			}
 			continue
 		}
+		if errs := unresolvedNamespaces(cf); len(errs) > 0 {
+			for _, e := range errs {
+				lintErrs = append(lintErrs, name+": "+e)
+			}
+			continue
+		}
 		if err := extractResources(out, cf, name); err != nil {
 			return err
 		}
