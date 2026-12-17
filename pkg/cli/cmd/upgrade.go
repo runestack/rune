@@ -471,6 +471,8 @@ func watchServerUpgrade(ctx context.Context, api *client.Client, fromVersion, ta
 	requireReady := watchRequiresReady(target, fromVersion)
 
 	for poll := 0; time.Now().Before(deadline); poll++ {
+		// After a minute down, gRPC would wait up to two between attempts.
+		api.Conn().ResetConnectBackoff()
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		resp, err := hc.GetServerVersion(pctx, &generated.GetServerVersionRequest{})
 		cancel()

@@ -63,6 +63,15 @@ func TestHasApplier(t *testing.T) {
 	if ok, err := HasApplier(self); err != nil || !ok {
 		t.Fatalf("this program has the applier: %v, %v", ok, err)
 	}
+	// Across the boundary of the pieces it is read in, and at the very end.
+	for _, before := range []int{1<<20 - 1, 1<<20 - len(applierMarker) + 1, 1 << 20, 2<<20 - 30} {
+		if err := os.WriteFile(other, append(make([]byte, before), applierMarker...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := HasApplier(other); err != nil || !ok {
+			t.Errorf("after %d bytes: %v, %v", before, ok, err)
+		}
+	}
 }
 
 // The installers search for the marker themselves.

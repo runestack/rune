@@ -3,7 +3,9 @@ package upgrade
 import (
 	"bytes"
 	"debug/buildinfo"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
@@ -17,11 +19,28 @@ const applierMarker = "rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b"
 
 // HasApplier reports whether the runed binary at path can apply upgrades.
 func HasApplier(path string) (bool, error) {
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
-	return bytes.Contains(b, []byte(applierMarker)), nil
+	defer f.Close()
+	// In pieces: runed is 100 MB, and the host may be small. Each piece starts
+	// with the end of the one before, in case the marker spans the two.
+	buf := make([]byte, 1<<20)
+	kept := 0
+	for {
+		n, err := io.ReadFull(f, buf[kept:])
+		if bytes.Contains(buf[:kept+n], []byte(applierMarker)) {
+			return true, nil
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		kept = copy(buf, buf[len(buf)-len(applierMarker):])
+	}
 }
 
 // versionFlag is how the release build stamps pkg/version.
