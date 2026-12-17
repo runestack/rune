@@ -12,6 +12,7 @@ import (
 	"github.com/runestack/rune/pkg/orchestrator"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
+	"github.com/runestack/rune/pkg/storage/driver/local"
 	"github.com/runestack/rune/pkg/storage/driverparams"
 	"github.com/runestack/rune/pkg/store"
 	"google.golang.org/grpc"
@@ -341,4 +342,11 @@ func WithSession(s SessionOptions) Option {
 	return func(opts *Options) {
 		opts.Session = s
 	}
+}
+
+// preservesLocalVolumes reports whether the local driver keeps the data of a
+// deleted volume whatever its reclaim policy. The setting exists for the whole
+// server and for the driver alone.
+func (o *Options) preservesLocalVolumes() bool {
+	return o.StoragePreserveOnDelete || local.PreservesOnDelete(o.StorageDriverConfigs[local.DriverNameLocal])
 }
