@@ -76,12 +76,37 @@ func launchServer(t *testing.T, opts Options, pick func(*testing.T) serverAddrs)
 		if attempt == maxStartAttempts || !errors.Is(err, errExitedEarly) {
 			return s, err
 		}
-		if logs, logErr := s.Logs(); logErr != nil || !addrs.takenIn(logs) {
+		logs, logErr := s.Logs()
+		if logErr != nil {
 			return s, err
 		}
-		t.Logf("harness: a port picked for runed was taken; starting it again on new ones (attempt %d failed)", attempt)
+		port := addrs.takenIn(logs)
+		if port == "" {
+			return s, err
+		}
+		reportRetry(t, port, attempt)
 		s.Stop()
 	}
+}
+
+// reportRetry says that runed's port was taken, also in the CI run's summary:
+// the test goes on to pass, so a runed that sometimes clashes with itself
+// would otherwise go unnoticed.
+func reportRetry(t *testing.T, port string, attempt int) {
+	t.Helper()
+	msg := fmt.Sprintf("runed's %s port was already in use, so the harness started it again on new ports (attempt %d failed)", port, attempt)
+	t.Logf("harness: %s", msg)
+	path := os.Getenv("GITHUB_STEP_SUMMARY")
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Logf("harness: write the CI summary: %v", err)
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "- ⚠️ `%s`: %s. Seen often, or always on the same port, this may be a bug in runed.\n", t.Name(), msg)
 }
 
 // spawnServer configures and starts one runed process in its own directory.
