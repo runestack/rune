@@ -255,6 +255,10 @@ type ServiceMetadata struct {
 	// transition). This gate is what makes the record provably outlive its
 	// instances and volumes — orphans become impossible by construction.
 	Finalizers []FinalizerType `json:"finalizers,omitempty" yaml:"finalizers,omitempty"`
+
+	// DeletingVolumes is set before the teardown deletes the first volume.
+	// Until then, the service can still be brought back with its data.
+	DeletingVolumes bool `json:"deletingVolumes,omitempty" yaml:"deletingVolumes,omitempty"`
 }
 
 // ServicePort represents a port exposed by a service.

@@ -19,9 +19,15 @@ func ownedVolume(name string) *types.Volume {
 		ReclaimPolicy: types.ReclaimPolicyDelete, OwnerService: "default/db", BoundNode: "node-a", BoundClaim: "default/" + name}
 }
 
+// beingDeleted stores the service db, whose teardown has reached its volumes.
+func beingDeleted(t *testing.T, st store.Store) *types.Service {
+	svc := &types.Service{Name: "db", Namespace: "default", Metadata: cleaningVolumes()}
+	require.NoError(t, st.Create(context.Background(), types.ResourceTypeService, "default", svc.Name, svc))
+	return svc
+}
+
 func TestCleanupServiceVolumesLeavesKeptOnes(t *testing.T) {
 	ctx := context.Background()
-	svc := &types.Service{Name: "db", Namespace: "default"}
 	for name, keep := range map[string]bool{"kept before": false, "kept by this teardown": true} {
 		t.Run(name, func(t *testing.T) {
 			ts := store.NewTestStore()
@@ -32,7 +38,7 @@ func TestCleanupServiceVolumesLeavesKeptOnes(t *testing.T) {
 				require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", v.Name, v))
 			}
 			r := &Reconciler{store: ts, logger: log.NewLogger()}
-			require.NoError(t, r.cleanupServiceVolumes(ctx, svc, keep))
+			require.NoError(t, r.cleanupServiceVolumes(ctx, beingDeleted(t, ts), keep))
 
 			var got types.Volume
 			require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", kept.Name, &got))
@@ -83,7 +89,7 @@ func TestCleanupServiceVolumesLooksAgainBeforeADelete(t *testing.T) {
 				var v types.Volume
 				require.NoError(t, ts.UpdateFunc(ctx, types.ResourceTypeVolume, "default", vol.Name, &v, func() error { save(&v); return nil }))
 			}}}
-			require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "db", Namespace: "default"}, false))
+			require.NoError(t, r.cleanupServiceVolumes(ctx, beingDeleted(t, ts), false))
 			require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", vol.Name, &types.Volume{}))
 		})
 	}
@@ -95,7 +101,7 @@ func TestCleanupServiceVolumesLooksAgainBeforeADelete(t *testing.T) {
 		r := &Reconciler{logger: log.NewLogger(), store: &raceOnDelete{Store: ts, before: func() {
 			require.NoError(t, ts.Delete(ctx, types.ResourceTypeVolume, "default", vol.Name))
 		}}}
-		require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "db", Namespace: "default"}, false))
+		require.NoError(t, r.cleanupServiceVolumes(ctx, beingDeleted(t, ts), false))
 	})
 }
 
