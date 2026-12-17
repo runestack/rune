@@ -304,6 +304,12 @@ func renderRelease(rel *types.Release, format string) error {
 		for _, ref := range rel.Owns {
 			fmt.Fprintf(w, "  %s\t%s/%s\n", ref.ResourceType, ref.Namespace, ref.Name)
 		}
+		if len(rel.PendingPrune) > 0 {
+			fmt.Fprintln(w, "Waiting to be pruned (by the next cast or uninstall):")
+			for _, ref := range rel.PendingPrune {
+				fmt.Fprintf(w, "  %s\t%s/%s\n", ref.ResourceType, ref.Namespace, ref.Name)
+			}
+		}
 		if len(rel.References) > 0 {
 			fmt.Fprintln(w, "References:")
 			for _, ref := range rel.References {
@@ -368,16 +374,17 @@ func renderReleasePlan(plan *client.Plan, format string) error {
 
 func releaseView(rel *types.Release) map[string]interface{} {
 	return map[string]interface{}{
-		"namespace":  rel.Namespace,
-		"name":       rel.Name,
-		"status":     rel.Status,
-		"revision":   rel.Revision,
-		"rollbackOf": rel.RollbackOf,
-		"source":     rel.Source,
-		"owns":       rel.Owns,
-		"references": rel.References,
-		"createdAt":  rel.CreatedAt,
-		"updatedAt":  rel.UpdatedAt,
+		"namespace":    rel.Namespace,
+		"name":         rel.Name,
+		"status":       rel.Status,
+		"revision":     rel.Revision,
+		"rollbackOf":   rel.RollbackOf,
+		"source":       rel.Source,
+		"owns":         rel.Owns,
+		"pendingPrune": rel.PendingPrune,
+		"references":   rel.References,
+		"createdAt":    rel.CreatedAt,
+		"updatedAt":    rel.UpdatedAt,
 	}
 }
 

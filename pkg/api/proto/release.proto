@@ -70,6 +70,9 @@ message Release {
   // rollback_of is the revision this one restored, or 0 if it isn't a rollback.
   // Without it the next rollback would return to the version this one left.
   int32 rollback_of = 15;
+  // pending_prune is what an unfinished cast still had to remove. The next cast
+  // or uninstall does.
+  repeated OwnerRef pending_prune = 16;
 }
 
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()

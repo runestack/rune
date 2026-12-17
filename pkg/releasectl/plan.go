@@ -79,8 +79,8 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	c.locks.setRevision(hold, rel.Revision)
 
 	// Admit every prune before touching anything: uninstall deletes what the
-	// release owns, so it needs the same delete verbs a direct delete would.
-	order := reverseDependencyOrder(rel.Owns)
+	// release has to clean up, so it needs the same delete verbs a direct delete would.
+	order := reverseDependencyOrder(rel.Cleanup())
 	prunes := make([]release.PlannedChange, 0, len(order))
 	for _, ref := range order {
 		if opts.KeepVolumes && ref.ResourceType == types.ResourceTypeVolume {
@@ -151,7 +151,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		if cur.Operation != op {
 			return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
 		}
-		cur.Owns = nil
+		cur.Owns, cur.PendingPrune = nil, nil
 		cur.Status = types.ReleaseStatusUninstalled
 		return nil
 	})
