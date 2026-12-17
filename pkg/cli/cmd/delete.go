@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -556,32 +557,43 @@ func confirmDeletion(ctx context.Context, serviceClient *client.ServiceClient, s
 	fmt.Printf("Scale: %d\n", service.Scale)
 	fmt.Printf("Status: %s\n", service.Status)
 
-	// Prompt for confirmation
-	fmt.Print("Are you sure you want to delete this service? (y/N): ")
-	var response string
-	fmt.Scanln(&response)
-
-	if strings.ToLower(response) != "y" && strings.ToLower(response) != "yes" {
+	yes, err := askYesNo(os.Stdin, "Are you sure you want to delete this service? (y/N): ")
+	if err == nil && !yes {
 		fmt.Println("Deletion cancelled.")
 		os.Exit(0)
 	}
+	return err
+}
 
-	return nil
+// askYesNo asks a question before a delete. No input at all is an error, not
+// a no: a script without a terminal would otherwise take it for a delete that
+// worked.
+func askYesNo(in io.Reader, question string) (bool, error) {
+	fmt.Print(question)
+	var answer string
+	if _, err := fmt.Fscanln(in, &answer); errors.Is(err, io.EOF) {
+		fmt.Println()
+		return false, errors.New("nothing was deleted, because there was no input to confirm it with. " +
+			"Pass --force to skip the question; it also skips the check for services that depend on this one")
+	}
+	answer = strings.ToLower(answer)
+	return answer == "y" || answer == "yes", nil
 }
 
 // confirmAbandonFinalizers asks before skipping a stuck teardown's remaining
 // cleanup, which cannot be undone.
-func confirmAbandonFinalizers(_ context.Context, _ *client.ServiceClient, serviceName, namespace string) error {
+func confirmAbandonFinalizers(_ context.Context, serviceClient *client.ServiceClient, serviceName, namespace string) error {
+	if _, err := serviceClient.GetService(namespace, serviceName); err != nil {
+		return fmt.Errorf("failed to get service details: %w", err)
+	}
 	fmt.Printf("Service %s/%s will be removed without finishing its cleanup.\n", namespace, serviceName)
 	fmt.Println("Anything that cleanup would have removed (e.g. owned volumes) is left for you.")
-	fmt.Print("Abandon the remaining cleanup? (y/N): ")
-	var response string
-	fmt.Scanln(&response)
-	if strings.ToLower(response) != "y" && strings.ToLower(response) != "yes" {
+	yes, err := askYesNo(os.Stdin, "Abandon the remaining cleanup? (y/N): ")
+	if err == nil && !yes {
 		fmt.Println("Cancelled.")
 		os.Exit(0)
 	}
-	return nil
+	return err
 }
 
 // handleDryRun handles dry run mode
