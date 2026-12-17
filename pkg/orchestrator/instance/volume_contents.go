@@ -1,8 +1,11 @@
 package instance
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,51 +13,64 @@ import (
 	"syscall"
 )
 
-type contents int
-
-const (
-	noDirectory contents = iota
-	nothing
-	someData
-)
-
-// lookInside says what the directory sub of m's volume holds. It returns
-// os.ErrPermission if runed can't read it, which says nothing about what's in
-// there: a database, a step or fsUser can have closed it.
-func lookInside(m initMount, sub string) (contents, error) {
+// lookInside lists the directory sub of m's volume; one that doesn't exist is
+// empty. It returns os.ErrPermission if runed can't read it, which says nothing
+// about what's in there: a database, a step or fsUser can have closed it.
+func lookInside(m initMount, sub string) ([]os.DirEntry, error) {
 	dir := filepath.Join(m.Source, sub)
-	holds, err := readContents(dir)
+	entries, err := readContents(dir)
 	if !errors.Is(err, os.ErrPermission) || m.shared {
-		return holds, err
+		return entries, err
 	}
-	if lerr := letIn(m.Source, func() { holds, err = readContents(dir) }); lerr != nil {
-		return 0, lerr
+	if lerr := letIn(m.Source, func() { entries, err = readContents(dir) }); lerr != nil {
+		return nil, lerr
 	}
-	return holds, err
+	return entries, err
 }
 
-func readContents(dir string) (contents, error) {
+func readContents(dir string) ([]os.DirEntry, error) {
 	entries, err := os.ReadDir(dir)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return noDirectory, nil
-	case errors.Is(err, syscall.ENOTDIR):
-		return someData, nil
-	case err != nil:
-		return 0, err
-	// A new ext4 filesystem has lost+found.
-	case slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() != "lost+found" }):
-		return someData, nil
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	return nothing, nil
+	if errors.Is(err, syscall.ENOTDIR) {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return nil, err
+		}
+		return []os.DirEntry{fs.FileInfoToDirEntry(info)}, nil
+	}
+	entries = slices.DeleteFunc(entries, func(e os.DirEntry) bool {
+		return e.Name() == "lost+found" // a new ext4 filesystem has it
+	})
+	for i, e := range entries {
+		if info, ierr := e.Info(); ierr == nil { // now, while runed may
+			entries[i] = fs.FileInfoToDirEntry(info)
+		}
+	}
+	return entries, err
 }
 
-// emptied reports whether none of subs holds anything.
-func emptied(m initMount, subs []string) bool {
-	return !slices.ContainsFunc(subs, func(sub string) bool {
-		holds, err := lookInside(m, sub)
-		return err != nil || holds == someData
-	})
+// whatIsLeft sums up what subs hold: the name, size and time of each entry. A
+// change deeper down goes unnoticed.
+func whatIsLeft(m initMount, subs []string) (sum string, empty bool, err error) {
+	h, empty := sha256.New(), true
+	for _, sub := range slices.Sorted(slices.Values(subs)) {
+		entries, err := lookInside(m, sub)
+		if err != nil {
+			return "", false, err
+		}
+		fmt.Fprintf(h, "%q\n", sub)
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil {
+				return "", false, err
+			}
+			empty = false
+			fmt.Fprintf(h, "%q %s %d %d\n", e.Name(), info.Mode().Type(), info.Size(), info.ModTime().UnixNano())
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8]), empty, nil
 }
 
 var lettingIn sync.Mutex

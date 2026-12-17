@@ -276,7 +276,10 @@ type VolumeInit struct {
 	// SubPaths were empty when it began ("." is the whole volume), and only
 	// init steps have written to them since.
 	SubPaths []string `json:"subPaths,omitempty" yaml:"subPaths,omitempty"`
-	// StepsDone are the steps that finished.
+	// Left is a hash of what SubPaths held when the steps stopped. If it has
+	// changed, somebody else wrote there. It is empty while the steps run.
+	Left string `json:"left,omitempty" yaml:"left,omitempty"`
+	// StepsDone identifies the steps that finished.
 	StepsDone []string `json:"stepsDone,omitempty" yaml:"stepsDone,omitempty"`
 }
 

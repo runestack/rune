@@ -713,3 +713,46 @@ func TestVolumeServiceDetachRefusesABindThatKeepsTheBinding(t *testing.T) {
 		t.Fatalf("the binding was cleared: %+v", v)
 	}
 }
+
+// startedMeanwhile is a store in which a service finishes its initialization
+// just before a volume update is written.
+type startedMeanwhile struct {
+	store.Store
+	done bool
+}
+
+func (s *startedMeanwhile) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target any, mutate func() error, opts ...store.UpdateOption) error {
+	if rt == types.ResourceTypeVolume && !s.done {
+		s.done = true
+		var v types.Volume
+		if err := s.Store.UpdateFunc(ctx, rt, ns, name, &v, func() error {
+			v.Initializing = nil
+			v.InitializedFor = map[string]time.Time{"default/id": time.Unix(1, 0).UTC()}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return s.Store.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// Otherwise the next start would run the init steps on the service's data.
+func TestVolumeService_UpdateKeepsAnInitializationThatJustFinished(t *testing.T) {
+	st := &startedMeanwhile{Store: store.NewTestStore()}
+	svc := NewVolumeService(st, log.GetDefaultLogger())
+	ctx := context.Background()
+	seedRawVolume(t, svc, &types.Volume{ID: "v", Name: "data", Namespace: "ns", Size: "1Gi", StorageClassName: "local",
+		AccessMode: types.AccessModeRWO, Initializing: map[string]types.VolumeInit{"default/db": {SubPaths: []string{"."}}}})
+	if _, err := svc.UpdateVolume(ctx, &generated.UpdateVolumeRequest{Volume: &generated.Volume{
+		Name: "data", Namespace: "ns", Size: "2Gi", StorageClassName: "local", AccessMode: string(types.AccessModeRWO),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.repo.Get(ctx, "ns", "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Size != "2Gi" || len(got.Initializing) != 0 || len(got.InitializedFor) != 1 {
+		t.Fatalf("size %s, initializing %v, initialized %v", got.Size, got.Initializing, got.InitializedFor)
+	}
+}

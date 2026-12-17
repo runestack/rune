@@ -75,7 +75,11 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 	}
 	c.persistInitStates(ctx, instance)
 
+	var fresh *freshVolumes
 	fail := func(step, message string, err error) error {
+		if fresh != nil {
+			fresh.stopped(ctx)
+		}
 		instance.Status = types.InstanceStatusFailed
 		instance.StatusMessage = fmt.Sprintf("init step %q: %s", step, message)
 		if uerr := c.store.Update(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); uerr != nil {
@@ -86,12 +90,14 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 		return fmt.Errorf("init step %q failed: %w", step, err)
 	}
 
-	fresh, err := c.beginInit(ctx, service, instance)
+	var err error
+	fresh, err = c.beginInit(ctx, service, instance)
 	if err != nil {
 		return fail(service.InitSteps[0].Name, err.Error(), err)
 	}
 	// Only now, as it can lock runed out of the volumes.
 	if err := applyVolumeOwnership(service, instance); err != nil {
+		fresh.stopped(ctx)
 		return err
 	}
 

@@ -213,7 +213,9 @@ func TestFreshVolume_NoRetryOnceAServiceRan(t *testing.T) {
 			tc.main(t, f, func(_ *freshVolume, svc *types.Service, inst *types.Instance) error {
 				return c.runInitSteps(ctx, tr, svc, inst)
 			})
-			f.write("pg/rows")
+			if tc.retry == 0 {
+				f.write("pg/rows")
+			}
 			tr.InitCalls, tr.InitExitCode = nil, 0
 			require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
 			assert.Len(t, tr.InitCalls, tc.retry)
@@ -221,14 +223,17 @@ func TestFreshVolume_NoRetryOnceAServiceRan(t *testing.T) {
 	}
 }
 
-// The spec can name a directory that isn't there, next to one full of data.
-func TestFreshVolume_AMissingDirectoryIsNotRecorded(t *testing.T) {
+// The spec can name a directory that somebody adds later.
+func TestFreshVolume_AMissingDirectory(t *testing.T) {
 	ctx, ts, tr, c := setupTestController(t)
 	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
 	f.inst.Metadata.VolumeMounts[0].SubPath = "typo"
 	tr.InitExitCode = 1
 	require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
-	assert.Empty(t, f.volume().Initializing)
+	f.write("typo/rows")
+	tr.InitCalls = nil
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Empty(t, tr.InitCalls)
 
 	f.inst.Metadata.VolumeMounts[0].Source = ""
 	require.ErrorContains(t, c.runInitSteps(ctx, tr, f.svc, f.inst), "no path on this node")
@@ -315,9 +320,18 @@ func TestFreshVolume_ADirectoryNotMadeYet(t *testing.T) {
 
 // A step can make the directory that the next one works in.
 func TestFreshVolume_ADirectoryMadeByAStep(t *testing.T) {
+	t.Run("freshVolume", func(t *testing.T) {
+		directoryMadeByAStep(t, types.RunIfFreshVolume, "mkdir", "format", "format")
+	})
+	t.Run("always", func(t *testing.T) {
+		directoryMadeByAStep(t, types.RunIfAlways, "mkdir", "format", "mkdir", "format")
+	})
+}
+
+func directoryMadeByAStep(t *testing.T, mkdir types.RunIfType, want ...string) {
 	ctx, ts, tr, c := setupTestController(t)
 	f := newFreshVolume(t, ts,
-		types.InitStep{Name: "mkdir", Image: "x", Command: "x", Volumes: []string{"data"}},
+		types.InitStep{Name: "mkdir", Image: "x", Command: "x", Volumes: []string{"data"}, RunIf: types.RunIf{Type: mkdir}},
 		types.InitStep{Name: "format", Image: "x", Command: "x", Volumes: []string{"pg"}, RestartPolicy: types.InitStepRestartNever})
 	pg := f.inst.Metadata.VolumeMounts[0]
 	pg.Name, pg.SubPath = "pg", "pg"
@@ -334,7 +348,7 @@ func TestFreshVolume_ADirectoryMadeByAStep(t *testing.T) {
 		return 0, nil
 	}
 	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
-	assert.Equal(t, []string{"mkdir", "format", "format"}, ran)
+	assert.Equal(t, want, ran)
 }
 
 // Replicas can share a read-only volume. The first one's step says nothing
@@ -455,6 +469,149 @@ func TestFreshVolume_TheNextCastFinishesIt(t *testing.T) {
 		require.Error(t, start(f.svc, "format", "seed"))
 		require.NoError(t, start(again(f), "seed"))
 	})
+}
+
+// Between two attempts, somebody can put data on the volume.
+func TestFreshVolume_DataAddedAfterAFailedAttempt(t *testing.T) {
+	for name, tc := range map[string]struct {
+		writes []string // what the failing step leaves
+		then   func(f *freshVolume)
+		ran    []string
+	}{
+		"nothing happened":           {writes: []string{"half"}, then: func(*freshVolume) {}, ran: []string{"seed"}},
+		"nothing written, nor added": {then: func(*freshVolume) {}, ran: []string{"seed"}},
+		"added to an untouched one":  {then: func(f *freshVolume) { f.write("backup") }},
+		"added next to output":       {writes: []string{"half"}, then: func(f *freshVolume) { f.write("backup") }},
+		"added to a directory of it": {writes: []string{"pg/half"}, then: func(f *freshVolume) { f.write("pg/backup") }},
+		"output replaced": {writes: []string{"half"}, then: func(f *freshVolume) {
+			require.NoError(f.t, os.WriteFile(filepath.Join(f.dir, "half"), []byte("y"), 0o600))
+		}},
+		"emptied":                     {writes: []string{"half"}, then: func(f *freshVolume) { require.NoError(f.t, os.Remove(filepath.Join(f.dir, "half"))) }, ran: []string{"format", "seed"}},
+		"runed was killed in between": {writes: []string{"half"}, then: func(f *freshVolume) { f.forget() }, ran: []string{"seed"}},
+		"killed, and made anew": {writes: []string{"half"}, ran: []string{"format", "seed"}, then: func(f *freshVolume) {
+			f.forget()
+			require.NoError(f.t, os.Remove(filepath.Join(f.dir, "half")))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ts, tr, c := setupTestController(t)
+			f := newFreshVolume(t, ts,
+				types.InitStep{Name: "format", Image: "x", Command: "x"},
+				types.InitStep{Name: "seed", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
+			// Two mounts of the volume must not be taken for two volumes.
+			again := f.inst.Metadata.VolumeMounts[0]
+			again.Name = "again"
+			f.inst.Metadata.VolumeMounts = append(f.inst.Metadata.VolumeMounts, again)
+			tr.InitFunc = func(_ int, step types.InitStep) (int, error) {
+				if step.Name == "format" {
+					return 0, nil
+				}
+				for _, w := range tc.writes {
+					f.write(w)
+				}
+				return 1, nil
+			}
+			for range 2 {
+				require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+			}
+			tc.then(f)
+			var ran []string
+			tr.InitFunc = func(_ int, step types.InitStep) (int, error) {
+				ran = append(ran, step.Name)
+				return 0, nil
+			}
+			require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+			assert.Equal(t, tc.ran, ran)
+			if tc.ran == nil {
+				assert.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[0].Reason)
+				assert.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[1].Reason)
+				assert.Empty(t, f.volume().InitializedFor)
+			}
+		})
+	}
+}
+
+// An attempt can also end before its first step.
+func TestFreshVolume_DataAddedAfterAnAttemptWithoutSteps(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
+	tr.InitExitCode = 1
+	require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	mounts := f.inst.Metadata.VolumeMounts
+	f.inst.Metadata.VolumeMounts = append(mounts, types.ResolvedVolumeMount{Name: "gone", VolumeName: "gone", Source: t.TempDir()})
+	require.ErrorContains(t, c.runInitSteps(ctx, tr, f.svc, f.inst), "read volume default/gone")
+	f.inst.Metadata.VolumeMounts = mounts
+	f.write("backup")
+	tr.InitCalls = nil
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Empty(t, tr.InitCalls)
+}
+
+// forget makes the record what it is while a step runs.
+func (f *freshVolume) forget() {
+	v := f.volume()
+	for key, begun := range v.Initializing {
+		begun.Left = ""
+		v.Initializing[key] = begun
+	}
+	require.NoError(f.t, f.ts.Update(context.Background(), types.ResourceTypeVolume, "default", "data", v))
+}
+
+// A volume that isn't initialized must not go unnoticed because another is.
+func TestFreshVolume_ANewVolumeNextToAnInitializedOne(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x"})
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	f.write("rows")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "wal", &types.Volume{ID: "wal", Name: "wal", Namespace: "default"}))
+	f.inst.Metadata.VolumeMounts = append(f.inst.Metadata.VolumeMounts,
+		types.ResolvedVolumeMount{Name: "wal", VolumeName: "wal", VolumeNamespace: "default", Source: t.TempDir()})
+	tr.InitCalls = nil
+	for range 2 {
+		require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+		assert.Empty(t, tr.InitCalls)
+		assert.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[0].Reason)
+		assert.Contains(t, f.inst.InitStates[0].Message, "volume default/wal isn't initialized")
+	}
+	f.svc.InitSteps = append(f.svc.InitSteps, types.InitStep{Name: "wal", Image: "x", Command: "x", Volumes: []string{"wal"}})
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	require.Len(t, tr.InitCalls, 1)
+	assert.Equal(t, "wal", tr.InitCalls[0].Step.Name)
+}
+
+// After some steps finished and others were skipped, the advice to empty the
+// volume must still work.
+func TestFreshVolume_ASkippedStepLeavesItUninitialized(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts,
+		types.InitStep{Name: "format", Image: "x", Command: "x", Volumes: []string{"data"}},
+		types.InitStep{Name: "seed", Image: "x", Command: "x"})
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "wal", &types.Volume{ID: "wal", Name: "wal", Namespace: "default"}))
+	wal := filepath.Join(t.TempDir(), "wal")
+	require.NoError(t, os.MkdirAll(filepath.Join(wal, "rows"), 0o755))
+	f.inst.Metadata.VolumeMounts = append(f.inst.Metadata.VolumeMounts,
+		types.ResolvedVolumeMount{Name: "wal", VolumeName: "wal", VolumeNamespace: "default", Source: wal})
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	require.Len(t, tr.InitCalls, 1, "seed is skipped")
+	assert.Empty(t, f.volume().InitializedFor)
+	require.NoError(t, os.Remove(filepath.Join(wal, "rows")))
+	tr.InitCalls = nil
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Len(t, tr.InitCalls, 2)
+}
+
+// The corrected cast can bring another step under the name of one that finished.
+func TestFreshVolume_AnotherStepOfTheSameName(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts,
+		types.InitStep{Name: "format", Image: "x", Command: "x", Args: []string{"wrong"}},
+		types.InitStep{Name: "seed", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
+	tr.InitFunc = func(_ int, step types.InitStep) (int, error) { return len(step.Args) - 1, nil }
+	require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	f.svc.InitSteps[0].Args, f.svc.InitSteps[1].Args = []string{"right"}, []string{"right"}
+	tr.InitCalls = nil
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Len(t, tr.InitCalls, 2)
 }
 
 // What a step did is worth nothing if the main container starts without the
@@ -580,10 +737,19 @@ func TestFreshVolume_ALookLeavesNoTrace(t *testing.T) {
 	f := newFreshVolume(t, ts)
 	f.write("rows")
 	f.lock(".", 0o300)
-	holds, err := lookInside(initMount{ResolvedVolumeMount: f.inst.Metadata.VolumeMounts[0]}, ".")
+	groups, err := os.Getgroups()
 	require.NoError(t, err)
-	assert.Equal(t, someData, holds)
-	assert.Equal(t, os.FileMode(0o300), f.mode())
+	for _, gid := range groups {
+		require.NoError(t, os.Chown(f.dir, -1, gid))
+		got, err := lookInside(initMount{ResolvedVolumeMount: f.inst.Metadata.VolumeMounts[0]}, ".")
+		require.NoError(t, err)
+		assert.Len(t, got, 1)
+		assert.Equal(t, os.FileMode(0o300), f.mode())
+		info, err := os.Stat(f.dir)
+		require.NoError(t, err)
+		_, now, _ := unixOwner(info)
+		assert.Equal(t, gid, now)
+	}
 }
 
 func TestVolumeOwnership_WithoutInitSteps(t *testing.T) {
