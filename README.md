@@ -30,32 +30,27 @@ Rune is a lightweight, powerful orchestration platform designed to simplify the 
 
 #### Quick Install (Recommended)
 
-Name the version: the live installer scripts don't resolve the latest release
-yet (without `--version` the CLI script builds `master` from source), and they
-are bash scripts, so pipe them into `bash` (Ubuntu's `sh` is dash). Find the
-latest tag on the [releases page](https://github.com/runestack/rune/releases);
+Find the latest tag on the [releases page](https://github.com/runestack/rune/releases);
 the examples use `v0.0.1-dev.152`.
 
 ```bash
-# CLI (your machine); as root it goes in /usr/local/bin
-curl -fsSL https://get.runestack.io | sudo bash -s -- --version v0.0.1-dev.152
+VER=v0.0.1-dev.152
 
-# Without root, install somewhere you own (the directory must exist)
-mkdir -p ~/.local/bin
-curl -fsSL https://get.runestack.io | bash -s -- --version v0.0.1-dev.152 --install-dir ~/.local/bin
+# CLI (your machine): /usr/local/bin with sudo, ~/.local/bin without
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-cli.sh" \
+  | sudo bash -s -- --version "$VER"
 
 # Server (a node): Docker + runed + systemd, requires root
-curl -fsSL https://raw.githubusercontent.com/runestack/rune/v0.0.1-dev.152/scripts/install-server.sh \
-  | sudo bash -s -- --version v0.0.1-dev.152
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-server.sh" \
+  | sudo bash -s -- --version "$VER"
 ```
 
 For an edge node also pass `--edge`, and `--acme-email you@example.com` for your
 Let's Encrypt contact. Other server options (e.g. `--http-port 7861`) go after
 `-s --`.
 
-> `get.runestack.io` / `install.runestack.io` front `scripts/install-cli.sh` and
-> `scripts/install.sh` on the `master` branch, which differ from the ones on
-> `dev`. See the [installation docs](https://docs.runestack.io/start/installation).
+> `get.runestack.io` / `install.runestack.io` still serve older scripts, so use
+> the URLs above.
 
 #### From Source
 
@@ -91,7 +86,7 @@ ARCH=$(uname -m); case "$ARCH" in x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm6
 
 sudo systemctl stop runed
 curl -L -o /tmp/rune.tgz "https://github.com/runestack/rune/releases/download/$VER/rune_linux_${ARCH}.tar.gz"
-sudo tar -C /usr/local/bin -xzf /tmp/rune.tgz rune runed
+sudo tar --no-same-owner -C /usr/local/bin -xzf /tmp/rune.tgz rune runed  # root owns the files
 sudo systemctl start runed
 ```
 
