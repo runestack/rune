@@ -898,6 +898,11 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 		return nil, status.Errorf(codes.Internal, "failed to get service: %v", err)
 	}
 
+	if service.Metadata != nil && service.Metadata.DeletionTimestamp != nil {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"service %s/%s is being deleted; wait for that to finish", namespace, req.Name)
+	}
+
 	// Track the current scale and target scale
 	currentScale := service.Scale
 	targetScale := int(req.Scale)
