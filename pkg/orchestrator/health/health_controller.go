@@ -138,7 +138,7 @@ func (c *healthController) Start(ctx context.Context) error {
 
 	// Create a context with cancel for all background operations
 	c.ctxMu.Lock()
-	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.ctx, c.cancel = context.WithCancel(store.WaitForDisk(ctx))
 	c.ctxMu.Unlock()
 
 	return nil
@@ -637,6 +637,9 @@ func (c *healthController) updateHealthStatus(instanceID string, result types.He
 						ih2.promoted = false // allow the next readiness pass to retry
 					}
 					c.mu.Unlock()
+					if errors.Is(err, store.ErrDiskSpace) {
+						return // every probe retries; the store logs that the disk is full
+					}
 					c.logger.Warn("Failed to promote instance to Running on readiness pass",
 						log.Str("instance", id),
 						log.Err(err))
@@ -753,7 +756,7 @@ func (c *healthController) applyReadinessThresholdsLocked(ih *instanceHealth, in
 			ih2.readyWriting = false
 		}
 		c.mu.Unlock()
-		if err != nil {
+		if err != nil && !errors.Is(err, store.ErrDiskSpace) {
 			// The next probe resyncs ih.ready from the store and retries.
 			c.logger.Warn("Failed to record instance readiness",
 				log.Str("instance", instanceID),

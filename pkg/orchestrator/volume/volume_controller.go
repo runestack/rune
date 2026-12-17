@@ -198,21 +198,21 @@ func NewController(opts Options) (Controller, error) {
 // ---------------------------------------------------------------------------
 
 func (c *volumeController) Start(ctx context.Context) error {
-	c.ctx, c.cancel = context.WithCancel(ctx)
-	if err := c.seedBuiltInStorageClasses(c.ctx); err != nil {
+	c.ctx, c.cancel = context.WithCancel(store.WaitForDisk(ctx))
+	if err := c.seedBuiltInStorageClasses(ctx); err != nil {
 		// Seeding failure must not prevent the controller from starting:
 		// the watch loop is the source of truth and the operator can recover
 		// by hand-creating the classes. Log loudly and continue.
 		c.logger.Error("Failed to seed built-in storage classes", log.Err(err))
 	}
-	if err := c.applyDefaultStorageClassConfig(c.ctx); err != nil {
+	if err := c.applyDefaultStorageClassConfig(ctx); err != nil {
 		c.logger.Error("Failed to apply [storage].defaultStorageClass", log.Err(err))
 	}
 	keep := ""
 	if c.defaultStorageClass != nil {
 		keep = *c.defaultStorageClass
 	}
-	if err := c.enforceDefaultStorageClassUniqueness(c.ctx, keep); err != nil {
+	if err := c.enforceDefaultStorageClassUniqueness(ctx, keep); err != nil {
 		c.logger.Error("Failed to enforce Default StorageClass uniqueness at boot", log.Err(err))
 	}
 	watchCh, err := c.store.Watch(c.ctx, types.ResourceTypeVolume, "")

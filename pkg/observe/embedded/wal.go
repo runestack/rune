@@ -37,6 +37,7 @@ type wal struct {
 	maxSegBytes   int64
 	maxTotalBytes int64
 	log           log.Logger
+	checkWrite    func() error
 
 	mu       sync.Mutex
 	cur      *os.File
@@ -81,6 +82,9 @@ func (w *wal) openSegment() error {
 // segment grows past maxSegBytes. Buffered — durability is bounded by flush().
 func (w *wal) append(records []observe.LogRecord) {
 	if w == nil {
+		return
+	}
+	if w.checkWrite != nil && w.checkWrite() != nil {
 		return
 	}
 	w.mu.Lock()

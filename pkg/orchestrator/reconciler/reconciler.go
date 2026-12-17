@@ -156,7 +156,7 @@ func (r *Reconciler) Start(ctx context.Context) error {
 
 	r.logger.Info("Starting reconciler")
 
-	r.ctx, r.cancel = context.WithCancel(ctx)
+	r.ctx, r.cancel = context.WithCancel(store.WaitForDisk(ctx))
 
 	// Start the reconcile workers. queue.Work blocks until the context is
 	// cancelled (which shuts the queue down), so it runs under the WaitGroup
@@ -172,7 +172,7 @@ func (r *Reconciler) Start(ctx context.Context) error {
 		r.logger.Error("Initial reconcile enqueue failed", log.Err(err))
 		// Continue despite error as this will be retried by the ticker
 	}
-	r.runHousekeeping(r.ctx)
+	r.runHousekeeping(ctx)
 
 	// Start the periodic resync: re-enqueue every service (safety net for
 	// anything event-driven flow missed) and run the cross-service sweeps.

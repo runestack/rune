@@ -2,7 +2,25 @@
 
 package store
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// allocated is what a file takes up on disk. Badger's logs are sparse, so
+// their size says nothing.
+func allocated(path string) uint64 {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Blocks) * 512 //nolint:gosec // never negative
+	}
+	return 0
+}
 
 // diskSpace returns what is free for ordinary users and the size of the disk
 // that holds path, in bytes.

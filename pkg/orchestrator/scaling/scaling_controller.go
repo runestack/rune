@@ -50,7 +50,7 @@ func (c *scalingController) Start(ctx context.Context) error {
 	c.logger.Info("Starting scaling controller")
 
 	// Create context with cancel for all operations
-	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.ctx, c.cancel = context.WithCancel(store.WaitForDisk(ctx))
 
 	// Start watching scaling operations
 	operationWatchCh, err := c.store.Watch(c.ctx, types.ResourceTypeScalingOperation, "")
@@ -70,12 +70,12 @@ func (c *scalingController) Start(ctx context.Context) error {
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		if err := c.recoverInProgressOperations(ctx); err != nil {
+		if err := c.recoverInProgressOperations(c.ctx); err != nil {
 			c.logger.Error("Error recovering in-progress scaling operations", log.Err(err))
 		}
 
 		// After recovering operations, check if any are at target scale and should be completed
-		c.checkOperationsAtTargetScale(ctx)
+		c.checkOperationsAtTargetScale(c.ctx)
 	}()
 
 	return nil

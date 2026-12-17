@@ -64,7 +64,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		return err
 	}
 	defer unlock()
-	ctx, cancel := context.WithDeadline(ctx, hold.Started.Add(c.castTimeout))
+	ctx, cancel := context.WithDeadline(store.WaitForDisk(ctx), hold.Started.Add(c.castTimeout))
 	defer cancel()
 
 	rel, err := c.releases.GetByName(ctx, namespace, name)

@@ -59,8 +59,9 @@ type BackendOptions struct {
 	// Defaults to 5 minutes.
 	RetentionInterval time.Duration
 
-	// CheckWrite, if set, is asked before every write and can refuse it.
-	CheckWrite func() error
+	// AwaitWrite, if set, is asked before every write. It can refuse it, or
+	// wait until there is room.
+	AwaitWrite func(ctx context.Context) error
 
 	// Logger is the structured logger to use. Defaults to the global
 	// "orderedlog" logger.
@@ -287,18 +288,19 @@ func (b *BadgerBackend) Propose(ctx context.Context, op Op) (uint64, error) {
 		return 0, err
 	}
 
+	// Before the lock: a proposal that waits must not hold up the others.
+	if b.opts.AwaitWrite != nil {
+		if err := b.opts.AwaitWrite(ctx); err != nil {
+			return 0, err
+		}
+	}
+
 	b.proposeMu.Lock()
 	defer b.proposeMu.Unlock()
 
 	if b.closed.Load() {
 		return 0, ErrClosed
 	}
-	if b.opts.CheckWrite != nil {
-		if err := b.opts.CheckWrite(); err != nil {
-			return 0, err
-		}
-	}
-
 	nextSeq := b.lastSeq.Load() + 1
 
 	var (

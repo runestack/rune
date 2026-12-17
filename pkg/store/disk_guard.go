@@ -1,8 +1,10 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,10 +20,27 @@ import (
 // crashed with 160. On a disk smaller than 5 GB the default is a tenth of it.
 const DefaultMinFreeDiskMB = 512
 
+const howToFreeSpace = "Free some space on the server: `docker system df` shows what Docker uses, " +
+	"and `docker image prune` removes leftover images."
+
 // ErrDiskSpace is wrapped by every refusal of the disk guard.
 var ErrDiskSpace = errors.New("not enough disk space")
 
 const diskPollInterval = 5 * time.Second
+
+// diskWaitInterval is how often a waiting write looks at the free space again.
+var diskWaitInterval = time.Second
+
+type waitForDiskKey struct{}
+
+// WaitForDisk returns a context whose writes wait for free space instead of
+// being refused. It is for background work that has no caller to report to: a
+// controller that has just started a container or created a disk must not lose
+// the record of it. Never use it where runed starts, or a full disk would keep
+// it from coming up, nor while holding a lock that others need.
+func WaitForDisk(ctx context.Context) context.Context {
+	return context.WithValue(ctx, waitForDiskKey{}, true)
+}
 
 // DiskLevel is how close the store's disk is to being full.
 type DiskLevel int32
@@ -85,13 +104,27 @@ const minFreeToOpen = 1 << 20
 // checkDiskForOpen replaces the crash of a store that is opened on a full disk
 // with an error. It is no limit to stay above: the ingress, DNS and service
 // addresses need runed, so it starts whenever it can.
-func checkDiskForOpen(path string, minFreeMB *int) error {
+func checkDiskForOpen(path string, minFreeMB *int, logger log.Logger) error {
 	if minFreeMB != nil && *minFreeMB <= 0 {
 		return nil
 	}
-	if free, _, err := diskSpace(path); err == nil && free < minFreeToOpen {
-		return fmt.Errorf("%w: the disk of %s is full. Free some space on the server; `docker system df` shows what Docker uses",
-			ErrDiskSpace, path)
+	free, _, err := diskSpace(path)
+	if err != nil {
+		return nil
+	}
+	if free < minFreeToOpen {
+		return fmt.Errorf("%w: the disk of %s is full. %s", ErrDiskSpace, path, howToFreeSpace)
+	}
+	// Opening writes what is only in Badger's logs to new files. Compressed,
+	// so it may well fit, and refusing would be worse than trying.
+	var pending uint64
+	logs, _ := filepath.Glob(filepath.Join(path, "*.mem"))
+	for _, f := range logs {
+		pending += allocated(f)
+	}
+	if free < pending {
+		logger.Warn("The disk may be too full to open the store. If runed crashes now, that is why. "+howToFreeSpace,
+			log.Str("path", path), log.Int64("free_mb", int64(free>>20)), log.Int64("needed_mb", int64(pending>>20))) //nolint:gosec // far below the limit
 	}
 	return nil
 }
@@ -154,10 +187,31 @@ func (g *DiskGuard) CheckWrite() error {
 	return g.refuseAll(free)
 }
 
+// AwaitWrite is CheckWrite, except that it waits for free space if ctx comes
+// from WaitForDisk.
+func (g *DiskGuard) AwaitWrite(ctx context.Context) error {
+	err := g.CheckWrite()
+	if err == nil || ctx.Value(waitForDiskKey{}) == nil {
+		return err
+	}
+	t := time.NewTicker(diskWaitInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-t.C:
+			if err = g.CheckWrite(); err == nil {
+				return nil
+			}
+		}
+	}
+}
+
 func (g *DiskGuard) refuseAll(free uint64) error {
 	return fmt.Errorf("%w: %d MB free on the disk of %s, and runed stops writing below %d MB. "+
-		"Free some space on the server; `docker system df` shows what Docker uses. runed goes on by itself after that",
-		ErrDiskSpace, free>>20, g.path, g.minAll>>20)
+		"%s runed goes on by itself after that",
+		ErrDiskSpace, free>>20, g.path, g.minAll>>20, howToFreeSpace)
 }
 
 // Status returns the current level and, unless it is DiskOK, what it means.

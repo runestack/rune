@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/orderedlog"
 	"github.com/runestack/rune/pkg/types"
 )
@@ -327,9 +328,12 @@ func (a *Allocator) flushReady(now time.Time) {
 			continue
 		}
 		if _, err := a.olog.Propose(a.ctx, &releaseOp{ServiceID: serviceID}); err != nil {
-			a.log.Warn("vip: release propose failed; will retry",
-				log.Str("service_id", serviceID), log.Err(err))
-			// Left in pending, so the next tick tries again.
+			// Left in pending, so the next tick tries again. The store itself
+			// logs that the disk is full.
+			if !errors.Is(err, store.ErrDiskSpace) {
+				a.log.Warn("vip: release propose failed; will retry",
+					log.Str("service_id", serviceID), log.Err(err))
+			}
 			continue
 		}
 		delete(a.pending, serviceID)

@@ -51,6 +51,25 @@ func NewTestDiskGuard(freeMB *atomic.Uint64) *DiskGuard {
 	return g
 }
 
+// OpenTestBadgerStore opens a store in a temporary directory that refuses
+// writes by the free space, in MB, in freeMB.
+func OpenTestBadgerStore(t interface {
+	TempDir() string
+	Fatal(args ...any)
+	Cleanup(func())
+}, freeMB *atomic.Uint64) *BadgerStore {
+	s := NewBadgerStore(log.NewTestLogger())
+	if err := s.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	s.disk = NewTestDiskGuard(freeMB)
+	t.Cleanup(func() {
+		freeMB.Store(10_000)
+		_ = s.Close()
+	})
+	return s
+}
+
 // NewTestStore creates a new TestStore instance.
 func NewTestStore() *TestStore {
 	return &TestStore{

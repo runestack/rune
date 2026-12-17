@@ -58,7 +58,7 @@ func (s *BadgerStore) Open(path string) error {
 	opts := badger.DefaultOptions(path)
 	opts.Logger = &badgerLogAdapter{logger: s.logger}
 
-	if err := checkDiskForOpen(path, s.opts.MinFreeDiskMB); err != nil {
+	if err := checkDiskForOpen(path, s.opts.MinFreeDiskMB, s.logger); err != nil {
 		return err
 	}
 
@@ -77,14 +77,6 @@ func (s *BadgerStore) Open(path string) error {
 // Disk returns the guard that refuses writes while the disk is nearly full. It
 // is nil if turned off, and allows everything until started.
 func (s *BadgerStore) Disk() *DiskGuard { return s.disk }
-
-// commit checks the free space right before writing.
-func (s *BadgerStore) commit(txn *badger.Txn) error {
-	if err := s.disk.CheckWrite(); err != nil {
-		return err
-	}
-	return txn.Commit()
-}
 
 // GetOpts returns the configured store options
 func (s *BadgerStore) GetOpts() StoreOptions { return s.opts }
@@ -157,6 +149,9 @@ func (s *BadgerStore) CreateResource(ctx context.Context, resourceType types.Res
 
 // Create creates a new resource.
 func (s *BadgerStore) Create(ctx context.Context, resourceType types.ResourceType, namespace string, name string, resource interface{}) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	s.logger.Debug("Creating resource",
 		log.Any("resourceType", resourceType),
 		log.Str("namespace", namespace),
@@ -217,7 +212,7 @@ func (s *BadgerStore) Create(ctx context.Context, resourceType types.ResourceTyp
 	}
 
 	// Commit the transaction
-	if err := s.commit(txn); err != nil {
+	if err := txn.Commit(); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -265,6 +260,9 @@ func (s *BadgerStore) GetInstanceByID(ctx context.Context, namespace string, ins
 
 // Update updates an existing resource.
 func (s *BadgerStore) Update(ctx context.Context, resourceType types.ResourceType, namespace string, name string, resource interface{}, opts ...UpdateOption) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	s.logger.Debug("Updating resource",
 		log.Any("resourceType", resourceType),
 		log.Str("namespace", namespace),
@@ -328,7 +326,7 @@ func (s *BadgerStore) Update(ctx context.Context, resourceType types.ResourceTyp
 	}
 
 	// Commit the transaction
-	if err := s.commit(txn); err != nil {
+	if err := txn.Commit(); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -350,6 +348,9 @@ const updateFuncMaxRetries = 100
 // The plain Update() path can't do this: its read (the caller's store.Get) is a
 // separate transaction, so concurrent writers silently clobber each other.
 func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, mutate func() error, opts ...UpdateOption) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	options := ParseUpdateOptions(opts...)
 	key := MakeKey(resourceType, namespace, name)
 
@@ -403,7 +404,7 @@ func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 				return fmt.Errorf("failed to store version: %w", err)
 			}
 
-			return s.commit(txn)
+			return txn.Commit()
 		}()
 
 		if err == nil {
@@ -424,6 +425,9 @@ func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 
 // DeleteFunc implements Store.DeleteFunc.
 func (s *BadgerStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error, opts ...UpdateOption) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	options := ParseUpdateOptions(opts...)
 	key := MakeKey(resourceType, namespace, name)
 	for attempt := 0; ; attempt++ {
@@ -474,11 +478,14 @@ func (s *BadgerStore) deleteFuncAttempt(key []byte, resourceType types.ResourceT
 	if err := txn.Delete(key); err != nil {
 		return nil, fmt.Errorf("failed to delete resource: %w", err)
 	}
-	return resource, s.commit(txn)
+	return resource, txn.Commit()
 }
 
 // Delete deletes a resource.
 func (s *BadgerStore) Delete(ctx context.Context, resourceType types.ResourceType, namespace string, name string) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	s.logger.Debug("Deleting resource",
 		log.Any("resourceType", resourceType),
 		log.Str("namespace", namespace),
@@ -517,7 +524,7 @@ func (s *BadgerStore) Delete(ctx context.Context, resourceType types.ResourceTyp
 	// Note: We don't delete versions to maintain history
 
 	// Commit the transaction
-	if err := s.commit(txn); err != nil {
+	if err := txn.Commit(); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -572,6 +579,9 @@ func (s *BadgerStore) ListAll(ctx context.Context, resourceType types.ResourceTy
 
 // Transaction executes multiple operations in a single transaction.
 func (s *BadgerStore) Transaction(ctx context.Context, fn func(tx Transaction) error) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	// Start a BadgerDB transaction
 	txn := s.db.NewTransaction(true)
 	defer txn.Discard()
@@ -588,7 +598,7 @@ func (s *BadgerStore) Transaction(ctx context.Context, fn func(tx Transaction) e
 	}
 
 	// Commit the transaction
-	return s.commit(txn)
+	return txn.Commit()
 }
 
 // GetHistory retrieves historical versions of a resource.

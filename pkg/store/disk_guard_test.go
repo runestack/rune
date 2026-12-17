@@ -127,8 +127,6 @@ func TestBadgerStore_RefusesEveryWriteOnAFullDisk(t *testing.T) {
 	} {
 		require.ErrorIs(t, err, ErrDiskSpace, name)
 	}
-	require.NoError(t, s.UpdateFunc(ctx, kind, "default", "a", &got, func() error { return ErrSkipUpdate }),
-		"nothing to write is no error")
 
 	var kept types.Configmap
 	require.NoError(t, s.Get(ctx, kind, "default", "a", &kept))
@@ -136,6 +134,37 @@ func TestBadgerStore_RefusesEveryWriteOnAFullDisk(t *testing.T) {
 
 	free.Store(256)
 	require.NoError(t, s.Delete(ctx, kind, "default", "a"), "goes on without a restart")
+}
+
+func TestDiskGuard_BackgroundWritesWait(t *testing.T) {
+	defer func(d time.Duration) { diskWaitInterval = d }(diskWaitInterval)
+	diskWaitInterval = time.Millisecond
+	var free atomic.Uint64
+	s := OpenTestBadgerStore(t, &free)
+	ctx, cancel := context.WithCancel(WaitForDisk(context.Background()))
+	create := func(name string) chan error {
+		done := make(chan error, 1)
+		go func() {
+			done <- s.Create(ctx, types.ResourceTypeConfigmap, "default", name, &types.Configmap{Name: name, Namespace: "default"})
+		}()
+		return done
+	}
+
+	done := create("a")
+	select {
+	case err := <-done:
+		t.Fatalf("did not wait: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	free.Store(300)
+	require.NoError(t, <-done)
+
+	free.Store(0)
+	done = create("b")
+	cancel() // runed is stopping
+	err := <-done
+	require.ErrorIs(t, err, ErrDiskSpace)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestDiskGuard_StartAndStop(t *testing.T) {

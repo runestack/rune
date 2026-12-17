@@ -277,7 +277,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	live := &liveLookup{c: c}
 
 	if !spec.Detach {
-		ctx, cancel := context.WithDeadline(ctx, hold.Started.Add(c.castTimeout))
+		ctx, cancel := context.WithDeadline(store.WaitForDisk(ctx), hold.Started.Add(c.castTimeout))
 		defer cancel()
 		return release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 	}
@@ -299,7 +299,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// payload set, so mark the detached apply as an already-admitted system
 	// write rather than letting the orchestrator gate deny it for having no
 	// subject. The deadline counts from the cast's start, as the lock's does.
-	execCtx, cancel := context.WithDeadline(authz.WithSystem(context.Background()), hold.Started.Add(c.castTimeout))
+	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(context.Background())), hold.Started.Add(c.castTimeout))
 	unlockOnReturn = false
 	// The caller gets a copy: Execute keeps writing the record it holds.
 	pending := deepCopy(prep.Release)
