@@ -9,6 +9,7 @@ Rune is a lightweight, powerful orchestration platform designed to simplify the 
 - **Multi-environment**: Seamlessly run services across development, testing, and production
 - **Lightweight**: Minimal resource footprint
 - **Container-native**: First-class support for containerized applications
+- **Process-aware**: Run and manage local processes when containers aren't needed
 - **Dependency-aware**: Automatically manage service dependencies
 - **Single-node today**: Multi-node clustering is planned, not yet implemented
 - **Built-in security**: Authentication, authorization, and encryption
