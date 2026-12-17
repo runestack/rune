@@ -6,7 +6,6 @@ package reconciler
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -77,13 +76,9 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 // is deleted and recreated in the same slot, and a missing one is created. This
 // is the StatefulSet-style model where the name *is* the slot key.
 func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) error {
-	// Try: the old container may still be writing to the volume its
-	// replacement gets, so the slot stays taken until it is gone.
-	r.reapStuckTerminating(ctx, service, instanceData, r.instanceController.TryDeleteInstance)
-	instanceData.Instances = slices.DeleteFunc(instanceData.Instances, func(inst types.Instance) bool {
-		return inst.Status == types.InstanceStatusDeleted
-	})
-
+	// One that can't be stopped is kept: it may still be writing to the volume
+	// its replacement would get.
+	r.reapStuckTerminating(ctx, service, instanceData, true)
 	views := r.classifyInstances(ctx, service, instanceData)
 	stale := r.pickStale(service, views, false)
 
@@ -160,7 +155,7 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, createsBlocked bool) error {
 	// Finish any teardown that was abandoned mid-flight before planning, or
 	// the stranded record occupies a slot no plan can free.
-	r.reapStuckTerminating(ctx, service, instanceData, r.instanceController.DeleteInstance)
+	r.reapStuckTerminating(ctx, service, instanceData, false)
 
 	views := r.classifyInstances(ctx, service, instanceData)
 	stale := r.pickStale(service, views, createsBlocked)

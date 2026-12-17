@@ -6,6 +6,7 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -227,31 +228,24 @@ func (r *Reconciler) gcFailedInstances(ctx context.Context, instances []types.In
 //
 // Tearing down again is idempotent (it tolerates an already-stopped or
 // already-absent container), so the repair is simply to finish the teardown.
-func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData,
-	teardown func(context.Context, *types.Instance) error) {
-	// Generous: the drain plus the runner stop timeout plus slack. Anything
-	// older than this is not a teardown in flight, it is an abandoned one.
-	// So is one from before this process started, and a drain can take an hour.
-	deadline := service.DrainWindow() + 30*time.Second
-	now := time.Now()
-
+func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, keepIfRunning bool) {
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
 		if inst.Status != types.InstanceStatusTerminating {
 			continue
 		}
-		stuckFor := now.Sub(inst.UpdatedAt)
-		if stuckFor < deadline && !inst.UpdatedAt.Before(r.createdAt) {
-			continue // a teardown genuinely in progress
+		abandoned, err := r.instanceController.FinishTeardown(ctx, inst, keepIfRunning)
+		if err != nil {
+			r.logger.Error("Failed to finish an abandoned teardown",
+				log.Str("service", service.Name), log.Str("instance", inst.Name), log.Err(err))
 		}
-		r.logger.Warn("Re-driving instance stranded in Terminating",
-			log.Str("service", service.Name),
-			log.Str("instance", inst.Name),
-			log.Duration("stuck_for", stuckFor))
-		r.healthController.RemoveInstance(inst.ID)
-		if err := teardown(ctx, inst); err != nil {
-			r.logger.Error("Failed to re-drive stranded instance",
-				log.Str("instance", inst.ID), log.Err(err))
+		if abandoned {
+			r.logger.Warn("Took over the abandoned teardown of an instance",
+				log.Str("service", service.Name), log.Str("instance", inst.Name))
+			r.healthController.RemoveInstance(inst.ID)
 		}
 	}
+	instanceData.Instances = slices.DeleteFunc(instanceData.Instances, func(inst types.Instance) bool {
+		return inst.Status == types.InstanceStatusDeleted
+	})
 }

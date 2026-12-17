@@ -69,6 +69,8 @@ type Controller struct {
 	publishedMu   sync.Mutex
 	lastPublished map[string]string
 
+	teardowns teardowns
+
 	// nodeID is the identity of the machine this controller places
 	// instances on — agent.Identity().NodeID, the SAME string
 	// Volume.BoundNode and the observability stream label already use.

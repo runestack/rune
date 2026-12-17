@@ -304,7 +304,7 @@ func (c *Controller) canRecreate(ctx context.Context, service *types.Service, in
 		return err
 	}
 	if !c.mounts.volumesMounted(ctx, service, instance) {
-		return errors.New("its volumes are not mounted")
+		return errors.New("its volumes are not mounted, as is normal just after runed starts")
 	}
 	return nil
 }

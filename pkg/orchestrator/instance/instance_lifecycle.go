@@ -576,6 +576,7 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 
 // StopInstance stops an instance but keeps it in the store
 func (c *Controller) StopInstance(ctx context.Context, instance *types.Instance) error {
+	defer c.teardowns.begin(instance.ID)()
 	c.logger.Info("Stopping instance",
 		log.Str("instance", instance.ID))
 
@@ -698,6 +699,7 @@ func (c *Controller) TryDeleteInstance(ctx context.Context, instance *types.Inst
 }
 
 func (c *Controller) deleteInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error {
+	defer c.teardowns.begin(instance.ID)()
 	c.logger.Info("Marking instance for deletion",
 		log.Str("instance", instance.ID),
 		log.Str("namespace", instance.Namespace),
@@ -861,6 +863,16 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 	c.logger.Info("Restarting instance",
 		log.Str("instance", instance.ID),
 		log.Str("reason", string(reason)))
+
+	end, ok := c.teardowns.beginAlone(instance.ID)
+	if !ok {
+		// Whoever tears it down also sees to its replacement. A second one
+		// could write to the same volume.
+		c.logger.Info("Skipping restart: instance is already being torn down",
+			log.Str("instance", instance.ID))
+		return nil
+	}
+	defer end()
 
 	// First, verify the instance still exists and is in a valid state
 	currentInstance, err := c.store.GetInstanceByID(ctx, instance.Namespace, instance.ID)

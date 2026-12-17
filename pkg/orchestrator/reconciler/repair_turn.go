@@ -212,7 +212,7 @@ func (r *Reconciler) pickStale(service *types.Service, views []instanceView, cre
 		for _, v := range stale {
 			why := why
 			if v.Terminating {
-				why = "it is already being stopped"
+				why = "its teardown has not finished"
 			}
 			r.logHeldBack(service, v.Instance, v.Reason+"; "+why)
 		}

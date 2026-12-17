@@ -303,85 +303,105 @@ func TestComputeUpdateStatus_CountsStaleAsUpdated(t *testing.T) {
 	}}).Reason, upd.Message, "must describe what the reconciler does")
 }
 
-// slotsOf counts the live instances by name.
+// slotsOf counts the instances that hold a slot, by name.
 func slotsOf(t *testing.T, ctx context.Context, st *store.TestStore) map[string]int {
 	t.Helper()
 	slots := map[string]int{}
 	for _, inst := range liveInstances(t, ctx, st) {
-		slots[inst.Name]++
+		if inst.CountsTowardScale() { // not one preserved after a failure
+			slots[inst.Name]++
+		}
 	}
 	return slots
 }
 
+// leave marks an instance as being torn down.
+func leave(t *testing.T, ctx context.Context, st *store.TestStore, id string) *types.Instance {
+	t.Helper()
+	inst, err := st.GetInstanceByID(ctx, "default", id)
+	require.NoError(t, err)
+	inst.Status, inst.UpdatedAt = types.InstanceStatusTerminating, time.Now()
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, inst))
+	return inst
+}
+
 // runed can be killed in the middle of a repair. The old instance is then
-// marked as leaving, and nothing but the next runed will finish the job.
-func TestReconcile_FinishesAStatefulTeardownAfterARestart(t *testing.T) {
-	for name, tc := range map[string]struct {
-		container types.InstanceStatus
-		stale     bool
-	}{
-		"still running, stale": {types.InstanceStatusRunning, true},
-		"still running":        {types.InstanceStatusRunning, false},
-		"stopped":              {types.InstanceStatusStopped, true},
-		"killed":               {types.InstanceStatusFailed, true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			ctx, st, sr, r, svc := repairFixture(t, true)
-			inst, err := st.GetInstanceByID(ctx, "default", "api-1")
-			require.NoError(t, err)
-			inst.Status, inst.UpdatedAt = types.InstanceStatusTerminating, time.Now()
-			require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, inst))
-			sr.StatusResults[inst.ID] = tc.container
-			if !tc.stale {
-				sr.stale = map[string]string{"api-1": ""}
+// marked as leaving, and nothing but the next runed will finish the job. How
+// long ago that was, and how long a drain may take, makes no difference.
+func TestReconcile_FinishesAnAbandonedTeardown(t *testing.T) {
+	for _, stateful := range []bool{true, false} {
+		for _, stale := range []string{"no DNS", ""} {
+			ctx, st, sr, r, svc := repairFixture(t, stateful)
+			hour := 3600
+			svc.DrainSeconds = &hour
+			require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+			leave(t, ctx, st, "api-1")
+			for id := range sr.stale {
+				sr.stale[id] = stale
 			}
-			r.createdAt = time.Now() // a new runed
 
 			require.NoError(t, r.reconcileService(ctx, svc))
 			old, err := st.GetInstanceByID(ctx, "default", "api-1")
 			require.NoError(t, err)
 			assert.Equal(t, types.InstanceStatusDeleted, old.Status)
 			assert.Contains(t, sr.RemovedInstances, "api-1")
-			assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
 			assert.Len(t, sr.CreatedInstances, 4, "only the one that was leaving is created again")
-		})
+			assert.Len(t, liveInstances(t, ctx, st), 3)
+			if stateful {
+				assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
+			}
+		}
 	}
 }
 
 // Restarts run outside the reconciler, so it can see a teardown that is still
-// going on. Finishing that one too would start two containers on one volume.
+// going on, however long it takes. Finishing that one too would start two
+// containers on one volume.
 func TestReconcile_LeavesARunningTeardownAlone(t *testing.T) {
 	ctx, st, sr, r, svc := repairFixture(t, true)
 	inst, err := st.GetInstanceByID(ctx, "default", "api-1")
 	require.NoError(t, err)
-	inst.Status, inst.UpdatedAt = types.InstanceStatusTerminating, time.Now()
-	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, inst))
+	sr.StopFunc = func(context.Context, *types.Instance, time.Duration) error {
+		sr.StopFunc = nil
+		old := leave(t, ctx, st, "api-1")
+		old.UpdatedAt = time.Now().Add(-2 * time.Hour)
+		require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", old.ID, old))
+		require.NoError(t, r.reconcileService(ctx, svc))
+		assert.Empty(t, sr.RemovedInstances)
+		assert.Len(t, sr.CreatedInstances, 3)
+		assert.Contains(t, r.repairs.held["default/api"]["api-1"], "its teardown has not finished")
+		assert.Contains(t, r.repairs.held["default/api"]["api-0"], "not all other instances")
+		return nil
+	}
+	ic := r.instanceController.(*instancectl.Controller)
+	require.NoError(t, ic.RestartInstance(ctx, inst, instancectl.RestartReasonHealthCheckFailure))
+	assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
+}
 
+// The reverse: a restart that comes while the reconciler finishes a teardown.
+func TestReconcile_ARestartDoesNotJoinATeardown(t *testing.T) {
+	ctx, st, sr, r, svc := repairFixture(t, true)
+	inst := leave(t, ctx, st, "api-1")
+	ic := r.instanceController.(*instancectl.Controller)
+	sr.StopFunc = func(context.Context, *types.Instance, time.Duration) error {
+		sr.StopFunc = nil
+		return ic.RestartInstance(ctx, inst, instancectl.RestartReasonManual)
+	}
 	require.NoError(t, r.reconcileService(ctx, svc))
-	assert.Empty(t, sr.StoppedInstances)
-	assert.Len(t, sr.CreatedInstances, 3)
-	assert.Contains(t, r.repairs.held["default/api"]["api-1"], "already being stopped")
-	assert.Contains(t, r.repairs.held["default/api"]["api-0"], "not all other instances")
+	assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
+	assert.Len(t, sr.CreatedInstances, 4)
 }
 
 // While the old container may still run, nothing else gets its volume.
 func TestReconcile_KeepsTheSlotUntilTheOldContainerIsGone(t *testing.T) {
 	ctx, st, sr, r, svc := repairFixture(t, true)
-	abandon := func() {
-		inst, err := st.GetInstanceByID(ctx, "default", "api-1")
-		require.NoError(t, err)
-		inst.Status, inst.UpdatedAt = types.InstanceStatusTerminating, time.Now().Add(-10*time.Minute)
-		require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, inst))
-	}
-	abandon()
+	leave(t, ctx, st, "api-1")
 	sr.stuck = true
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Len(t, sr.CreatedInstances, 3)
-	assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
 
 	sr.stuck = false
-	abandon()
 	require.NoError(t, r.reconcileService(ctx, svc))
-	assert.Len(t, sr.CreatedInstances, 4)
+	assert.Len(t, sr.CreatedInstances, 4, "the next pass tries again")
 	assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
 }

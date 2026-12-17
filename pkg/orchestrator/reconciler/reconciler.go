@@ -37,6 +37,7 @@ type InstanceOps interface {
 	StopInstance(ctx context.Context, instance *types.Instance) error
 	DeleteInstance(ctx context.Context, instance *types.Instance) error
 	TryDeleteInstance(ctx context.Context, instance *types.Instance) error
+	FinishTeardown(ctx context.Context, instance *types.Instance, keepIfRunning bool) (bool, error)
 	WithdrawServiceInstances(ctx context.Context, service *types.Service, instances []*types.Instance)
 	RepublishService(ctx context.Context, service *types.Service)
 	ClassifyInstance(ctx context.Context, instance *types.Instance, service *types.Service) instancectl.CompatVerdict
@@ -64,7 +65,6 @@ type Reconciler struct {
 	reconcileInterval time.Duration
 	queue             *queue.Queue
 	repairs           repairTurn
-	createdAt         time.Time
 	mu                sync.Mutex
 	isRunning         bool
 	ctx               context.Context
@@ -87,7 +87,6 @@ func New(
 		logger:             logger.WithComponent("reconciler"),
 		reconcileInterval:  30 * time.Second,
 		queue:              queue.New("service-reconcile", queue.DefaultRateLimiter()),
-		createdAt:          time.Now(),
 		mu:                 sync.Mutex{},
 		wg:                 sync.WaitGroup{},
 	}
