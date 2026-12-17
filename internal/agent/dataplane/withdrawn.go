@@ -8,16 +8,25 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// withdrawals limits how long a connection to an instance that left its
-// service may stand still. Such a connection doesn't end by itself: while the
+// minStandstill is how long a connection may stand still, or longer if its
+// service takes longer to drain. A receiver that reads slowly acknowledges
+// nothing until a good part of its buffer is free, which takes minutes at 1 kB/s.
+const minStandstill = 10 * time.Minute
+
+// standstillCheck is how often a connection is checked for progress.
+const standstillCheck = 5 * time.Second
+
+// withdrawals ends connections that stand still although the instance serving
+// them left its service. Such a connection doesn't end by itself: while the
 // proxy waits for a client that has stopped reading, it can't notice that the
 // instance is gone.
 //
-// Connections that make progress, or have nothing to send, aren't limited: the
-// instance may still be finishing its work, or come back.
+// Connections that make progress, or have nothing to send, go on: the instance
+// may still be finishing its work, or come back.
 type withdrawals struct {
 	cache *Cache
-	limit time.Duration
+	limit func(serviceID string) time.Duration // takes locks, so call it without mu
+	every time.Duration
 
 	mu    sync.Mutex
 	conns map[string]map[*openConn]struct{} // by service ID
@@ -27,11 +36,15 @@ type withdrawals struct {
 type openConn struct {
 	client, upstream net.Conn
 	instanceID, ip   string
-	limited          bool
+
+	// Only while the instance is gone:
+	check *time.Timer
+	moved time.Time // when it last made progress, or had nothing to send
+	acked uint64    // by both sides
 }
 
-func newWithdrawals(cache *Cache, limit time.Duration) *withdrawals {
-	return &withdrawals{cache: cache, limit: limit, conns: map[string]map[*openConn]struct{}{}}
+func newWithdrawals(cache *Cache, limit func(string) time.Duration) *withdrawals {
+	return &withdrawals{cache: cache, limit: limit, every: standstillCheck, conns: map[string]map[*openConn]struct{}{}}
 }
 
 // track follows a connection until the returned function is called.
@@ -47,6 +60,7 @@ func (w *withdrawals) track(serviceID string, client, upstream net.Conn, ep type
 	return func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		c.unlimit()
 		delete(w.conns[serviceID], c)
 		if len(w.conns[serviceID]) == 0 {
 			delete(w.conns, serviceID)
@@ -71,14 +85,47 @@ func (w *withdrawals) apply(serviceID string, c *openConn) {
 			withdrawn = false
 		}
 	}
-	if withdrawn == c.limited {
+	switch {
+	case !withdrawn:
+		c.unlimit()
+	case c.check == nil:
+		c.moved = time.Now()
+		c.check = time.AfterFunc(w.every, func() { w.checkProgress(serviceID, c) })
+	}
+}
+
+func (w *withdrawals) checkProgress(serviceID string, c *openConn) {
+	limit := w.limit(serviceID)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if c.check == nil {
+		return // closed, or the instance came back
+	}
+	acked, waiting := c.progress()
+	if acked != c.acked || !waiting {
+		c.acked, c.moved = acked, time.Now()
+	}
+	if time.Since(c.moved) >= limit {
+		reset(c.client, c.upstream)
 		return
 	}
-	c.limited = withdrawn
-	limit := time.Duration(0)
-	if withdrawn {
-		limit = w.limit
+	c.check.Reset(w.every)
+}
+
+// progress returns how much both sides have acknowledged so far, and whether
+// there is more to send to either.
+func (c *openConn) progress() (acked uint64, waiting bool) {
+	for _, conn := range []net.Conn{c.client, c.upstream} {
+		a, w := sendProgress(conn)
+		acked += a
+		waiting = waiting || w
 	}
-	setStallLimit(c.client, limit)
-	setStallLimit(c.upstream, limit)
+	return acked, waiting
+}
+
+func (c *openConn) unlimit() {
+	if c.check != nil {
+		c.check.Stop()
+		c.check = nil
+	}
 }

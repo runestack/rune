@@ -46,7 +46,7 @@ func TestHydrate_ForgetsDeletedEndpoints(t *testing.T) {
 	limited := map[string]bool{}
 	for id, conns := range dp.proxy.withdrawals.conns {
 		for c := range conns {
-			limited[id] = c.limited
+			limited[id] = c.check != nil
 		}
 	}
 	assert.Equal(t, map[string]bool{"gone": true, "kept": false, "empty": true}, limited)

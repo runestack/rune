@@ -59,17 +59,22 @@ type ProxyManager struct {
 }
 
 func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges, fresh freshFn, eval policyEvalFn) *ProxyManager {
-	return &ProxyManager{
-		cfg:         cfg,
-		cache:       cache,
-		metrics:     m,
-		gauges:      gauges,
-		fresh:       fresh,
-		eval:        eval,
-		withdrawals: newWithdrawals(cache, cfg.DrainTimeout),
-		listeners:   make(map[listenerKey]*listener),
-		services:    make(map[string]*types.Service),
+	pm := &ProxyManager{
+		cfg:       cfg,
+		cache:     cache,
+		metrics:   m,
+		gauges:    gauges,
+		fresh:     fresh,
+		eval:      eval,
+		listeners: make(map[listenerKey]*listener),
+		services:  make(map[string]*types.Service),
 	}
+	pm.withdrawals = newWithdrawals(cache, func(serviceID string) time.Duration {
+		pm.mu.Lock()
+		defer pm.mu.Unlock()
+		return max(pm.services[serviceID].DrainWindow(), minStandstill)
+	})
+	return pm
 }
 
 // PortReserved reports whether port is in the dataplane's reserved set

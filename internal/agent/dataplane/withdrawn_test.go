@@ -25,7 +25,9 @@ func startStalling(t *testing.T) (dp *Subsystem, port int, client, upstream net.
 		t.Skip("only Linux limits connections that stand still")
 	}
 	port, upstreams := startUpstream(t)
-	dp, svc := startDraining(t, port, stallLimit)
+	dp, svc := startDraining(t, port, time.Minute)
+	dp.proxy.withdrawals.limit = func(string) time.Duration { return stallLimit }
+	dp.proxy.withdrawals.every = stallLimit / 20
 	setEndpoints(dp, here(port))
 	client = dialPort(t, svc.Ports[0].Port)
 	upstream = <-upstreams
@@ -63,25 +65,35 @@ func staysOpen(t *testing.T, dp *Subsystem) {
 }
 
 func TestWithdrawn_EndsAConnectionThatStandsStill(t *testing.T) {
+	// Not before the limit, counted from when the instance left, and not much
+	// later.
+	ends := func(t *testing.T, dp *Subsystem, leave func()) {
+		t.Helper()
+		staysOpen(t, dp)
+		left := time.Now()
+		leave()
+		eventually(t, "the connection to end", func() bool { return openConns(dp) == 0 })
+		if took := time.Since(left); took < stallLimit || took > 3*stallLimit {
+			t.Errorf("ended after %s, want %s", took, stallLimit)
+		}
+	}
 	t.Run("download", func(t *testing.T) {
 		dp, _, _, upstream := startStalling(t)
 		fill(upstream)
-		staysOpen(t, dp)
-		setEndpoints(dp, nil)
-		eventually(t, "the download to end", func() bool { return openConns(dp) == 0 })
+		ends(t, dp, func() { setEndpoints(dp, nil) })
 	})
 	t.Run("upload", func(t *testing.T) {
 		dp, _, client, _ := startStalling(t)
 		fill(client)
-		setEndpoints(dp, nil)
-		eventually(t, "the upload to end", func() bool { return openConns(dp) == 0 })
+		ends(t, dp, func() { setEndpoints(dp, nil) })
 	})
 	t.Run("service has no endpoints record", func(t *testing.T) {
 		dp, _, _, upstream := startStalling(t)
 		fill(upstream)
-		dp.cache.Delete("id-a")
-		dp.endpointsChanged("id-a")
-		eventually(t, "the download to end", func() bool { return openConns(dp) == 0 })
+		ends(t, dp, func() {
+			dp.cache.Delete("id-a")
+			dp.endpointsChanged("id-a")
+		})
 	})
 }
 
@@ -116,11 +128,27 @@ func TestWithdrawn_LeavesOtherConnectionsAlone(t *testing.T) {
 		setEndpoints(dp, nil)
 		staysOpen(t, dp)
 	})
-	t.Run("instance came back", func(t *testing.T) {
-		dp, port, _, upstream := startStalling(t)
-		setEndpoints(dp, nil)
-		setEndpoints(dp, here(port))
+	t.Run("a download that stands still while the client sends", func(t *testing.T) {
+		dp, _, client, upstream := startStalling(t)
 		fill(upstream)
+		go func() { _, _ = io.Copy(io.Discard, upstream) }()
+		setEndpoints(dp, nil)
+		for range 60 {
+			if _, err := client.Write([]byte("ping")); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(stallLimit / 10)
+		}
+	})
+	t.Run("instance away for a moment", func(t *testing.T) {
+		dp, port, _, upstream := startStalling(t)
+		fill(upstream)
+		staysOpen(t, dp) // it already stands still for longer than the limit
+		for range 5 {
+			setEndpoints(dp, nil)
+			time.Sleep(stallLimit / 4)
+			setEndpoints(dp, here(port))
+		}
 		staysOpen(t, dp)
 	})
 	t.Run("instance still listed, but unhealthy", func(t *testing.T) {
@@ -135,12 +163,12 @@ func TestWithdrawn_LeavesOtherConnectionsAlone(t *testing.T) {
 
 func TestWithdrawals_LimitsOnlyWhatLeft(t *testing.T) {
 	cache := NewCache()
-	w := newWithdrawals(cache, time.Second)
+	w := newWithdrawals(cache, func(string) time.Duration { return time.Hour })
 	one, two := types.Endpoint{InstanceID: "i-1", IP: "10.0.0.1"}, types.Endpoint{InstanceID: "i-2", IP: "10.0.0.2"}
 	limited := func(serviceID string) map[string]bool {
 		got := map[string]bool{}
 		for c := range w.conns[serviceID] {
-			got[c.instanceID] = c.limited
+			got[c.instanceID] = c.check != nil
 		}
 		return got
 	}
@@ -168,15 +196,42 @@ func TestWithdrawals_LimitsOnlyWhatLeft(t *testing.T) {
 	set(one)
 	late := w.track("s", nil, nil, two)
 	for c := range w.conns["s"] {
-		if c.instanceID == "i-2" && !c.limited {
+		if c.instanceID == "i-2" && c.check == nil {
 			t.Error("a connection made as the instance left isn't limited")
 		}
+	}
+	var conns []*openConn
+	for c := range w.conns["s"] {
+		conns = append(conns, c)
 	}
 	for _, done := range []func(){doneOne, doneTwo, doneOther, late} {
 		done()
 	}
+	for _, c := range conns {
+		if c.check != nil {
+			t.Errorf("a closed connection to %s is still checked", c.instanceID)
+		}
+	}
 	if len(w.conns) != 0 {
 		t.Errorf("closed connections are still tracked: %v", w.conns)
+	}
+}
+
+func TestWithdrawals_Limit(t *testing.T) {
+	dp, svc := startDraining(t, 1, time.Second)
+	limit := dp.proxy.withdrawals.limit
+	for drain, want := range map[int]time.Duration{0: minStandstill, 150: minStandstill, 3600: time.Hour} {
+		updated := *svc
+		updated.DrainSeconds = &drain
+		if err := dp.registerServiceDataplane(&updated); err != nil {
+			t.Fatal(err)
+		}
+		if got := limit(svc.ID); got != want {
+			t.Errorf("drainSeconds %d: got %s, want %s", drain, got, want)
+		}
+	}
+	if got := limit("gone"); got != minStandstill {
+		t.Errorf("an unknown service: got %s", got)
 	}
 }
 
@@ -195,7 +250,7 @@ func TestWithdrawals_FollowPublishedEndpoints(t *testing.T) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			for c := range w.conns["id-a"] {
-				return c.limited == want
+				return (c.check != nil) == want
 			}
 			return false
 		}

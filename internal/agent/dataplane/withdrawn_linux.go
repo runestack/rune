@@ -2,21 +2,26 @@ package dataplane
 
 import (
 	"net"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// setStallLimit makes the kernel end a connection when its peer accepts none
-// of the data waiting for it for that long. Zero means no limit.
-func setStallLimit(c net.Conn, limit time.Duration) {
+// sendProgress returns how many bytes the peer has acknowledged, and whether
+// more are waiting for it to make room. If it has vanished, the kernel gives up
+// by itself.
+func sendProgress(c net.Conn) (acked uint64, waiting bool) {
 	tcp, ok := c.(*net.TCPConn)
 	if !ok {
-		return
+		return 0, false
 	}
-	if raw, err := tcp.SyscallConn(); err == nil {
-		_ = raw.Control(func(fd uintptr) {
-			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(limit.Milliseconds()))
-		})
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return 0, false
 	}
+	_ = raw.Control(func(fd uintptr) {
+		if info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
+			acked, waiting = info.Bytes_acked, info.Notsent_bytes > 0
+		}
+	})
+	return acked, waiting
 }

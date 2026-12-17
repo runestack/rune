@@ -131,8 +131,7 @@ type Config struct {
 	StaleBudget time.Duration
 
 	// DrainTimeout is how long connections may go on when their listener is
-	// closed. After their endpoint is removed, it's how long they may stand
-	// still. Defaults to 30s.
+	// closed. Defaults to 30s.
 	DrainTimeout time.Duration
 }
 

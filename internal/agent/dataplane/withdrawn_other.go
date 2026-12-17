@@ -2,10 +2,8 @@
 
 package dataplane
 
-import (
-	"net"
-	"time"
-)
+import "net"
 
-// Only Linux can limit a connection that stands still.
-func setStallLimit(net.Conn, time.Duration) {}
+// sendProgress only works on Linux. Elsewhere nothing seems to be waiting, so no
+// connection is ended.
+func sendProgress(net.Conn) (acked uint64, waiting bool) { return 0, false }
