@@ -78,11 +78,11 @@ func (r *staleRunner) StaleSettings(_ context.Context, inst *types.Instance) (st
 }
 
 // useRunner rebuilds r's instance controller over another runner.
-func useRunner(r *Reconciler, st store.Store, rn runner.Runner) {
+func useRunner(r *Reconciler, st store.Store, rn runner.Runner, opts ...instancectl.Option) {
 	rm := manager.NewTestRunnerManager(nil)
 	rm.SetDockerRunner(rn)
 	rm.SetProcessRunner(rn)
-	r.instanceController = instancectl.NewController(st, rm, log.NewTestLogger())
+	r.instanceController = instancectl.NewController(st, rm, log.NewTestLogger(), opts...)
 }
 
 // repairFixture is a service of three stale instances, with the runner that

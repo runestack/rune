@@ -894,13 +894,16 @@ func (c *Controller) stopAndRemove(ctx context.Context, instance *types.Instance
 	return failedToStop, failedToRemove, nil
 }
 
-// explainKept says on the instance what its replacement is waiting for. It
-// writes that only once, as each write makes the service reconcile again.
+// explainKept says on the instance why it doesn't go away, as its replacement
+// waits for that. It does so only once: each write makes the service reconcile
+// again.
 func (c *Controller) explainKept(ctx context.Context, instance *types.Instance) {
-	const why = "Waiting to be replaced: its container can be neither stopped nor removed. Trying again."
+	const why = "Its container can be neither stopped nor removed. Trying again."
 	var fresh types.Instance
+	changed := false
 	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
-		if fresh.Status != types.InstanceStatusTerminating || fresh.StatusMessage == why {
+		changed = fresh.Status == types.InstanceStatusTerminating && fresh.StatusMessage != why
+		if !changed {
 			return store.ErrSkipUpdate
 		}
 		fresh.StatusMessage = why
@@ -909,6 +912,10 @@ func (c *Controller) explainKept(ctx context.Context, instance *types.Instance) 
 	}); err != nil {
 		c.logger.Warn("Failed to record why an instance is kept",
 			log.Str("instance", instance.ID), log.Err(err))
+		return
+	}
+	if changed {
+		c.emit(types.EventLevelWarn, instance, "StopFailed", why+" No replacement starts until then.")
 	}
 }
 

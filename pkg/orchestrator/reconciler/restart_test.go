@@ -194,7 +194,8 @@ func TestRestart_WaitsUntilTheOldContainerIsGone(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, types.InstanceStatusTerminating, left.Status)
 
-			useRunner(r, st, sr) // the next runed knows nothing of the restart
+			seen := &recordingEventLog{}
+			useRunner(r, st, sr, instancectl.WithEventLog(seen)) // the next runed knows nothing of the restart
 			if kind != "stateless" {
 				for _, container := range []types.InstanceStatus{types.InstanceStatusRunning, types.InstanceStatusFailed} {
 					sr.StatusResults["api-0"] = container
@@ -203,6 +204,7 @@ func TestRestart_WaitsUntilTheOldContainerIsGone(t *testing.T) {
 					assert.Len(t, sr.CreatedInstances, 1)
 					assert.Equal(t, 1, sr.stops, "each attempt can take as long as Docker waits")
 				}
+				assert.Equal(t, 1, seen.countOf("StopFailed"), "said once, not on every attempt")
 			}
 			sr.stuck = false
 			require.NoError(t, r.reconcileService(ctx, svc))
