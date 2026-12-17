@@ -854,6 +854,11 @@ func (s *Service) Validate() error {
 		return err
 	}
 
+	// Secret/configmap projection keys and paths must stay inside the mount dir.
+	if err := ValidateMountProjections(s.SecretMounts, s.ConfigmapMounts); err != nil {
+		return err
+	}
+
 	// Process-runtime services may only bind local host-path StorageClasses
 	// via claimTemplate (RUNE-070).
 	if err := ValidateProcessRuntimeVolumes(owner, s.Runtime, s.Volumes); err != nil {
