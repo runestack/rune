@@ -50,8 +50,15 @@ func TestStopAndRemoveWhenTheContainerIsNotFound(t *testing.T) {
 				assert.Equal(t, tc.ok, err == nil)
 				assert.Equal(t, tc.gone, errdefs.IsNotFound(err), "%v", err)
 			}
+			stopped := done
+			_, err = r.Status(context.Background(), &runetypes.Instance{ID: "i", Namespace: "default", ContainerID: tc.recorded})
+			assert.Equal(t, tc.gone, errdefs.IsNotFound(err), "%v", err)
+			cancelled, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err = r.Status(cancelled, inst)
+			assert.False(t, err == nil || errdefs.IsNotFound(err), "%v", err)
 			if tc.ok {
-				assert.Equal(t, []string{"POST live", "DELETE live"}, done)
+				assert.Equal(t, []string{"POST live", "DELETE live"}, stopped)
 			}
 		})
 	}
@@ -74,7 +81,7 @@ func fakeDocker(listed []string, known string, listFail bool, done *[]string) ht
 			_ = json.NewEncoder(w).Encode(list)
 			return
 		}
-		id := path.Base(strings.TrimSuffix(r.URL.Path, "/stop"))
+		id := path.Base(strings.TrimSuffix(strings.TrimSuffix(r.URL.Path, "/stop"), "/json"))
 		if id != known {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"message":"No such container"}`))

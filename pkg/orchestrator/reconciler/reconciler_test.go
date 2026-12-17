@@ -231,7 +231,7 @@ func TestUpdateServiceStatusStopping(t *testing.T) {
 				assert.NoError(t, err)
 			}
 
-			err = reconciler.updateServiceStatus(ctx, svc)
+			err = reconciler.updateServiceStatus(ctx, svc, nil)
 			assert.NoError(t, err)
 
 			got := &types.Service{}
@@ -988,7 +988,7 @@ func TestUpdateServiceStatus_PreservesConcurrentScale(t *testing.T) {
 		ID: "svc", Name: "svc", Namespace: "default",
 		Scale: 0, Status: types.ServiceStatusRunning,
 	}
-	require.NoError(t, r.updateServiceStatus(ctx, stale))
+	require.NoError(t, r.updateServiceStatus(ctx, stale, nil))
 
 	var got types.Service
 	require.NoError(t, testStore.Get(ctx, types.ResourceTypeService, "default", "svc", &got))
