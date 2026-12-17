@@ -88,6 +88,9 @@ func TestClassifyStageError_ActionableSplit(t *testing.T) {
 		{"expired token", status.Error(codes.Unauthenticated, "expired"), true},
 		{"server too old", status.Error(codes.Unimplemented, "old"), true},
 		{"units missing", status.Error(codes.FailedPrecondition, "reason=units-missing: not installed"), true},
+		{"path unit stopped", status.Error(codes.FailedPrecondition, "reason=units-stopped: inactive"), true},
+		{"host not ready", status.Error(codes.FailedPrecondition, "reason=host-not-ready: no runefile"), true},
+		{"downgrade not allowed", status.Error(codes.FailedPrecondition, "reason=downgrade-needs-permit: older"), true},
 	}
 	for _, tc := range cases {
 		proceed, _, skipped, hard := classifyStageError(tc.err, "v0.0.1-dev.150", both)

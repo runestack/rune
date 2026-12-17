@@ -12,6 +12,14 @@ import (
 	"syscall"
 )
 
+// stateDir is for what the applier needs to survive a reboot. It is not under
+// the data dir, which belongs to the service user. A variable only for tests.
+var stateDir = "/var/lib/rune-upgrade"
+
+func pendingPath() string   { return filepath.Join(stateDir, "pending.json") }
+func backupDir() string     { return filepath.Join(stateDir, "backup") }
+func runedUnitPath() string { return filepath.Join(unitDir, runedUnit) }
+
 // How far an upgrade got.
 const (
 	stepPrepared  = "prepared"  // backed up; nothing replaced yet

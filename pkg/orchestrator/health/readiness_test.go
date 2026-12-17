@@ -199,6 +199,9 @@ func (l *readinessEvents) Emit(_ context.Context, e types.Event) error {
 func (l *readinessEvents) ListByResource(context.Context, string, string, string, int) ([]types.Event, error) {
 	return nil, nil
 }
+func (l *readinessEvents) ListLatestFiltered(context.Context, string, int, int) ([]types.Event, error) {
+	return nil, nil
+}
 func (l *readinessEvents) ListSince(context.Context, int64, int) ([]types.Event, error) {
 	return nil, nil
 }

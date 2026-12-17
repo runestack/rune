@@ -48,7 +48,6 @@ type EventLog interface {
 	Emit(ctx context.Context, e types.Event) error
 	ListByResource(ctx context.Context, namespace, kind, name string, limit int) ([]types.Event, error)
 	ListSince(ctx context.Context, cursor int64, limit int) ([]types.Event, error)
-	ListLatest(ctx context.Context, limit int) ([]types.Event, error)
 	ListLatestFiltered(ctx context.Context, ns string, limit, maxScan int) ([]types.Event, error)
 	LoadCursor(ctx context.Context, consumerID string) (int64, error)
 	SaveCursor(ctx context.Context, consumerID string, seq int64) error
@@ -300,40 +299,10 @@ const (
 	maxEventScan      = 10000
 )
 
-// ListLatest returns up to limit events in descending Seq order — the
-// newest events in the log.
-//
-// ListSince is the outbox view and iterates forward from a cursor, so
-// asking it for "the newest" by passing cursor 0 returns the OLDEST limit
-// events instead. A caller that wants recency (the CLI's event views) has
-// to scan the sequence index in reverse, which is what this does.
-func (r *Recorder) ListLatest(ctx context.Context, limit int) ([]types.Event, error) {
-	if limit <= 0 || limit > maxEventScan {
-		limit = defaultEventLimit
-	}
-	prefix := []byte(bySeqPrefix)
-	out := make([]types.Event, 0, limit)
-	err := r.db.View(func(txn *badger.Txn) error {
-		it := txn.NewIterator(badger.IteratorOptions{Prefix: prefix, Reverse: true, PrefetchValues: true, PrefetchSize: limit})
-		defer it.Close()
-		// Reverse iteration needs a seek past the upper bound.
-		seekKey := append(append([]byte{}, prefix...), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
-		for it.Seek(seekKey); it.ValidForPrefix(prefix) && len(out) < limit; it.Next() {
-			var ev types.Event
-			if err := it.Item().Value(func(v []byte) error { return json.Unmarshal(v, &ev) }); err != nil {
-				return err
-			}
-			out = append(out, ev)
-		}
-		return nil
-	})
-	return out, err
-}
-
 // ListSince returns up to limit events with Seq > cursor, in ascending
 // Seq order. No in-tree caller today — it is the outbox contract an
 // external consumer tracks with a single cursor; callers wanting recency
-// want ListLatest. This is the outbox view RUNE-0XX consumers use; see
+// want ListLatestFiltered. This is the outbox view RUNE-0XX consumers use; see
 // RUNE-126 §5.6.
 func (r *Recorder) ListSince(ctx context.Context, cursor int64, limit int) ([]types.Event, error) {
 	if limit <= 0 {

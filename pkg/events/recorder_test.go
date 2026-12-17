@@ -182,10 +182,10 @@ func TestRecorder_EmitRejectsBadInput(t *testing.T) {
 }
 
 // ListSince is the ascending outbox view, so asking it for "the newest" by
-// passing cursor 0 hands back the OLDEST events. ListLatest exists because
-// the CLI's event views want recency; a caller that confuses the two shows
+// passing cursor 0 hands back the OLDEST events. ListLatestFiltered exists
+// because the CLI's event views want recency; a caller that confuses the two shows
 // a stale window on exactly the busy box where it matters.
-func TestListLatest_ReturnsNewestNotOldest(t *testing.T) {
+func TestListLatestFiltered_ReturnsNewestNotOldest(t *testing.T) {
 	r := newTestRecorder(t)
 	ctx := context.Background()
 	for i := 0; i < 30; i++ {
@@ -194,7 +194,7 @@ func TestListLatest_ReturnsNewestNotOldest(t *testing.T) {
 		}
 	}
 
-	latest, err := r.ListLatest(ctx, 5)
+	latest, err := r.ListLatestFiltered(ctx, "", 5, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestListLatest_ReturnsNewestNotOldest(t *testing.T) {
 		t.Fatalf("ListSince(0) must start at the oldest, got %q", oldest[0].Message)
 	}
 	if latest[0].Seq <= oldest[0].Seq {
-		t.Fatalf("ListLatest must return higher sequences than ListSince(0): %d vs %d", latest[0].Seq, oldest[0].Seq)
+		t.Fatalf("ListLatestFiltered must return higher sequences than ListSince(0): %d vs %d", latest[0].Seq, oldest[0].Seq)
 	}
 }
 
