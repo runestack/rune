@@ -147,14 +147,15 @@ type Volume struct {
 	// Message is a human-readable description of the status.
 	Message string `json:"message,omitempty" yaml:"message,omitempty"`
 
-	// InitializedFor records the wall-clock timestamp at which an init
-	// step (RUNE-121) belonging to a given service ran to Succeeded
-	// against this volume. Keys are service IDs ("<namespace>/<name>"
-	// for namespaced services). Used as the freshness anchor for
-	// runIf=freshVolume so that subsequent restarts and crash-recovery
-	// skip the step on volumes that already carry initialised data.
-	// Cleared by the volume controller on reclaim.
+	// InitializedFor records when a service's init steps all finished on
+	// this volume, by "<namespace>/<service ID>". Their freshVolume steps
+	// don't run on it again.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
+
+	// InitStartedFor is the same for when freshVolume steps started on this
+	// volume, until they all finish. What it holds may then be half written
+	// by them, so they run again although it isn't empty.
+	InitStartedFor map[string]time.Time `json:"initStartedFor,omitempty" yaml:"initStartedFor,omitempty"`
 
 	// Creation timestamp.
 	CreatedAt time.Time `json:"createdAt" yaml:"createdAt"`
@@ -561,6 +562,7 @@ func ZeroServerOwnedVolumeFields(v *Volume) {
 	v.StatusReason = ""
 	v.Message = ""
 	v.InitializedFor = nil
+	v.InitStartedFor = nil
 	v.OwnedBy = nil
 }
 
@@ -583,6 +585,7 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 	v.StatusReason = stored.StatusReason
 	v.Message = stored.Message
 	v.InitializedFor = stored.InitializedFor
+	v.InitStartedFor = stored.InitStartedFor
 	v.OwnedBy = stored.OwnedBy
 }
 

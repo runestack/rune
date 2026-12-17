@@ -44,9 +44,8 @@ var initStepOnFailureBackoff = 1 * time.Second
 //   - always       → always run
 //   - fileMissing  → stat the path against parent volume host paths;
 //     run iff absent in every matching mount
-//   - freshVolume  → run iff no prior Succeeded state exists for this
-//     step on this instance. (S4 will switch the anchor to
-//     Volume.Status.InitializedFor for proper cross-restart semantics.)
+//   - freshVolume  → run iff the step's volumes were empty before the first
+//     step ran; see volumesFresh
 func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runner, service *types.Service, instance *types.Instance) error {
 	if len(service.InitSteps) == 0 {
 		return nil
@@ -76,12 +75,48 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 	}
 	c.persistInitStates(ctx, instance)
 
+	fail := func(step, message string, err error) error {
+		instance.Status = types.InstanceStatusFailed
+		instance.StatusMessage = fmt.Sprintf("init step %q: %s", step, message)
+		if uerr := c.store.Update(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); uerr != nil {
+			c.logger.Error("Failed to mark instance Failed after init step",
+				log.Str("instance", instance.ID),
+				log.Err(uerr))
+		}
+		return fmt.Errorf("init step %q failed: %w", step, err)
+	}
+
+	// Decided for every step before the first one runs, because a step's own
+	// output must not make the volume look used to the next.
+	skips := make([]string, len(service.InitSteps))
+	for i, step := range service.InitSteps {
+		if !onFreshVolume(step) {
+			continue
+		}
+		skip, err := c.volumesFresh(ctx, instance, step, serviceKey)
+		if err != nil {
+			return fail(step.Name, err.Error(), err)
+		}
+		skips[i] = skip
+	}
+	for i, step := range service.InitSteps {
+		if !onFreshVolume(step) || skips[i] != "" {
+			continue
+		}
+		if err := c.recordInit(ctx, instance, step, serviceKey, false); err != nil {
+			return fail(step.Name, err.Error(), err)
+		}
+	}
+
 	for i := range service.InitSteps {
 		step := service.InitSteps[i]
 		state := &instance.InitStates[i]
 
-		shouldRun, skipReason := c.evaluateRunIf(ctx, step, instance, serviceKey)
-		if !shouldRun {
+		skipReason := skips[i]
+		if !onFreshVolume(step) {
+			_, skipReason = c.evaluateRunIf(step, instance)
+		}
+		if skipReason != "" {
 			state.Status = types.InitStepStatusSkipped
 			state.Message = skipReason
 			c.persistInitStates(ctx, instance)
@@ -93,73 +128,136 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 		}
 
 		if err := c.executeInitStep(ctx, serviceRunner, instance, step, state); err != nil {
-			// Terminal failure: mark instance Failed and propagate.
-			instance.Status = types.InstanceStatusFailed
-			instance.StatusMessage = fmt.Sprintf("init step %q: %s", step.Name, state.Message)
-			if uerr := c.store.Update(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); uerr != nil {
-				c.logger.Error("Failed to mark instance Failed after init step",
-					log.Str("instance", instance.ID),
-					log.Err(uerr))
-			}
-			return fmt.Errorf("init step %q failed: %w", step.Name, err)
+			return fail(step.Name, state.Message, err)
 		}
-
-		// On success, anchor freshness on the parent volumes so that
-		// crash-recovery and restart correctly skip the step. Failures
-		// here are logged but do not bubble: the next init pass will see
-		// the missing flag and re-run, which is the safer of the two
-		// failure modes (re-running an idempotent format script vs
-		// silently corrupting an already-formatted volume).
-		c.markVolumesInitialized(ctx, instance, step, serviceKey)
 	}
 
+	// The service may start only once this is recorded: until then, the steps
+	// would run again on whatever it has written.
+	for i, step := range service.InitSteps {
+		if instance.InitStates[i].Status != types.InitStepStatusSucceeded {
+			continue
+		}
+		if err := c.recordInit(ctx, instance, step, serviceKey, true); err != nil {
+			return fail(step.Name, err.Error(), err)
+		}
+	}
 	return nil
 }
 
-// initStepServiceKey is the canonical key used in
-// Volume.InitializedFor for a given Service. Format: "<namespace>/<id>"
-// — the ID rather than the name so that re-creating a service under
-// the same name after a delete does not falsely skip its init steps
-// against an old volume that happened to be reclaim-retained.
+func onFreshVolume(step types.InitStep) bool {
+	return step.RunIf.Type == "" || step.RunIf.Type == types.RunIfFreshVolume
+}
+
+// initStepServiceKey is the key a service has in Volume.InitializedFor and
+// Volume.InitStartedFor.
 func initStepServiceKey(svc *types.Service) string {
 	return svc.Namespace + "/" + svc.ID
 }
 
-// markVolumesInitialized stamps every parent volume permitted by the
-// step's Volumes filter with InitializedFor[serviceKey]=now. Volumes
-// that fail to load or update are logged and skipped.
-func (c *Controller) markVolumesInitialized(
-	ctx context.Context,
-	instance *types.Instance,
-	step types.InitStep,
-	serviceKey string,
-) {
-	mounts := selectInitVolumes(instance, step, "")
+// recordInit records on every volume the step may use that initialization for
+// serviceKey has started or, if done, that it has finished.
+func (c *Controller) recordInit(ctx context.Context, instance *types.Instance, step types.InitStep, serviceKey string, done bool) error {
 	now := time.Now().UTC()
-	for _, m := range mounts {
+	for _, m := range selectInitVolumes(instance, step, "") {
 		if m.VolumeName == "" {
 			continue // host-only mount, no Volume resource to anchor on
 		}
-		ns := m.VolumeNamespace
-		if ns == "" {
-			ns = instance.Namespace
-		}
-		// Only InitializedFor, on the record as stored, so a concurrent
-		// write to the volume is not undone.
+		// Only these fields, on the record as stored, so a concurrent write
+		// to the volume is not undone.
 		var vol types.Volume
+		ns := initVolumeNamespace(instance, m)
 		if err := c.store.UpdateFunc(ctx, types.ResourceTypeVolume, ns, m.VolumeName, &vol, func() error {
+			if !done {
+				if vol.InitStartedFor == nil {
+					vol.InitStartedFor = make(map[string]time.Time, 1)
+				}
+				vol.InitStartedFor[serviceKey] = now
+				return nil
+			}
+			delete(vol.InitStartedFor, serviceKey)
 			if vol.InitializedFor == nil {
 				vol.InitializedFor = make(map[string]time.Time, 1)
 			}
 			vol.InitializedFor[serviceKey] = now
 			return nil
 		}); err != nil {
-			c.logger.Warn("Failed to persist Volume.InitializedFor",
-				log.Str("volume", ns+"/"+m.VolumeName),
-				log.Str("step", step.Name),
-				log.Err(err))
+			return fmt.Errorf("record initialization on volume %s/%s: %w", ns, m.VolumeName, err)
 		}
 	}
+	return nil
+}
+
+func initVolumeNamespace(instance *types.Instance, m types.ResolvedVolumeMount) string {
+	if m.VolumeNamespace != "" {
+		return m.VolumeNamespace
+	}
+	return instance.Namespace
+}
+
+// volumesFresh returns why a freshVolume step must be skipped, or "" if it
+// should run.
+//
+// The record on the volume isn't enough to run it. A volume can hold data and
+// have no record: retained from a deleted service, restored from a snapshot,
+// or used by another service. The step may well erase it, so it runs only on
+// empty volumes, or to finish what it started on one.
+func (c *Controller) volumesFresh(ctx context.Context, instance *types.Instance, step types.InitStep, serviceKey string) (skip string, err error) {
+	started, used := false, ""
+	for _, m := range selectInitVolumes(instance, step, "") {
+		if m.VolumeName == "" {
+			continue // host-only mount, no Volume resource to consult
+		}
+		ns := initVolumeNamespace(instance, m)
+		var vol types.Volume
+		if err := c.store.Get(ctx, types.ResourceTypeVolume, ns, m.VolumeName, &vol); err != nil {
+			return "", fmt.Errorf("read volume %s/%s: %w", ns, m.VolumeName, err)
+		}
+		if _, ok := vol.InitializedFor[serviceKey]; ok {
+			return fmt.Sprintf("freshVolume: %s/%s already initialised for %s", ns, m.VolumeName, serviceKey), nil
+		}
+		if _, ok := vol.InitStartedFor[serviceKey]; ok {
+			started = true
+		}
+		hasData, err := holdsData(m)
+		if err != nil {
+			return "", fmt.Errorf("check whether volume %s/%s is empty: %w", ns, m.VolumeName, err)
+		}
+		if hasData {
+			used = ns + "/" + m.VolumeName
+		}
+	}
+	if started || used == "" {
+		return "", nil
+	}
+	skip = fmt.Sprintf("freshVolume: %s already holds data", used)
+	c.emit(types.EventLevelWarn, instance, "InitStepSkipped", fmt.Sprintf(
+		"Init step %q didn't run: volume %s already holds data, which the step could erase. To run it, empty the volume first", step.Name, used))
+	return skip, nil
+}
+
+// holdsData reports whether the part of the volume that m mounts has anything
+// in it. A new ext4 filesystem has lost+found, which doesn't count.
+func holdsData(m types.ResolvedVolumeMount) (bool, error) {
+	if m.Source == "" {
+		return false, errors.New("it has no path on this node")
+	}
+	entries, err := os.ReadDir(filepath.Join(m.Source, m.SubPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true, nil // a database took it for itself
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if e.Name() != "lost+found" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // executeInitStep runs a single step honouring its restart policy and
@@ -285,14 +383,7 @@ func (c *Controller) persistInitStates(ctx context.Context, instance *types.Inst
 	}
 }
 
-// evaluateRunIf returns (run, skipReason).
-//
-// freshVolume  — run iff no parent volume permitted by step.Volumes
-//
-//	carries an InitializedFor entry for this service. The volume
-//	controller clears the entry on reclaim, so `rune volume delete &&
-//	rune cast` correctly re-formats while crash-recovery and `rune
-//	restart` correctly skip.
+// evaluateRunIf returns (run, skipReason) for a step that isn't freshVolume.
 //
 // fileMissing  — stat runIf.path, an absolute container path, against
 //
@@ -305,44 +396,9 @@ func (c *Controller) persistInitStates(ctx context.Context, instance *types.Inst
 //	permitted mounts; a non-empty one restricts to that single name.
 //
 // always       — always run.
-func (c *Controller) evaluateRunIf(
-	ctx context.Context,
-	step types.InitStep,
-	instance *types.Instance,
-	serviceKey string,
-) (bool, string) {
-	rt := step.RunIf.Type
-	if rt == "" {
-		rt = types.RunIfFreshVolume
-	}
-	switch rt {
+func (c *Controller) evaluateRunIf(step types.InitStep, instance *types.Instance) (bool, string) {
+	switch step.RunIf.Type {
 	case types.RunIfAlways:
-		return true, ""
-
-	case types.RunIfFreshVolume:
-		mounts := selectInitVolumes(instance, step, "")
-		if len(mounts) == 0 {
-			// No parent volume to anchor on — validation should have
-			// rejected this; treat as not-fresh and run.
-			return true, ""
-		}
-		for _, m := range mounts {
-			if m.VolumeName == "" {
-				continue // host-only mount, no Volume resource to consult
-			}
-			ns := m.VolumeNamespace
-			if ns == "" {
-				ns = instance.Namespace
-			}
-			var vol types.Volume
-			if err := c.store.Get(ctx, types.ResourceTypeVolume, ns, m.VolumeName, &vol); err != nil {
-				// Volume disappeared underneath us — not fresh, run.
-				continue
-			}
-			if _, ok := vol.InitializedFor[serviceKey]; ok {
-				return false, fmt.Sprintf("freshVolume: %s/%s already initialised for %s", ns, m.VolumeName, serviceKey)
-			}
-		}
 		return true, ""
 
 	case types.RunIfFileMissing:

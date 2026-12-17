@@ -67,7 +67,7 @@ func TestBindVolumeKeepsConcurrentOwnedBy(t *testing.T) {
 }
 
 // Stamping InitializedFor must not undo a write that landed after it was read.
-func TestMarkVolumesInitializedKeepsConcurrentOwnedBy(t *testing.T) {
+func TestRecordInitKeepsConcurrentOwnedBy(t *testing.T) {
 	ts := store.NewTestStore()
 	putVolume(t, ts, "default", "data", "/var/lib/rune/volumes/default/data", types.VolumeStatusAvailable)
 	ic := NewController(&interleavingStore{Store: ts, before: stampOwnedBy(t, ts, "default", "data")},
@@ -76,7 +76,7 @@ func TestMarkVolumesInitializedKeepsConcurrentOwnedBy(t *testing.T) {
 		VolumeMounts: []types.ResolvedVolumeMount{{Name: "data", MountPath: "/data", VolumeName: "data"}},
 	}}
 
-	ic.markVolumesInitialized(context.Background(), inst, types.InitStep{Name: "seed"}, "default/svc-1")
+	require.NoError(t, ic.recordInit(context.Background(), inst, types.InitStep{Name: "seed"}, "default/svc-1", true))
 
 	var v types.Volume
 	require.NoError(t, ts.Get(context.Background(), types.ResourceTypeVolume, "default", "data", &v))
