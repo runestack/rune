@@ -28,7 +28,7 @@ func newAdminBootstrapCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			api, err := newAPIClient("", "")
 			if err != nil {
-				return err
+				return bootstrapConnectError(err)
 			}
 			defer api.Close()
 			ac := generated.NewAdminServiceClient(api.Conn())
