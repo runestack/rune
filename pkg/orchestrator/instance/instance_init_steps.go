@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,6 +67,7 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 	// Pre-allocate one row per declared step so observers see the full
 	// plan immediately (Pending entries become Succeeded/Failed/Skipped
 	// as we progress).
+	before := instance.InitStates
 	instance.InitStates = make([]types.InitStepState, 0, len(service.InitSteps))
 	for _, step := range service.InitSteps {
 		instance.InitStates = append(instance.InitStates, types.InitStepState{
@@ -105,9 +107,9 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 		step := service.InitSteps[i]
 		state := &instance.InitStates[i]
 
-		skipReason, held := "", false
+		skipReason, held, news := "", false, false
 		if onFreshVolume(step) {
-			if skipReason, held, err = fresh.skip(ctx, step); err != nil {
+			if skipReason, held, news, err = fresh.skip(ctx, step); err != nil {
 				return fail(step.Name, err.Error(), err)
 			}
 		} else {
@@ -117,7 +119,13 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 			state.Status = types.InitStepStatusSkipped
 			state.Message = skipReason
 			state.FinishedAt = time.Now().UTC()
-			if held {
+			if told := slices.IndexFunc(before, func(s types.InitStepState) bool {
+				return s.Name == step.Name && s.Reason == types.InitStepReasonVolumeInUse
+			}); held && !news && told >= 0 {
+				// A restart during the cast must not hide it from the cast.
+				state.Reason, state.FinishedAt = before[told].Reason, before[told].FinishedAt
+			}
+			if news {
 				state.Reason = types.InitStepReasonVolumeInUse
 				c.emit(types.EventLevelWarn, instance, "InitStepSkipped",
 					fmt.Sprintf("Init step %q didn't run: %s", step.Name, skipReason))
@@ -177,7 +185,7 @@ func (c *Controller) executeInitStep(
 			return ctx.Err()
 		}
 		if attempt > 1 && onFreshVolume(step) {
-			skip, _, err := fresh.skip(ctx, step)
+			skip, _, _, err := fresh.skip(ctx, step)
 			if err == nil && skip != "" {
 				err = errors.New(skip)
 			}

@@ -28,6 +28,7 @@ func fullVolume() *Volume {
 		Status: VolumeStatusAvailable, StatusReason: "why", Message: "msg",
 		InitializedFor: map[string]time.Time{"x": time.Unix(1, 0)},
 		Initializing:   map[string]VolumeInit{"y": {}},
+		InitReported:   map[string][]string{"z": {"s"}},
 		CreatedAt:      time.Unix(2, 0), UpdatedAt: time.Unix(3, 0),
 	}
 }
@@ -39,7 +40,7 @@ func TestVolumeFieldOwnershipIsExhaustive(t *testing.T) {
 	serverOwned := map[string]bool{
 		"ID": true, "Handle": true, "DriverParameters": true, "OwnerService": true,
 		"BoundNode": true, "BoundClaim": true, "Status": true, "StatusReason": true,
-		"Message": true, "InitializedFor": true, "Initializing": true, "OwnedBy": true,
+		"Message": true, "InitializedFor": true, "Initializing": true, "InitReported": true, "OwnedBy": true,
 		"CreatedAt": true, "UpdatedAt": true, // repo-stamped
 		"UsedBytes": true, "CapacityBytes": true, // read-only usage (json:"-")
 		"NamespacedResource": true, // embedded key helper

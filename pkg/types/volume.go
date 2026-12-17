@@ -152,6 +152,10 @@ type Volume struct {
 	// don't run on it again.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
 
+	// InitReported holds, under the keys of InitializedFor, the init steps that
+	// need no warning if they are skipped again: the service has started since.
+	InitReported map[string][]string `json:"initReported,omitempty" yaml:"initReported,omitempty"`
+
 	// Initializing holds, by "<namespace>/<service name>", what a service's
 	// init steps have begun on this volume and not finished.
 	Initializing map[string]VolumeInit `json:"initializing,omitempty" yaml:"initializing,omitempty"`
@@ -276,9 +280,12 @@ type VolumeInit struct {
 	// SubPaths were empty when it began ("." is the whole volume), and only
 	// init steps have written to them since.
 	SubPaths []string `json:"subPaths,omitempty" yaml:"subPaths,omitempty"`
-	// Left is a hash of what SubPaths held when the steps stopped. If it has
-	// changed, somebody else wrote there. It is empty while the steps run.
-	Left string `json:"left,omitempty" yaml:"left,omitempty"`
+	// Left sums up what each of SubPaths held when a step last finished or
+	// stopped there. One that runed couldn't read is missing.
+	Left map[string]string `json:"left,omitempty" yaml:"left,omitempty"`
+	// Running are the instances whose steps may have written since. Without
+	// any, a difference from Left is somebody else's work.
+	Running []string `json:"running,omitempty" yaml:"running,omitempty"`
 	// StepsDone identifies the steps that finished.
 	StepsDone []string `json:"stepsDone,omitempty" yaml:"stepsDone,omitempty"`
 }
@@ -574,6 +581,7 @@ func ZeroServerOwnedVolumeFields(v *Volume) {
 	v.Message = ""
 	v.InitializedFor = nil
 	v.Initializing = nil
+	v.InitReported = nil
 	v.OwnedBy = nil
 }
 
@@ -597,6 +605,7 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 	v.Message = stored.Message
 	v.InitializedFor = stored.InitializedFor
 	v.Initializing = stored.Initializing
+	v.InitReported = stored.InitReported
 	v.OwnedBy = stored.OwnedBy
 }
 

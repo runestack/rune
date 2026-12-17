@@ -51,26 +51,25 @@ func readContents(dir string) ([]os.DirEntry, error) {
 	return entries, err
 }
 
-// whatIsLeft sums up what subs hold: the name, size and time of each entry. A
+// nothingLeft is what whatIsLeft returns for an empty directory.
+const nothingLeft = "nothing"
+
+// whatIsLeft sums up what sub holds: the name, size and time of each entry. A
 // change deeper down goes unnoticed.
-func whatIsLeft(m initMount, subs []string) (sum string, empty bool, err error) {
-	h, empty := sha256.New(), true
-	for _, sub := range slices.Sorted(slices.Values(subs)) {
-		entries, err := lookInside(m, sub)
-		if err != nil {
-			return "", false, err
-		}
-		fmt.Fprintf(h, "%q\n", sub)
-		for _, e := range entries {
-			info, err := e.Info()
-			if err != nil {
-				return "", false, err
-			}
-			empty = false
-			fmt.Fprintf(h, "%q %s %d %d\n", e.Name(), info.Mode().Type(), info.Size(), info.ModTime().UnixNano())
-		}
+func whatIsLeft(m initMount, sub string) (string, error) {
+	entries, err := lookInside(m, sub)
+	if err != nil || len(entries) == 0 {
+		return nothingLeft, err
 	}
-	return hex.EncodeToString(h.Sum(nil)[:8]), empty, nil
+	h := sha256.New()
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%q %s %d %d\n", e.Name(), info.Mode().Type(), info.Size(), info.ModTime().UnixNano())
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8]), nil
 }
 
 var lettingIn sync.Mutex
