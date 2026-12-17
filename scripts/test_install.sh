@@ -120,8 +120,11 @@ systemctl stop runed; chown -R root:root "$data/store" "$data/node-identity.json
 touch "$data/mounts/.parked.json"; chown root:root "$data"/volumes{,/default} "$data"/mounts{,/default,/.parked.json}
 systemctl start runed; sleep 2
 check "runed can't start on root's files" not stays_up
-before=$(pid); change_owners; run install-server.sh
+mkdir "$data/mounts/disk" "$work/disk"; mount --bind "$work/disk" "$data/mounts/disk" # as older versions did
+before=$(pid); change_owners; PATH=.:$PATH run install-server.sh
 check "exits zero" test "$rc" -eq 0
+check "left a mounted disk to root" test "$(stat -c %U "$data/mounts/disk")" = root
+umount "$data/mounts/disk"; rmdir "$data/mounts/disk"
 check "root owns the binaries and backups" roots "$dest"/{rune,runed,.rune.bak,.runed.bak}
 check "gave runed its own files back" test -z "$(find "$data/store" "$data/kek.b64" "$data/node-identity.json" ! -user rune)"
 check "runed can create volumes" test -z "$(find "$data/volumes" "$data/mounts" -maxdepth 1 ! -user rune)"
@@ -332,6 +335,11 @@ for s in upgrade-server.sh install-server.sh; do
   check "$s exits zero" test "$rc" -eq 0
   check "$s checked that runefile's port" said "gRPC port 7963"
 done
+systemctl stop runed; sed -i 's#^ExecStart=.*#ExecStart=/usr/local/bin/runed --config r.toml\nWorkingDirectory=/opt/elsewhere#' /etc/systemd/system/runed.service
+for s in upgrade-server.sh install-server.sh; do
+  systemctl stop runed; run $s
+  check "$s finds a relative --config with runed stopped" said "gRPC port 7963"
+done
 check "wrote no second runefile" not test -e "$runefile"
 
 echo "--- both scripts warn about a unit that can't create service VIPs"
@@ -359,6 +367,17 @@ for use in "$version" "$broken"; do # also when it rolls back
   check "$use: runed stays up" stays_up
 done
 unset use
+
+echo "--- both scripts respect a unit that rules out ports below 1024"
+wipe; run install-server.sh; systemctl stop runed
+sed -i -e '/^Ambient/d' -e 's/^CapabilityBoundingSet=.*/CapabilityBoundingSet=CAP_CHOWN/' /etc/systemd/system/runed.service
+sysctl -qw net.ipv4.ip_unprivileged_port_start=0; systemctl daemon-reload; systemctl start runed
+run upgrade-server.sh; check "upgrade: exits zero" test "$rc" -eq 0
+check "upgrade: runed stays up" stays_up
+use=$broken run upgrade-server.sh; check "rollback: runed stays up" stays_up
+run install-server.sh; check "install: exits zero" test "$rc" -eq 0
+check "install: runed stays up" stays_up
+sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
 
 echo "--- upgrade-server.sh --refresh-unit keeps a runefile.yaml host working"
 wipe; run install-server.sh

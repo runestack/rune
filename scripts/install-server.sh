@@ -158,9 +158,11 @@ ensure_user() {
   for own in store kek.b64 tls node-identity.json observe observe-spool.jsonl .rune; do
     if [ -e "$DATA_DIR/$own" ]; then chown -Rh "$RUNE_USER:" "$DATA_DIR/$own" || true; fi
   done
-  # The folders volumes are created in, if root made them, but nothing inside a
-  # volume. find, not a glob: rune could make one of these a link to /etc.
-  find "$DATA_DIR/volumes" "$DATA_DIR/mounts" -maxdepth 1 -user root \( -type d -o -name .parked.json \) \
+  # The folders volumes are created in, if root made them, but no volume: older
+  # versions mounted disks directly in mounts/. find, not a glob: rune could make
+  # one of these a link to /etc. Its -execdir refuses a PATH with relative entries.
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin find "$DATA_DIR/volumes" "$DATA_DIR/mounts" -maxdepth 1 -user root \
+    \( -type d -o -name .parked.json \) ! \( -path "$DATA_DIR/mounts/*" -execdir mountpoint -q {} \; \) \
     -execdir chown -h "$RUNE_USER:" {} + 2>/dev/null || true
   
   # Add rune user to docker group if Docker is installed
@@ -313,6 +315,8 @@ setup_cli_access() {
 # runed can no longer create service VIPs.
 set_file_caps() {
   case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
+  # The kernel won't start a binary with a capability that the unit rules out.
+  systemctl show -p CapabilityBoundingSet runed | grep cap_net_bind_service >/dev/null || return 0
   if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
     setcap -r "$1" 2>/dev/null || true
   else
@@ -373,7 +377,10 @@ find_runefile() {
       (cd "$cwd" && [ -f "$expected" ]) || expected=""
     fi
   fi
-  case "$expected" in ''|/*|*\$*) ;; *) expected=${cwd%/}/$expected ;; esac
+  case "$expected" in ''|/*|*\$*) ;; *)
+    [ -n "$cwd" ] || cwd=$(systemctl show -p WorkingDirectory runed | sed 's/^[^=]*=!*//')
+    expected=${cwd%/}/$expected ;;
+  esac
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
     return

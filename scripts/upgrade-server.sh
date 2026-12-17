@@ -145,6 +145,8 @@ trap cleanup EXIT
 # runed can no longer create service VIPs.
 set_file_caps() {
   case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
+  # The kernel won't start a binary with a capability that the unit rules out.
+  systemctl show -p CapabilityBoundingSet runed | grep cap_net_bind_service >/dev/null || return 0
   if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
     setcap -r "$1" 2>/dev/null || true
   else
@@ -205,7 +207,10 @@ find_runefile() {
       (cd "$cwd" && [ -f "$expected" ]) || expected=""
     fi
   fi
-  case "$expected" in ''|/*|*\$*) ;; *) expected=${cwd%/}/$expected ;; esac
+  case "$expected" in ''|/*|*\$*) ;; *)
+    [ -n "$cwd" ] || cwd=$(systemctl show -p WorkingDirectory runed | sed 's/^[^=]*=!*//')
+    expected=${cwd%/}/$expected ;;
+  esac
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
     return
