@@ -73,15 +73,17 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 
 	var rel *types.Release
 	var plan *client.Plan
-	err = runWithSpinner("Applying…", func() error {
-		var castErr error
-		rel, plan, castErr = rcl.Cast(spec, client.CastPayloads{
-			Services:   rendered.payloads.services,
-			Secrets:    rendered.payloads.secrets,
-			Configmaps: rendered.payloads.configmaps,
-			Volumes:    rendered.payloads.volumes,
-		}, timeout)
-		return castErr
+	err = runWithSpinner("Applying…", func(show func(func(io.Writer))) error {
+		return watchCrashes(api, rendered.payloads.services, show, func() error {
+			var castErr error
+			rel, plan, castErr = rcl.Cast(spec, client.CastPayloads{
+				Services:   rendered.payloads.services,
+				Secrets:    rendered.payloads.secrets,
+				Configmaps: rendered.payloads.configmaps,
+				Volumes:    rendered.payloads.volumes,
+			}, timeout)
+			return castErr
+		})
 	})
 	if errors.Is(err, client.ErrPlanChanged) {
 		showNewPlan(os.Stdout, rcl, spec)
