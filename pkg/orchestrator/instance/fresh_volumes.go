@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -375,9 +377,19 @@ func (f *freshVolumes) unreadable(ctx context.Context, m *initMount) error {
 			return nil
 		}
 	}
+	dir, group := closedDir(m.Source, m.sub()), runedGroup()
+	// Only to the group: Postgres won't start if everybody can read its directory.
 	return fmt.Errorf("can't tell whether %s holds data that a freshVolume init step could erase: "+
-		"runed isn't allowed to read %s. Make that directory readable to it for the next attempt, for example with chmod o+rx. %s",
-		m.place(), closedDir(m.Source, m.sub()), f.afterwards())
+		"runed isn't allowed to read %s. Let its group read it for the next attempt: chgrp %s %s && chmod g+rx %s. %s",
+		m.place(), dir, group, dir, dir, f.afterwards())
+}
+
+func runedGroup() string {
+	gid := strconv.Itoa(os.Getegid())
+	if g, err := user.LookupGroupId(gid); err == nil {
+		return g.Name
+	}
+	return gid
 }
 
 func (f *freshVolumes) afterwards() string {
