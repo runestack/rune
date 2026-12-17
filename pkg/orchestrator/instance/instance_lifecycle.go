@@ -722,9 +722,13 @@ func (c *Controller) deleteInstance(ctx context.Context, instance *types.Instanc
 	// final Status=Deleted write below is the authoritative one. Only
 	// flip from non-terminal states (don't resurrect a Failed/Stalled
 	// tombstone into Terminating).
+	//
+	// One that may be kept isn't marked twice. Each write makes the service
+	// reconcile again, so retries would follow each other without a pause.
 	if instance.Status != types.InstanceStatusDeleted &&
 		instance.Status != types.InstanceStatusFailed &&
-		instance.Status != types.InstanceStatusStalled {
+		instance.Status != types.InstanceStatusStalled &&
+		!(keepIfRunning && instance.Status == types.InstanceStatusTerminating) {
 		instance.Status = types.InstanceStatusTerminating
 		instance.StatusMessage = "Stopping and removing container"
 		instance.UpdatedAt = time.Now()
@@ -841,6 +845,9 @@ func (c *Controller) stopAndRemove(ctx context.Context, instance *types.Instance
 
 // undoTeardown puts an instance marked Terminating back into service.
 func (c *Controller) undoTeardown(ctx context.Context, service *types.Service, instance *types.Instance, status types.InstanceStatus, message string) {
+	if status == types.InstanceStatusTerminating {
+		return // the teardown was another's, so there is nothing to undo
+	}
 	var fresh types.Instance
 	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
 		if fresh.Status != types.InstanceStatusTerminating {

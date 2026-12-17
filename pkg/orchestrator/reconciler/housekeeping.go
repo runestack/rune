@@ -6,7 +6,6 @@ package reconciler
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"time"
 
@@ -239,13 +238,10 @@ func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Se
 			r.logger.Error("Failed to finish an abandoned teardown",
 				log.Str("service", service.Name), log.Str("instance", inst.Name), log.Err(err))
 		}
-		if abandoned {
-			r.logger.Warn("Took over the abandoned teardown of an instance",
+		if abandoned && inst.Status == types.InstanceStatusDeleted {
+			r.logger.Warn("Finished an abandoned teardown",
 				log.Str("service", service.Name), log.Str("instance", inst.Name))
 			r.healthController.RemoveInstance(inst.ID)
 		}
 	}
-	instanceData.Instances = slices.DeleteFunc(instanceData.Instances, func(inst types.Instance) bool {
-		return inst.Status == types.InstanceStatusDeleted
-	})
 }

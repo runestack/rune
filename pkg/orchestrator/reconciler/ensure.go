@@ -6,6 +6,7 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -79,6 +80,10 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 	// One that can't be stopped is kept: it may still be writing to the volume
 	// its replacement would get.
 	r.reapStuckTerminating(ctx, service, instanceData, true)
+	instanceData.Instances = slices.DeleteFunc(instanceData.Instances, func(inst types.Instance) bool {
+		return inst.Status == types.InstanceStatusDeleted
+	})
+
 	views := r.classifyInstances(ctx, service, instanceData)
 	stale := r.pickStale(service, views, false)
 
@@ -153,10 +158,6 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 // Scale-down is part of the same decision (the planner returns excess
 // retirements), so there is no separate scale-down pass to fight the surge.
 func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, createsBlocked bool) error {
-	// Finish any teardown that was abandoned mid-flight before planning, or
-	// the stranded record occupies a slot no plan can free.
-	r.reapStuckTerminating(ctx, service, instanceData, false)
-
 	views := r.classifyInstances(ctx, service, instanceData)
 	stale := r.pickStale(service, views, createsBlocked)
 	plan := planUpdate(updateInput{
@@ -253,6 +254,11 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 			// Continue with other instances
 		}
 	}
+
+	// 5. Finish teardowns that were abandoned mid-flight. Last, because each
+	//    can take as long as a container takes to stop, and the plan doesn't
+	//    count on these instances anyway.
+	r.reapStuckTerminating(ctx, service, instanceData, false)
 
 	if stale != nil && total+len(plan.Retire) == 0 {
 		return r.replaceStale(ctx, service, stale, generateHashInstanceName(service, taken), stale.Instance.Ordinal)

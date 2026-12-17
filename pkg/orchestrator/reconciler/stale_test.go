@@ -397,11 +397,28 @@ func TestReconcile_KeepsTheSlotUntilTheOldContainerIsGone(t *testing.T) {
 	ctx, st, sr, r, svc := repairFixture(t, true)
 	leave(t, ctx, st, "api-1")
 	sr.stuck = true
+	before, err := st.GetInstanceByID(ctx, "default", "api-1")
+	require.NoError(t, err)
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Len(t, sr.CreatedInstances, 3)
+	after, err := st.GetInstanceByID(ctx, "default", "api-1")
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "a write would start the next try at once, for as long as Docker is stuck")
 
 	sr.stuck = false
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Len(t, sr.CreatedInstances, 4, "the next pass tries again")
 	assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
+}
+
+// A stateless service doesn't wait for its abandoned containers to stop.
+func TestReconcile_ReplacesBeforeFinishingAStatelessTeardown(t *testing.T) {
+	ctx, st, sr, r, svc := repairFixture(t, false)
+	leave(t, ctx, st, "api-1")
+	sr.StopFunc = func(context.Context, *types.Instance, time.Duration) error {
+		assert.Len(t, sr.CreatedInstances, 4)
+		return nil
+	}
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Contains(t, sr.RemovedInstances, "api-1")
 }
