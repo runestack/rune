@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/runestack/rune/pkg/cli/format"
@@ -86,9 +87,10 @@ func lintRuneset(root string, opts *castOptions) []lintUnit {
 		}
 		return notFixable(formatter), 0, nil
 	}}}
+	whole := &renderedRelease{}
 	for _, cast := range casts {
 		units = append(units, lintUnit{path: cast, lint: func() (*format.ErrorFormatter, int, error) {
-			return notFixable(lintRunesetCast(ctx, cast, values)), 0, nil
+			return notFixable(lintRunesetCast(ctx, cast, values, whole)), 0, nil
 		}})
 	}
 	return units
@@ -124,7 +126,9 @@ func prepareRuneset(root string, opts *castOptions) (types.RunesetContext, []str
 	return ctx, casts, values, err
 }
 
-func lintRunesetCast(ctx types.RunesetContext, cast string, values map[string]interface{}) *format.ErrorFormatter {
+// lintRunesetCast adds the resources of cast to whole, which holds those of the
+// casts before it, unless some are there already.
+func lintRunesetCast(ctx types.RunesetContext, cast string, values map[string]interface{}, whole *renderedRelease) *format.ErrorFormatter {
 	root := filepath.Dir(filepath.Dir(cast))
 	rendered, err := renderRunesetCasts(root, []string{cast}, values, ctx.GetValues())
 	if err != nil {
@@ -157,6 +161,13 @@ func lintRunesetCast(ctx types.RunesetContext, cast string, values map[string]in
 		formatter.PrintError(err.Error(), 0)
 	} else if err := out.lint(); err != nil {
 		formatter.PrintError(err.Error(), 0)
+	} else {
+		both := &renderedRelease{resources: slices.Concat(whole.resources, out.resources)}
+		if err := both.refuseDuplicates(false); err != nil {
+			formatter.PrintError(err.Error(), 0)
+		} else {
+			whole.resources = both.resources
+		}
 	}
 	return formatter
 }
