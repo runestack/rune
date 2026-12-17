@@ -86,39 +86,6 @@ func (c *Controller) addStamped(ctx context.Context, rel *types.Release, makers,
 	return more, nil
 }
 
-// dropped returns the volumes that rel's services made and rel declared later,
-// but that its record doesn't list, as a failed cast dropped them. They still
-// have rel's stamp, so they don't go with their service.
-func (c *Controller) dropped(ctx context.Context, rel *types.Release) ([]types.OwnerRef, error) {
-	makers := map[string]bool{}
-	for _, ref := range rel.Owns {
-		if ref.ResourceType == types.ResourceTypeService {
-			makers[ref.Namespace+"/"+ref.Name] = true
-		}
-	}
-	// This also takes out the services that another release has taken over.
-	if _, err := c.addStamped(ctx, rel, makers, map[string]bool{}); err != nil {
-		return nil, err
-	}
-	var out []types.OwnerRef
-	for _, svc := range rel.Owns {
-		if svc.ResourceType != types.ResourceTypeService || !makers[svc.Namespace+"/"+svc.Name] {
-			continue
-		}
-		vols, err := c.listVolumes(ctx, svc.Namespace)
-		if err != nil {
-			return nil, err
-		}
-		for _, v := range vols {
-			ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
-			if v.OwnerService == svc.Namespace+"/"+svc.Name && v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && !slices.Contains(rel.Owns, ref) {
-				out = append(out, ref)
-			}
-		}
-	}
-	return out, nil
-}
-
 // keep marks vols as kept on purpose, and returns those that still exist.
 // leftover is for VolumeKept.Leftover of those that no release declares.
 func (c *Controller) keep(ctx context.Context, vols []*types.Volume, leftover bool) ([]*types.Volume, error) {
@@ -234,7 +201,8 @@ func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Serv
 	for _, rel := range releases {
 		// One that is neither deployed nor deleted may go back to a revision
 		// with the volume, which its record doesn't list then.
-		settled := rel.Status == types.ReleaseStatusDeployed || rel.Status == types.ReleaseStatusUninstalled
+		settled := rel.Status == types.ReleaseStatusDeployed || rel.Status == types.ReleaseStatusUninstalled ||
+			rel.Name == a.stamp.Release && rel.Namespace == a.stamp.Namespace // it is a's to settle
 		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Owns, ref)) {
 			return false, nil
 		}
@@ -256,6 +224,36 @@ func (a *applier) endKeepOf(ctx context.Context, namespace, name string, policy 
 		return nil
 	}
 	return err
+}
+
+// giveBackDropped gives the services of rel, which is being deleted, the volumes
+// that rel declared for a while and that a failed cast dropped from its record.
+// Otherwise nothing would delete them.
+func (a *applier) giveBackDropped(ctx context.Context, rel *types.Release) error {
+	var errs []error
+	for _, ref := range rel.Owns {
+		if ref.ResourceType != types.ResourceTypeService {
+			continue
+		}
+		svc, err := a.c.orch.GetService(ctx, ref.Namespace, ref.Name)
+		if isAbsent(err) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if svc.Metadata == nil || !svc.Metadata.OwnedBy.IsRelease(rel.Name, rel.Namespace) {
+			continue // it stays, and so do its volumes
+		}
+		vols, err := a.c.listVolumes(ctx, svc.Namespace)
+		errs = append(errs, err)
+		for _, v := range vols {
+			_, err := a.giveBack(ctx, v, svc)
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func refsOf(vols map[string]*types.Volume) []types.OwnerRef {

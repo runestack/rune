@@ -921,13 +921,14 @@ func TestCast_TheDeclaredPolicyWins(t *testing.T) {
 	}
 }
 
-// A failed cast dropped the volume from the record but didn't prune it, and its
-// service no longer takes it along.
-func TestUninstall_DeletesAVolumeThatAFailedCastDropped(t *testing.T) {
+// A failed cast dropped the volume from the record but didn't prune it. The
+// teardown of its service deletes it only once it has no stamp any more.
+func TestUninstall_GivesBackAVolumeThatAFailedCastDropped(t *testing.T) {
+	adopt := func(s *release.ReleaseSpec) { s.Options.Adopt = true }
 	setup := func(t *testing.T) *keptFixture {
 		f := newKeptFixture(t)
 		f.made("data-db-0", "default/db")
-		_, err := f.cast("app", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, f.service("db", 1), declaredVolume("data-db-0"))
+		_, err := f.cast("app", adopt, f.service("db", 1), declaredVolume("data-db-0"))
 		require.NoError(t, err)
 		f.orch.failed = "db"
 		_, err = f.cast("app", nil, f.service("db", 1))
@@ -936,71 +937,70 @@ func TestUninstall_DeletesAVolumeThatAFailedCastDropped(t *testing.T) {
 		f.orch.failed = ""
 		return f
 	}
-	exists := func(f *keptFixture) bool {
-		_, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
-		if err != nil {
-			require.ErrorIs(f.t, err, store.ErrNotFound)
-		}
-		return err == nil
+	stamp := func(f *keptFixture) *types.OwnedBy {
+		v, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+		require.NoError(f.t, err)
+		require.Equal(f.t, "default/db", v.OwnerService)
+		return v.OwnedBy
+	}
+	for name, tc := range map[string]struct {
+		before func(f *keptFixture)
+		back   bool
+	}{
+		"as it is": {func(*keptFixture) {}, true},
+		"the service belongs to another release": {func(f *keptFixture) {
+			_, err := f.cast("new", adopt, f.service("db", 1))
+			require.NoError(t, err)
+		}, false},
+		"the service belongs to no release": {func(f *keptFixture) {
+			svc, err := f.orch.GetService(f.ctx, "default", "db")
+			require.NoError(t, err)
+			require.NoError(t, f.orch.UpdateService(f.ctx, deepCopy(svc), func(_, next *types.Service) error {
+				next.Metadata.OwnedBy = nil
+				return nil
+			}))
+		}, false},
+		"another release declares the volume": {func(f *keptFixture) {
+			_, err := f.cast("vols", adopt, declaredVolume("data-db-0"))
+			require.NoError(t, err)
+		}, false},
+		"it may be one of the same name": {func(f *keptFixture) {
+			require.NoError(t, f.c.releases.Create(f.ctx, &types.Release{Name: "app", Namespace: "prod", Status: types.ReleaseStatusFailed, Revision: 1}))
+			var v types.Volume
+			require.NoError(t, f.st.UpdateFunc(f.ctx, types.ResourceTypeVolume, "default", "data-db-0", &v, func() error { v.OwnedBy.Namespace = ""; return nil }))
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			tc.before(f)
+			before := stamp(f)
+			f.orch.before = func(*types.DeletionRequest) error {
+				require.Equal(t, tc.back, stamp(f) == nil, "before the service goes")
+				return nil
+			}
+			_, err := f.uninstall("app", false)
+			require.NoError(t, err)
+			if !tc.back {
+				require.Equal(t, before, stamp(f))
+			}
+		})
 	}
 
 	f := setup(t)
-	_, err := f.uninstall("app", false)
-	require.NoError(t, err)
-	require.False(t, exists(f))
-
-	f = setup(t)
 	kept, err := f.uninstall("app", true)
 	require.NoError(t, err)
 	require.Equal(t, []string{"data-db-0"}, kept)
 
-	f = setup(t)
-	f.c.SetAdmission(authz.NewGate(noVolumeDeletes{}))
-	err = f.c.Uninstall(authctx.WithSubject(f.ctx, "ci"), "default", "app", UninstallOptions{})
-	require.True(t, authz.IsDenied(err), "got %v", err)
-	require.Empty(t, f.orch.asked, "it deletes nothing then")
-
-	// The service belongs to another release by now, with its volume.
-	f = setup(t)
-	_, err = f.cast("new", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, f.service("db", 1))
+	// One that it still declares is pruned, not given back.
+	f = newKeptFixture(t)
+	f.made("data-db-0", "default/db")
+	_, err = f.cast("app", adopt, f.service("db", 1), declaredVolume("data-db-0"))
 	require.NoError(t, err)
+	f.orch.before = func(*types.DeletionRequest) error { require.NotNil(t, stamp(f)); return nil }
 	_, err = f.uninstall("app", false)
 	require.NoError(t, err)
-	require.True(t, exists(f))
-
-	// Or another release declares the volume.
-	f = setup(t)
-	_, err = f.cast("vols", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, declaredVolume("data-db-0"))
-	require.NoError(t, err)
-	_, err = f.uninstall("app", false)
-	require.NoError(t, err)
-	require.True(t, exists(f))
-}
-
-type noVolumeDeletes struct{}
-
-func (noVolumeDeletes) Authorize(_ context.Context, _, resource, verb, _ string) (bool, error) {
-	return resource != "volumes" || verb != "delete", nil
-}
-
-func TestDropped(t *testing.T) {
-	f := newKeptFixture(t)
-	ours, theirs := &types.OwnedBy{Release: "app", Namespace: "default"}, &types.OwnedBy{Release: "vols", Namespace: "default"}
-	rel := &types.Release{Name: "app", Namespace: "default", Owns: []types.OwnerRef{svcRef("default", "db"), volRef("listed")}}
-	for _, v := range []struct {
-		name, maker string
-		stamp       *types.OwnedBy
-	}{{"dropped", "db", ours}, {"listed", "db", ours}, {"theirs", "db", theirs}, {"template", "db", nil}, {"other-service", "web", ours}, {"no-service", "", ours}} {
-		vol := declaredVolume(v.name)
-		vol.OwnedBy = v.stamp
-		if v.maker != "" {
-			vol.OwnerService = "default/" + v.maker
-		}
-		require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", v.name, vol))
-	}
-	got, err := f.c.dropped(f.ctx, rel)
-	require.NoError(t, err)
-	require.Equal(t, []types.OwnerRef{volRef("dropped")}, got)
+	_, err = f.c.volumes.Get(f.ctx, "default", "data-db-0")
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
 // A detached volume doesn't go with the service, so the template has no say in
