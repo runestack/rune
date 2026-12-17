@@ -68,24 +68,36 @@ func TestRunServiceDelete_IgnoresNotFoundBeforeConfirming(t *testing.T) {
 }
 
 func TestAskYesNo(t *testing.T) {
-	for input, want := range map[string]bool{
-		"y\n": true, "YES\n": true, "y": true, "n\n": false, "\n": false, "sure\n": false, "y n\n": false,
+	const unanswered = "nothing was deleted"
+	for _, tc := range []struct {
+		input           string
+		piped, atPrompt string
+	}{
+		{"y\n", "yes", "yes"}, {"YES\r\n", "yes", "yes"}, {"y", "yes", "yes"},
+		{"n\n", "no", "no"}, {"No", "no", "no"},
+		{"\n", unanswered, "no"}, {"sure\n", unanswered, "no"}, {"y n\n", unanswered, "no"},
+		{"rune delete service next\n", unanswered, "no"},
+		{"", unanswered, unanswered}, {"sure", unanswered, unanswered},
 	} {
-		got, err := askYesNo(strings.NewReader(input), "")
-		require.NoError(t, err, "input %q", input)
-		assert.Equal(t, want, got, "input %q", input)
+		for terminal, want := range map[bool]string{false: tc.piped, true: tc.atPrompt} {
+			got, err := askYesNo(strings.NewReader(tc.input), terminal, "")
+			if want == unanswered {
+				require.ErrorContains(t, err, want, "input %q, terminal %v", tc.input, terminal)
+				continue
+			}
+			require.NoError(t, err, "input %q, terminal %v", tc.input, terminal)
+			assert.Equal(t, want == "yes", got, "input %q, terminal %v", tc.input, terminal)
+		}
 	}
 	// nohup gives a command a stdin that fails to read, not an empty one.
-	for name, in := range map[string]io.Reader{"empty": strings.NewReader(""), "unreadable": iotest.ErrReader(os.ErrInvalid)} {
-		_, err := askYesNo(in, "")
-		require.ErrorContains(t, err, "nothing was deleted", name)
-	}
+	_, err := askYesNo(iotest.ErrReader(os.ErrInvalid), false, "")
+	require.ErrorContains(t, err, unanswered)
 }
 
 func TestReadLine_LeavesTheRest(t *testing.T) {
 	in := strings.NewReader("y\nyes\r\nrest\nlast")
 	for range 2 {
-		got, err := askYesNo(in, "")
+		got, err := askYesNo(in, false, "")
 		require.NoError(t, err)
 		assert.True(t, got)
 	}

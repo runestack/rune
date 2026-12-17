@@ -557,7 +557,7 @@ func confirmDeletion(ctx context.Context, serviceClient *client.ServiceClient, s
 	fmt.Printf("Scale: %d\n", service.Scale)
 	fmt.Printf("Status: %s\n", service.Status)
 
-	yes, err := askYesNo(os.Stdin, "Are you sure you want to delete this service? (y/N): ")
+	yes, err := askYesNo(os.Stdin, isInteractive(), "Are you sure you want to delete this service? (y/N): ")
 	if err == nil && !yes {
 		fmt.Println("Deletion cancelled.")
 		os.Exit(0)
@@ -565,19 +565,22 @@ func confirmDeletion(ctx context.Context, serviceClient *client.ServiceClient, s
 	return err
 }
 
-// askYesNo asks a question before a delete. No answer at all is an error, not
-// a no: a script without a terminal would otherwise take it for a delete that
-// worked.
-func askYesNo(in io.Reader, question string) (bool, error) {
+// askYesNo asks a question before a delete. No answer is an error, not a no: a
+// script would otherwise take it for a delete that worked. Without a terminal,
+// anything but a yes or no is no answer either. It may be the next line of a
+// script that bash reads from the same input.
+func askYesNo(in io.Reader, terminal bool, question string) (bool, error) {
 	fmt.Print(question)
 	line, err := readLine(in)
-	answer := strings.ToLower(strings.TrimSpace(line))
-	if err != nil && answer == "" {
-		fmt.Println()
-		return false, errors.New("nothing was deleted, because nothing answered the question. Pipe in y to confirm, " +
-			"or pass --force, which also skips the check for services that depend on this one")
+	switch answer := strings.ToLower(strings.TrimSpace(line)); {
+	case answer == "y" || answer == "yes":
+		return true, nil
+	case answer == "n" || answer == "no", terminal && err == nil:
+		return false, nil
 	}
-	return answer == "y" || answer == "yes", nil
+	fmt.Println()
+	return false, errors.New("nothing was deleted, because the question wasn't answered with y or n. Pipe in y to confirm, " +
+		"or pass --force, which also skips the check for services that depend on this one")
 }
 
 // confirmAbandonFinalizers asks before skipping a stuck teardown's remaining
@@ -588,7 +591,7 @@ func confirmAbandonFinalizers(_ context.Context, serviceClient *client.ServiceCl
 	}
 	fmt.Printf("Service %s/%s will be removed without finishing its cleanup.\n", namespace, serviceName)
 	fmt.Println("Anything that cleanup would have removed (e.g. owned volumes) is left for you.")
-	yes, err := askYesNo(os.Stdin, "Abandon the remaining cleanup? (y/N): ")
+	yes, err := askYesNo(os.Stdin, isInteractive(), "Abandon the remaining cleanup? (y/N): ")
 	if err == nil && !yes {
 		fmt.Println("Cancelled.")
 		os.Exit(0)

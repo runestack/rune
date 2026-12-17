@@ -105,7 +105,13 @@ func TestDelete_LeavesTheRestOfStdin(t *testing.T) {
 	for _, name := range []string{"one", "two"} {
 		ctx.CLI.MustRun(t, "cast", writeManifest(t, "service:\n  name: "+name+"\n  image: nginx:alpine\n  scale: 0\n"), "--release", name)
 	}
-	r := ctx.CLI.RunScript(t, `set -e
+	// The next line isn't an answer, so the script must stop here.
+	r := ctx.CLI.RunScript(t, "set -e\n\"$RUNE\" delete service one\necho next\necho reached the end\n")
+	if r.Succeeded() || r.StdoutContains("reached the end") || !r.Contains("nothing was deleted") {
+		t.Errorf("the script went on after a delete that didn't happen:\n%s", r)
+	}
+
+	r = ctx.CLI.RunScript(t, `set -e
 "$RUNE" delete service one
 y
 echo after the first
