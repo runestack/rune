@@ -10,11 +10,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// maxStall is how long data may wait for a receiver that takes none of it.
-var maxStall = 10 * time.Second
+// maxStall is how long data may wait for a receiver that takes none of it. A
+// slow one acknowledges nothing until a good part of its buffer is free, which
+// takes minutes at 1 kB/s.
+var maxStall = 10 * time.Minute
 
 // maxPoll is the longest time between two looks at what is still waiting.
-const maxPoll = 100 * time.Millisecond
+const maxPoll = time.Second
 
 // pipe copies both ways until both sides have ended. Each side sees the other
 // end the way it did: a normal close, possibly of one direction only, or a

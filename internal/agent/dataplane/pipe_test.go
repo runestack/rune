@@ -92,6 +92,30 @@ func TestPipe_DeliversWhatCameBeforeAReset(t *testing.T) {
 	})
 }
 
+// A slow client with a large buffer looks the same from here.
+func TestPipe_DeliversToAClientThatPausesAfterAReset(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("other kernels drop received data when a reset arrives")
+	}
+	client, upstream := proxied(t)
+	_ = client.SetReadBuffer(32 << 10)
+	sent := bytes.Repeat([]byte("x"), 256<<10)
+	if _, err := upstream.Write(sent); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the proxy has all of it", func() bool { return undelivered(upstream) == 0 })
+	reset(upstream)
+	time.Sleep(11 * time.Second)
+
+	// Once it has everything, it learns soon that the connection broke off,
+	// although the proxy looks less often the longer it waits.
+	_ = client.SetReadDeadline(time.Now().Add(2500 * time.Millisecond))
+	got, err := io.ReadAll(client)
+	if !errors.Is(err, syscall.ECONNRESET) || len(got) != len(sent) {
+		t.Errorf("got %d of %d bytes, then %v", len(got), len(sent), err)
+	}
+}
+
 // While the last data is being delivered the connection is still open, so what
 // changes about its service must not cut it, until a drain runs out.
 func TestPipe_DeliversWhileItsServiceChanges(t *testing.T) {
