@@ -289,6 +289,16 @@ type VolumeClaimTemplate struct {
 	ReclaimPolicy    ReclaimPolicy     `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
 }
 
+// HostPathWarning returns advice about a volume's parameters if they take the
+// hostPath from a secret, and "" otherwise.
+func HostPathWarning(params map[string]string) string {
+	if ref, err := ParseResourceRef(params["hostPath"]); err != nil || ref.Type != ResourceTypeSecret {
+		return ""
+	}
+	return "hostpath-from-secret: hostPath comes from a secret, but the path isn't kept secret — " +
+		"everyone who may read volumes sees it as the volume's handle"
+}
+
 // SnapshotSchedule configures recurring driver snapshots for a Volume.
 type SnapshotSchedule struct {
 	// Cron expression in standard 5-field format ("0 2 * * *").

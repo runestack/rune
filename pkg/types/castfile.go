@@ -467,6 +467,20 @@ func (cf *CastFile) LintWarnings() []string {
 		for _, w := range svc.UpdateWarnings() {
 			warns = append(warns, where+": "+w)
 		}
+		for _, v := range svc.Volumes {
+			if v.ClaimTemplate == nil {
+				continue
+			}
+			if w := HostPathWarning(v.ClaimTemplate.Parameters); w != "" {
+				warns = append(warns, fmt.Sprintf("%s: volume %q: %s", where, v.Name, w))
+			}
+		}
+	}
+	for i := range cf.Volumes {
+		v := &cf.Volumes[i]
+		if w := HostPathWarning(v.Parameters); w != "" {
+			warns = append(warns, fmt.Sprintf("Volume %q (ns=%q): %s", v.Name, NS(v.Namespace), w))
+		}
 	}
 	return warns
 }

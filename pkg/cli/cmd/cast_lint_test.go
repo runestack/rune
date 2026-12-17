@@ -48,6 +48,25 @@ func TestRenderedRelease_LintPassesValid(t *testing.T) {
 	}
 }
 
+func TestRenderedRelease_WarnsAboutAHostPathFromASecret(t *testing.T) {
+	fromSecret := map[string]string{"hostPath": "secret:paths/data"}
+	r := &renderedRelease{payloads: newCastPayloads()}
+	r.payloads.volumes["volume/default/b"] = &types.Volume{Name: "b", Parameters: fromSecret}
+	r.payloads.volumes["volume/default/c"] = &types.Volume{Name: "c", Parameters: fromSecret}
+	r.payloads.volumes["volume/default/a"] = &types.Volume{Name: "a", Parameters: map[string]string{"hostPath": "/srv/a"}}
+	r.payloads.services["service/default/db"] = &types.Service{
+		Name: "db", Scale: 1, UpdateStrategy: &types.UpdateStrategy{Type: types.UpdateRecreate},
+		Volumes: []types.VolumeMount{{Name: "data", ClaimTemplate: &types.VolumeClaimTemplate{Parameters: fromSecret}}},
+	}
+	for range 20 { // the order of a map is random
+		warns := r.updateWarnings()
+		if len(warns) != 3 || !strings.HasPrefix(warns[0], "b: hostpath-from-secret") ||
+			!strings.HasPrefix(warns[1], "c: ") || !strings.HasPrefix(warns[2], "db/data: ") {
+			t.Fatalf("got %q", warns)
+		}
+	}
+}
+
 // The advisory findings must reach a plain `rune cast`, not just `rune lint`:
 // the operator who never runs lint is the one the warnings are for (#208).
 func TestRenderedRelease_UpdateWarningsSurfaceOnCast(t *testing.T) {
