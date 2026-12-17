@@ -231,15 +231,12 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		Purge:       req.GetPurge(),
 		OnKept: func(kept releasectl.KeptVolumes) {
 			for _, v := range kept.Volumes {
+				if neverProvisioned(v) {
+					continue
+				}
 				out.Details = append(out.Details, strings.TrimSpace(v.Namespace+"/"+v.Name+" "+string(v.ReclaimPolicy)))
 			}
-			var late []string
-			for _, ref := range kept.AtRisk {
-				late = append(late, ref.Namespace+"/"+ref.Name)
-			}
-			if len(late) > 0 {
-				out.Message = "already being deleted before, so their volumes may be gone: " + strings.Join(late, ", ")
-			}
+			out.Message = keptVolumesWarning(kept)
 		},
 	})
 	if err != nil {
@@ -255,6 +252,48 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}
 	return out, nil
+}
+
+// neverProvisioned reports whether v has no storage, and so no data.
+func neverProvisioned(v *types.Volume) bool {
+	return v.Handle == "" && (v.Status == types.VolumeStatusFailed || v.Status == types.VolumeStatusStalled)
+}
+
+// keptVolumesWarning says what an uninstall with keep_volumes could not keep, or
+// does not know.
+func keptVolumesWarning(kept releasectl.KeptVolumes) string {
+	names := func(refs []types.OwnerRef) string {
+		var out []string
+		for _, ref := range refs {
+			out = append(out, ref.Namespace+"/"+ref.Name)
+		}
+		return strings.Join(out, ", ")
+	}
+	var out []string
+	if kept.TooLate {
+		out = append(out, "This release had already been deleted without --keep-volumes, so its volumes may be gone. 'rune volume list' shows what is left once its services are gone.")
+	}
+	if len(kept.AtRisk) > 0 {
+		out = append(out, "These services were gone or being deleted before, so the volumes they made from a claimTemplate may be gone: "+
+			names(kept.AtRisk)+". 'rune volume list' shows what is left once the services are gone.")
+	}
+	if len(kept.Missing) > 0 {
+		out = append(out, "These volumes were already gone: "+names(kept.Missing)+".")
+	}
+	if len(kept.Unknown) > 0 {
+		out = append(out, "The volumes were kept, but could not be listed in "+strings.Join(kept.Unknown, ", ")+".")
+	}
+	var empty []string
+	for _, v := range kept.Volumes {
+		if neverProvisioned(v) {
+			empty = append(empty, v.Namespace+"/"+v.Name)
+		}
+	}
+	if len(empty) > 0 {
+		out = append(out, "Creating the storage of these volumes had failed, so they hold no data: "+strings.Join(empty, ", ")+
+			". Delete them with 'rune volume delete' before casting the release again, or it fails on them.")
+	}
+	return strings.Join(out, " ")
 }
 
 // Rollback rolls a release forward to a prior revision.

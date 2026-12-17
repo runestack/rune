@@ -1231,6 +1231,7 @@ func (sc *serviceController) keepVolumesOfDeleting(ctx context.Context, service 
 		}
 		i := slices.Index(fresh.Metadata.Finalizers, types.FinalizerTypeVolumeCleanup)
 		if i < 0 {
+			atRisk = serviceHasClaimTemplate(&fresh) && !slices.Contains(fresh.Metadata.Finalizers, types.FinalizerTypeVolumeRelease)
 			return store.ErrSkipUpdate
 		}
 		atRisk = i == 0

@@ -117,20 +117,27 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 
 	// Prune in reverse dependency order: services first, volumes last. We reuse
 	// the same applier prune path the reconcile loop uses.
-	a := &applier{c: c, op: op, keepVolumes: keepVolumes, stamp: types.OwnedBy{Release: name, Namespace: namespace, Revision: rel.Revision}}
+	a := &applier{c: c, op: op, keepVolumes: keepVolumes, keptBefore: rel.KeepVolumes, volumesAtRisk: rel.VolumesAtRisk, stamp: types.OwnedBy{Release: name, Namespace: namespace, Revision: rel.Revision}}
 	for _, ref := range order {
 		if keepVolumes && ref.ResourceType == types.ResourceTypeVolume {
 			c.log.Info("keeping volume on uninstall", log.Str("volume", ref.Key()))
 			continue
 		}
-		if err := a.Prune(ctx, ref); err != nil {
+		known := len(a.volumesAtRisk)
+		err := a.Prune(ctx, ref)
+		if len(a.volumesAtRisk) > known {
+			err = errors.Join(err, c.storeVolumesAtRisk(ctx, namespace, name, op, a.volumesAtRisk))
+		}
+		if err != nil {
 			// Leave the release in uninstalling so the operator can retry; surface
 			// the first failure.
 			return fmt.Errorf("prune %s during uninstall: %w", ref.Key(), err)
 		}
 	}
 	if keepVolumes && opts.OnKept != nil {
-		opts.OnKept(KeptVolumes{Volumes: c.volumesOf(ctx, order), AtRisk: a.volumesAtRisk})
+		kept := c.keptVolumes(ctx, order, a.volumesAtRisk)
+		kept.TooLate = rel.Status == types.ReleaseStatusUninstalled && !rel.KeepVolumes
+		opts.OnKept(kept)
 	}
 
 	if opts.Purge {
@@ -169,37 +176,67 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 
 // KeptVolumes is what became of the volumes of an uninstall that keeps them.
 type KeptVolumes struct {
+	// Volumes are those that are certain to stay.
 	Volumes []*types.Volume
-	// AtRisk are services whose teardown had started before, and may have
-	// deleted their volumes, or still be doing so.
+	// AtRisk are services that were gone or being deleted before. Their volumes
+	// may be gone, or about to go, and so aren't in Volumes.
 	AtRisk []types.OwnerRef
+	// Missing are volumes of the release that no longer exist.
+	Missing []types.OwnerRef
+	// TooLate is set if the release was deleted before, without keeping them.
+	TooLate bool
+	// Unknown are namespaces whose volumes could not be listed.
+	Unknown []string
 }
 
-// volumesOf returns the stored volumes that are in refs, or that a service in
-// refs made from a claimTemplate.
-func (c *Controller) volumesOf(ctx context.Context, refs []types.OwnerRef) []*types.Volume {
+// storeVolumesAtRisk records atRisk on the release, for a retry of uninstall op.
+func (c *Controller) storeVolumesAtRisk(ctx context.Context, namespace, name, op string, atRisk []types.OwnerRef) error {
+	err := c.releases.UpdateFunc(ctx, namespace, name, func(cur *types.Release) error {
+		if cur.Operation != op {
+			return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
+		}
+		cur.VolumesAtRisk = atRisk
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("record that the volumes of %s may be gone: %w", atRisk[len(atRisk)-1].Key(), err)
+	}
+	return nil
+}
+
+// keptVolumes finds the volumes that are in refs, or that a service in refs
+// made from a claimTemplate.
+func (c *Controller) keptVolumes(ctx context.Context, refs, atRisk []types.OwnerRef) KeptVolumes {
 	named, makers, namespaces := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, ref := range refs {
 		switch ref.ResourceType {
 		case types.ResourceTypeVolume:
 			named[ref.Namespace+"/"+ref.Name] = true
 		case types.ResourceTypeService:
-			makers[ref.Namespace+"/"+ref.Name] = true
+			makers[ref.Namespace+"/"+ref.Name] = !slices.Contains(atRisk, ref)
 		default:
 			continue
 		}
 		namespaces[ref.Namespace] = true
 	}
-	var out []*types.Volume
+	out := KeptVolumes{AtRisk: atRisk}
 	for _, ns := range slices.Sorted(maps.Keys(namespaces)) {
 		vols, err := c.volumes.List(ctx, ns)
 		if err != nil {
 			c.log.Warn("Could not list the volumes that were kept", log.Str("namespace", ns), log.Err(err))
+			out.Unknown = append(out.Unknown, ns)
 			continue
 		}
+		found := map[string]bool{}
 		for _, v := range vols {
+			found[v.Name] = true
 			if named[v.Namespace+"/"+v.Name] || makers[v.OwnerService] {
-				out = append(out, v)
+				out.Volumes = append(out.Volumes, v)
+			}
+		}
+		for _, ref := range refs {
+			if ref.ResourceType == types.ResourceTypeVolume && ref.Namespace == ns && !found[ref.Name] {
+				out.Missing = append(out.Missing, ref)
 			}
 		}
 	}

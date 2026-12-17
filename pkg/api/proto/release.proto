@@ -200,8 +200,8 @@ message DeleteReleaseRequest {
   string namespace = 2;
   // keep_volumes leaves every volume of the release, whatever its reclaim
   // policy. The answer's details name them, each as "<namespace>/<name>" or
-  // "<namespace>/<name> <reclaim policy>". Its message says if it may have
-  // come too late for some.
+  // "<namespace>/<name> <reclaim policy>". Its message warns about those that
+  // are gone or may be, or that need attention before the next cast.
   bool keep_volumes = 3;
   // purge removes the tombstone record entirely instead of soft-marking it.
   bool purge = 4;

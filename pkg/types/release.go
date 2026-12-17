@@ -64,6 +64,9 @@ type Release struct {
 	// stored before anything is deleted, so that a repeated uninstall keeps it
 	// too, also when it wasn't asked to.
 	KeepVolumes bool `json:"keepVolumes,omitempty" yaml:"keepVolumes,omitempty"`
+	// VolumesAtRisk are the services whose volumes may have been deleted before
+	// KeepVolumes was set. It is stored so that a retry can still say so.
+	VolumesAtRisk []OwnerRef `json:"volumesAtRisk,omitempty" yaml:"volumesAtRisk,omitempty"`
 
 	// Owns is the authoritative set of resources this revision owns.
 	Owns []OwnerRef `json:"owns,omitempty" yaml:"owns,omitempty"`

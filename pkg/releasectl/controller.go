@@ -431,6 +431,8 @@ type applier struct {
 	op string
 	// keepVolumes deletes services without the volumes they made.
 	keepVolumes bool
+	// keptBefore is set on a retry of an uninstall that kept the volumes.
+	keptBefore bool
 	// volumesAtRisk are the services for which keepVolumes may have come too late.
 	volumesAtRisk []types.OwnerRef
 	// started is when the cast began. A teardown that started later is an
@@ -461,7 +463,12 @@ type preImage struct {
 	AppliedTemplateGeneration int64
 	// Pruned records that this release tombstoned the resource, which is the
 	// only case where a revert should lift a teardown it finds in place.
-	Pruned    bool
+	Pruned bool
+	// HadVolumes records that a service this cast created found volumes of an
+	// earlier one with its name. They hold that one's data, so removing the
+	// service again must leave them.
+	HadVolumes bool
+
 	Service   *types.Service
 	Secret    *types.Secret
 	Configmap *types.Configmap
@@ -750,11 +757,17 @@ func (a *applier) applyService(ctx context.Context, change release.PlannedChange
 	case !errors.Is(err, orchestrator.ErrServiceNotFound):
 		return err
 	}
-	a.capture(ref, preImage{})
 	created := deepCopy(original)
 	if created == nil {
 		return fmt.Errorf("copy rendered service %s", ref.Key())
 	}
+	vols, err := a.c.volumes.List(ctx, ref.Namespace)
+	if err != nil {
+		return fmt.Errorf("look for volumes that %s would reuse: %w", ref.Key(), err)
+	}
+	a.capture(ref, preImage{HadVolumes: slices.ContainsFunc(vols, func(v *types.Volume) bool {
+		return v.OwnerService == ref.Namespace+"/"+ref.Name
+	})})
 	sanitizeServerFields(created)
 	created.Metadata.OwnedBy = &stamp
 	return a.c.orch.CreateService(ctx, created)
@@ -851,7 +864,7 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 		resp, err = a.c.orch.DeleteService(ctx, &types.DeletionRequest{
 			Namespace:   ref.Namespace,
 			Name:        ref.Name,
-			KeepVolumes: a.keepVolumes,
+			KeepVolumes: a.keepVolumes || a.pre[ref.Key()].HadVolumes,
 			Precondition: func(cur *types.Service) error {
 				var owner *types.OwnedBy
 				if cur.Metadata != nil {
@@ -860,7 +873,7 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 				return check(owner)
 			},
 		})
-		if err == nil && resp != nil && resp.VolumesAtRisk {
+		if a.tooLateForVolumes(resp, err) {
 			a.volumesAtRisk = append(a.volumesAtRisk, ref)
 		}
 		if err == nil && resp != nil && resp.AlreadyDeleting {
@@ -892,6 +905,24 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 		return outcomeGone, nil
 	}
 	return outcomeDeleted, err
+}
+
+// tooLateForVolumes reports whether a service's volumes may have been deleted
+// before this delete could keep them. A service that is gone, or has no volume
+// step left, tells nothing on a retry: the first attempt kept its volumes, or
+// recorded it in the release.
+func (a *applier) tooLateForVolumes(resp *types.DeletionResponse, err error) bool {
+	switch {
+	case !a.keepVolumes:
+		return false
+	case err != nil:
+		return !a.keptBefore && errors.Is(err, orchestrator.ErrServiceNotFound)
+	case resp == nil || !resp.VolumesAtRisk:
+		return false
+	}
+	return !a.keptBefore || slices.ContainsFunc(resp.Finalizers, func(f types.Finalizer) bool {
+		return f.Type == types.FinalizerTypeVolumeRelease
+	})
 }
 
 func (a *applier) noteApplied(ref types.OwnerRef, generation, templateGeneration int64) {

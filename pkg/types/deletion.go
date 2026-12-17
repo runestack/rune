@@ -206,6 +206,7 @@ type DeletionResponse struct {
 	AlreadyDeleting bool `json:"already_deleting,omitempty"`
 
 	// VolumesAtRisk reports that KeepVolumes came when the teardown may
-	// already have been deleting the service's volumes.
+	// already have deleted the service's volumes, or be doing so. If Finalizers
+	// has no volume-release, an earlier request may have kept them.
 	VolumesAtRisk bool `json:"volumes_at_risk,omitempty"`
 }

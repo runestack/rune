@@ -1362,8 +1362,8 @@ type DeleteReleaseRequest struct {
 	Namespace string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	// keep_volumes leaves every volume of the release, whatever its reclaim
 	// policy. The answer's details name them, each as "<namespace>/<name>" or
-	// "<namespace>/<name> <reclaim policy>". Its message says if it may have
-	// come too late for some.
+	// "<namespace>/<name> <reclaim policy>". Its message warns about those that
+	// are gone or may be, or that need attention before the next cast.
 	KeepVolumes bool `protobuf:"varint,3,opt,name=keep_volumes,json=keepVolumes,proto3" json:"keep_volumes,omitempty"`
 	// purge removes the tombstone record entirely instead of soft-marking it.
 	Purge         bool `protobuf:"varint,4,opt,name=purge,proto3" json:"purge,omitempty"`

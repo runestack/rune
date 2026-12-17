@@ -14,26 +14,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type lateOrch struct{ *orchestrator.FakeOrchestrator }
-
-func (o lateOrch) DeleteService(ctx context.Context, req *types.DeletionRequest) (*types.DeletionResponse, error) {
-	resp, err := o.FakeOrchestrator.DeleteService(ctx, req)
-	if resp != nil {
-		resp.VolumesAtRisk = req.KeepVolumes
-	}
-	return resp, err
-}
-
 func TestDeleteRelease_KeepVolumes(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewTestStore()
-	s := NewReleaseService(releasectl.NewController(lateOrch{orchestrator.NewFakeOrchestrator()}, st, log.NewTestLogger()), st, log.NewTestLogger())
+	s := NewReleaseService(releasectl.NewController(orchestrator.NewFakeOrchestrator(), st, log.NewTestLogger()), st, log.NewTestLogger())
 	_, err := s.Cast(ctx, webCastRequest(t, false))
 	require.NoError(t, err)
 	for name, policy := range map[string]types.ReclaimPolicy{"data-web-0": types.ReclaimPolicyDelete, "data-web-1": ""} {
 		require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", name,
 			&types.Volume{Name: name, Namespace: "default", OwnerService: "default/web", ReclaimPolicy: policy}))
 	}
+	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", "data-web-2",
+		&types.Volume{Name: "data-web-2", Namespace: "default", OwnerService: "default/web", Status: types.VolumeStatusFailed}))
 
 	got, err := s.GetRelease(ctx, &generated.GetReleaseRequest{Namespace: "default", Name: "app"})
 	require.NoError(t, err)
@@ -43,5 +35,18 @@ func TestDeleteRelease_KeepVolumes(t *testing.T) {
 	out, err := s.DeleteRelease(ctx, &generated.DeleteReleaseRequest{Namespace: "default", Name: "app", KeepVolumes: true})
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"default/data-web-0 delete", "default/data-web-1"}, out.Details)
-	assert.Equal(t, "already being deleted before, so their volumes may be gone: default/web", out.Message)
+	assert.Contains(t, out.Message, "hold no data: default/data-web-2.")
+}
+
+func TestKeptVolumesWarning(t *testing.T) {
+	ref := func(name string) types.OwnerRef { return types.OwnerRef{Namespace: "default", Name: name} }
+	assert.Empty(t, keptVolumesWarning(releasectl.KeptVolumes{Volumes: []*types.Volume{{Name: "a", Status: types.VolumeStatusPending}, {Name: "b", Handle: "/b", Status: types.VolumeStatusFailed}}}))
+	assert.Equal(t, "These services were gone or being deleted before, so the volumes they made from a claimTemplate may be gone: default/db, default/web. "+
+		"'rune volume list' shows what is left once the services are gone. These volumes were already gone: default/a, default/b.",
+		keptVolumesWarning(releasectl.KeptVolumes{AtRisk: []types.OwnerRef{ref("db"), ref("web")}, Missing: []types.OwnerRef{ref("a"), ref("b")}}))
+	assert.Contains(t, keptVolumesWarning(releasectl.KeptVolumes{TooLate: true}), "already been deleted without --keep-volumes")
+	assert.Equal(t, "The volumes were kept, but could not be listed in a, b. Creating the storage of these volumes had failed, so they hold no data: default/c, default/d. "+
+		"Delete them with 'rune volume delete' before casting the release again, or it fails on them.",
+		keptVolumesWarning(releasectl.KeptVolumes{Unknown: []string{"a", "b"}, Volumes: []*types.Volume{
+			{Namespace: "default", Name: "c", Status: types.VolumeStatusFailed}, {Namespace: "default", Name: "d", Status: types.VolumeStatusStalled}}}))
 }

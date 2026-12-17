@@ -71,19 +71,25 @@ func TestDeleteService_KeepVolumesOfARunningTeardown(t *testing.T) {
 	for name, tc := range map[string]struct {
 		before, after []types.FinalizerType
 		atRisk        bool
+		template      bool
 	}{
-		"still stopping":     {[]types.FinalizerType{fInst, fDel}, []types.FinalizerType{fInst, fKeep}, false},
-		"deleting volumes":   {[]types.FinalizerType{fDel}, []types.FinalizerType{fKeep}, true},
-		"keeps them already": {[]types.FinalizerType{fInst, fKeep}, []types.FinalizerType{fInst, fKeep}, false},
-		"without volumes":    {[]types.FinalizerType{fInst}, []types.FinalizerType{fInst}, false},
-		"nothing left to do": {nil, nil, false},
+		"still stopping":                {[]types.FinalizerType{fInst, fDel}, []types.FinalizerType{fInst, fKeep}, false, true},
+		"deleting volumes":              {[]types.FinalizerType{fDel}, []types.FinalizerType{fKeep}, true, true},
+		"keeps them already":            {[]types.FinalizerType{fInst, fKeep}, []types.FinalizerType{fInst, fKeep}, false, true},
+		"volumes deleted":               {nil, nil, true, true},
+		"without volumes":               {[]types.FinalizerType{fInst}, []types.FinalizerType{fInst}, false, false},
+		"without volumes, nothing left": {nil, nil, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, st, controller := setupPreconditionTest(t)
 			now := time.Now()
+			var vols []types.VolumeMount
+			if tc.template {
+				vols = []types.VolumeMount{{Name: "data", MountPath: "/d", ClaimTemplate: &types.VolumeClaimTemplate{Size: "1Gi"}}}
+			}
 			set := func(revision int) {
 				require.NoError(t, st.TestStore.Update(ctx, types.ResourceTypeService, "default", "svc", &types.Service{
-					ID: "svc", Name: "svc", Namespace: "default", Status: types.ServiceStatusDeleted,
+					ID: "svc", Name: "svc", Namespace: "default", Status: types.ServiceStatusDeleted, Volumes: vols,
 					Metadata: &types.ServiceMetadata{DeletionTimestamp: &now, Finalizers: append([]types.FinalizerType(nil), tc.before...),
 						OwnedBy: &types.OwnedBy{Release: "app", Namespace: "default", Revision: revision}},
 				}))
