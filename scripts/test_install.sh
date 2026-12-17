@@ -322,7 +322,7 @@ check "the host is ready for rune upgrade" ready_for_upgrade
 
 echo "--- upgrade-server.sh and rune upgrade don't work at the same time"
 mkdir -p /run/systemd/system/runed-upgrade.service.d
-printf '[Unit]\nConditionPathExists=\n[Service]\nExecStart=\nExecStart=/bin/sleep 600\n' > /run/systemd/system/runed-upgrade.service.d/busy.conf
+printf '[Unit]\nConditionPathExists=\n[Service]\nExecStart=\nExecStart=/usr/bin/flock /var/lib/rune-upgrade/lock sleep 600\n' > /run/systemd/system/runed-upgrade.service.d/busy.conf
 systemctl daemon-reload; systemctl start --no-block runed-upgrade.service; sleep 1
 before=$(pid); bin=$(sum /usr/local/bin/runed); run upgrade-server.sh
 check "exits non-zero" test "$rc" -ne 0
