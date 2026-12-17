@@ -7,17 +7,17 @@ This directory contains examples for using Rune in various scenarios.
 The [simple-service](simple-service) directory contains a basic example of a single service deployment.
 
 ```bash
-# Deploy the simple service
-rune cast examples/simple-service/service.yaml
+# Deploy the service
+rune cast examples/simple-service/echo.yaml
 
-# View the service
-rune status hello-world
+# View it
+rune get service echo
 
-# Trace the logs
-rune trace hello-world
+# Read its logs
+rune logs echo
 
-# Remove the service
-rune seal hello-world
+# Remove it
+rune delete echo
 ```
 
 ## Multi-Service
@@ -30,26 +30,19 @@ rune cast examples/multi-service/services.yaml
 
 # View all services
 rune status
-
-# Remove all services
-rune seal --all
 ```
 
 ## GitHub Actions CI/CD
 
-The [github-actions](github-actions) directory contains examples for using Rune CLI in GitHub Actions workflows.
+The [github-actions](github-actions) directory has a workflow that checks your service files on pull requests
+and deploys them after the merge. Its [README](github-actions/README.md) explains the setup.
 
-```bash
-# Copy the workflow to your repository
-mkdir -p .github/workflows
-cp examples/github-actions/rune-deploy.yml .github/workflows/
+## Servers in the cloud
 
-# Add your service definitions
-mkdir services
-cp examples/github-actions/services/example-app.yaml services/
-```
-
-See [github-actions/README.md](github-actions/README.md) for complete setup instructions.
+Terraform modules install a server on [AWS](https://github.com/runestack/terraform-aws-rune),
+[DigitalOcean](https://github.com/runestack/terraform-digitalocean-rune),
+[Google Cloud](https://github.com/runestack/terraform-google-rune) and
+[Hetzner](https://github.com/runestack/terraform-hetzner-rune).
 
 ## Contributing Examples
 

@@ -2,8 +2,8 @@ secrets:
   - name: db-credentials
     namespace: default
     data:
-      username: admin-from-secret
-      password: password-from-secret
+      USERNAME: admin-from-secret # a variable name, for envFrom below
+      PASSWORD: password-from-secret
 
 secrets:  
   - name: keypairs-secret
@@ -26,6 +26,7 @@ service:
     type: web-service
     environment: development
   image: rune-hello-world:latest
+  imagePull: never # built on the server itself, see the README
   scale: 1
   ports:
     - name: http
