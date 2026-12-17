@@ -477,7 +477,7 @@ func extractRunesetArchive(archivePath string, wanted func(name string) bool) (d
 			"instead, such as a sign-in page", err)
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(limitUnpacked(gz))
 
 	tmpDir, err := os.MkdirTemp("", "runeset-*")
 	if err != nil {
@@ -517,6 +517,29 @@ func extractRunesetArchive(archivePath string, wanted func(name string) bool) (d
 	}
 }
 
+// limitUnpacked limits all that is decompressed, also headers, which tar reads
+// on its own and which can be most of the archive. Each entry has some room for them.
+func limitUnpacked(r io.Reader) io.Reader {
+	return &unpackLimit{r: r, left: maxUnpackedBytes + 4096*int64(maxUnpackedEntries)}
+}
+
+type unpackLimit struct {
+	r    io.Reader
+	left int64
+}
+
+func (l *unpackLimit) Read(p []byte) (int, error) {
+	n, err := l.r.Read(p)
+	if l.left -= int64(n); l.left < 0 {
+		return 0, errUnpacksToMore()
+	}
+	return n, err
+}
+
+func errUnpacksToMore() error {
+	return fmt.Errorf("the archive unpacks to more than the limit of %d bytes", maxUnpackedBytes)
+}
+
 // limitedEntries returns the entries of tr that wanted accepts, one per call,
 // and fails when they pass a limit. Parent directories count too, as they are
 // created whether or not the archive lists them. So does each repeat of a name.
@@ -531,7 +554,7 @@ func limitedEntries(tr *tar.Reader, wanted func(name string) bool) func() (*tar.
 			}
 			// Skipping an entry still means decompressing it.
 			if hdr.Size > maxUnpackedBytes-size {
-				return nil, fmt.Errorf("the archive unpacks to more than the limit of %d bytes", maxUnpackedBytes)
+				return nil, errUnpacksToMore()
 			}
 			size += hdr.Size
 			if wanted != nil && !wanted(hdr.Name) {
@@ -619,7 +642,7 @@ func showSource(source string) string {
 	}
 	u, err := url.Parse(source)
 	// With a / in it, a password counts as part of the path.
-	if err != nil || (u.Host != "github.com" && strings.Contains(u.Path, "@")) {
+	if err != nil || (u.Host != "github.com" && strings.Contains(u.Path, "@")) || (u.Host == "github.com" && credentialsInPath(u.Path)) {
 		return scheme + "…"
 	}
 	return publicURL(u)

@@ -67,7 +67,9 @@ type Plan struct {
 	// Revision is the release's revision this was planned against. It is 0 if
 	// the release has none, or the server is too old to say.
 	Revision int
-	Changes  []PlannedChange
+	// CreatedAt is when that release was created.
+	CreatedAt time.Time
+	Changes   []PlannedChange
 }
 
 // ListReleases lists releases. namespace="" lists across all namespaces.
@@ -236,7 +238,7 @@ var ErrPlanChanged = release.ErrPlanChanged
 
 // Expected is p in the form a cast's spec takes.
 func (p *Plan) Expected() *release.Plan {
-	out := &release.Plan{Release: p.Release, Namespace: p.Namespace, Revision: p.Revision}
+	out := &release.Plan{Release: p.Release, Namespace: p.Namespace, Revision: p.Revision, CreatedAt: p.CreatedAt}
 	for _, ch := range p.Changes {
 		out.Changes = append(out.Changes, release.PlannedChange{
 			Ref:    types.OwnerRef{ResourceType: types.ResourceType(ch.ResourceType), Namespace: ch.Namespace, Name: ch.Name},
@@ -352,6 +354,7 @@ func expectedPlanToProto(p *release.Plan) *generated.Plan {
 		Release:   p.Release,
 		Namespace: p.Namespace,
 		Revision:  int32(p.Revision), //nolint:gosec // revision is a small monotonic counter
+		CreatedAt: p.CreatedAt.Format(time.RFC3339),
 	}
 	for _, ch := range p.Changes {
 		out.Changes = append(out.Changes, &generated.PlannedChange{
@@ -536,6 +539,8 @@ func protoToPlan(p *generated.Plan) *Plan {
 		Applyable: p.GetApplyable(),
 		Revision:  int(p.GetRevision()),
 	}
+	// Older servers send none, and don't compare it either.
+	out.CreatedAt, _ = time.Parse(time.RFC3339, p.GetCreatedAt())
 	for _, ch := range p.GetChanges() {
 		pc := PlannedChange{
 			Action:   actionString(ch.GetAction()),

@@ -20,14 +20,16 @@ func Run(f *Flags) {
 	closers := b.closers
 
 	cp := mustOpenStore(b)
-	cp = mustStartControlPlane(b, cp)
+	cp = mustPrepareControlPlane(b, cp)
 
 	apiServer := cp.api
 
-	n := mustStartNode(b, cp)
-	wireNodeEndpoints(b, cp, n)
+	// Containers can be created from mustStartControlPlane on, so whatever
+	// they need from the node goes into its wiring argument.
+	n := mustBuildNode(b, cp)
+	mustStartControlPlane(b, cp, nodeWiring(b, cp, n))
+	agentStop := mustStartAgent(b, cp, n)
 	metricsServer := startAuxiliarySurfaces(b, n)
-	agentStop := n.stop
 
 	// Startup is complete: flip the public ready bit. The API has been
 	// answering since mustStartControlPlane, so anything that equates

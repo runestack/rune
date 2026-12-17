@@ -20,6 +20,7 @@ type Renderer struct {
 	TemplateCache map[string]string
 	Stack         []string // include stack for cycle detection (absolute paths)
 	MaxDepth      int
+	written       int // bytes so far, see spend
 	PhRegex       *regexp.Regexp
 	Filters       map[string]func(current interface{}, args []interface{}, ok bool) (interface{}, bool, error)
 }
@@ -58,15 +59,22 @@ func HasPlaceholders(s string) bool {
 // RenderValuesMapFixpoint repeatedly renders placeholders in the map until a fixpoint
 // is reached or maxPasses is exceeded.
 func (r *Renderer) RenderValuesMapFixpoint(values map[string]interface{}, maxPasses int) error {
+	before, err := r.marshal(values)
+	if err != nil {
+		return err
+	}
 	for i := 0; i < maxPasses; i++ {
-		before, _ := yaml.Marshal(values)
 		if err := r.RenderValuesMap(values); err != nil {
 			return err
 		}
-		after, _ := yaml.Marshal(values)
+		after, err := r.marshal(values)
+		if err != nil {
+			return err
+		}
 		if bytes.Equal(before, after) {
 			break
 		}
+		before = after
 	}
 	return nil
 }
@@ -154,6 +162,61 @@ func (r *Renderer) RenderValuesMap(values map[string]interface{}) error {
 	return err
 }
 
+// maxRendered limits the text a renderer reads and writes in all. Tests lower it.
+var maxRendered = 64 << 20
+
+// includeCost is what an include counts for, however little it gives. Files
+// that include others several times multiply at each level.
+const includeCost = 1024
+
+// spend counts n bytes of text, read or written, and fails above maxRendered.
+// Call it before building the text. Text counts again at each level of includes.
+func (r *Renderer) spend(n int) error {
+	if r.written += n; r.written > maxRendered {
+		return fmt.Errorf("this renders to too much text (limit: %d bytes). Files that include others several times "+
+			"multiply it, and so do YAML aliases", maxRendered)
+	}
+	return nil
+}
+
+// spendWriter counts what is written to it.
+type spendWriter struct {
+	r   *Renderer
+	out bytes.Buffer
+}
+
+func (w *spendWriter) Write(p []byte) (int, error) {
+	if err := w.r.spend(len(p)); err != nil {
+		return 0, err
+	}
+	return w.out.Write(p)
+}
+
+// marshal is yaml.Marshal, which writes each alias in full, with a limit.
+func (r *Renderer) marshal(v interface{}) ([]byte, error) {
+	w := &spendWriter{r: r}
+	enc := yaml.NewEncoder(w)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return w.out.Bytes(), nil
+}
+
+// indentLines splits text into lines that start with indent.
+func (r *Renderer) indentLines(text, indent string) ([]string, error) {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if err := r.spend(len(indent) + len(line) + 1); err != nil {
+			return nil, err
+		}
+		lines[i] = indent + line
+	}
+	return lines, nil
+}
+
 // RenderString renders a YAML text with recursion/depth guards and caching.
 func (r *Renderer) RenderString(input string, depth int) (string, error) {
 	if depth > r.MaxDepth {
@@ -162,6 +225,9 @@ func (r *Renderer) RenderString(input string, depth int) (string, error) {
 	lines := strings.Split(input, "\n")
 	var out []string
 	for _, line := range lines {
+		if err := r.spend(len(line) + 1); err != nil {
+			return "", err
+		}
 		trim := strings.TrimSpace(line)
 		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
 		// Standalone inclusion for template: (full line)
@@ -186,6 +252,9 @@ func (r *Renderer) RenderString(input string, depth int) (string, error) {
 			// line consumed (e.g., file: whole-node)
 			continue
 		}
+		if err := r.spend(len(*processed) + 1); err != nil {
+			return "", err
+		}
 		out = append(out, *processed)
 	}
 	return strings.Join(out, "\n"), nil
@@ -196,13 +265,14 @@ func (r *Renderer) renderIncludeTemplate(path, indent string, depth int) ([]stri
 	if err != nil {
 		return nil, fmt.Errorf("include template %s: %w", path, err)
 	}
-	var out []string
-	for _, l := range strings.Split(rendered, "\n") {
-		if l == "" {
-			out = append(out, "")
-			continue
+	out, err := r.indentLines(rendered, indent)
+	if err != nil {
+		return nil, fmt.Errorf("include template %s: %w", path, err)
+	}
+	for i, l := range out {
+		if l == indent {
+			out[i] = ""
 		}
-		out = append(out, indent+l)
 	}
 	return out, nil
 }
@@ -377,12 +447,11 @@ func (r *Renderer) processLine(line, indent string, depth int) (*string, error) 
 				if err != nil {
 					return nil, err
 				}
-				var outLines []string
-				outLines = append(outLines, before+"|-")
-				for _, l := range strings.Split(renderedInc, "\n") {
-					outLines = append(outLines, indent+"  "+l)
+				outLines, err := r.indentLines(renderedInc, indent+"  ")
+				if err != nil {
+					return nil, fmt.Errorf("include file %s: %w", path, err)
 				}
-				joined := strings.Join(outLines, "\n")
+				joined := before + "|-\n" + strings.Join(outLines, "\n")
 				return &joined, nil
 			}
 			// values:/context: whole-node with optional filters
@@ -406,7 +475,7 @@ func (r *Renderer) processLine(line, indent string, depth int) (*string, error) 
 					joined := before + fmt.Sprintf("%v", v)
 					return &joined, nil
 				default:
-					frag, err := marshalRunesetYAMLFragment(val, indent+"  ")
+					frag, err := r.marshalFragment(val, indent+"  ")
 					if err != nil {
 						return nil, err
 					}
@@ -430,8 +499,20 @@ func (r *Renderer) processLine(line, indent string, depth int) (*string, error) 
 			if !ok {
 				return nil, fmt.Errorf("missing %s:%s", map[refType]string{refValues: "values", refContext: "context"}[exp.rt], exp.path)
 			}
+			switch val.(type) {
+			case nil, string, bool, int, int64, float64:
+			default:
+				// Sprintf writes out every alias before the text can be counted.
+				if _, err := r.marshal(val); err != nil {
+					return nil, err
+				}
+			}
+			text := fmt.Sprintf("%v", val)
+			if err := r.spend(len(text)); err != nil {
+				return nil, err
+			}
 			builder.WriteString(before)
-			builder.WriteString(fmt.Sprintf("%v", val))
+			builder.WriteString(text)
 			restOfLine = rest
 			continue
 		}
@@ -448,6 +529,9 @@ func (r *Renderer) processLine(line, indent string, depth int) (*string, error) 
 }
 
 func (r *Renderer) readCached(absPath string) (string, error) {
+	if err := r.spend(includeCost); err != nil {
+		return "", err
+	}
 	if v, ok := r.FileCache[absPath]; ok {
 		return v, nil
 	}
@@ -491,16 +575,12 @@ func lookupRunesetValue(values map[string]interface{}, path string) (interface{}
 	return cur, true
 }
 
-func marshalRunesetYAMLFragment(v interface{}, indent string) ([]string, error) {
-	b, err := yaml.Marshal(v)
+func (r *Renderer) marshalFragment(v interface{}, indent string) ([]string, error) {
+	b, err := r.marshal(v)
 	if err != nil {
 		return nil, err
 	}
-	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	for i := range lines {
-		lines[i] = indent + lines[i]
-	}
-	return lines, nil
+	return r.indentLines(strings.TrimRight(string(b), "\n"), indent)
 }
 
 // renderFile reads a file under root and returns its rendered contents.

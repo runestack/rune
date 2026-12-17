@@ -10,7 +10,6 @@ import (
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/observe"
 	"github.com/runestack/rune/pkg/orchestrator"
-	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/storage/driverparams"
@@ -92,14 +91,6 @@ type Options struct {
 	// preserveOnDelete knob. When true the local driver treats
 	// ReclaimPolicy:delete as retain.
 	StoragePreserveOnDelete bool
-
-	// InitialMountResolver, if set, is installed on the instance
-	// controller before the orchestrator's first reconcile tick. Lets
-	// cmd/runed pre-seed a never-ready stub so the production window
-	// between orchestrator start and agent.volumes registering the
-	// real resolver returns transient "not yet mounted" errors instead
-	// of falling back to Volume.Handle.
-	InitialMountResolver wiring.MountResolver
 
 	// NodeID is this machine's identity (agent.Identity().NodeID),
 	// loaded from node-identity.json before the control plane starts.
@@ -317,20 +308,6 @@ func WithStoragePreserveOnDelete(preserve bool) Option {
 func WithStorageSecretLookup(lookup driverparams.SecretLookup) Option {
 	return func(opts *Options) {
 		opts.StorageSecretLookup = lookup
-	}
-}
-
-// WithInitialMountResolver pre-installs a MountResolver on the
-// instance controller before the orchestrator's first reconcile.
-// cmd/runed passes a never-ready stub so the production startup
-// window between orchestrator start and agent.volumes registering
-// the real resolver returns transient "not yet mounted" errors —
-// rather than falling back to Volume.Handle as the bind source,
-// which is a UUID for cloud drivers and a fast-path that's correct
-// only for local-driver tests.
-func WithInitialMountResolver(resolver wiring.MountResolver) Option {
-	return func(opts *Options) {
-		opts.InitialMountResolver = resolver
 	}
 }
 
