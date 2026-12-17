@@ -55,6 +55,7 @@ func newHost(t *testing.T) *host {
 		h.systemctl = append(h.systemctl, strings.Join(args, " "))
 		return nil
 	})
+	setVar(t, &runsInstalled, func(string) bool { return false })
 	for _, d := range []string{"bin", "etc", "lib", "units", "data/upgrade"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
@@ -593,6 +594,17 @@ func TestResume(t *testing.T) {
 		must(t, h.replace(p))
 		must(t, h.Resume(t.Context()))
 		h.done(t, "success", older)
+	})
+	t.Run("replaced, and runed runs it since the boot", func(t *testing.T) {
+		h, p := prepared(t)
+		must(t, h.replace(p))
+		h.systemctl = nil
+		runsInstalled = func(string) bool { return true }
+		must(t, h.Resume(t.Context()))
+		h.done(t, "success", older)
+		if slices.Contains(h.systemctl, "restart "+runedUnit) {
+			t.Error("runed was restarted")
+		}
 	})
 	t.Run("replaced and unhealthy", func(t *testing.T) {
 		h, p := prepared(t)

@@ -182,7 +182,7 @@ func (a *Applier) finishInterrupted(ctx context.Context, p *pending) error {
 		}
 		return record("failed", p.From, p.To, errors.New("the upgrade was interrupted before anything was replaced; nothing changed"))
 	case stepReplaced:
-		if err := restartRuned(); err != nil {
+		if err := startInstalled(p); err != nil {
 			return a.rollback(ctx, p, err)
 		}
 		return a.conclude(ctx, p)
@@ -343,7 +343,7 @@ func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
 		// The record stays, so the next boot tries again.
 		return record("failed", p.From, p.To, fmt.Errorf("%w; rolling back failed too: %w; the old files are in %s", cause, err, backupDir()))
 	}
-	rerr := restartRuned()
+	rerr := startInstalled(p)
 	if !p.HasApplier {
 		if err := systemctl("start", UpgradePathUnit); err != nil {
 			logf("⚠️  %v", err)
@@ -386,6 +386,30 @@ func joinNotes(a, b string) string {
 		return b
 	}
 	return a + "; " + b
+}
+
+// startInstalled restarts runed unless it runs the installed files already, as
+// after a boot: it may be starting the containers, and a restart would cancel that.
+func startInstalled(p *pending) error {
+	if runsInstalled(p.Runed) {
+		logf("%s already runs the installed version", runedUnit)
+		return nil
+	}
+	return restartRuned()
+}
+
+// runsInstalled is a variable only for tests.
+var runsInstalled = func(runed string) bool {
+	s := readRunedState()
+	if s.pid == 0 || s.needsReload {
+		return false
+	}
+	running, err := os.Stat(fmt.Sprintf("/proc/%d/exe", s.pid))
+	if err != nil {
+		return false
+	}
+	installed, err := os.Stat(runed)
+	return err == nil && os.SameFile(running, installed)
 }
 
 func restartRuned() error {
@@ -804,12 +828,14 @@ func serverVersion(ctx context.Context, addr string) *generated.GetServerVersion
 
 // runedState is what systemd knows about runed's restarts.
 type runedState struct {
-	restarts int
-	failed   bool // systemd has given up on starting it
+	restarts    int
+	failed      bool // systemd has given up on starting it
+	pid         int  // 0: not running
+	needsReload bool // its unit has changed on disk
 }
 
 func readRunedState() runedState {
-	out, _ := exec.Command("systemctl", "show", runedUnit, "-p", "NRestarts", "-p", "ActiveState").Output()
+	out, _ := exec.Command("systemctl", "show", runedUnit, "-p", "NRestarts", "-p", "ActiveState", "-p", "MainPID", "-p", "NeedDaemonReload").Output()
 	var s runedState
 	for _, line := range strings.Split(string(out), "\n") {
 		switch k, v, _ := strings.Cut(line, "="); k {
@@ -817,6 +843,10 @@ func readRunedState() runedState {
 			s.restarts, _ = strconv.Atoi(v)
 		case "ActiveState":
 			s.failed = v == "failed"
+		case "MainPID":
+			s.pid, _ = strconv.Atoi(v)
+		case "NeedDaemonReload":
+			s.needsReload = v == "yes"
 		}
 	}
 	return s

@@ -662,29 +662,41 @@ func latestTerminalUpgradeEvent(api *client.Client, since eventBaseline) string 
 // machine-friendly slug. Instance has status_message (prose) but no slug to
 // match on.
 func postRestartSweep(api *client.Client) {
-	sc := generated.NewServiceServiceClient(api.Conn())
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	resp, err := sc.ListServices(ctx, &generated.ListServicesRequest{Namespace: "*"})
-	if err != nil {
-		return
+	failed := failedServices(api)
+	if len(failed) > 0 {
+		fmt.Println("  waiting for services to come back ...")
 	}
-	for _, svc := range resp.GetServices() {
-		// Failed only: a service still Pending seconds after the restart is
-		// converging, not stranded, and telling the operator to restart it
-		// is wrong. Stalled instances roll up to a Failed service, which is
-		// how the volume case this exists for surfaces.
-		if svc.GetStatus() != generated.ServiceStatus_SERVICE_STATUS_FAILED {
-			continue
-		}
+	// Most come back by themselves: a start that the restart cut short is retried.
+	for wait := time.Minute; len(failed) > 0 && wait > 0; wait -= 5 * time.Second {
+		time.Sleep(5 * time.Second)
+		failed = failedServices(api)
+	}
+	for _, svc := range failed {
 		why := svc.GetStatusReason()
 		if why == "" {
 			why = svc.GetStatus().String()
 		}
 		ns, name := upgrade.SanitizeServerDetail(svc.GetNamespace()), upgrade.SanitizeServerDetail(svc.GetName())
-		fmt.Printf("  note: %s/%s is not running (%s) — re-arm it with: rune restart %s -n %s\n",
+		fmt.Printf("  note: %s/%s is not running (%s) — if it doesn't come back: rune restart %s -n %s\n",
 			ns, name, upgrade.SanitizeServerDetail(why), name, ns)
 	}
+}
+
+// failedServices leaves out the pending ones: seconds after the restart they are
+// converging, not stranded. A stalled instance makes its service fail.
+func failedServices(api *client.Client) (failed []*generated.Service) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := generated.NewServiceServiceClient(api.Conn()).ListServices(ctx, &generated.ListServicesRequest{Namespace: "*"})
+	if err != nil {
+		return nil
+	}
+	for _, svc := range resp.GetServices() {
+		if svc.GetStatus() == generated.ServiceStatus_SERVICE_STATUS_FAILED {
+			failed = append(failed, svc)
+		}
+	}
+	return failed
 }
 
 func upgradeClient(ctx context.Context, hc *http.Client, checksums upgrade.Checksums, target string) error {

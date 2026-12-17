@@ -80,6 +80,8 @@ func InstallApplier() error {
 // applier. The resume unit is only disabled, not stopped: it may be what is
 // running this.
 func disarm() error {
+	// systemd would go on listing one that failed, without its file.
+	_ = systemctl("reset-failed", UpgradePathUnit, UpgradeServiceUnit, UpgradeResumeUnit)
 	err := systemctl("disable", "--now", UpgradePathUnit)
 	if rerr := systemctl("disable", UpgradeResumeUnit); err == nil {
 		err = rerr
