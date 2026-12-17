@@ -5,6 +5,7 @@ service:
   labels:
     app: log-generator
   image: rune-log-generator:bash
+  imagePull: never # built on the server itself
   scale: 1
   env:
     LOG_INTERVAL: "500"

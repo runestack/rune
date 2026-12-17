@@ -6,7 +6,7 @@ docker:
   registries:
     # ECR: region-specific wildcard to cover any account in the region
     - name: ecr-prod
-      registry: "431256817404.dkr.ecr.eu-west-1.amazonaws.com"   # EDIT region
+      registry: "123456789012.dkr.ecr.eu-west-1.amazonaws.com"   # EDIT region
       auth:
         type: ecr
         region: eu-west-1                               # EDIT region

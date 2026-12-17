@@ -12,36 +12,39 @@
 # Watch progress:
 #   rune get service tb -n default
 #   rune logs tb --init-step format
-apiVersion: v1
-kind: Service
-metadata:
+service:
   name: tb
   namespace: default
-spec:
   image: ghcr.io/tigerbeetle/tigerbeetle:0.16.11
-  command: ["tigerbeetle"]
+  command: /tigerbeetle
   args:
     - "start"
     - "--addresses=0.0.0.0:3000"
     - "/data/0_0.tigerbeetle"
-  replicas: 1
+  scale: 1
+  # TigerBeetle needs io_uring, which Docker's default profile blocks. Only a
+  # token with the services.privileged permission may set this.
+  securityContext:
+    seccompProfile: { type: Unconfined }
   ports:
     - name: tb
-      containerPort: 3000
+      port: 3000
   volumes:
     - name: data
       mountPath: /data
       claimTemplate:
-        spec:
-          storageClassName: local
-          capacity: "1Gi"
+        storageClassName: local
+        accessMode: ReadWriteOnce
+        size: 2Gi
   initSteps:
     # Format a fresh data volume into a TigerBeetle ledger file.
     # Runs only on the first start of an instance whose data volume
     # has never been initialised for this service.
     - name: format
       image: ghcr.io/tigerbeetle/tigerbeetle:0.16.11
-      command: tigerbeetle
+      command: /tigerbeetle
+      securityContext:
+        seccompProfile: { type: Unconfined }
       args:
         - "format"
         - "--cluster=0"

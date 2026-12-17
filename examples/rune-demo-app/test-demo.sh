@@ -64,11 +64,8 @@ build_app() {
 deploy_service() {
     print_status "Deploying demo service..."
     
-    # Create namespace if it doesn't exist
-    rune namespace create demo 2>/dev/null || print_warning "Namespace 'demo' may already exist"
-    
     # Deploy the service
-    rune cast service.yaml || {
+    rune cast service.yaml -n demo --create-namespace || {
         print_error "Failed to deploy service"
         exit 1
     }
