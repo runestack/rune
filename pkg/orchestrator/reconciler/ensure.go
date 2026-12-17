@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -61,12 +62,7 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 	// lifetime (#84). The two need different reconcile identity models — slot
 	// matching vs. count-based — so dispatch here.
 	if serviceHasStableIdentity(service) {
-		// The stateful path only ever creates or replaces in-slot, so the
-		// old all-or-nothing gate is still the right shape for it.
-		if createsBlocked {
-			return nil
-		}
-		return r.ensureStatefulInstances(ctx, service, instanceData)
+		return r.ensureStatefulInstances(ctx, service, instanceData, createsBlocked)
 	}
 	return r.ensureStatelessInstances(ctx, service, instanceData, createsBlocked)
 }
@@ -76,7 +72,7 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 // instance by name: a compatible one is reconciled in place, an incompatible one
 // is deleted and recreated in the same slot, and a missing one is created. This
 // is the StatefulSet-style model where the name *is* the slot key.
-func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) error {
+func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, createsBlocked bool) error {
 	// One that can't be stopped is kept: it may still be writing to the volume
 	// its replacement would get.
 	r.reapStuckTerminating(ctx, service, instanceData, true)
@@ -85,38 +81,21 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 	})
 
 	views := r.classifyInstances(ctx, service, instanceData)
-	stale := r.pickStale(service, views, false)
+	stale := r.pickStale(service, views, createsBlocked)
+	var restarted []string
+	if createsBlocked {
+		restarted = r.restartedNames(ctx, service)
+	}
 
 	for i := 0; i < service.Scale; i++ {
 		// Generate instance name
 		instanceName := generateInstanceName(service, i)
-
-		// Check if this instance already exists and is compatible
-		var existingInstance *types.Instance
-		for j := range instanceData.Instances {
-			if instanceData.Instances[j].Name == instanceName {
-				if views[j].Class == instancectl.CompatOK {
-					existingInstance = &instanceData.Instances[j]
-					break
-				} else {
-					r.logger.Info("Instance incompatible, will recreate",
-						log.Str("service", service.Name),
-						log.Str("instance", instanceName),
-						log.Str("reason", views[j].Reason))
-					// Always remove the old instance from health monitoring
-					// (regardless of current service.Health configuration)
-					r.healthController.RemoveInstance(instanceData.Instances[j].ID)
-					// Delete the old instance
-					if err := r.instanceController.DeleteInstance(ctx, &instanceData.Instances[j]); err != nil {
-						r.logger.Error("Failed to delete old instance during recreation",
-							log.Str("instance", instanceData.Instances[j].ID),
-							log.Err(err))
-					}
-				}
-			}
+		if createsBlocked && !slices.Contains(restarted, instanceName) {
+			continue
 		}
 
-		if existingInstance != nil {
+		existingInstance, oldMayRun := r.slotHolder(ctx, service, instanceData, views, instanceName)
+		if existingInstance != nil && !(oldMayRun && neverStarted(existingInstance)) {
 			// Update existing instance
 			if err := r.reconcileExistingInstance(ctx, service, existingInstance); err != nil {
 				r.logger.Error("Failed to reconcile existing instance",
@@ -129,6 +108,10 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 		}
 
 		stale = nil // one change at a time
+		if oldMayRun {
+			r.logWaiting(service, instanceName)
+			continue
+		}
 		r.logger.Info("creating new instance", log.Json("instanceName", instanceName))
 		// Create a new instance — i is the per-replica slot ordinal.
 		if err := r.createNewInstance(ctx, service, instanceName, i); err != nil {
@@ -146,6 +129,67 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 	return nil
 }
 
+// slotHolder returns the compatible instance that holds a slot, if there is
+// one, and tears down any others. oldMayRun tells whether another container may
+// still be running for it.
+func (r *Reconciler) slotHolder(ctx context.Context, service *types.Service, data *ServiceInstanceData, views []instanceView, name string) (holder *types.Instance, oldMayRun bool) {
+	oldMayRun = orphanMayRun(service, data, name)
+	for j := range data.Instances {
+		inst := &data.Instances[j]
+		switch {
+		case inst.Name != name:
+		case views[j].Terminating:
+			oldMayRun = true
+		case views[j].Class == instancectl.CompatOK:
+			return inst, oldMayRun
+		default:
+			r.logger.Info("Instance incompatible, will recreate",
+				log.Str("service", service.Name),
+				log.Str("instance", name),
+				log.Str("reason", views[j].Reason))
+			// Always remove the old instance from health monitoring
+			// (regardless of current service.Health configuration)
+			r.healthController.RemoveInstance(inst.ID)
+			oldMayRun = r.retire(ctx, inst, true) || oldMayRun
+		}
+	}
+	return nil, oldMayRun
+}
+
+// retire tears down an instance that is to be replaced, and tells whether its
+// container may still be running.
+func (r *Reconciler) retire(ctx context.Context, inst *types.Instance, keepIfRunning bool) (mayRun bool) {
+	err := r.instanceController.RetireInstance(ctx, inst, keepIfRunning)
+	if err != nil {
+		r.logger.Error("Failed to retire instance",
+			log.Str("instance", inst.ID), log.Err(err))
+	}
+	return err != nil && inst.Status != types.InstanceStatusDeleted
+}
+
+// orphanMayRun tells whether a container may be running that has no instance
+// any more, and that a new instance of that name must not run beside. An empty
+// name stands for any. Housekeeping removes such containers.
+func orphanMayRun(service *types.Service, data *ServiceInstanceData, name string) bool {
+	container := service.Namespace + "-" + name // the runner lists them by container name
+	return data.Unknown || slices.ContainsFunc(data.OrphanedInstances, func(o *types.Instance) bool {
+		return mayBeRunning(o) && (name == "" || o.Name == name || strings.HasPrefix(o.Name, container+"-"))
+	})
+}
+
+// neverStarted is for an instance that the next reconcile may create a
+// container for.
+func neverStarted(inst *types.Instance) bool {
+	return inst.ContainerEverCreatedAt == nil &&
+		(inst.Status == types.InstanceStatusFailed || inst.Status == types.InstanceStatusStalled)
+}
+
+func (r *Reconciler) logWaiting(service *types.Service, instance string) {
+	r.logger.Info("Not creating an instance yet: the old container may still be running",
+		log.Str("service", service.Name),
+		log.Str("instance", instance))
+}
+
 // ensureStatelessInstances reconciles a service whose replicas have no stable
 // identity, through the update planner (RUNE-042 Phase 4).
 //
@@ -159,6 +203,11 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 // retirements), so there is no separate scale-down pass to fight the surge.
 func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, createsBlocked bool) error {
 	views := r.classifyInstances(ctx, service, instanceData)
+	// Two of its instances would share a volume or a port. The plan counts one
+	// that is being torn down as gone.
+	exclusive := !service.IsSurgeCapable()
+	oldMayRun := exclusive && (orphanMayRun(service, instanceData, "") ||
+		slices.ContainsFunc(views, func(v instanceView) bool { return v.Terminating }))
 	stale := r.pickStale(service, views, createsBlocked)
 	plan := planUpdate(updateInput{
 		Scale:          service.Scale,
@@ -176,7 +225,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	// 10s stop) ≈ two minutes of one of only four reconcile workers for a
 	// `recreate` deploy or a wide scale-down, during which this service
 	// creates nothing and other services wait. The per-instance
-	// DeleteInstance calls below then see Terminating and skip their own
+	// teardowns below then see Terminating and skip their own
 	// drains.
 	if len(plan.Retire) > 1 {
 		r.instanceController.WithdrawServiceInstances(ctx, service, plan.Retire)
@@ -189,10 +238,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		r.emitService(ctx, service, types.EventLevelInfo, eventInstanceRetired,
 			fmt.Sprintf("retired %s: %s", inst.Name, plan.Reason))
 		r.healthController.RemoveInstance(inst.ID)
-		if err := r.instanceController.DeleteInstance(ctx, inst); err != nil {
-			r.logger.Error("Failed to retire instance",
-				log.Str("instance", inst.ID), log.Err(err))
-		}
+		oldMayRun = r.retire(ctx, inst, exclusive) || oldMayRun
 	}
 
 	// 2. Repair broken instances — unbudgeted, because they serve nobody.
@@ -205,10 +251,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 			log.Str("service", service.Name),
 			log.Str("instance", inst.Name))
 		r.healthController.RemoveInstance(inst.ID)
-		if err := r.instanceController.DeleteInstance(ctx, inst); err != nil {
-			r.logger.Error("Failed to remove broken instance",
-				log.Str("instance", inst.ID), log.Err(err))
-		}
+		oldMayRun = r.retire(ctx, inst, exclusive) || oldMayRun
 	}
 
 	// 3. Reconcile the survivors in place (health monitoring, env drift,
@@ -218,7 +261,8 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	for i := range views {
 		inst := views[i].Instance
 		if retired[inst.ID] || views[i].Class == instancectl.CompatBroken ||
-			views[i].Terminating { // step 4 replaces it
+			views[i].Terminating || // step 4 replaces it
+			(oldMayRun && neverStarted(inst)) {
 			continue
 		}
 		if err := r.reconcileExistingInstance(ctx, service, inst); err != nil {
@@ -237,14 +281,29 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	//    binding); pass the running index so the field is populated
 	//    deterministically.
 	total := len(plan.Repair) + plan.Create
-	if createsBlocked && total > 0 {
+	// A replacement takes the name over, and with it the restart count. Looked
+	// up now, as a restart can have ended since this pass began.
+	var restarted []string
+	if total > 0 {
+		restarted = r.restartedNames(ctx, service)
+	}
+	if createsBlocked && total > len(restarted) {
 		r.logger.Info("Holding instance creation; dependencies not ready",
 			log.Str("service", service.Name),
-			log.Int("would_create", total))
+			log.Int("would_create", total-len(restarted)))
+		total = len(restarted)
+	}
+	if oldMayRun && total > 0 {
+		r.logWaiting(service, "")
 		total = 0
 	}
 	for i := 0; i < total; i++ {
-		instanceName := generateHashInstanceName(service, taken)
+		instanceName := ""
+		if len(restarted) > 0 {
+			instanceName, restarted = restarted[0], restarted[1:]
+		} else {
+			instanceName = generateHashInstanceName(service, taken)
+		}
 		taken[instanceName] = true
 		r.logger.Info("creating new instance", log.Json("instanceName", instanceName))
 		if err := r.createNewInstance(ctx, service, instanceName, len(taken)-1); err != nil {
@@ -259,7 +318,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	// 5. Finish teardowns that were abandoned mid-flight. Last, because each
 	//    can take as long as a container takes to stop, and the plan doesn't
 	//    count on these instances anyway.
-	r.reapStuckTerminating(ctx, service, instanceData, false)
+	r.reapStuckTerminating(ctx, service, instanceData, exclusive)
 
 	if stale != nil && total+len(plan.Retire) == 0 {
 		return r.replaceStale(ctx, service, stale, generateHashInstanceName(service, taken), stale.Instance.Ordinal)

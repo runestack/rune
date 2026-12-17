@@ -203,8 +203,8 @@ func (c *healthController) AddInstance(service *types.Service, instance *types.I
 	// UUID, so keying backoff purely on in-memory per-UUID state reset
 	// it to zero each cycle — a chronically failing probe restarted the
 	// slot every ~40s forever (the probed-services churn loop) instead
-	// of backing off. RestartInstance carries Metadata.RestartCount to
-	// the replacement, and the replacement's CreatedAt IS the moment of
+	// of backing off. The replacement takes over Metadata.RestartCount,
+	// and its CreatedAt IS the moment of
 	// that restart; restartInstanceWithBackoff forgives the history
 	// after healthBackoffResetWindow of stable running.
 	priorRestarts := 0

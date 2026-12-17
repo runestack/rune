@@ -282,7 +282,7 @@ func (c *Controller) republishLocalInstances(ctx context.Context) {
 	if publisher == nil || nodeID == "" {
 		return
 	}
-	running, err := c.CollectRunningInstances(ctx)
+	running, _, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		c.logger.Warn("republishLocalInstances: collectRunning failed", log.Err(err))
 		return
