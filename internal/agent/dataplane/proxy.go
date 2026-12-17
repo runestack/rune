@@ -112,8 +112,12 @@ func (pm *ProxyManager) Register(svc *types.Service) error {
 		}
 		proto := normalizeProtocol(p.Protocol)
 		key := listenerKey{serviceID: svc.ID, port: p.Port, protocol: proto}
+		if _, repeated := wantKeys[key]; repeated {
+			continue // the first port with this number wins
+		}
 		wantKeys[key] = struct{}{}
-		if _, exists := pm.listeners[key]; exists {
+		if ln, exists := pm.listeners[key]; exists {
+			ln.dial.Store(dialSpecOf(svc, p))
 			continue
 		}
 		ln, err := pm.openListener(svc, p, proto, bindIP)
@@ -187,7 +191,7 @@ func (pm *ProxyManager) Snapshot() []ListenerSummary {
 		out = append(out, ListenerSummary{
 			ServiceID:  k.serviceID,
 			Port:       k.port,
-			TargetPort: ln.targetPort,
+			TargetPort: types.Endpoint{}.TargetPortFor(ln.dial.Load().port),
 			Protocol:   k.protocol,
 			Addr:       ln.addr,
 			Active:     ln.activeConns(),
@@ -227,24 +231,9 @@ func (pm *ProxyManager) bindIPFor(svc *types.Service) (net.IP, error) {
 // openListener binds the socket and starts the accept goroutine.
 func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, proto string, bindIP net.IP) (*listener, error) {
 	addr := net.JoinHostPort(bindIP.String(), strconv.Itoa(p.Port))
-	pref := ""
-	if svc.Discovery != nil {
-		pref = svc.Discovery.LocalityPreference
-	}
 	localNode := ""
 	if pm.cfg.Node != nil {
 		localNode = pm.cfg.Node.NodeID()
-	}
-
-	// An unset TargetPort means "same as the service port" (Kubernetes
-	// semantics). Without this default a multi-port service whose
-	// ports omit targetPort left every listener with targetPort 0, so
-	// endpointPort() fell through to the endpoint's single advertised
-	// port (the primary) — e.g. flo's 9001/9002 VIP listeners all
-	// dialled the container's 9000.
-	targetPort := p.TargetPort
-	if targetPort == 0 {
-		targetPort = p.Port
 	}
 
 	l := &listener{
@@ -252,18 +241,17 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		serviceID:   svc.ID,
 		service:     metaOf(svc).ident,
 		servicePort: p.Port,
-		targetPort:  targetPort,
 		addr:        addr,
 		log:         pm.cfg.Logger.WithComponent("proxy"),
 		cache:       pm.cache,
 		metrics:     pm.metrics,
 		fresh:       pm.fresh,
 		eval:        pm.eval,
-		pref:        pref,
 		localNode:   localNode,
 		drain:       pm.cfg.DrainTimeout,
 		stop:        make(chan struct{}),
 	}
+	l.dial.Store(dialSpecOf(svc, p))
 	if proto == "udp" {
 		pc, err := net.ListenPacket("udp", addr)
 		if err != nil {
@@ -287,6 +275,21 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		log.Str("protocol", proto),
 	)
 	return l, nil
+}
+
+// dialSpec is what a listener needs from the spec to choose where a
+// connection goes. It can change while the listener stays open.
+type dialSpec struct {
+	port types.ServicePort
+	pref string // locality preference
+}
+
+func dialSpecOf(svc *types.Service, p types.ServicePort) *dialSpec {
+	d := &dialSpec{port: p}
+	if svc.Discovery != nil {
+		d.pref = svc.Discovery.LocalityPreference
+	}
+	return d
 }
 
 func normalizeProtocol(p string) string {
@@ -322,14 +325,13 @@ type listener struct {
 	serviceID   string
 	service     types.NamespacedName // labels its metrics
 	servicePort int
-	targetPort  int
+	dial        atomic.Pointer[dialSpec]
 	addr        string
 	log         log.Logger
 	cache       *Cache
 	metrics     *Metrics
 	fresh       freshFn
 	eval        policyEvalFn
-	pref        string
 	localNode   string
 	drain       time.Duration
 
@@ -442,13 +444,14 @@ func (l *listener) handleTCP(client net.Conn) {
 		l.metrics.incTotal(l.service, "tcp", "no_endpoints")
 		return
 	}
-	ep, picked := selectEndpoint(healthy, l.pref, l.localNode)
+	dial := l.dial.Load()
+	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode)
 	if !picked {
 		l.metrics.incTotal(l.service, "tcp", "no_local_endpoint")
 		return
 	}
 
-	target := net.JoinHostPort(ep.IP, strconv.Itoa(l.endpointPort(ep)))
+	target := net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port)))
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	upstream, err := dialer.Dial("tcp", target)
 	if err != nil {
@@ -476,18 +479,6 @@ func (l *listener) deniedBy(res policy.Result) string {
 		return res.PolicyOwner.Name
 	}
 	return l.service.Name
-}
-
-// endpointPort returns the port to dial on the upstream. We prefer
-// the listener's configured TargetPort (Service spec) when present
-// because the endpoint set may carry the service-port not the
-// container-port for legacy callers; otherwise fall back to the
-// endpoint's own Port.
-func (l *listener) endpointPort(ep types.Endpoint) int {
-	if l.targetPort > 0 {
-		return l.targetPort
-	}
-	return ep.Port
 }
 
 // pipe shuttles bytes both directions until either side closes. Each
@@ -592,12 +583,13 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 		l.metrics.incTotal(l.service, "udp", "no_endpoints")
 		return
 	}
-	ep, picked := selectEndpoint(healthy, l.pref, l.localNode)
+	dial := l.dial.Load()
+	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode)
 	if !picked {
 		l.metrics.incTotal(l.service, "udp", "no_local_endpoint")
 		return
 	}
-	target := net.JoinHostPort(ep.IP, strconv.Itoa(l.endpointPort(ep)))
+	target := net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port)))
 	upstream, err := net.Dial("udp", target)
 	if err != nil {
 		l.metrics.incTotal(l.service, "udp", "dial_failed")
