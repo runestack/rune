@@ -94,29 +94,7 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 			continue
 		}
 
-		// Check if this instance already exists and is compatible
-		var existingInstance *types.Instance
-		oldMayRun := orphanMayRun(service, instanceData, instanceName)
-		for j := range instanceData.Instances {
-			if instanceData.Instances[j].Name == instanceName {
-				if views[j].Terminating {
-					oldMayRun = true
-				} else if views[j].Class == instancectl.CompatOK {
-					existingInstance = &instanceData.Instances[j]
-					break
-				} else {
-					r.logger.Info("Instance incompatible, will recreate",
-						log.Str("service", service.Name),
-						log.Str("instance", instanceName),
-						log.Str("reason", views[j].Reason))
-					// Always remove the old instance from health monitoring
-					// (regardless of current service.Health configuration)
-					r.healthController.RemoveInstance(instanceData.Instances[j].ID)
-					oldMayRun = r.retire(ctx, &instanceData.Instances[j], true) || oldMayRun
-				}
-			}
-		}
-
+		existingInstance, oldMayRun := r.slotHolder(ctx, service, instanceData, views, instanceName)
 		if existingInstance != nil && !(oldMayRun && neverStarted(existingInstance)) {
 			// Update existing instance
 			if err := r.reconcileExistingInstance(ctx, service, existingInstance); err != nil {
@@ -149,6 +127,33 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 		return r.replaceStale(ctx, service, stale, stale.Instance.Name, slotOf(service, stale.Instance))
 	}
 	return nil
+}
+
+// slotHolder returns the compatible instance that holds a slot, if there is
+// one, and tears down any others. oldMayRun tells whether another container may
+// still be running for it.
+func (r *Reconciler) slotHolder(ctx context.Context, service *types.Service, data *ServiceInstanceData, views []instanceView, name string) (holder *types.Instance, oldMayRun bool) {
+	oldMayRun = orphanMayRun(service, data, name)
+	for j := range data.Instances {
+		inst := &data.Instances[j]
+		switch {
+		case inst.Name != name:
+		case views[j].Terminating:
+			oldMayRun = true
+		case views[j].Class == instancectl.CompatOK:
+			return inst, oldMayRun
+		default:
+			r.logger.Info("Instance incompatible, will recreate",
+				log.Str("service", service.Name),
+				log.Str("instance", name),
+				log.Str("reason", views[j].Reason))
+			// Always remove the old instance from health monitoring
+			// (regardless of current service.Health configuration)
+			r.healthController.RemoveInstance(inst.ID)
+			oldMayRun = r.retire(ctx, inst, true) || oldMayRun
+		}
+	}
+	return nil, oldMayRun
 }
 
 // retire tears down an instance that is to be replaced, and tells whether its
