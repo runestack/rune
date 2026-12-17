@@ -36,7 +36,7 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	if err != nil {
 		return err
 	}
-	target, why, err := pickRollbackTarget(releaseRevisions(current, history), toRevision)
+	target, why, err := pickRollbackTarget(releaseRevisions(current, history), current.Revision, toRevision)
 	if err != nil {
 		return fmt.Errorf("cannot roll back %s/%s: %w", namespace, name, err)
 	}
@@ -112,11 +112,11 @@ func secretNotes(secrets map[string]*types.Secret, revision int) ([]string, erro
 			return nil, err
 		}
 		if len(outside) == 0 {
-			restored = append(restored, s.Name)
+			restored = append(restored, key.String())
 			continue
 		}
 		slices.Sort(outside)
-		current = append(current, fmt.Sprintf("%s (from %s)", s.Name, strings.Join(slices.Compact(outside), ", ")))
+		current = append(current, fmt.Sprintf("%s (from %s)", key, strings.Join(slices.Compact(outside), ", ")))
 	}
 	slices.Sort(restored)
 	slices.Sort(current)
@@ -194,16 +194,20 @@ type releaseRevision struct {
 }
 
 // releaseRevisions groups history, newest first, by revision.
+//
+// Servers up to dev.149 could give two casts the same revision when they
+// overlapped. Each cast starts with a pending record, so for such a revision
+// this keeps the newest cast's records and leaves the older one's out.
 func releaseRevisions(current *types.Release, history []*types.Release) []releaseRevision {
 	var revs []releaseRevision
 	for _, rec := range sincePurge(current, history) {
-		if rec.Revision > current.Revision {
-			continue
-		}
 		if len(revs) == 0 || revs[len(revs)-1].number != rec.Revision {
 			revs = append(revs, releaseRevision{number: rec.Revision, final: rec})
 		}
 		rev := &revs[len(revs)-1]
+		if rev.intent != nil && rev.intent.Status == types.ReleaseStatusPending {
+			continue
+		}
 		rev.intent = rec
 		rev.deployed = rev.deployed || rec.Status == types.ReleaseStatusDeployed
 	}
@@ -215,73 +219,73 @@ func releaseRevisions(current *types.Release, history []*types.Release) []releas
 //
 // All of a release's records carry its creation time, except on servers up to
 // dev.149, which kept it only on revision 1; later servers carry that gap
-// forward. So without one, this goes back through the records in the order they
-// were written until the revision rises, or revision 1 was created twice.
+// forward. So without one, this takes it from the newest record that has it,
+// which is revision 1 of the current release, and keeps what was written since.
 func sincePurge(current *types.Release, history []*types.Release) []*types.Release {
-	var mine []*types.Release
-	if !current.CreatedAt.IsZero() {
+	mine := func(rec *types.Release) bool { return rec.CreatedAt.Equal(current.CreatedAt) }
+	if current.CreatedAt.IsZero() {
+		var first types.Release
 		for _, rec := range history {
-			if rec.CreatedAt.Equal(current.CreatedAt) {
-				mine = append(mine, rec)
+			if !rec.CreatedAt.IsZero() && rec.UpdatedAt.After(first.UpdatedAt) {
+				first = *rec
 			}
 		}
-		return mine
+		mine = func(rec *types.Release) bool { return !rec.UpdatedAt.Before(first.CreatedAt) }
 	}
-	written := slices.Clone(history)
-	slices.SortStableFunc(written, func(a, b *types.Release) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
-	var created time.Time
-	for _, rec := range written {
-		if len(mine) > 0 && rec.Revision > mine[len(mine)-1].Revision {
-			break
+	var out []*types.Release
+	for _, rec := range history {
+		if mine(rec) {
+			out = append(out, rec)
 		}
-		if !rec.CreatedAt.IsZero() {
-			if !created.IsZero() && !rec.CreatedAt.Equal(created) {
-				break
-			}
-			created = rec.CreatedAt
-		}
-		mine = append(mine, rec)
 	}
-	return mine
+	return out
 }
 
 // pickRollbackTarget returns the revision to roll back to and why. With to 0 it
 // is the last one deployed before the current revision, or, if that is itself a
 // rollback, before the revision it restored: otherwise a second rollback would
 // return to the version the first one left.
-func pickRollbackTarget(revs []releaseRevision, to int) (releaseRevision, string, error) {
-	if len(revs) == 0 {
-		return releaseRevision{}, "", fmt.Errorf("it has no revision history")
+func pickRollbackTarget(revs []releaseRevision, current, to int) (releaseRevision, string, error) {
+	find := func(number int) int {
+		return slices.IndexFunc(revs, func(rev releaseRevision) bool { return rev.number == number })
 	}
 	if to != 0 {
-		for _, rev := range revs {
-			if rev.number != to {
-				continue
-			}
-			if !rev.deployed {
-				return rev, "chosen with --to; it never finished deploying", nil
-			}
-			return rev, "chosen with --to", nil
+		i := find(to)
+		if i < 0 {
+			return releaseRevision{}, "", fmt.Errorf("revision %d is not in its history", to)
 		}
-		return releaseRevision{}, "", fmt.Errorf("revision %d is not in its history", to)
+		if !revs[i].deployed {
+			return revs[i], "chosen with --to; it never finished deploying", nil
+		}
+		return revs[i], "chosen with --to", nil
 	}
 
-	current := revs[0]
-	switch current.final.Status {
-	case types.ReleaseStatusUninstalled, types.ReleaseStatusUninstalling:
-		return releaseRevision{}, "", fmt.Errorf("it is %s; pass --to with the revision to install again", current.final.Status)
+	i := find(current)
+	if i < 0 {
+		return releaseRevision{}, "", fmt.Errorf("its current revision %d is not in its history", current)
 	}
-	if current.final.RollbackOf == 0 {
-		if err := checkNotARepeat(revs); err != nil {
-			return releaseRevision{}, "", err
-		}
+	revs = revs[i:]
+	switch status := revs[0].final.Status; status {
+	case types.ReleaseStatusUninstalled, types.ReleaseStatusUninstalling:
+		return releaseRevision{}, "", fmt.Errorf("it is %s; pass --to with the revision to install again", status)
 	}
 	from := restoredFrom(revs)
+	if err := checkNotARepeat(revs, from); err != nil {
+		return releaseRevision{}, "", err
+	}
 	basis := fmt.Sprintf("revision %d", revs[from].number)
 	if from > 0 {
-		basis += fmt.Sprintf(", which revision %d restored", current.number)
+		basis += fmt.Sprintf(", which revision %d restored", current)
 	}
 	target, ok := lastDifferent(revs, from)
+	if restored := revs[0].final.RollbackOf; restored != 0 && !revs[0].deployed {
+		further := "There is nothing further back"
+		if ok {
+			further = fmt.Sprintf("To go further back, pass --to %d", target.number)
+		}
+		return releaseRevision{}, "", fmt.Errorf("revision %d was a rollback to revision %d that didn't finish.\n"+
+			"To try it again, pass --to %d. %s", current, restored, restored, further)
+	}
 	if !ok {
 		return releaseRevision{}, "", fmt.Errorf("nothing different was deployed before %s", basis)
 	}
@@ -311,18 +315,18 @@ func lastDifferent(revs []releaseRevision, from int) (releaseRevision, bool) {
 	return releaseRevision{}, false
 }
 
-// checkNotARepeat returns an error if the current revision may be a rollback
-// that wasn't recorded as one, because an older server or CLI made it, and that
-// would change where to go back to.
-func checkNotARepeat(revs []releaseRevision) error {
-	oldest := 0
-	for i := range revs {
+// checkNotARepeat returns an error if revs[from] may be a rollback that wasn't
+// recorded as one, because an older server or CLI made it, and that would
+// change where to go back to.
+func checkNotARepeat(revs []releaseRevision, from int) error {
+	oldest := from
+	for i := from; i < len(revs); i++ {
 		if revs[i].deployed && sameContents(revs[i], revs[0]) {
 			oldest = i
 		}
 	}
-	before, ok := lastDifferent(revs, 0)
-	if oldest == 0 || !ok {
+	before, ok := lastDifferent(revs, from)
+	if oldest == from || !ok {
 		return nil
 	}
 	ifRollback := "there is nothing to go back to"
@@ -333,7 +337,7 @@ func checkNotARepeat(revs []releaseRevision) error {
 		ifRollback = fmt.Sprintf("pass --to %d", earlier.number)
 	}
 	return fmt.Errorf("revision %d has the same contents as revision %d, and isn't recorded as a rollback.\n"+
-		"If it was one, %s. If not, pass --to %d", revs[0].number, revs[oldest].number, ifRollback, before.number)
+		"If it was one, %s. If not, pass --to %d", revs[from].number, revs[oldest].number, ifRollback, before.number)
 }
 
 func sameContents(a, b releaseRevision) bool {

@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -323,9 +324,13 @@ func renderReleaseHistory(revs []*types.Release, format string) error {
 		return writeYAML(releaseListView(revs))
 	case "", "table":
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "REVISION\tSTATUS\tRESOURCES\tUPDATED")
+		fmt.Fprintln(w, "REVISION\tSTATUS\tRESOURCES\tUPDATED\tROLLBACK OF")
 		for _, r := range revs {
-			fmt.Fprintf(w, "%d\t%s\t%d\t%s\n", r.Revision, r.Status, len(r.Owns), formatTime(r.UpdatedAt))
+			rollbackOf := "-"
+			if r.RollbackOf != 0 {
+				rollbackOf = strconv.Itoa(r.RollbackOf)
+			}
+			fmt.Fprintf(w, "%d\t%s\t%d\t%s\t%s\n", r.Revision, r.Status, len(r.Owns), formatTime(r.UpdatedAt), rollbackOf)
 		}
 		return w.Flush()
 	default:
@@ -367,6 +372,7 @@ func releaseView(rel *types.Release) map[string]interface{} {
 		"name":       rel.Name,
 		"status":     rel.Status,
 		"revision":   rel.Revision,
+		"rollbackOf": rel.RollbackOf,
 		"source":     rel.Source,
 		"owns":       rel.Owns,
 		"references": rel.References,

@@ -246,6 +246,13 @@ func rollbackAfterFailedCast(c rollbackCase) {
 		"--set", "scale=1", "--set", "image=127.0.0.1:1/none:1")
 	c.rollback()
 	c.live("one")
+
+	if res := c.cli.Run(c.T, "release", "rollback", c.release, "--to", "2"); res.ExitCode == 0 {
+		c.Fatalf("rollback to an image that can't be pulled succeeded:\n%s", res.Stdout)
+	}
+	c.refused("To try it again, pass --to 2. To go further back, pass --to 1")
+	c.rollback("--to", "1")
+	c.live("one")
 }
 
 func rollbackAfterCastingOldAgain(c rollbackCase) {
@@ -273,8 +280,8 @@ func rollbackSaysWhatSecretsGet(c rollbackCase) {
 
 	out := c.cli.MustRun(c.T, "release", "rollback", c.release).Stdout
 	for _, want := range []string{
-		"These secrets go back to their contents at revision 1: own",
-		"use their current values: url (from default/base)",
+		"These secrets go back to their contents at revision 1: default/own",
+		"use their current values: default/url (from default/base)",
 	} {
 		if !strings.Contains(out, want) {
 			c.Errorf("rollback said:\n%s\nwant it to say %q", out, want)

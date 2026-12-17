@@ -64,9 +64,17 @@ func TestPickRollbackTarget(t *testing.T) {
 			history: history(rollbackOf(4, rev(6, ok, "B")), rev(5, ok, "D"), rollbackOf(2, rev(4, ok, "B")),
 				rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
 		"after a failed rollback": {
-			history: history(rollbackOf(2, rev(4, failed, "B")), rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
-		"a rollback to a later repeat": {
-			history: history(rollbackOf(3, rev(5, ok, "A")), rev(4, ok, "C"), rev(3, ok, "A"), rev(2, ok, "B"), rev(1, ok, "A")), want: 2},
+			history: history(rollbackOf(2, rev(4, failed, "B")), rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")),
+			err: "revision 4 was a rollback to revision 2 that didn't finish.\n" +
+				"To try it again, pass --to 2. To go further back, pass --to 1"},
+		"after a failed rollback to the first": {
+			history: history(rollbackOf(1, rev(3, failed, "A")), rev(2, ok, "B"), rev(1, ok, "A")),
+			err:     "pass --to 1. There is nothing further back"},
+		"restored one may be a rollback": {
+			history: history(rollbackOf(4, rev(6, ok, "B")), rev(5, ok, "D"), rev(4, ok, "B"), rev(3, ok, "C"),
+				rev(2, ok, "B"), rev(1, ok, "A")),
+			err: "revision 4 has the same contents as revision 2, and isn't recorded as a rollback.\n" +
+				"If it was one, pass --to 1. If not, pass --to 3"},
 		"before a rollback": {
 			history: history(rev(4, ok, "C"), rollbackOf(1, rev(3, ok, "A")), rev(2, ok, "B"), rev(1, ok, "A")), want: 3},
 		"nothing before the restored one": {
@@ -92,11 +100,14 @@ func TestPickRollbackTarget(t *testing.T) {
 		"explicit, failed":           {history: rev(1, failed, "A"), to: 1, want: 1, why: "chosen with --to; it never finished deploying"},
 		"explicit, unknown":          {history: rev(1, ok, "A"), to: 7, err: "revision 7 is not in its history"},
 		"explicit, negative":         {history: rev(1, ok, "A"), to: -1, err: "revision -1 is not in its history"},
-		"no history":                 {err: "no revision history"},
+		"no history":                 {err: "its current revision 1 is not in its history"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			current := &types.Release{Revision: 9, CreatedAt: releaseCreated}
-			got, why, err := pickRollbackTarget(releaseRevisions(current, tc.history), tc.to)
+			current := &types.Release{Revision: 1, CreatedAt: releaseCreated}
+			if len(tc.history) > 0 {
+				current = tc.history[0]
+			}
+			got, why, err := pickRollbackTarget(releaseRevisions(current, tc.history), current.Revision, tc.to)
 			if tc.err != "" {
 				require.ErrorContains(t, err, tc.err)
 				return
@@ -175,6 +186,56 @@ func TestReleaseRevisions_WithoutCreationTimes(t *testing.T) {
 	}
 }
 
+// Servers up to dev.149 had no lock: a slow detached cast that failed after a
+// newer one had deployed put the release back at its own, lower revision.
+func TestReleaseRevisions_AfterOverlappingCasts(t *testing.T) {
+	const pending, ok, failed = types.ReleaseStatusPending, types.ReleaseStatusDeployed, types.ReleaseStatusFailed
+	var recs []*types.Release // oldest first
+	add := func(revision int, status types.ReleaseStatus, contents string) *types.Release {
+		rec := &types.Release{Revision: revision, Status: status, RenderedDigest: contents,
+			UpdatedAt: releaseCreated.Add(time.Duration(len(recs)) * time.Minute)}
+		if revision == 1 {
+			rec.CreatedAt = releaseCreated
+		}
+		recs = append(recs, rec)
+		return rec
+	}
+	pick := func(current *types.Release, to int) releaseRevision {
+		t.Helper()
+		listed := slices.Clone(recs)
+		slices.Reverse(listed)
+		slices.SortStableFunc(listed, func(a, b *types.Release) int { return b.Revision - a.Revision })
+		got, _, err := pickRollbackTarget(releaseRevisions(current, listed), current.Revision, to)
+		require.NoError(t, err)
+		return got
+	}
+
+	add(1, pending, "A")
+	add(1, ok, "A")
+	add(2, pending, "B")
+	add(2, ok, "B")
+	add(3, pending, "slow")
+	add(4, pending, "fix")
+	add(4, ok, "fix")
+	current := add(3, failed, "slow")
+	require.Equal(t, 2, pick(current, 0).number)
+	require.Equal(t, "fix", pick(current, 4).final.RenderedDigest)
+
+	// The next cast reuses revision 4.
+	intent := add(4, pending, "next")
+	current = add(4, failed, "next")
+	require.Equal(t, 2, pick(current, 0).number)
+	reused := pick(current, 4)
+	require.Same(t, current, reused.final)
+	require.Same(t, intent, reused.intent)
+	require.False(t, reused.deployed, "only the older cast deployed")
+
+	// The slow cast can also deploy late, over the newer one.
+	recs = recs[:7]
+	current = add(3, ok, "slow")
+	require.Equal(t, 2, pick(current, 0).number)
+}
+
 func TestSecretNotes(t *testing.T) {
 	secrets := map[string]*types.Secret{}
 	for name, value := range map[string]string{
@@ -188,9 +249,9 @@ func TestSecretNotes(t *testing.T) {
 	notes, err := secretNotes(secrets, 3)
 	require.NoError(t, err)
 	require.Equal(t, []string{
-		"These secrets go back to their contents at revision 3: inside, plain",
+		"These secrets go back to their contents at revision 3: default/inside, default/plain",
 		"These secrets are built from others outside the release, and use their current values: " +
-			"deep (from default/base, infra/host), url (from default/base, infra/host)",
+			"default/deep (from default/base, infra/host), default/url (from default/base, infra/host)",
 	}, notes)
 
 	notes, err = secretNotes(nil, 3)
