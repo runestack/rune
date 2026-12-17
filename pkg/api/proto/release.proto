@@ -70,6 +70,10 @@ message Release {
   // rollback_of is the revision this one restored, or 0 if it isn't a rollback.
   // Without it the next rollback would return to the version this one left.
   int32 rollback_of = 15;
+  // keep_volumes reports that an uninstall of this release keeps its volumes.
+  // Absent from servers whose uninstall doesn't keep the volumes that services
+  // make from a claimTemplate.
+  optional bool keep_volumes = 17;
 }
 
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()
@@ -194,7 +198,10 @@ message HistoryResponse {
 message DeleteReleaseRequest {
   string name = 1;
   string namespace = 2;
-  // keep_volumes overrides reclaim to retain volume data on uninstall.
+  // keep_volumes leaves every volume of the release, whatever its reclaim
+  // policy. The answer's details name them, each as "<namespace>/<name>" or
+  // "<namespace>/<name> <reclaim policy>". Its message warns about those that
+  // are gone or may be, or that need attention before the next cast.
   bool keep_volumes = 3;
   // purge removes the tombstone record entirely instead of soft-marking it.
   bool purge = 4;

@@ -1,6 +1,7 @@
 package types
 
 import (
+	"slices"
 	"time"
 )
 
@@ -29,7 +30,10 @@ type FinalizerType string
 
 const (
 	// Resource cleanup finalizers
-	FinalizerTypeVolumeCleanup  FinalizerType = "volume-cleanup"
+	FinalizerTypeVolumeCleanup FinalizerType = "volume-cleanup"
+	// FinalizerTypeVolumeRelease takes the place of volume-cleanup if the
+	// volumes are to be kept: it only unbinds them.
+	FinalizerTypeVolumeRelease  FinalizerType = "volume-release"
 	FinalizerTypeNetworkCleanup FinalizerType = "network-cleanup"
 	FinalizerTypeSecretCleanup  FinalizerType = "secret-cleanup"
 	FinalizerTypeConfigCleanup  FinalizerType = "config-cleanup"
@@ -166,6 +170,10 @@ type DeletionRequest struct {
 	// already being deleted. Rejected for a service that is not.
 	AbandonFinalizers bool `json:"abandon_finalizers,omitempty"`
 
+	// KeepVolumes leaves the volumes the service made from a claimTemplate, with
+	// their data, whatever their reclaim policy says.
+	KeepVolumes bool `json:"keep_volumes,omitempty"`
+
 	// Precondition, when set, must accept the service as stored for it to be
 	// marked for deletion. It runs inside the write that marks it, so it also
 	// sees a change made since the caller read the service; its error aborts
@@ -197,4 +205,21 @@ type DeletionResponse struct {
 	// AlreadyDeleting reports that the service was already marked for
 	// deletion when this request reached it, so this request started nothing.
 	AlreadyDeleting bool `json:"already_deleting,omitempty"`
+
+	// VolumesAtRisk reports that KeepVolumes came when the teardown may
+	// already have deleted the service's volumes, or be doing so. If Finalizers
+	// has no volume-release, an earlier request may have kept them.
+	VolumesAtRisk bool `json:"volumes_at_risk,omitempty"`
+}
+
+// VolumesPastKeeping reports whether the teardown of s may already have deleted
+// the volumes s made from a claimTemplate, or be doing so. It is certain not to
+// only while volume-cleanup isn't the next step: the reconciler runs one step
+// per read of the record.
+func VolumesPastKeeping(s *Service) bool {
+	if s.Metadata == nil || s.Metadata.DeletionTimestamp == nil || !s.HasClaimTemplateVolume() {
+		return false
+	}
+	steps := s.Metadata.Finalizers
+	return !slices.Contains(steps, FinalizerTypeVolumeRelease) && slices.Index(steps, FinalizerTypeVolumeCleanup) <= 0
 }

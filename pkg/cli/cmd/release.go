@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -189,7 +190,8 @@ reverse dependency order, then keeps a soft 'uninstalled' tombstone record by
 default (Decision D4) so the release stays visible in 'release list --all' and
 can be reinstalled or rolled back.
 
-  --keep-volumes  retain volume data instead of reclaiming it
+  --keep-volumes  keep all volumes and their data, whatever their reclaimPolicy.
+                  Casting the release again uses them again
   --purge         remove the release record entirely (forget it)
 
 Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
@@ -209,7 +211,8 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 				return err
 			}
 			defer api.Close()
-			if err := client.NewReleaseClient(api).DeleteRelease(ns, name, keepVolumes, purge); err != nil {
+			kept, err := client.NewReleaseClient(api).DeleteRelease(ns, name, keepVolumes, purge)
+			if err != nil {
 				return err
 			}
 			if purge {
@@ -217,14 +220,40 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 			} else {
 				fmt.Printf("Release %s/%s uninstalled (tombstone retained; use --purge to forget)\n", ns, name)
 			}
+			printKeptVolumes(os.Stdout, name, kept, keepVolumes)
 			return nil
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
-	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Retain volume data instead of reclaiming it")
+	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Keep all volumes and their data, whatever their reclaimPolicy")
 	cmd.Flags().BoolVar(&purge, "purge", false, "Remove the release record entirely")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm destructive operation")
 	return cmd
+}
+
+func printKeptVolumes(out io.Writer, release string, kept client.KeptVolumes, asked bool) {
+	if kept.Warning != "" {
+		fmt.Fprintf(out, "⚠ %s\n", kept.Warning)
+	}
+	if len(kept.Volumes) == 0 {
+		return
+	}
+	if !asked {
+		fmt.Fprintln(out, "An earlier delete of this release didn't finish, and was asked to keep the volumes, so this one kept them too.")
+	}
+	fmt.Fprintf(out, "Kept these volumes and their data. Casting release %s again uses them again:\n", release)
+	deletes := false
+	for _, v := range kept.Volumes {
+		policy := v.ReclaimPolicy
+		if policy == "" {
+			policy = types.ReclaimPolicyRetain
+		}
+		deletes = deletes || policy == types.ReclaimPolicyDelete
+		fmt.Fprintf(out, "  - %s/%s (reclaimPolicy: %s)\n", v.Namespace, v.Name, policy)
+	}
+	if deletes {
+		fmt.Fprintf(out, "Those with reclaimPolicy: delete lose their data when you delete them with 'rune volume delete', or when you cast the release again and then delete it without --keep-volumes.\n")
+	}
 }
 
 // --- rollback (wired to the server stub) ---

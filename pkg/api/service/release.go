@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -224,9 +225,21 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 	if req == nil || req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
+	out := &generated.Status{Code: int32(codes.OK)}
+	unlisted := false
 	err := s.ctl.Uninstall(ctx, req.Namespace, req.Name, releasectl.UninstallOptions{
 		KeepVolumes: req.GetKeepVolumes(),
 		Purge:       req.GetPurge(),
+		OnKept: func(kept releasectl.KeptVolumes) {
+			for _, v := range kept.Volumes {
+				if neverProvisioned(v) {
+					continue
+				}
+				out.Details = append(out.Details, strings.TrimSpace(v.Namespace+"/"+v.Name+" "+string(v.ReclaimPolicy)))
+			}
+			out.Message = keptVolumesWarning(kept)
+			unlisted = len(kept.Unknown) > 0
+		},
 	})
 	if err != nil {
 		if authz.IsDenied(err) {
@@ -240,7 +253,52 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		}
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}
-	return &generated.Status{Code: int32(codes.OK)}, nil
+	if unlisted {
+		return nil, status.Error(codes.Internal, "the release was deleted, but not everything about its volumes is known. "+out.Message)
+	}
+	return out, nil
+}
+
+// neverProvisioned reports whether v has no storage, and so no data.
+func neverProvisioned(v *types.Volume) bool {
+	return v.Handle == "" && (v.Status == types.VolumeStatusFailed || v.Status == types.VolumeStatusStalled)
+}
+
+// keptVolumesWarning says what an uninstall with keep_volumes could not keep, or
+// does not know.
+func keptVolumesWarning(kept releasectl.KeptVolumes) string {
+	names := func(refs []types.OwnerRef) string {
+		var out []string
+		for _, ref := range refs {
+			out = append(out, ref.Namespace+"/"+ref.Name)
+		}
+		return strings.Join(out, ", ")
+	}
+	var out []string
+	if kept.TooLate {
+		out = append(out, "This release had already been deleted, and not by a delete that is known to have kept its volumes, so they may be gone. 'rune volume list' shows what is left once its services are gone.")
+	}
+	if len(kept.AtRisk) > 0 {
+		out = append(out, "These services were gone or being deleted before, so any volumes they had made from a claimTemplate may be gone too: "+
+			names(kept.AtRisk)+". 'rune volume list' shows what is left once the services are gone.")
+	}
+	if len(kept.Missing) > 0 {
+		out = append(out, "These volumes were already gone: "+names(kept.Missing)+".")
+	}
+	if len(kept.Unknown) > 0 {
+		out = append(out, "The volumes in these namespaces could not be listed, so check them with 'rune volume list': "+strings.Join(kept.Unknown, ", ")+".")
+	}
+	var empty []string
+	for _, v := range kept.Volumes {
+		if neverProvisioned(v) {
+			empty = append(empty, v.Namespace+"/"+v.Name)
+		}
+	}
+	if len(empty) > 0 {
+		out = append(out, "Creating the storage of these volumes had failed, so they hold no data: "+strings.Join(empty, ", ")+
+			". Delete them with 'rune volume delete' before casting the release again, or it fails on them.")
+	}
+	return strings.Join(out, " ")
 }
 
 // Rollback rolls a release forward to a prior revision.
@@ -435,6 +493,7 @@ func toProtoRelease(r *types.Release) *generated.Release {
 		UpdatedAt:      r.UpdatedAt.Format(time.RFC3339),
 	}
 	out.HasValues = len(r.Values) > 0
+	out.KeepVolumes = &r.KeepVolumes
 	for _, ref := range r.Owns {
 		out.Owns = append(out.Owns, toProtoOwnerRef(ref))
 	}

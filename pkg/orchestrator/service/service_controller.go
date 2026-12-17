@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -680,7 +681,7 @@ func (sc *serviceController) DeleteService(ctx context.Context, request *types.D
 
 	// Handle dry run deletion
 	if request.DryRun {
-		return sc.handleDryRunDeletion(ctx, service, request, sc.determineFinalizerTypes(service))
+		return sc.handleDryRunDeletion(ctx, service, request, sc.determineFinalizerTypes(service, request.KeepVolumes))
 	}
 
 	// Handle real deletion
@@ -941,19 +942,8 @@ func (sc *serviceController) getServiceForDeletion(ctx context.Context, request 
 }
 
 // determineFinalizerTypes determines which finalizers are needed for this service
-func (sc *serviceController) determineFinalizerTypes(service *types.Service) []types.FinalizerType {
-	finalizers := []types.FinalizerType{
-		types.FinalizerTypeInstanceCleanup,
-	}
-	// Volume cleanup is only relevant when the service auto-provisioned
-	// per-replica volumes via a claimTemplate. Bare Claim references are
-	// to operator-owned volumes and are intentionally not reclaimed on
-	// service deletion.
-	if serviceHasClaimTemplate(service) {
-		finalizers = append(finalizers, types.FinalizerTypeVolumeCleanup)
-	}
-	finalizers = append(finalizers, types.FinalizerTypeServiceDeregister)
-	return finalizers
+func (sc *serviceController) determineFinalizerTypes(service *types.Service, keepVolumes bool) []types.FinalizerType {
+	return append(deletionFinalizerList(service, keepVolumes), types.FinalizerTypeServiceDeregister)
 }
 
 // serviceHasClaimTemplate reports whether the service declares any
@@ -1007,6 +997,9 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 	// not an error — the teardown is already in flight (checkServiceState
 	// would otherwise reject "already deleted").
 	if service.Metadata != nil && service.Metadata.DeletionTimestamp != nil {
+		if request.KeepVolumes {
+			return sc.keepVolumesOfDeleting(ctx, service, request.Precondition)
+		}
 		return sc.inProgressDeletionResponse(ctx, service), nil
 	}
 
@@ -1046,7 +1039,7 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		// ServiceDeregister is NOT a finalizer — record removal is the
 		// terminal transition when the list empties, which is what makes the
 		// record provably outlive cleanup.
-		fresh.Metadata.Finalizers = deletionFinalizerList(&fresh)
+		fresh.Metadata.Finalizers = deletionFinalizerList(&fresh, request.KeepVolumes)
 		fresh.Status = types.ServiceStatusDeleted
 		return nil
 	}, store.WithOrchestrator())
@@ -1055,6 +1048,9 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 			Status: "failed",
 			Errors: []string{fmt.Sprintf("failed to tombstone service: %v", err)},
 		}, err
+	}
+	if raced && request.KeepVolumes {
+		return sc.keepVolumesOfDeleting(ctx, service, request.Precondition)
 	}
 
 	// Compatibility shim: the DeletionOperation record the CLI/dashboard poll
@@ -1070,7 +1066,7 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		StartTime:        time.Now(),
 		Status:           types.DeletionOperationStatusDeletingInstances,
 		DryRun:           false,
-		Finalizers:       sc.createFinalizersFromTypes(sc.determineFinalizerTypes(&fresh)),
+		Finalizers:       sc.createFinalizersFromTypes(sc.determineFinalizerTypes(&fresh, request.KeepVolumes)),
 	}
 	if err := sc.store.Create(ctx, types.ResourceTypeDeletionOperation, service.Namespace, taskID, deletionOperation); err != nil {
 		sc.logger.Error("Failed to store deletion operation shim", log.Err(err))
@@ -1199,16 +1195,54 @@ func (sc *serviceController) ownedVolumeNames(ctx context.Context, service *type
 }
 
 // deletionFinalizerList returns the ordered finalizers the reconciler runs when
-// tearing a service down: instance-cleanup first, then volume-cleanup iff the
-// service auto-provisioned per-replica claimTemplate volumes. ServiceDeregister
+// tearing a service down: instance-cleanup first, then, iff the service
+// auto-provisioned per-replica claimTemplate volumes, volume-cleanup, or
+// volume-release to keep them. Bare Claim references are to operator-owned
+// volumes, which a service deletion never reclaims. ServiceDeregister
 // is intentionally absent — the record is removed as the terminal step once
 // this list empties.
-func deletionFinalizerList(service *types.Service) []types.FinalizerType {
+func deletionFinalizerList(service *types.Service, keepVolumes bool) []types.FinalizerType {
 	fins := []types.FinalizerType{types.FinalizerTypeInstanceCleanup}
 	if serviceHasClaimTemplate(service) {
+		if keepVolumes {
+			return append(fins, types.FinalizerTypeVolumeRelease)
+		}
 		fins = append(fins, types.FinalizerTypeVolumeCleanup)
 	}
 	return fins
+}
+
+// keepVolumesOfDeleting makes a teardown that is already running keep the
+// volumes, or reports VolumesAtRisk if that may be too late. There is no way
+// back, so a later delete can't undo it.
+func (sc *serviceController) keepVolumesOfDeleting(ctx context.Context, service *types.Service, precondition func(*types.Service) error) (*types.DeletionResponse, error) {
+	atRisk := false
+	var fresh types.Service
+	err := sc.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
+		atRisk = false
+		if precondition != nil {
+			if err := precondition(&fresh); err != nil {
+				return err
+			}
+		}
+		if fresh.Metadata == nil || fresh.Metadata.DeletionTimestamp == nil {
+			return errors.New("it was created again meanwhile; retry")
+		}
+		atRisk = types.VolumesPastKeeping(&fresh)
+		i := slices.Index(fresh.Metadata.Finalizers, types.FinalizerTypeVolumeCleanup)
+		if i < 0 {
+			return store.ErrSkipUpdate
+		}
+		fresh.Metadata.Finalizers[i] = types.FinalizerTypeVolumeRelease
+		return nil
+	}, store.WithOrchestrator())
+	if err != nil {
+		return nil, fmt.Errorf("keep the volumes of %s/%s: %w", service.Namespace, service.Name, err)
+	}
+	resp := sc.inProgressDeletionResponse(ctx, service)
+	resp.Finalizers = sc.createFinalizersFromTypes(fresh.Metadata.Finalizers)
+	resp.VolumesAtRisk = atRisk
+	return resp, nil
 }
 
 // inProgressDeletionResponse builds the idempotent-re-issue response for an
