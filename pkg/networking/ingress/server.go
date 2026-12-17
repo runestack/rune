@@ -106,6 +106,8 @@ type Subsystem struct {
 	readyCh  chan struct{}
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+
+	upstreams *http.Transport
 }
 
 // Name returns the subsystem identifier used in logs and metrics.
@@ -131,8 +133,9 @@ func New(cfg Config) (*Subsystem, error) {
 	}
 	cfg.defaults()
 	return &Subsystem{
-		cfg:     cfg,
-		readyCh: make(chan struct{}),
+		cfg:       cfg,
+		readyCh:   make(chan struct{}),
+		upstreams: http.DefaultTransport.(*http.Transport).Clone(),
 	}, nil
 }
 
@@ -248,6 +251,9 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	if s.httpsSrv != nil {
 		_ = s.httpsSrv.Shutdown(drainCtx)
 	}
+	// Connections kept for reuse go through service VIPs, and the dataplane
+	// would wait for them when it stops.
+	s.upstreams.CloseIdleConnections()
 	if cancel != nil {
 		cancel()
 	}
@@ -395,6 +401,7 @@ func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string)
 		Host:   target,
 	}
 	rp := httputil.NewSingleHostReverseProxy(upstream)
+	rp.Transport = s.upstreams
 	rp.ErrorLog = nil
 	rp.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
 		s.cfg.Logger.Warn("ingress proxy error",
