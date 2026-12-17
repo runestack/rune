@@ -103,6 +103,7 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 						log.Str("service", service.Name),
 						log.Str("instance", instanceName),
 						log.Str("reason", views[j].Reason))
+					r.recordFailure(ctx, service, &instanceData.Instances[j])
 					// Always remove the old instance from health monitoring
 					// (regardless of current service.Health configuration)
 					r.healthController.RemoveInstance(instanceData.Instances[j].ID)
@@ -178,6 +179,9 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	// creates nothing and other services wait. The per-instance
 	// DeleteInstance calls below then see Terminating and skip their own
 	// drains.
+	for _, inst := range plan.Retire { // before any is stopped
+		r.recordFailure(ctx, service, inst)
+	}
 	if len(plan.Retire) > 1 {
 		r.instanceController.WithdrawServiceInstances(ctx, service, plan.Retire)
 	}
@@ -204,6 +208,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		r.logger.Info("Replacing broken instance",
 			log.Str("service", service.Name),
 			log.Str("instance", inst.Name))
+		r.recordFailure(ctx, service, inst)
 		r.healthController.RemoveInstance(inst.ID)
 		if err := r.instanceController.DeleteInstance(ctx, inst); err != nil {
 			r.logger.Error("Failed to remove broken instance",
@@ -265,6 +270,15 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		return r.replaceStale(ctx, service, stale, generateHashInstanceName(service, taken), stale.Instance.Ordinal)
 	}
 	return nil
+}
+
+// recordFailure records how an instance ended that is about to be removed, if
+// it did by itself. One of another service, with the same name, says nothing
+// about this one.
+func (r *Reconciler) recordFailure(ctx context.Context, service *types.Service, inst *types.Instance) {
+	if inst.ServiceID == service.ID {
+		r.instanceController.RecordFailure(ctx, inst)
+	}
 }
 
 // classifyInstances classifies the service's instances, once per reconcile:

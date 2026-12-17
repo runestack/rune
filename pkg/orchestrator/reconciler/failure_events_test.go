@@ -1,0 +1,214 @@
+package reconciler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/containerd/errdefs"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/runestack/rune/pkg/log"
+	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
+	"github.com/runestack/rune/pkg/runner"
+	"github.com/runestack/rune/pkg/runner/manager"
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
+)
+
+// exitRunner is a runner whose instances have ended with the given codes, or
+// can't be looked up.
+type exitRunner struct {
+	*runner.TestRunner
+	codes    map[string]int
+	errs     map[string]error
+	onRemove func()
+}
+
+func (r *exitRunner) Status(ctx context.Context, inst *types.Instance) (types.InstanceStatus, error) {
+	code, ended, err := r.ExitCode(ctx, inst)
+	switch {
+	case err != nil:
+		return "", err
+	case !ended:
+		return r.TestRunner.Status(ctx, inst)
+	case code != 0:
+		return types.InstanceStatusFailed, nil
+	}
+	return types.InstanceStatusStopped, nil
+}
+
+func (r *exitRunner) ExitCode(_ context.Context, inst *types.Instance) (int, bool, error) {
+	code, ended := r.codes[inst.ID]
+	return code, ended, r.errs[inst.ID]
+}
+
+// Stop ends a container as a signal does.
+func (r *exitRunner) Stop(ctx context.Context, inst *types.Instance, d time.Duration) error {
+	if _, ended := r.codes[inst.ID]; !ended {
+		r.codes[inst.ID] = 137
+	}
+	return r.TestRunner.Stop(ctx, inst, d)
+}
+
+func (r *exitRunner) Remove(ctx context.Context, inst *types.Instance, force bool) error {
+	if r.onRemove != nil {
+		r.onRemove()
+	}
+	return r.TestRunner.Remove(ctx, inst, force)
+}
+
+func failureFixture(t *testing.T, stateful bool) (context.Context, *store.TestStore, *exitRunner, *Reconciler, *types.Service, *recordingEventLog) {
+	t.Helper()
+	ctx, st, sr, r, svc := repairFixture(t, stateful)
+	rn := &exitRunner{TestRunner: sr.TestRunner, codes: map[string]int{}, errs: map[string]error{}}
+	events := &recordingEventLog{}
+	rm := manager.NewTestRunnerManager(nil)
+	rm.SetDockerRunner(rn)
+	rm.SetProcessRunner(rn)
+	r.instanceController = instancectl.NewController(st, rm, log.NewTestLogger(), instancectl.WithEventLog(events))
+	noDrain := 0
+	svc.DrainSeconds = &noDrain
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+	return ctx, st, rn, r, svc, events
+}
+
+// failures lists the events that say why an instance was replaced.
+func (l *recordingEventLog) failures() (out []types.Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, e := range l.events {
+		switch e.Reason {
+		case "InstanceCrashed", "InstanceLost", "HealthCheckFailed":
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestReconcile_RecordsWhyAnInstanceIsReplaced(t *testing.T) {
+	code := func(c int32) *int32 { return &c }
+	gone := fmt.Errorf("no container: %w", errdefs.ErrNotFound)
+	for name, tc := range map[string]struct {
+		setup  func(*exitRunner, *types.Service, *types.Instance)
+		reason string // "" for no event
+		exit   *int32
+		keeps  bool // the instance isn't replaced
+	}{
+		"crashed":     {setup: func(r *exitRunner, _ *types.Service, _ *types.Instance) { r.codes["api-1"] = 3 }, reason: "InstanceCrashed", exit: code(3)},
+		"ended":       {setup: func(r *exitRunner, _ *types.Service, _ *types.Instance) { r.codes["api-1"] = 0 }, reason: "InstanceCrashed", exit: code(0)},
+		"code unread": {setup: func(r *exitRunner, _ *types.Service, _ *types.Instance) { r.codes["api-1"] = -1 }, reason: "InstanceCrashed"},
+		"gone":        {setup: func(r *exitRunner, _ *types.Service, _ *types.Instance) { r.errs["api-1"] = gone }, reason: "InstanceLost"},
+		"gone before its container was made": {setup: func(r *exitRunner, _ *types.Service, inst *types.Instance) {
+			r.errs["api-1"], inst.ContainerEverCreatedAt = gone, nil
+		}},
+		"only its init step ended": {setup: func(r *exitRunner, _ *types.Service, inst *types.Instance) {
+			r.codes["api-1"], inst.ContainerEverCreatedAt, inst.Status = 0, nil, types.InstanceStatusInitializing
+		}},
+		"runner can't tell": {setup: func(r *exitRunner, _ *types.Service, _ *types.Instance) { r.errs["api-1"] = errors.New("daemon down") }},
+		"crashed on the old template, as excess": {setup: func(r *exitRunner, svc *types.Service, inst *types.Instance) {
+			r.codes["api-1"] = 3
+			inst.CreatedAt = inst.CreatedAt.Add(-time.Hour)
+			svc.Scale, svc.Metadata.TemplateGeneration = 1, 2
+		}, reason: "InstanceCrashed", exit: code(3)},
+		"another service's": {setup: func(r *exitRunner, _ *types.Service, inst *types.Instance) {
+			r.codes["api-1"], inst.ServiceID = 3, "former"
+		}},
+		"was being torn down": {setup: func(r *exitRunner, _ *types.Service, inst *types.Instance) {
+			r.codes["api-1"], inst.Status = 143, types.InstanceStatusTerminating
+		}},
+		"runs": {setup: func(*exitRunner, *types.Service, *types.Instance) {}, keeps: true},
+	} {
+		for _, stateful := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stateful=%v", name, stateful), func(t *testing.T) {
+				ctx, st, rn, r, svc, events := failureFixture(t, stateful)
+				inst, err := st.GetInstanceByID(ctx, "default", "api-1")
+				require.NoError(t, err)
+				tc.setup(rn, svc, inst)
+				require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, inst))
+				require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+
+				for range 3 {
+					require.NoError(t, r.reconcileService(ctx, svc))
+				}
+				inst, err = st.GetInstanceByID(ctx, "default", "api-1")
+				require.NoError(t, err)
+				assert.Equal(t, tc.keeps, inst.Status != types.InstanceStatusDeleted)
+
+				got := events.failures()
+				if tc.reason == "" {
+					assert.Empty(t, got)
+					return
+				}
+				require.Len(t, got, 1, "one for the instance, however often it is looked at")
+				e := got[0]
+				assert.Equal(t, tc.reason, e.Reason)
+				assert.Equal(t, tc.exit, e.ExitCode)
+				assert.Equal(t, "api-1", e.UID)
+				assert.Equal(t, "api", e.Service)
+				assert.Equal(t, int64(1), e.TemplateGeneration, "what it ran, not what replaces it")
+			})
+		}
+	}
+}
+
+// A health restart stops the container itself, so what the reconciler finds
+// afterwards is no crash.
+func TestRestart_RecordsTheReasonOnce(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reason instancectl.RestartReason
+		code   int // it had ended before, if not 0
+		gone   bool
+		policy types.RestartPolicy
+		want   []string
+	}{
+		"health check failed":          {reason: instancectl.RestartReasonHealthCheckFailure, want: []string{"HealthCheckFailed"}},
+		"had crashed by itself":        {reason: instancectl.RestartReasonHealthCheckFailure, code: 3, want: []string{"InstanceCrashed"}},
+		"had lost its container":       {reason: instancectl.RestartReasonHealthCheckFailure, gone: true, want: []string{"InstanceLost"}},
+		"asked for":                    {reason: instancectl.RestartReasonManual},
+		"not restarted, by its policy": {reason: instancectl.RestartReasonHealthCheckFailure, policy: types.RestartPolicyNever},
+	} {
+		for _, stateful := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stateful=%v", name, stateful), func(t *testing.T) {
+				ctx, st, rn, r, svc, events := failureFixture(t, stateful)
+				svc.RestartPolicy = tc.policy
+				require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+				if tc.code != 0 {
+					rn.codes["api-1"] = tc.code
+				}
+				if tc.gone {
+					rn.errs["api-1"] = errdefs.ErrNotFound
+				}
+				inst, err := st.GetInstanceByID(ctx, "default", "api-1")
+				require.NoError(t, err)
+				require.NoError(t, r.instanceController.(*instancectl.Controller).RestartInstance(ctx, inst, tc.reason))
+				// As seen by a reconcile that read it before.
+				inst.Status = types.InstanceStatusRunning
+				r.instanceController.RecordFailure(ctx, inst)
+				if tc.policy == "" {
+					require.NoError(t, r.reconcileService(ctx, svc))
+				}
+
+				var got []string
+				for _, e := range events.failures() {
+					got = append(got, e.Reason)
+				}
+				assert.Equal(t, tc.want, got)
+			})
+		}
+	}
+}
+
+// Each is recorded at its own turn: runed can be killed while it removes the
+// one before, and then looks at the others again.
+func TestReconcile_RecordsARepairAtItsTurn(t *testing.T) {
+	ctx, _, rn, r, svc, events := failureFixture(t, false)
+	rn.codes["api-0"], rn.codes["api-1"] = 3, 3
+	before := []int{}
+	rn.onRemove = func() { before = append(before, len(events.failures())) }
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Equal(t, []int{1, 2}, before)
+}

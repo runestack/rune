@@ -35,6 +35,13 @@ func (t *teardowns) beginAlone(id string) (end func(), ok bool) {
 	return t.add(id), true
 }
 
+// active tells whether id is being torn down.
+func (t *teardowns) active(id string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.running[id] > 0
+}
+
 // add needs t.mu.
 func (t *teardowns) add(id string) (end func()) {
 	if t.running == nil {

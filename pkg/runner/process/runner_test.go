@@ -797,3 +797,28 @@ func TestProcessRunner_GetLogsAfterWorkspaceGone(t *testing.T) {
 	_, err := r.GetLogs(ctx, inst, runner.LogOptions{})
 	assert.True(t, errdefs.IsNotFound(err), "GetLogs: %v", err)
 }
+
+func TestProcessRunner_ExitCode(t *testing.T) {
+	ctx := context.Background()
+	for script, want := range map[string]int{"exit 3": 3, "true": 0, "kill -KILL $$": 137} {
+		t.Run(script, func(t *testing.T) {
+			r := newTestRunner(t)
+			instance := &types.Instance{ID: "x", Name: "x", NodeID: "local", ServiceID: "svc",
+				Process: &types.ProcessSpec{Command: "sh", Args: []string{"-c", script}}}
+			require.NoError(t, r.Create(ctx, instance))
+			_, ended, err := r.ExitCode(ctx, instance)
+			require.NoError(t, err)
+			assert.False(t, ended, "it wasn't started")
+			require.NoError(t, r.Start(ctx, instance))
+			var code int
+			require.Eventually(t, func() bool {
+				code, ended, err = r.ExitCode(ctx, instance)
+				return err == nil && ended
+			}, 5*time.Second, 10*time.Millisecond)
+			assert.Equal(t, want, code)
+			require.NoError(t, r.Remove(ctx, instance, true))
+			_, _, err = r.ExitCode(ctx, instance)
+			assert.True(t, errdefs.IsNotFound(err))
+		})
+	}
+}

@@ -221,18 +221,20 @@ func (c *Controller) EmitInstanceEvent(level types.EventLevel, instance *types.I
 // failures are logged but never surfaced to the caller (events are
 // observability, never on a correctness path).
 func (c *Controller) emit(level types.EventLevel, instance *types.Instance, reason, message string) {
+	c.emitEvent(types.Event{Level: level, Reason: reason, Message: message}, instance)
+}
+
+// emitEvent is emit for an event with more to say. It fills in the instance.
+func (c *Controller) emitEvent(e types.Event, instance *types.Instance) {
 	if c.events == nil || instance == nil {
 		return
 	}
-	if err := c.events.Emit(context.Background(), types.Event{
-		Namespace: instance.Namespace,
-		Kind:      "Instance",
-		Name:      instance.Name,
-		UID:       instance.ID,
-		Level:     level,
-		Reason:    reason,
-		Message:   message,
-	}); err != nil {
+	e.Namespace, e.Kind, e.Name, e.UID = instance.Namespace, "Instance", instance.Name, instance.ID
+	e.Service = instance.ServiceName
+	if instance.Metadata != nil {
+		e.TemplateGeneration = instance.Metadata.ServiceGeneration
+	}
+	if err := c.events.Emit(context.Background(), e); err != nil {
 		c.logger.Warn("Failed to emit instance event",
 			log.Str("instance", instance.Name), log.Err(err))
 	}

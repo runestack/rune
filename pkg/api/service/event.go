@@ -152,6 +152,10 @@ func protoEvents(in []types.Event) []*generated.Event {
 			FirstSeen: e.FirstSeen.UTC().Format(time.RFC3339),
 			LastSeen:  e.LastSeen.UTC().Format(time.RFC3339),
 			Count:     int32(count), //nolint:gosec // bounded above
+
+			Service:            e.Service,
+			TemplateGeneration: e.TemplateGeneration,
+			ExitCode:           e.ExitCode,
 		})
 	}
 	return out
