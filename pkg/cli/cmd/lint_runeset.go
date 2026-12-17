@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/runestack/rune/pkg/cli/format"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -79,7 +81,7 @@ func inRuneset(roots map[string]bool, file string) (inside, known bool) {
 // rendered. If that isn't possible, the error is reported for runeset.yaml.
 func lintRuneset(root string, opts *castOptions) []lintUnit {
 	manifest := filepath.Join(root, "runeset.yaml")
-	ctx, casts, values, err := prepareRuneset(root, opts)
+	ctx, casts, values, err := prepareRuneset(root, opts, "default")
 	units := []lintUnit{{path: manifest, lint: func() (*format.ErrorFormatter, int, error) {
 		formatter := newLintFormatter(manifest, nil)
 		if err != nil {
@@ -87,7 +89,7 @@ func lintRuneset(root string, opts *castOptions) []lintUnit {
 		}
 		return notFixable(formatter), 0, nil
 	}}}
-	whole := &renderedRelease{}
+	whole := &lintedRuneset{root: root, opts: opts, warned: map[types.OwnerRef]bool{}}
 	for _, cast := range casts {
 		units = append(units, lintUnit{path: cast, lint: func() (*format.ErrorFormatter, int, error) {
 			return notFixable(lintRunesetCast(ctx, cast, values, whole)), 0, nil
@@ -104,7 +106,8 @@ func notFixable(f *format.ErrorFormatter) *format.ErrorFormatter {
 	return f
 }
 
-func prepareRuneset(root string, opts *castOptions) (types.RunesetContext, []string, map[string]interface{}, error) {
+// prepareRuneset uses the namespace assumed if the runeset doesn't set one.
+func prepareRuneset(root string, opts *castOptions, assumed string) (types.RunesetContext, []string, map[string]interface{}, error) {
 	none := types.RunesetContext{}
 	// With an absolute path, as one that starts with github.com/ would be fetched.
 	if _, err := resolveCastSource([]string{absPath(root)}, opts); err != nil {
@@ -116,7 +119,7 @@ func prepareRuneset(root string, opts *castOptions) (types.RunesetContext, []str
 	}
 	ctx := buildContextFromManifest(mf, opts)
 	if ctx.Namespace == "" {
-		ctx.Namespace = "default"
+		ctx.Namespace = assumed
 	}
 	values, err := mergeRunesetValuesTemplated(mf, root, ctx.GetValues(), opts)
 	if err != nil {
@@ -126,9 +129,64 @@ func prepareRuneset(root string, opts *castOptions) (types.RunesetContext, []str
 	return ctx, casts, values, err
 }
 
-// lintRunesetCast adds the resources of cast to whole, which holds those of the
-// casts before it, unless some are there already.
-func lintRunesetCast(ctx types.RunesetContext, cast string, values map[string]interface{}, whole *renderedRelease) *format.ErrorFormatter {
+// lintedRuneset is what the casts of a runeset that were linted so far render to.
+type lintedRuneset struct {
+	root      string
+	opts      *castOptions
+	casts     []string
+	resources []release.DesiredResource
+	warned    map[types.OwnerRef]bool
+}
+
+// add returns an error, and leaves out the resources, if some are there already.
+// If that is only so in the namespace that lint assumed, it warns.
+func (l *lintedRuneset) add(cast string, resources []release.DesiredResource) error {
+	all := slices.Concat(l.resources, resources)
+	casts := append(slices.Clone(l.casts), cast)
+	if twice := duplicates(all); len(twice) > 0 {
+		depends := l.dependOnNamespace(casts, twice)
+		for _, ref := range twice {
+			if !slices.Contains(depends, ref) {
+				return duplicateError(ref, false)
+			}
+		}
+		for _, ref := range depends {
+			if !l.warned[ref] {
+				printLintWarning(fmt.Sprintf("%s %s is there twice if this is cast to namespace %s, which lint assumed. Set namespace in runeset.yaml to settle it", ref.ResourceType, ref.Name, ref.Namespace))
+				l.warned[ref] = true
+			}
+		}
+	}
+	l.casts, l.resources = casts, all
+	return nil
+}
+
+// dependOnNamespace returns those of twice that aren't there twice when casts
+// are cast to another namespace than the assumed one.
+func (l *lintedRuneset) dependOnNamespace(casts []string, twice []types.OwnerRef) []types.OwnerRef {
+	const other = "lint-other-namespace"
+	ctx, _, values, err := prepareRuneset(l.root, l.opts, other)
+	if err != nil || ctx.Namespace != other {
+		return nil
+	}
+	rendered, err := renderRunesetCasts(l.root, casts, values, ctx.GetValues())
+	if err != nil {
+		return nil
+	}
+	out := &renderedRelease{namespace: other, payloads: newCastPayloads()}
+	if err := collectRenderedCasts(out, rendered, casts, false); err != nil {
+		return nil
+	}
+	still := duplicates(out.resources)
+	return slices.DeleteFunc(slices.Clone(twice), func(ref types.OwnerRef) bool {
+		there := ref
+		there.Namespace = other
+		return slices.Contains(still, ref) || slices.Contains(still, there)
+	})
+}
+
+// lintRunesetCast adds the resources of cast to whole.
+func lintRunesetCast(ctx types.RunesetContext, cast string, values map[string]interface{}, whole *lintedRuneset) *format.ErrorFormatter {
 	root := filepath.Dir(filepath.Dir(cast))
 	rendered, err := renderRunesetCasts(root, []string{cast}, values, ctx.GetValues())
 	if err != nil {
@@ -161,13 +219,8 @@ func lintRunesetCast(ctx types.RunesetContext, cast string, values map[string]in
 		formatter.PrintError(err.Error(), 0)
 	} else if err := out.lint(); err != nil {
 		formatter.PrintError(err.Error(), 0)
-	} else {
-		both := &renderedRelease{resources: slices.Concat(whole.resources, out.resources)}
-		if err := both.refuseDuplicates(false); err != nil {
-			formatter.PrintError(err.Error(), 0)
-		} else {
-			whole.resources = both.resources
-		}
+	} else if err := whole.add(cast, out.resources); err != nil {
+		formatter.PrintError(err.Error(), 0)
 	}
 	return formatter
 }

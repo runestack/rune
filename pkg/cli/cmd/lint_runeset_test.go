@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/fatih/color"
@@ -115,6 +117,60 @@ func TestLintRuneset_Duplicates(t *testing.T) {
 		require.Len(t, got["casts/c.yaml"], 1)
 		require.Contains(t, got["casts/c.yaml"][0], "configmap c is there twice in namespace prod")
 		require.Len(t, got["casts/e.yaml"], 1)
+	}
+}
+
+// Without a namespace in runeset.yaml, lint can't know where a cast puts what
+// names none. So it warns if two resources are the same one only in its guess.
+func TestLintRuneset_AssumedNamespace(t *testing.T) {
+	const none = "configmap:\n  name: c\n  data: {a: b}\n"
+	in := func(namespace string) string { return none + "  namespace: " + namespace + "\n" }
+	for name, tc := range map[string]struct {
+		manifest string
+		casts    []string
+		fails    int // the cast with the error, from 1
+		warns    bool
+	}{
+		"one names default":          {"", []string{none, in("default"), "configmap:\n  name: d\n  data: {a: b}\n"}, 0, true},
+		"the other way round":        {"", []string{in("default"), none}, 0, true},
+		"in one file":                {"", []string{none + "---\n" + in("default")}, 0, true},
+		"by the context":             {"", []string{in(`"{{context:namespace}}"`), in("default")}, 0, true},
+		"by a value":                 {"", []string{in(`"{{values:ns}}"`), in("default")}, 0, true},
+		"both name default":          {"", []string{in("default"), in("default")}, 2, false},
+		"none names one":             {"", []string{none, none}, 2, false},
+		"a third is certain":         {"", []string{none, in("default"), none}, 3, true},
+		"another one is certain too": {"", []string{none, in("staging"), in("default") + "---\n" + in("staging")}, 3, false},
+		"set in runeset.yaml":        {"namespace: default\n", []string{none, in("default")}, 2, false},
+		"not the same":               {"", []string{none, in("staging")}, 0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, tree := t.TempDir(), map[string]string{"runeset.yaml": "name: app\nversion: 1.0.0\n" + tc.manifest, "values/values.yaml": "ns: \"{{context:namespace}}\"\n"}
+			for i, cast := range tc.casts {
+				tree[fmt.Sprintf("casts/%d.yaml", i+1)] = cast
+			}
+			files := writeTree(t, dir, tree)
+			var got map[string][]string
+			printed := captureStdout(t, func() { got = lintAll(t, dir, files, &castOptions{}) })
+			for i := range tc.casts {
+				errs := got[fmt.Sprintf("casts/%d.yaml", i+1)]
+				if i+1 != tc.fails {
+					require.Empty(t, errs)
+					continue
+				}
+				require.Len(t, errs, 1)
+				if strings.Contains(tc.casts[i], "staging") {
+					require.Contains(t, errs[0], "in namespace staging", "the certain one, not the first")
+				}
+				require.Contains(t, errs[0], "configmap c is there twice")
+			}
+			warnings := strings.Count(printed, "configmap c is there twice if this is cast to namespace default, which lint assumed")
+			if tc.warns {
+				require.Equal(t, 1, warnings, printed)
+			} else {
+				require.Zero(t, warnings, printed)
+			}
+			require.NotContains(t, printed+fmt.Sprint(got), "lint-other-namespace")
+		})
 	}
 }
 

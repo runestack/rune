@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -91,21 +92,33 @@ func ownsOnlyIn(rel *types.Release, namespace string) bool {
 // refuseDuplicates returns an error if two resources are the same one. Only
 // one of them would be deployed, and if the release had both, the other deleted.
 func (r *renderedRelease) refuseDuplicates(overridden bool) error {
-	seen := map[string]bool{}
-	for _, res := range r.resources {
+	twice := duplicates(r.resources)
+	if len(twice) == 0 {
+		return nil
+	}
+	return duplicateError(twice[0], overridden)
+}
+
+func duplicateError(ref types.OwnerRef, overridden bool) error {
+	msg := fmt.Sprintf("%s %s is there twice in namespace %s", ref.ResourceType, ref.Name, ref.Namespace)
+	if overridden {
+		msg += " after overriding"
+	}
+	return fmt.Errorf("%s, and only one of them would be deployed. Give them different names or namespaces", msg)
+}
+
+func duplicates(resources []release.DesiredResource) []types.OwnerRef {
+	var twice []types.OwnerRef
+	count := map[string]int{}
+	for _, res := range resources {
 		if res.Ref.Namespace == "" {
 			continue // shared, and only referenced
 		}
-		if seen[res.Ref.Key()] {
-			msg := fmt.Sprintf("%s %s is there twice in namespace %s", res.Ref.ResourceType, res.Ref.Name, res.Ref.Namespace)
-			if overridden {
-				msg += " after overriding"
-			}
-			return fmt.Errorf("%s, and only one of them would be deployed. Give them different names or namespaces", msg)
+		if count[res.Ref.Key()]++; count[res.Ref.Key()] == 2 {
+			twice = append(twice, res.Ref)
 		}
-		seen[res.Ref.Key()] = true
 	}
-	return nil
+	return twice
 }
 
 // unresolvedNamespaces returns an error for each resource in cf whose namespace
