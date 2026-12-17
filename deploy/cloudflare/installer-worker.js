@@ -3,9 +3,11 @@
 //   curl -fsSL https://get.runestack.io       | sh        -> scripts/install-cli.sh (CLI)
 //   curl -fsSL https://install.runestack.io   | sudo sh   -> scripts/install.sh     (server)
 //
-// It proxies the raw script from this repo's master branch (so the installer
-// LOGIC is always current; the script itself resolves the latest *release* at
-// run time) and serves it as text/plain with a short cache.
+// It proxies the raw script from this repo's `released` branch and serves it as
+// text/plain with a short cache. That branch is moved to each release's commit as
+// the last step of releasing, so the script and the binary it installs (the
+// latest release, resolved at run time) come from the same commit. A fix to the
+// scripts reaches users with the next release.
 //
 // ── Deploy ────────────────────────────────────────────────────────────────
 // 1. Create the Worker (dashboard or `wrangler deploy`).
@@ -19,12 +21,7 @@ const FILES = {
   "install.runestack.io": "install.sh",
 };
 
-// Branch the installer SCRIPTS are served from. master = stable releases,
-// dev = prereleases. While everything is a prerelease (no stable release cut
-// yet) we serve from `dev` so the one-liners run the current installer logic.
-// TODO(stable): switch to `master` once dev→master promotion begins.
-// (The script itself still resolves the newest *release* via the GitHub API.)
-const RAW_BASE = "https://raw.githubusercontent.com/runestack/rune/dev/scripts/";
+const RAW_BASE = "https://raw.githubusercontent.com/runestack/rune/released/scripts/";
 
 export default {
   async fetch(request) {
