@@ -40,7 +40,7 @@ type Applier struct {
 	fetchSums  func(ctx context.Context, tag string) (Checksums, error)
 	readUnit   func() (LiveUnit, error)
 	serviceUID func() (uint32, error)
-	healthy    func(ctx context.Context, addr, version string, requireReady bool, budget time.Duration) error
+	healthy    func(ctx context.Context, address func() (string, error), version string, requireReady bool, budget time.Duration) error
 }
 
 // NewApplier returns the applier for a staging directory.
@@ -167,7 +167,11 @@ func (a *Applier) finishInterrupted(ctx context.Context, p *pending) error {
 		}
 		return a.conclude(ctx, p)
 	default:
-		return a.rollback(ctx, p, errors.New("the upgrade was interrupted while files were being replaced"))
+		cause := "the upgrade was interrupted while files were being replaced"
+		if p.Cause != "" {
+			cause = p.Cause
+		}
+		return a.rollback(ctx, p, errors.New(cause))
 	}
 }
 
@@ -181,7 +185,7 @@ func (a *Applier) prepare(ctx context.Context, m *Manifest, tarball string) (p *
 	if err != nil {
 		return p, "", err
 	}
-	if p.GRPCAddr, err = unit.Check(); err != nil {
+	if err = unit.Check(); err != nil {
 		return p, "", err
 	}
 	p.Runed = unit.BinaryPath
@@ -267,7 +271,7 @@ func (a *Applier) replace(p *pending) error {
 
 // conclude decides the outcome of an upgrade whose files are all in place.
 func (a *Applier) conclude(ctx context.Context, p *pending) error {
-	if err := a.healthy(ctx, p.GRPCAddr, p.To, true, verifyBudget); err != nil {
+	if err := a.healthy(ctx, a.address, p.To, true, verifyBudget); err != nil {
 		return a.rollback(ctx, p, err)
 	}
 	if err := a.updateApplier(p); err != nil {
@@ -309,6 +313,7 @@ func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
 	logf("rolling back to %s", p.from())
 	// So that a resume goes on with this, and doesn't take files that are partly
 	// old again for the new release.
+	p.Cause = cause.Error()
 	if err := p.save(stepReplacing); err != nil {
 		logf("⚠️  %v", err)
 	}
@@ -324,7 +329,7 @@ func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
 	}
 	if rerr == nil {
 		// Answering is enough: there is nothing better to go back to.
-		rerr = a.healthy(ctx, p.GRPCAddr, p.From, false, rollbackVerifyBudget)
+		rerr = a.healthy(ctx, a.address, p.From, false, rollbackVerifyBudget)
 	}
 	outcome, reason := "rolled-back", cause
 	if rerr != nil {
@@ -632,19 +637,35 @@ func leftUnchanged(reason string) string {
 	return note
 }
 
-// waitHealthy asks the server at addr for its version until it answers with the
+// address is where runed listens now. A restart may have changed it, so it is
+// asked for each time.
+func (a *Applier) address() (string, error) {
+	unit, err := a.readUnit()
+	if err != nil {
+		return "", err
+	}
+	return unit.address()
+}
+
+// waitHealthy asks the server for its version until it answers with the
 // one wanted ("" accepts any) and, if requireReady, doesn't say that it is still
 // starting. Then it waits and asks again, and checks that systemd didn't restart
 // runed in between: a crash-looping runed answers for a few seconds each time.
-func waitHealthy(ctx context.Context, addr, version string, requireReady bool, budget time.Duration) error {
+func waitHealthy(ctx context.Context, address func() (string, error), version string, requireReady bool, budget time.Duration) error {
+	where := "an unknown address"
 	probe := func() bool {
+		addr, err := address()
+		if err != nil {
+			return false
+		}
+		where = addr
 		resp := serverVersion(ctx, addr)
 		return resp != nil && (version == "" || resp.GetVersion() == version) && (!requireReady || resp.Ready == nil || resp.GetReady())
 	}
 	deadline := time.Now().Add(budget)
 	for !probe() {
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the server at %s did not answer healthy as %s within %s", addr, version, budget)
+			return fmt.Errorf("the server at %s did not answer healthy as %s within %s", where, version, budget)
 		}
 		select {
 		case <-ctx.Done():

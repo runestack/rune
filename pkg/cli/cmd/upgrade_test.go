@@ -1,10 +1,16 @@
 package cmd
 
 import (
+	"context"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/upgrade"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -91,5 +97,88 @@ func TestWatchTimeoutDiagnosis_NamesTheHostAndDoesNotOverclaim(t *testing.T) {
 	}
 	if !strings.Contains(msg, "journalctl -u runed-upgrade") {
 		t.Fatalf("must point at the durable record: %q", msg)
+	}
+}
+
+// A server whose answers the test sets.
+type fakeServer struct {
+	generated.UnimplementedHealthServiceServer
+	generated.UnimplementedEventServiceServer
+	version, event string
+	ready          *bool
+	down           bool
+}
+
+func (f *fakeServer) start(t *testing.T) (api *client.Client, stop func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := grpc.NewServer()
+	generated.RegisterHealthServiceServer(g, f)
+	generated.RegisterEventServiceServer(g, f)
+	go func() { _ = g.Serve(l) }()
+	t.Cleanup(g.Stop)
+	api, err = client.NewClient(&client.ClientOptions{Address: l.Addr().String(), DialTimeout: 10 * time.Second, CallTimeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = api.Close() })
+	return api, g.Stop
+}
+
+func (f *fakeServer) GetServerVersion(context.Context, *generated.GetServerVersionRequest) (*generated.GetServerVersionResponse, error) {
+	return &generated.GetServerVersionResponse{Version: f.version, Ready: f.ready}, nil
+}
+
+func (f *fakeServer) ListEvents(context.Context, *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
+	if f.event == "" {
+		return &generated.ListEventsResponse{}, nil
+	}
+	return &generated.ListEventsResponse{Events: []*generated.Event{{Seq: 1, Reason: f.event}}}, nil
+}
+
+// Success is only what the host has decided, or, from a release that has no
+// events for it, a server that answers and keeps answering.
+func TestServerWatch(t *testing.T) {
+	const from, target = "v0.0.1-dev.150", "v0.0.1-dev.151"
+	yes, no := true, false
+	long := upgradeSettled + time.Second
+	for _, c := range []struct {
+		name   string
+		server *fakeServer
+		good   time.Duration
+		done   bool
+		err    string
+	}{
+		{"the old version still runs", &fakeServer{version: from, ready: &yes}, 0, false, ""},
+		{"down", &fakeServer{down: true}, long, false, ""},
+		{"up, not decided", &fakeServer{version: target, ready: &yes}, 0, false, ""},
+		{"still starting", &fakeServer{version: target, ready: &no}, long, false, ""},
+		{"kept", &fakeServer{version: target, ready: &yes, event: "UpgradeApplied"}, 0, true, ""},
+		{"kept, with a note", &fakeServer{version: target, ready: &yes, event: "UpgradeAppliedWithNote"}, 0, true, ""},
+		{"a release that says neither", &fakeServer{version: target}, long, true, ""},
+		{"rolled back", &fakeServer{version: from, ready: &yes, event: "UpgradeRolledBack"}, 0, true, "UpgradeRolledBack"},
+		{"failed", &fakeServer{version: from, ready: &yes, event: "UpgradeFailed"}, 0, true, "UpgradeFailed"},
+		{"given up on, but still answering", &fakeServer{version: target, ready: &yes, event: "UpgradeRolledBack"}, long, true, "gave up on"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			api, stop := c.server.start(t)
+			if c.server.down {
+				stop()
+			}
+			w := serverWatch{api: api, from: from, target: target, version: from}
+			if c.good > 0 {
+				w.goodSince = time.Now().Add(-c.good)
+			}
+			done, err := w.poll(t.Context(), true)
+			if done != c.done || (err == nil) != (c.err == "") || (err != nil && !strings.Contains(err.Error(), c.err)) {
+				t.Errorf("done %v, %v", done, err)
+			}
+			if c.server.down && w.version != "" {
+				t.Errorf("says that a server which is down reports %s", w.version)
+			}
+		})
 	}
 }

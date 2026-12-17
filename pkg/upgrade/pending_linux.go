@@ -36,9 +36,9 @@ type pending struct {
 	HasApplier bool   `json:"hasApplier"`
 	Runed      string `json:"runed"`    // path of the installed binary
 	RunedSHA   string `json:"runedSHA"` // digest of the new one
-	GRPCAddr   string `json:"grpcAddr"` // where the health check asks
 	Files      []kept `json:"files"`    // what a rollback puts back
 	Note       string `json:"note,omitempty"`
+	Cause      string `json:"cause,omitempty"` // why it is being rolled back
 
 	// Only until the files are replaced, so not in the record.
 	newRune, newRuned string
@@ -124,7 +124,8 @@ func (p *pending) discard() error {
 	if err := p.clear(); err != nil {
 		return err
 	}
-	return os.RemoveAll(backupDir())
+	_ = os.RemoveAll(backupDir()) // the next upgrade tries again
+	return nil
 }
 
 // keep backs up files for a rollback.

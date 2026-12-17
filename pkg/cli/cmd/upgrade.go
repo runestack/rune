@@ -55,9 +55,8 @@ A server must be set up for this once, by install-server.sh or
 upgrade-server.sh of a release that has it. If it isn't, the command to run on
 the host is printed.
 
-Passing a version older than the running one is a downgrade and asks for
-confirmation. On the server, root must also allow each downgrade once; if it
-hasn't, the command to run is printed.`,
+Going to an older version is possible too. On the server, root must allow each
+downgrade once; if it hasn't, the command to run is printed.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target := ""
@@ -178,15 +177,13 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, opts *upgradeOptions
 }
 
 func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
-	if !plan.clientAtTarget && !opts.serverOnly {
-		if err := confirmDowngrade("client", version.Version, plan.target, opts.yes); err != nil {
-			return err
-		}
+	doClient := !plan.clientAtTarget && !opts.serverOnly
+	doServer := plan.doServer && !plan.serverAtTarget
+	if doClient {
+		warnDowngrade("client", version.Version, plan.target)
 	}
-	if plan.doServer && !plan.serverAtTarget {
-		if err := confirmDowngrade("server", plan.server.GetVersion(), plan.target, opts.yes); err != nil {
-			return err
-		}
+	if doServer {
+		warnDowngrade("server", plan.server.GetVersion(), plan.target)
 		fmt.Println("Ingress and service-to-service traffic pause while the server restarts —")
 		fmt.Println("typically ~15s, up to a few minutes if the upgrade rolls back.")
 		fmt.Println("Container instances keep running; process-mode services restart with it.")
@@ -197,15 +194,22 @@ func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
 	}
 	what := "client"
 	switch {
-	case plan.doServer && !plan.serverAtTarget && opts.serverOnly:
-		what = "server"
-	case plan.doServer && !plan.serverAtTarget:
+	case doServer && doClient:
 		what = "server, then client"
+	case doServer:
+		what = "server"
 	}
-	if !confirmPrompt(fmt.Sprintf("Upgrade %s to %s?", what, plan.target)) {
+	if !confirmPrompt(fmt.Sprintf("Change %s to %s?", what, plan.target)) {
 		return fmt.Errorf("aborted")
 	}
 	return nil
+}
+
+func warnDowngrade(what, from, target string) {
+	// A version that can't be parsed is a build from source; the host decides.
+	if older, err := upgrade.IsOlder(target, from); err == nil && older {
+		fmt.Printf("⚠️  %s is OLDER than the %s's %s — this is a downgrade.\n", target, what, from)
+	}
 }
 
 func executeUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, plan *upgradePlan, opts *upgradeOptions) error {
@@ -391,8 +395,8 @@ func watchServerUpgrade(ctx context.Context, api *client.Client, fromVersion, ta
 		if done, err := w.poll(ctx, poll%5 == 0); done {
 			return err
 		}
-		if poll%15 == 0 && !w.downSince.IsZero() && !w.cameUp {
-			fmt.Printf("  server: still down (%s)\n", time.Since(w.downSince).Round(time.Second))
+		if poll%15 == 0 {
+			w.progress()
 		}
 		select {
 		case <-ctx.Done():
@@ -459,6 +463,15 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 	return false, nil
 }
 
+func (w *serverWatch) progress() {
+	switch {
+	case w.version == "" && !w.downSince.IsZero():
+		fmt.Printf("  server: down (it first stopped answering %s ago)\n", time.Since(w.downSince).Round(time.Second))
+	case w.version == w.target && !w.ready:
+		fmt.Printf("  server: %s answers, but is still starting\n", w.target)
+	}
+}
+
 func (w *serverWatch) sawTarget() {
 	w.goodSince = time.Now()
 	if w.cameUp {
@@ -513,7 +526,7 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 	case lastVersion == fromVersion:
 		return fmt.Errorf("server still reports %s (%s) — see journalctl -u runed-upgrade on %s", fromVersion, terminalEvent, host)
 	default:
-		return fmt.Errorf("the server wasn't answering after %s — on %s check: systemctl status runed, then journalctl -u runed -u runed-upgrade -n 80", upgradeWatchDeadline, host)
+		return fmt.Errorf("the server wasn't answering as expected after %s — on %s check: systemctl status runed, then journalctl -u runed -u runed-upgrade -n 80", upgradeWatchDeadline, host)
 	}
 }
 
@@ -598,26 +611,6 @@ func upgradeClient(ctx context.Context, hc *http.Client, checksums upgrade.Check
 		return err
 	}
 	fmt.Printf("  client: %s → %s (sha256 verified)\n", path, target)
-	return nil
-}
-
-func confirmDowngrade(what, from, target string, yes bool) error {
-	older, err := upgrade.IsOlder(target, from)
-	if err != nil {
-		// The server's version may be unparseable (a from-source build);
-		// treat as not-a-downgrade and let the host decide.
-		return nil
-	}
-	if !older {
-		return nil
-	}
-	fmt.Printf("⚠️  %s is OLDER than the %s's %s — this is a downgrade.\n", target, what, from)
-	if yes {
-		return nil
-	}
-	if !confirmPrompt(fmt.Sprintf("Downgrade the %s?", what)) {
-		return fmt.Errorf("aborted")
-	}
 	return nil
 }
 

@@ -258,7 +258,7 @@ func (s *Stager) checkHost(target string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := unit.Check(); err != nil {
+	if err := unit.Check(); err != nil {
 		return &PreconditionError{Reason: ReasonHost, Detail: err.Error()}
 	}
 	installed, _ := InstalledVersion(unit.BinaryPath) // "" takes a permit

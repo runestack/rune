@@ -76,8 +76,8 @@ func newHost(t *testing.T) *host {
 		return u, nil
 	}
 	h.serviceUID = func() (uint32, error) { return uint32(os.Getuid()), nil }
-	h.healthy = func(_ context.Context, addr, version string, _ bool, _ time.Duration) error {
-		if addr != "127.0.0.1:7999" {
+	h.healthy = func(_ context.Context, address func() (string, error), version string, _ bool, _ time.Duration) error {
+		if addr, _ := address(); addr != "127.0.0.1:7999" {
 			t.Errorf("health check asked %q", addr)
 		}
 		if version == h.unhealthy {
@@ -213,7 +213,7 @@ func TestApply_ForgetsTheLastResult(t *testing.T) {
 	}
 	h.stage(t, after, true)
 	seen := false
-	h.healthy = func(context.Context, string, string, bool, time.Duration) error {
+	h.healthy = func(context.Context, func() (string, error), string, bool, time.Duration) error {
 		_, _, err := ReadResult()
 		seen = err == nil
 		return nil
@@ -272,8 +272,8 @@ func TestResume_FinishesARollback(t *testing.T) {
 	h.write(t, "bin/runed", "#!/bin/sh\n# runed "+after+"\n")
 	h.unhealthy = ""
 	setVar(t, &systemctl, func(...string) error { return nil })
-	if err := h.Resume(t.Context()); err == nil {
-		t.Error("want the reason for the rollback")
+	if err := h.Resume(t.Context()); err == nil || err.Error() != "did not come up" {
+		t.Errorf("want the reason for the rollback, got %v", err)
 	}
 	h.done(t, "rolled-back", before)
 }
@@ -291,6 +291,27 @@ func TestApply_LeavesNoBackupIfNothingWasReplaced(t *testing.T) {
 		t.Error("the backups are still there")
 	}
 	h.done(t, "failed", before)
+}
+
+// A setting that was changed without a restart takes effect with the upgrade's.
+func TestApply_FindsRunedAfterItMoved(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	setVar(t, &systemctl, func(args ...string) error {
+		if args[0] == "restart" {
+			h.write(t, "etc/runefile.toml", "[server]\ngrpc_address = \":8001\"\n")
+		}
+		return nil
+	})
+	h.healthy = func(_ context.Context, address func() (string, error), _ string, _ bool, _ time.Duration) error {
+		if addr, err := address(); addr != "127.0.0.1:8001" {
+			t.Errorf("asks %q, %v", addr, err)
+		}
+		return nil
+	}
+	if err := h.Apply(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The service user chooses the data directory, so it may name one of root's.
@@ -357,7 +378,9 @@ func TestApply_RollsBackAnUnhealthyRelease(t *testing.T) {
 func TestApply_KeepsBackupsIfTheOldReleaseIsDownToo(t *testing.T) {
 	h := newHost(t)
 	h.stage(t, after, true)
-	h.healthy = func(context.Context, string, string, bool, time.Duration) error { return errors.New("down") }
+	h.healthy = func(context.Context, func() (string, error), string, bool, time.Duration) error {
+		return errors.New("down")
+	}
 	if h.Apply(t.Context()) == nil {
 		t.Fatal("want an error")
 	}

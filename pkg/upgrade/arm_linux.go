@@ -73,8 +73,7 @@ func InstallApplier() error {
 	if err := systemctl("restart", UpgradePathUnit); err != nil {
 		return err
 	}
-	_, err = runed.Check()
-	return err
+	return runed.Check()
 }
 
 // disarm removes what InstallApplier installed, for a release that has no

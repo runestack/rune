@@ -99,23 +99,29 @@ func (u LiveUnit) abs(path string) string {
 	return filepath.Join(u.WorkingDir, path)
 }
 
-// Check refuses a host where an upgrade can't work, or can't be trusted to. It
-// returns the address at which the health check finds runed. runed calls it
-// before it downloads anything, and the applier before it changes anything.
-func (u LiveUnit) Check() (grpcAddr string, err error) {
+// Check refuses a host where an upgrade can't work, or can't be trusted to.
+// runed calls it before it downloads anything, and the applier before it changes
+// anything.
+func (u LiveUnit) Check() error {
 	if filepath.Base(u.BinaryPath) != "runed" {
-		return "", fmt.Errorf("%s starts %s, which isn't runed itself, so `rune upgrade` can't tell what to replace", runedUnit, u.BinaryPath)
+		return fmt.Errorf("%s starts %s, which isn't runed itself, so `rune upgrade` can't tell what to replace", runedUnit, u.BinaryPath)
 	}
 	// Replacing the binary loses its file capabilities, so what runed needs
 	// for ports below 1024 must come from the unit.
 	if u.User != "" && u.User != "root" && u.Ambient == "" {
-		return "", fmt.Errorf("%s has no AmbientCapabilities=, so after an upgrade runed couldn't use ports below 1024; upgrade-server.sh --refresh-unit adds it", runedUnit)
+		return fmt.Errorf("%s has no AmbientCapabilities=, so after an upgrade runed couldn't use ports below 1024; upgrade-server.sh --refresh-unit adds it", runedUnit)
 	}
 	for _, p := range []string{u.BinaryPath, ApplierPath, stateDir} {
 		if err := checkRootOwned(p); err != nil {
-			return "", err
+			return err
 		}
 	}
+	_, err := u.address()
+	return err
+}
+
+// address is where the health check finds runed.
+func (u LiveUnit) address() (string, error) {
 	cfg, err := u.config()
 	if err != nil {
 		return "", err
