@@ -3,6 +3,7 @@ package cmd
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -100,8 +101,8 @@ func (r *renderedRelease) lint() error {
 // updateWarnings returns the advisory update findings for the rendered
 // services, sorted so repeated casts print the same order. These never fail a
 // cast — they exist because `rune lint` is opt-in and nobody runs it before a
-// deploy that looks fine.
-func (r *renderedRelease) updateWarnings() []string {
+// deploy that looks fine. stored reads a service as it is before the cast.
+func (r *renderedRelease) updateWarnings(stored func(namespace, name string) (*types.Service, error)) []string {
 	keys := make([]string, 0, len(r.payloads.services))
 	for k := range r.payloads.services {
 		keys = append(keys, k)
@@ -117,10 +118,26 @@ func (r *renderedRelease) updateWarnings() []string {
 		// Sort services, not findings: UpdateWarnings orders its rules by how
 		// much they should change your mind, and that order is worth keeping.
 		for _, w := range s.UpdateWarnings() {
+			if strings.HasPrefix(w, types.WarnRecreatesStateful+":") && !replacesReplicas(stored, s) {
+				continue
+			}
 			warns = append(warns, fmt.Sprintf("%s: %s", s.Name, w))
 		}
 	}
 	return warns
+}
+
+// replacesReplicas reports whether casting svc replaces replicas that run now.
+// If it can't tell, it says yes.
+func replacesReplicas(stored func(namespace, name string) (*types.Service, error), svc *types.Service) bool {
+	old, err := stored(svc.Namespace, svc.Name)
+	if errors.Is(err, client.ErrNotFound) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return old.Scale > 0 && svc.Scale > 0 && old.CalculateTemplateHash() != svc.CalculateTemplateHash()
 }
 
 // renderResolvedCast renders a resolvedCast into a renderedRelease. It reuses
