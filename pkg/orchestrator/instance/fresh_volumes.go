@@ -164,7 +164,7 @@ func (f *freshVolumes) begin(ctx context.Context, m *initMount) error {
 		return fmt.Errorf("check what volume %s holds: %w", m.volume(), err)
 	}
 	if _, begun := before.Dirs[m.sub()]; begun && !dir.Used {
-		dir, err = f.resume(ctx, m, dir, now, closed, len(before.Running) > 0)
+		dir, err = f.resume(ctx, m, dir, now, closed)
 	} else {
 		dir, err = f.firstLook(ctx, m, now, closed, older)
 	}
@@ -185,7 +185,8 @@ func (f *freshVolumes) begin(ctx context.Context, m *initMount) error {
 
 // resume goes on with the initialization that an earlier attempt left in m. If
 // runed was killed while a step ran, what it finds can be that step's.
-func (f *freshVolumes) resume(ctx context.Context, m *initMount, dir types.DirInit, now string, closed, killed bool) (types.DirInit, error) {
+func (f *freshVolumes) resume(ctx context.Context, m *initMount, dir types.DirInit, now string, closed bool) (types.DirInit, error) {
+	killed := len(dir.Running) > 0
 	switch {
 	case closed && (killed || dir.Left == ""): // a step can have closed it
 	case closed:
@@ -204,7 +205,8 @@ func (f *freshVolumes) resume(ctx context.Context, m *initMount, dir types.DirIn
 func (f *freshVolumes) firstLook(ctx context.Context, m *initMount, now string, closed, older bool) (types.DirInit, error) {
 	around := func() bool {
 		for sub, dir := range f.before[m.volume()].Dirs {
-			if !dir.Used && sub != m.sub() && pathsOverlap(sub, m.sub()) {
+			wrote := !dir.Used && (dir.Left != nothingLeft || len(dir.Running) > 0)
+			if wrote && sub != m.sub() && pathsOverlap(sub, m.sub()) {
 				return true
 			}
 		}
@@ -216,6 +218,8 @@ func (f *freshVolumes) firstLook(ctx context.Context, m *initMount, now string, 
 	case older:
 		m.initialized = true
 		return types.DirInit{}, nil
+	case closed && len(m.reported) > 0:
+		// The service has run here, and can have closed it.
 	case closed:
 		return types.DirInit{}, f.unreadable(ctx, m)
 	case !f.before[m.volume()].Dirs[m.sub()].Used && around():
@@ -227,16 +231,18 @@ func (f *freshVolumes) firstLook(ctx context.Context, m *initMount, now string, 
 
 // recordBegin records that steps may write to m from now on, unless dir is used.
 func (f *freshVolumes) recordBegin(ctx context.Context, m *initMount, dir types.DirInit) error {
-	running, err := f.stillRunning(ctx, f.before[m.volume()].Running)
+	before := f.before[m.volume()].Dirs[m.sub()].Running
+	running, err := f.stillRunning(ctx, before)
 	if err != nil {
 		return err
 	}
-	return f.update(ctx, m, func(init *types.VolumeInit) {
-		init.Dirs[m.sub()] = dir
-		init.Running = slices.DeleteFunc(init.Running, func(id string) bool {
-			return id == f.instance.ID || (slices.Contains(f.before[m.volume()].Running, id) && !slices.Contains(running, id))
+	return f.update(ctx, m, func(_ *types.Volume, init *types.VolumeInit) {
+		// Another instance can have begun since.
+		dir.Running = slices.DeleteFunc(slices.Clone(init.Dirs[m.sub()].Running), func(id string) bool {
+			return id == f.instance.ID || (slices.Contains(before, id) && !slices.Contains(running, id))
 		})
-		init.Running = append(init.Running, f.instance.ID)
+		dir.Running = append(dir.Running, f.instance.ID)
+		init.Dirs[m.sub()] = dir
 	})
 }
 
@@ -313,7 +319,7 @@ func (f *freshVolumes) checkWriter(ctx context.Context, m *initMount) error {
 		return err
 	}
 	m.used = "is in use by " + writer
-	return f.update(ctx, m, func(init *types.VolumeInit) {
+	return f.update(ctx, m, func(_ *types.Volume, init *types.VolumeInit) {
 		init.Dirs[m.sub()] = types.DirInit{Used: true}
 	})
 }
@@ -343,13 +349,13 @@ func (f *freshVolumes) writer(ctx context.Context, m *initMount) (string, error)
 	return "", nil
 }
 
-// update changes the service's record on m's volume.
-func (f *freshVolumes) update(ctx context.Context, m *initMount, change func(*types.VolumeInit)) error {
+// update changes m's volume, and the service's record there in init.
+func (f *freshVolumes) update(ctx context.Context, m *initMount, change func(vol *types.Volume, init *types.VolumeInit)) error {
 	var vol types.Volume
 	err := f.c.store.UpdateFunc(ctx, types.ResourceTypeVolume, m.ns, m.VolumeName, &vol, func() error {
 		key := initializingKey(f.service)
 		init := cloneInit(vol.Initializing[key])
-		change(&init)
+		change(&vol, &init)
 		vol.Initializing = maps.Clone(vol.Initializing)
 		if vol.Initializing == nil {
 			vol.Initializing = map[string]types.VolumeInit{}
@@ -366,7 +372,6 @@ func (f *freshVolumes) update(ctx context.Context, m *initMount, change func(*ty
 }
 
 func cloneInit(init types.VolumeInit) types.VolumeInit {
-	init.Running = slices.Clone(init.Running)
 	if init.Dirs = maps.Clone(init.Dirs); init.Dirs == nil {
 		init.Dirs = map[string]types.DirInit{}
 	}
@@ -380,8 +385,8 @@ func (f *freshVolumes) stopped(ctx context.Context) {
 		if !m.recorded {
 			continue
 		}
-		err := f.takeStock(ctx, m, func(init *types.VolumeInit, _ *types.DirInit) {
-			init.Running = slices.DeleteFunc(init.Running, func(id string) bool { return id == f.instance.ID })
+		err := f.takeStock(ctx, m, func(dir *types.DirInit) {
+			dir.Running = slices.DeleteFunc(slices.Clone(dir.Running), func(id string) bool { return id == f.instance.ID })
 		})
 		if err != nil {
 			f.c.logger.Warn("Cannot record what init steps left on a volume; data that someone adds now will look like theirs",
@@ -391,14 +396,14 @@ func (f *freshVolumes) stopped(ctx context.Context) {
 }
 
 // takeStock records what m holds now, along with change.
-func (f *freshVolumes) takeStock(ctx context.Context, m *initMount, change func(*types.VolumeInit, *types.DirInit)) error {
+func (f *freshVolumes) takeStock(ctx context.Context, m *initMount, change func(*types.DirInit)) error {
 	now, err := whatIsLeft(m)
 	if errors.Is(err, os.ErrPermission) {
 		now = "" // a step can have closed it
 	} else if err != nil {
 		return fmt.Errorf("check what volume %s holds: %w", m.volume(), err)
 	}
-	return f.update(ctx, m, func(init *types.VolumeInit) {
+	return f.update(ctx, m, func(vol *types.Volume, init *types.VolumeInit) {
 		dir, ok := init.Dirs[m.sub()]
 		if !ok && m.ReadOnly {
 			dir.Used, ok = true, true // it says nothing about what is there
@@ -407,9 +412,13 @@ func (f *freshVolumes) takeStock(ctx context.Context, m *initMount, change func(
 			dir.Left = now
 		}
 		dir.StepsDone = slices.Clone(dir.StepsDone)
-		change(init, &dir)
+		change(&dir)
 		if ok { // else a main container has started meanwhile
 			init.Dirs[m.sub()] = dir
+		}
+		if !dir.Used { // what was reported was about what it held before
+			vol.InitReported = maps.Clone(vol.InitReported)
+			delete(vol.InitReported, initializedKey(f.service, m.sub()))
 		}
 	})
 }
@@ -502,7 +511,7 @@ func (f *freshVolumes) done(ctx context.Context, step types.InitStep) error {
 		return err
 	}
 	for _, m := range f.of(step) {
-		if err := f.takeStock(ctx, m, func(_ *types.VolumeInit, dir *types.DirInit) {
+		if err := f.takeStock(ctx, m, func(dir *types.DirInit) {
 			if !slices.Contains(dir.StepsDone, id) {
 				dir.StepsDone = append(dir.StepsDone, id)
 			}
@@ -540,7 +549,7 @@ func (c *Controller) beforeMain(ctx context.Context, instance *types.Instance, f
 			if len(vol.Initializing) == 0 && !changed {
 				return store.ErrSkipUpdate
 			}
-			vol.Initializing = stillInitializing(vol.Initializing, own, instance.ID, m)
+			vol.Initializing = stillInitializing(vol.Initializing, own, m)
 			return nil
 		})
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -560,8 +569,9 @@ func (f *freshVolumes) settle(vol *types.Volume, name string) bool {
 		if _, ok := vol.InitializedFor[key]; ok || m.volume() != name {
 			continue
 		}
+		held := slices.ContainsFunc(f.mounts, func(o *initMount) bool { return o.held && o.place() == m.place() })
 		ran := len(vol.Initializing[initializingKey(f.service)].Dirs[m.sub()].StepsDone) > 0
-		if !m.held && (ran || (m.initialized && older)) {
+		if (ran && !held) || (m.initialized && older) {
 			vol.InitializedFor = maps.Clone(vol.InitializedFor)
 			if vol.InitializedFor == nil {
 				vol.InitializedFor = map[string]time.Time{}
@@ -594,12 +604,11 @@ func (f *freshVolumes) stepsOn(m *initMount) []string {
 }
 
 // stillInitializing is what remains of begun once the main container of
-// instance, whose service has the key own, starts with the mount m.
-func stillInitializing(begun map[string]types.VolumeInit, own, instance string, m *initMount) map[string]types.VolumeInit {
+// the service with the key own starts with the mount m.
+func stillInitializing(begun map[string]types.VolumeInit, own string, m *initMount) map[string]types.VolumeInit {
 	left := map[string]types.VolumeInit{}
 	for key, init := range begun {
 		init = cloneInit(init)
-		init.Running = slices.DeleteFunc(init.Running, func(id string) bool { return id == instance })
 		maps.DeleteFunc(init.Dirs, func(sub string, _ types.DirInit) bool {
 			return (key == own && sub == m.sub()) || (!m.ReadOnly && pathsOverlap(sub, m.sub()))
 		})

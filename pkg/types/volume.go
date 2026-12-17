@@ -281,8 +281,6 @@ type VolumeInit struct {
 	// Dirs are the directories that the service mounts, "." for all of the
 	// volume.
 	Dirs map[string]DirInit `json:"dirs,omitempty" yaml:"dirs,omitempty"`
-	// Running are the instances whose steps may be writing to Dirs.
-	Running []string `json:"running,omitempty" yaml:"running,omitempty"`
 }
 
 // DirInit is the state of a directory that was empty when its initialization
@@ -293,9 +291,11 @@ type DirInit struct {
 	// StepsDone identifies the steps that finished.
 	StepsDone []string `json:"stepsDone,omitempty" yaml:"stepsDone,omitempty"`
 	// Left sums up what the directory held when a step last finished or
-	// stopped. While none is running, a difference is somebody else's work.
-	// It is empty if runed couldn't read the directory.
+	// stopped. It is empty if runed couldn't read the directory.
 	Left string `json:"left,omitempty" yaml:"left,omitempty"`
+	// Running are the instances whose steps may have written since. Without
+	// any, a difference from Left is somebody else's work.
+	Running []string `json:"running,omitempty" yaml:"running,omitempty"`
 }
 
 // VolumeClaim is a reference to an existing Volume.

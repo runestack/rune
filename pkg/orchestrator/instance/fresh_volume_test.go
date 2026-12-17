@@ -1004,6 +1004,27 @@ func TestFreshVolume_Directories(t *testing.T) {
 			{mounts: []string{"16"}, steps: []string{"16:format"}, ran: []string{"16:format"}},
 			{mounts: []string{"17"}, steps: []string{"17:format"}, touch: write("17/backup"), err: "directory 17 of volume default/data was changed"},
 		},
+		"killed in another one": {
+			{mounts: []string{"v1"}, steps: []string{"v1:format"}, fails: "v1:format", ran: []string{"v1:format"}, err: "non-zero"},
+			{mounts: []string{"v1"}, steps: []string{"v1:format"}, touch: write("v1/backup"), err: "was changed"},
+			{mounts: []string{"v2"}, steps: []string{"v2:format"}, fails: "v2:format", ran: []string{"v2:format"}, err: "non-zero"},
+			{mounts: []string{"v1"}, steps: []string{"v1:format"}, touch: func(f *freshVolume) { f.forget("v2") }, err: "was changed"},
+			{mounts: []string{"v2"}, steps: []string{"v2:format"}, ran: []string{"v2:format"}},
+		},
+		"nothing written in the wrong one": {
+			{mounts: []string{"typo"}, steps: []string{"-typo:format"}, touch: write("rows"), fails: "-typo:format", ran: []string{"-typo:format"}, err: "non-zero"},
+			{mounts: []string{"."}, steps: []string{".:format"}, skipped: []string{".:format"}},
+		},
+		"killed in the wrong one": {
+			{mounts: []string{"typo"}, steps: []string{"-typo:format"}, fails: "-typo:format", ran: []string{"-typo:format"}, err: "non-zero"},
+			{mounts: []string{"."}, steps: []string{".:format"}, touch: func(f *freshVolume) { f.write("typo/half"); f.forget("typo") }, err: "holds what init steps left"},
+		},
+		"emptied as told, then left half initialized": {
+			{mounts: []string{"pg"}, steps: []string{"pg:format"}, touch: write("pg/rows"), skipped: []string{"pg:format"}},
+			{mounts: []string{"pg"}, steps: []string{"pg:format"}, touch: remove("pg"), fails: "pg:format", ran: []string{"pg:format"}, err: "non-zero"},
+			{mounts: []string{"pg"}},
+			{mounts: []string{"pg"}, steps: []string{"pg:format"}, skipped: []string{"pg:format"}},
+		},
 		"emptied, and the directory to mount made": {
 			{mounts: []string{"."}, steps: []string{".:format"}, fails: ".:format", ran: []string{".:format"}, err: "non-zero"},
 			{mounts: []string{"pg"}, steps: []string{"pg:format"}, ran: []string{"pg:format"},
@@ -1043,7 +1064,7 @@ func TestFreshVolume_Directories(t *testing.T) {
 
 type initAttempt struct {
 	mounts  []string // directories, which are also the mounts' names
-	steps   []string // "<mount>:<name>", or "*:<name>" for all mounts
+	steps   []string // "<mount>:<name>", or "*:<name>" for all mounts; "-" writes nothing
 	fails   string
 	touch   func(f *freshVolume)
 	ran     []string
@@ -1059,7 +1080,7 @@ func (at initAttempt) prepare(f *freshVolume, mount types.ResolvedVolumeMount) {
 	}
 	for _, name := range at.steps {
 		step := types.InitStep{Name: name, Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever}
-		if dir, _, _ := strings.Cut(name, ":"); dir != "*" {
+		if dir, _, _ := strings.Cut(strings.TrimPrefix(name, "-"), ":"); dir != "*" {
 			step.Volumes = []string{dir}
 		}
 		f.svc.InitSteps = append(f.svc.InitSteps, step)
@@ -1071,7 +1092,7 @@ func (at initAttempt) prepare(f *freshVolume, mount types.ResolvedVolumeMount) {
 
 func (at initAttempt) run(f *freshVolume) func(int, types.InitStep) (int, error) {
 	return func(_ int, step types.InitStep) (int, error) {
-		if dir, _, _ := strings.Cut(step.Name, ":"); dir != "*" {
+		if dir, _, _ := strings.Cut(step.Name, ":"); dir != "*" && dir[0] != '-' {
 			f.write(filepath.Join(dir, step.Name))
 		}
 		if step.Name == at.fails {
@@ -1136,17 +1157,14 @@ func TestFreshVolume_NoLongerReadOnly(t *testing.T) {
 
 func TestStillInitializing(t *testing.T) {
 	begun := map[string]types.VolumeInit{
-		"default/db":  {Dirs: map[string]types.DirInit{"pg": {}, "log": {}}, Running: []string{"db-0", "db-1"}},
+		"default/db":  {Dirs: map[string]types.DirInit{"pg": {}, "log": {}}},
 		"default/web": {Dirs: map[string]types.DirInit{"pg/x": {}}},
 	}
 	dirs := func(sub string, readOnly bool) map[string][]string {
 		m := &initMount{ResolvedVolumeMount: types.ResolvedVolumeMount{SubPath: sub, ReadOnly: readOnly}}
 		got := map[string][]string{}
-		for key, init := range stillInitializing(begun, "default/db", "db-0", m) {
+		for key, init := range stillInitializing(begun, "default/db", m) {
 			got[key] = slices.Sorted(maps.Keys(init.Dirs))
-			if key == "default/db" {
-				assert.Equal(t, []string{"db-1"}, init.Running)
-			}
 		}
 		return got
 	}
@@ -1164,11 +1182,85 @@ func (f *freshVolume) addVolume(name, dir string) {
 		types.ResolvedVolumeMount{Name: name, VolumeName: name, VolumeNamespace: "default", Source: dir})
 }
 
+// A database closes its directory each time it starts. That must not keep the
+// service from starting again.
+func TestFreshVolume_AServiceClosesItsDirectory(t *testing.T) {
+	initdb := types.InitStep{Name: "initdb", Image: "x", Command: "x", Volumes: []string{"pg"}}
+	both := types.InitStep{Name: "warm", Image: "x", Command: "x", Volumes: []string{"pg", "cache"}}
+	for name, tc := range map[string]struct {
+		steps  []types.InitStep
+		holds  []string
+		older  bool
+		events int
+	}{
+		"initialized":                          {steps: []types.InitStep{initdb}},
+		"with data from before":                {steps: []types.InitStep{initdb}, holds: []string{"pg/rows"}, events: 1},
+		"next to another with data":            {steps: []types.InitStep{initdb, both}, holds: []string{"cache/rows"}, events: 1},
+		"older version":                        {steps: []types.InitStep{both}, holds: []string{"pg/rows", "cache/rows"}, older: true},
+		"older version, next to an empty one":  {steps: []types.InitStep{both}, holds: []string{"pg/rows"}, older: true, events: 1},
+		"older version, one mounted read-only": {steps: []types.InitStep{{Name: "all", Image: "x", Command: "x"}}, holds: []string{"pg/rows"}, older: true, events: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ts, tr, c := setupTestController(t)
+			rec := &seenEvents{}
+			c.events = rec
+			f := newFreshVolume(t, ts, tc.steps...)
+			mount := f.inst.Metadata.VolumeMounts[0]
+			f.inst.Metadata.VolumeMounts = nil
+			for _, dir := range []string{"pg", "cache", "conf"} {
+				mount.Name, mount.SubPath, mount.ReadOnly = dir, dir, dir == "conf"
+				f.inst.Metadata.VolumeMounts = append(f.inst.Metadata.VolumeMounts, mount)
+			}
+			for _, file := range tc.holds {
+				f.write(file)
+			}
+			if tc.older {
+				v := f.volume()
+				v.InitializedFor = map[string]time.Time{volumeKey(f.svc): time.Now()}
+				require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
+				f.lock("pg", 0o300)
+			}
+			for range 3 {
+				require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+				f.inst.InitStates = nil
+				f.write("pg/rows")
+				f.lock("pg", 0o300)
+			}
+			assert.Len(t, rec.all, tc.events)
+		})
+	}
+}
+
+// What a step did next to a read-only mount says nothing about the same
+// directory mounted to be written.
+func TestFreshVolume_MountedTwiceOnceReadOnly(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts,
+		types.InitStep{Name: "check", Image: "x", Command: "x", Volumes: []string{"ro"}},
+		types.InitStep{Name: "format", Image: "x", Command: "x"})
+	ro := f.inst.Metadata.VolumeMounts[0]
+	ro.Name, ro.ReadOnly = "ro", true
+	f.inst.Metadata.VolumeMounts = append([]types.ResolvedVolumeMount{ro}, f.inst.Metadata.VolumeMounts...)
+	f.write("rows")
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Equal(t, []string{"check"}, stepNames(tr.InitCalls))
+	require.NoError(t, os.Remove(filepath.Join(f.dir, "rows")))
+	tr.InitCalls = nil
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Contains(t, stepNames(tr.InitCalls), "format")
+}
+
 // forget makes the record what it is while a step runs.
-func (f *freshVolume) forget() {
+func (f *freshVolume) forget(only ...string) {
 	v := f.volume()
 	for key, begun := range v.Initializing {
-		begun.Running = []string{f.inst.ID}
+		for sub, dir := range begun.Dirs {
+			if len(only) > 0 && !slices.Contains(only, sub) {
+				continue
+			}
+			dir.Running = []string{f.inst.ID}
+			begun.Dirs[sub] = dir
+		}
 		v.Initializing[key] = begun
 	}
 	require.NoError(f.t, f.ts.Update(context.Background(), types.ResourceTypeVolume, "default", "data", v))
