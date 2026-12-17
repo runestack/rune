@@ -517,10 +517,11 @@ func extractRunesetArchive(archivePath string, wanted func(name string) bool) (d
 }
 
 // limitedEntries returns the entries of tr that wanted accepts, one per call,
-// and fails when they pass a limit.
+// and fails when they pass a limit. Parent directories count too, as they are
+// created whether or not the archive lists them.
 func limitedEntries(tr *tar.Reader, wanted func(name string) bool) func() (*tar.Header, error) {
 	var size int64
-	var entries int
+	seen := map[string]bool{}
 	return func() (*tar.Header, error) {
 		for {
 			hdr, err := tr.Next()
@@ -528,14 +529,17 @@ func limitedEntries(tr *tar.Reader, wanted func(name string) bool) func() (*tar.
 				return nil, err
 			}
 			// Skipping an entry still means decompressing it.
-			if size += hdr.Size; size > maxUnpackedBytes {
+			if hdr.Size > maxUnpackedBytes-size {
 				return nil, fmt.Errorf("the archive unpacks to more than the limit of %d bytes", maxUnpackedBytes)
 			}
+			size += hdr.Size
 			if wanted != nil && !wanted(hdr.Name) {
 				continue
 			}
-			if entries++; entries > maxUnpackedEntries {
-				return nil, fmt.Errorf("the package holds more than the limit of %d files and directories", maxUnpackedEntries)
+			for p := path.Clean(hdr.Name); p != "." && p != "/" && !seen[p]; p = path.Dir(p) {
+				if seen[p] = true; len(seen) > maxUnpackedEntries {
+					return nil, fmt.Errorf("the package holds more than the limit of %d files and directories", maxUnpackedEntries)
+				}
 			}
 			return hdr, nil
 		}
@@ -588,6 +592,13 @@ func publicURL(u *url.URL) string {
 func showSource(source string) string {
 	scheme, _, isURL := strings.Cut(source, "://")
 	if !isURL {
+		if strings.HasPrefix(source, "github.com/") {
+			source, _, _ = strings.Cut(source, "?")
+		}
+		host, rest, _ := strings.Cut(source, "/")
+		if at := strings.LastIndex(host, "@"); at >= 0 && strings.Contains(host, ":") {
+			return host[at+1:] + "/" + rest
+		}
 		return source
 	}
 	u, err := url.Parse(source)
@@ -661,20 +672,27 @@ func downloadRunesetArchive(location string) (path string, err error) {
 		if errors.As(err, &withURL) {
 			err = withURL.Err
 		}
+		// So does this one, with the URL redirected to.
+		if strings.Contains(err.Error(), "Location header") {
+			err = errors.New("the server sent an invalid redirect")
+		}
 		path, err = "", fmt.Errorf("download failed: %w", err)
 	}()
 
-	client := &http.Client{CheckRedirect: checkRedirect}
+	client := &http.Client{CheckRedirect: checkRedirect, Timeout: time.Hour}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", "rune-cli/1 runeset-fetch")
+	// Otherwise a server may label the archive as compressed, and it is unpacked here.
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	timer.Reset(downloadStall)
 	if resp.StatusCode != http.StatusOK {
 		return "", &statusError{resp.StatusCode, resp.Status}
 	}

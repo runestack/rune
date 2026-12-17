@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -180,6 +182,9 @@ func TestPackageURLSecretsAreNotShownOrRecorded(t *testing.T) {
 	archive := runesetArchive(t, "runeset.yaml")
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/redirect":
+			w.Header().Set("Location", "https://host:hunter2/")
+			w.WriteHeader(http.StatusFound)
 		case r.URL.Path == "/page":
 			_, _ = io.WriteString(w, "<html>")
 		case r.URL.Query().Get("token") != "hunter2":
@@ -216,6 +221,9 @@ func TestPackageURLSecretsAreNotShownOrRecorded(t *testing.T) {
 		"https://me:/hunter2@github.com/org/repo/app.runeset.tgz",
 		"http://me:hunter2@host/app.runeset.tgz",
 		"HTTPS://me:hunter2@host/app.runeset.tgz",
+		"me:hunter2@host/app.runeset.tgz",
+		"github.com/org/repo/app@v1?token=hunter2",
+		srv.URL + "/redirect?f=.runeset.tgz",
 		srv.URL + "/page?token=hunter2&f=.runeset.tgz",
 		srv.URL + "/app.runeset.tgz?nottoken=hunter2",
 	} {
@@ -226,6 +234,13 @@ func TestPackageURLSecretsAreNotShownOrRecorded(t *testing.T) {
 		}
 	}
 	clean()
+}
+
+func TestResolveCastSource_OnlyHTTPSURLs(t *testing.T) {
+	for _, args := range [][]string{{"http://example.com/app.runeset.tgz"}, {"HTTPS://example.com/x", "a.yaml"}} {
+		_, err := resolveCastSource(args, &castOptions{releaseName: "app"})
+		require.ErrorContains(t, err, "must start with https://")
+	}
 }
 
 func TestRollbackSaysURLSecretsAreNotStored(t *testing.T) {
@@ -270,17 +285,20 @@ func TestDownloadRunesetArchive_Redirects(t *testing.T) {
 func TestDownloadRunesetArchive_StopsOnlyWhenNothingArrives(t *testing.T) {
 	clean := remoteTemp(t)
 	old := downloadStall
-	downloadStall = 300 * time.Millisecond
+	downloadStall = time.Second
 	defer func() { downloadStall = old }()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/silent" {
 			<-r.Context().Done()
 			return
 		}
-		for range 8 { // longer than the limit in all
+		time.Sleep(700 * time.Millisecond)
+		w.(http.Flusher).Flush()
+		time.Sleep(700 * time.Millisecond)
+		for range 5 { // longer than the limit in all
 			_, _ = w.Write([]byte("x"))
 			w.(http.Flusher).Flush()
-			time.Sleep(60 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 		}
 		if r.URL.Path == "/stuck" {
 			<-r.Context().Done()
@@ -293,7 +311,7 @@ func TestDownloadRunesetArchive_StopsOnlyWhenNothingArrives(t *testing.T) {
 	require.NoError(t, os.Remove(path))
 	for _, path := range []string{"/silent", "/stuck"} {
 		_, err := downloadRunesetArchive(srv.URL + path)
-		require.ErrorContains(t, err, "nothing received for 300ms", path)
+		require.ErrorContains(t, err, "nothing received for 1s", path)
 	}
 	clean()
 }
@@ -314,11 +332,12 @@ func TestExtractRunesetArchive_Limits(t *testing.T) {
 		wanted  func(string) bool
 		err     string
 	}{
-		{3 * one, 4, nil, ""},
-		{3*one - 1, 4, nil, "unpacks to more than"},
-		{3 * one, 3, all, "more than the limit of 3 files"},
-		{3 * one, 2, app, ""},
-		{3*one - 1, 2, app, "unpacks to more than"},
+		{3 * one, 6, nil, ""}, // with top and top/app
+		{3*one - 1, 6, nil, "unpacks to more than"},
+		{3 * one, 5, all, "more than the limit of 5 files"},
+		{3 * one, 4, app, ""},
+		{3 * one, 3, app, "more than the limit of 3 files"},
+		{3*one - 1, 4, app, "unpacks to more than"},
 	} {
 		maxUnpackedBytes, maxUnpackedEntries = tc.bytes, tc.entries
 		dir, _, err := extractRunesetArchive(path, tc.wanted)
@@ -330,6 +349,53 @@ func TestExtractRunesetArchive_Limits(t *testing.T) {
 		require.NoError(t, os.RemoveAll(dir))
 	}
 	clean()
+}
+
+// An entry can claim any size without holding that much.
+func TestLimitedEntries_TotalCannotOverflow(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a", Size: 1}))
+	_, _ = tw.Write([]byte("x"))
+	require.NoError(t, tw.Flush())
+	var sparse [512]byte // an old GNU sparse file, all of it a hole
+	copy(sparse[0:], "b")
+	copy(sparse[100:], "0000600\x00")
+	copy(sparse[124:], "00000000000\x00")
+	sparse[156] = 'S'
+	copy(sparse[257:], "ustar  \x00")
+	sparse[483] = 0x80
+	binary.BigEndian.PutUint64(sparse[487:], math.MaxInt64)
+	copy(sparse[148:], "        ")
+	sum := 0
+	for _, c := range sparse {
+		sum += int(c)
+	}
+	copy(sparse[148:], fmt.Sprintf("%06o\x00 ", sum))
+	buf.Write(sparse[:])
+	buf.Write(make([]byte, 1024))
+
+	next := limitedEntries(tar.NewReader(&buf), nil)
+	hdr, err := next()
+	require.NoError(t, err)
+	require.Equal(t, "a", hdr.Name)
+	_, err = next()
+	require.ErrorContains(t, err, "unpacks to more than")
+}
+
+func TestDownloadRunesetArchive_KeepsTheArchiveCompressed(t *testing.T) {
+	archive := runesetArchive(t, "runeset.yaml")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(archive)
+	}))
+	defer srv.Close()
+	path, err := downloadRunesetArchive(srv.URL)
+	require.NoError(t, err)
+	defer os.Remove(path)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, archive, got)
 }
 
 func TestGitHubSource_Holds(t *testing.T) {

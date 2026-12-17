@@ -417,11 +417,10 @@ func reproducibleSource(src types.ReleaseSource, opts *castOptions) (*resolvedCa
 	switch src.Type {
 	case types.RunesetSourceTypeRemoteArchive:
 		rc, err := resolveRemoteArchive(src.Location, opts)
-		var answer *statusError
-		if errors.As(err, &answer) {
+		if err != nil {
 			return nil, fmt.Errorf("%w. If its URL had a username, password or query, they aren't stored with the release", err)
 		}
-		return rc, err
+		return rc, nil
 	case types.RunesetSourceTypePackageArchive:
 		if !utils.FileExists(src.Location) {
 			why := fmt.Sprintf("package %q is no longer there", src.Location)

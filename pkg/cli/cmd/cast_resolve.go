@@ -88,8 +88,8 @@ func resolveCastSource(args []string, opts *castOptions) (*resolvedCast, error) 
 		// Reject mixing a runeset into a multi-arg inline cast — that is
 		// ambiguous (which manifest wins?).
 		for _, a := range args {
-			if strings.Contains(a, "://") && !strings.HasPrefix(a, "https://") {
-				return nil, fmt.Errorf("unsupported source %q: only https:// URLs are supported", showSource(a))
+			if err := refuseOtherURLs(a); err != nil {
+				return nil, err
 			}
 			if isRunesetArg(a) {
 				return nil, fmt.Errorf("argument %q is a runeset; runesets cannot be combined with other sources in one cast", showSource(a))
@@ -101,8 +101,8 @@ func resolveCastSource(args []string, opts *castOptions) (*resolvedCast, error) 
 	arg := args[0]
 
 	// Remote URL forms.
-	if strings.Contains(arg, "://") && !strings.HasPrefix(arg, "https://") {
-		return nil, fmt.Errorf("unsupported source %q: only https:// URLs are supported", showSource(arg))
+	if err := refuseOtherURLs(arg); err != nil {
+		return nil, err
 	}
 	if strings.HasPrefix(arg, "https://") {
 		if isArchiveURL(arg) {
@@ -198,6 +198,18 @@ func isRunesetArg(arg string) bool {
 	return false
 }
 
+// refuseOtherURLs returns an error if source is a URL that isn't https, also one
+// with credentials but no scheme. Later errors would show it whole, as a file.
+func refuseOtherURLs(source string) error {
+	if strings.HasPrefix(source, "https://") || utils.FileExists(source) {
+		return nil
+	}
+	if shown := showSource(source); strings.Contains(source, "://") || (shown != source && !strings.HasPrefix(source, "github.com/")) {
+		return fmt.Errorf("unsupported source %q: a URL must start with https://", shown)
+	}
+	return nil
+}
+
 // isArchiveURL reports whether a URL names a package, in its path or, as with
 // some download links, at the end of its query.
 func isArchiveURL(source string) bool {
@@ -253,7 +265,7 @@ func resolveRemoteArchive(location string, opts *castOptions) (*resolvedCast, er
 	u, err := url.Parse(location)
 	if err != nil {
 		// Without the reason, which can quote the password.
-		return nil, errors.New("invalid package URL; special characters in a username or password must be percent-encoded")
+		return nil, errors.New("invalid package URL; special characters must be percent-encoded, also in a username or password")
 	}
 	tmpFile, err := downloadRunesetArchive(location)
 	if err != nil {
