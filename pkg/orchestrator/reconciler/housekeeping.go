@@ -227,31 +227,25 @@ func (r *Reconciler) gcFailedInstances(ctx context.Context, instances []types.In
 // from every candidate list, so it can be neither retired nor replaced, and
 // the service runs permanently below scale.
 //
-// Re-entering DeleteInstance is idempotent (it tolerates an already-stopped or
+// Tearing down again is idempotent (it tolerates an already-stopped or
 // already-absent container), so the repair is simply to finish the teardown.
-func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) {
-	// Generous: the drain plus the runner stop timeout plus slack. Anything
-	// older than this is not a teardown in flight, it is an abandoned one.
-	deadline := service.DrainWindow() + 30*time.Second
-	now := time.Now()
-
+func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, keepIfRunning bool) {
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
 		if inst.Status != types.InstanceStatusTerminating {
 			continue
 		}
-		stuckFor := now.Sub(inst.UpdatedAt)
-		if stuckFor < deadline {
-			continue // a teardown genuinely in progress
+		abandoned, err := r.instanceController.FinishTeardown(ctx, inst, keepIfRunning)
+		if err != nil {
+			r.logger.Error("Failed to finish an abandoned teardown",
+				log.Str("service", service.Name), log.Str("instance", inst.Name), log.Err(err))
 		}
-		r.logger.Warn("Re-driving instance stranded in Terminating",
-			log.Str("service", service.Name),
-			log.Str("instance", inst.Name),
-			log.Duration("stuck_for", stuckFor))
-		r.healthController.RemoveInstance(inst.ID)
-		if err := r.instanceController.DeleteInstance(ctx, inst); err != nil {
-			r.logger.Error("Failed to re-drive stranded instance",
-				log.Str("instance", inst.ID), log.Err(err))
+		if abandoned && err == nil {
+			r.logger.Warn("Finished an abandoned teardown",
+				log.Str("service", service.Name), log.Str("instance", inst.Name))
+		}
+		if abandoned && inst.Status == types.InstanceStatusDeleted {
+			r.healthController.RemoveInstance(inst.ID)
 		}
 	}
 }

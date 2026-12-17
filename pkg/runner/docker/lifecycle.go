@@ -188,6 +188,7 @@ func (r *DockerRunner) Remove(ctx context.Context, instance *runetypes.Instance,
 	if err := r.client.ContainerRemove(ctx, containerID, options); err != nil {
 		return fmt.Errorf("failed to remove container: %w", err)
 	}
+	r.forgetDNS(containerID)
 
 	r.logger.Info("Removed container for instance",
 		log.Str("container_id", containerID),
