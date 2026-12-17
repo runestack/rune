@@ -153,3 +153,22 @@ func TestRenderedRelease_RecreateWarningOnlyIfReplicasAreReplaced(t *testing.T) 
 		})
 	}
 }
+
+// The other warnings are about the file, so they appear even if nothing is
+// replaced.
+func TestRenderedRelease_OtherWarningsDontDependOnReplacement(t *testing.T) {
+	web := &types.Service{
+		Name: "web", Namespace: "prod", Image: "web:1", Runtime: types.RuntimeTypeContainer, Scale: 1,
+		Ports: []types.ServicePort{{Name: "http", Port: 8080}},
+	}
+	r := &renderedRelease{payloads: newCastPayloads()}
+	r.payloads.services["service/prod/web"] = web
+	for name, err := range map[string]error{"unchanged": nil, "first cast": client.ErrNotFound} {
+		warns := strings.Join(r.updateWarnings(func(_, _ string) (*types.Service, error) { return web, err }), "\n")
+		for _, want := range []string{"update-needs-readiness", "update-runs-two-copies"} {
+			if !strings.Contains(warns, want) {
+				t.Errorf("%s: %s is missing: %v", name, want, warns)
+			}
+		}
+	}
+}
