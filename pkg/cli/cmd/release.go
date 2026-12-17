@@ -9,6 +9,7 @@ import (
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 	"github.com/spf13/cobra"
 )
 
@@ -35,7 +36,14 @@ func newReleaseCmd() *cobra.Command {
 }
 
 func addReleaseNamespaceFlag(cmd *cobra.Command, ns *string) {
-	cmd.Flags().StringVarP(ns, "namespace", "n", "default", "Namespace")
+	cmd.Flags().StringVarP(ns, "namespace", "n", "", "Namespace (default: the context's default namespace, else \"default\")")
+	cmd.PreRun = func(*cobra.Command, []string) { *ns = releaseNamespace(*ns) }
+}
+
+// releaseNamespace is where cast puts a release, and the release commands look
+// for it: the namespace given, else the context's default, else "default".
+func releaseNamespace(given string) string {
+	return utils.PickFirstNonEmpty(effectiveCmdNS(given), "default")
 }
 
 func addReleaseOutputFlag(cmd *cobra.Command, out *string) {
@@ -224,7 +232,7 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 func newReleaseRollbackCmd() *cobra.Command {
 	var ns string
 	var revision int
-	var yes bool
+	var yes, dryRun bool
 	cmd := &cobra.Command{
 		Use:   "rollback <name>",
 		Short: "Cast an earlier revision of a release again",
@@ -242,10 +250,11 @@ cases, cast the old version again instead.
 The release's secrets go back too. A secret built from others outside the release
 gets their current values.
 
-It shows the plan, and asks first if that would prune anything.`,
+It shows the plan, and asks first if that would prune anything. With --dry-run it
+stops there.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := &castOptions{yes: yes}
+			opts := &castOptions{yes: yes, dryRun: dryRun}
 			opts.namespace = ns
 			// Matches the cast default; must outlast the update stall
 			// deadline or a rollback's own rolling update is cut short.
@@ -256,6 +265,7 @@ It shows the plan, and asks first if that would prune anything.`,
 	addReleaseNamespaceFlag(cmd, &ns)
 	cmd.Flags().IntVar(&revision, "to", 0, "Revision to roll back to (default: the last one deployed before the current one)")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Skip the confirmation prompt for plans that prune")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show what would be rolled back, without doing it")
 	return cmd
 }
 

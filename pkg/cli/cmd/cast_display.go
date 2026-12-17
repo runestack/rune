@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/cli/format"
+	"github.com/runestack/rune/pkg/release"
 	"golang.org/x/term"
 )
 
@@ -46,6 +46,9 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 	byAction := map[string][]string{}
 	for _, ch := range plan.Changes {
 		ref := fmt.Sprintf("%s/%s", strings.TrimSuffix(ch.ResourceType, "_class")+classSuffix(ch.ResourceType), ch.Name)
+		if ch.Owner != "" {
+			ref += " from release " + ch.Owner
+		}
 		byAction[ch.Action] = append(byAction[ch.Action], ref)
 	}
 
@@ -139,6 +142,19 @@ func planHasPrune(plan *client.Plan) bool {
 	return false
 }
 
+// showNewPlan shows what spec would do now, after a cast was refused because
+// the plan had changed.
+func showNewPlan(w io.Writer, rcl *client.ReleaseClient, spec release.ReleaseSpec) {
+	plan, err := rcl.PlanSpec(spec)
+	if err != nil {
+		fmt.Fprintf(w, "\nCouldn't get the new plan: %v\n", err)
+		return
+	}
+	fmt.Fprintln(w, "\nThe plan is now:")
+	renderPlanBlock(w, spec.Name, spec.Namespace, 0, plan)
+	fmt.Fprintln(w)
+}
+
 // confirmApply prompts the operator to confirm a plan before applying. It is
 // skipped (returns true) when --yes is set, when stdin is not a TTY (CI), or
 // when the plan needs no confirmation. Only plans containing prune/adopt prompt.
@@ -155,8 +171,7 @@ func confirmApply(plan *client.Plan, opts *castOptions) (bool, error) {
 		return false, fmt.Errorf("plan requires confirmation (it prunes or adopts resources) but stdin is not a terminal; re-run with --yes to proceed")
 	}
 	fmt.Fprint(os.Stderr, "\nApply this plan? Only 'yes' will be accepted: ")
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
+	line, err := readLine(os.Stdin)
 	if err != nil && err != io.EOF {
 		return false, err
 	}
@@ -183,6 +198,7 @@ type castJSONChange struct {
 	Namespace    string   `json:"namespace"`
 	Name         string   `json:"name"`
 	Conflict     string   `json:"conflict,omitempty"`
+	Owner        string   `json:"owner,omitempty"`
 	Notes        []string `json:"notes,omitempty"`
 }
 
@@ -210,6 +226,7 @@ func buildCastJSON(releaseName, namespace string, dryRun bool, plan *client.Plan
 				Namespace:    ch.Namespace,
 				Name:         ch.Name,
 				Conflict:     ch.Conflict,
+				Owner:        ch.Owner,
 				Notes:        ch.Notes,
 			})
 			out.Counts[ch.Action]++

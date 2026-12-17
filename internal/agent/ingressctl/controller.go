@@ -166,12 +166,12 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	// already open — at worst there's a brief connection-refused
 	// window right after startup until the dataplane binds it, which
 	// is self-correcting on the client retry.
-	targetPort := port
-	if p := tcpPort(svc, port); p != nil && p.TargetPort != 0 {
-		targetPort = p.TargetPort
+	p := types.ServicePort{Port: port}
+	if declared := tcpPort(svc, port); declared != nil {
+		p = *declared
 	}
 	direct := dataplane.PortReserved(c.cfg.ReservedHostPorts, port) ||
-		dataplane.PortReserved(c.cfg.ReservedHostPorts, targetPort)
+		dataplane.PortReserved(c.cfg.ReservedHostPorts, p.TargetPort)
 	if vip := serviceVIP(svc); vip != "" && !direct {
 		return net.JoinHostPort(vip, strconv.Itoa(port)), true
 	}
@@ -186,7 +186,7 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	if ep.IP == "" {
 		return "", false
 	}
-	return net.JoinHostPort(ep.IP, strconv.Itoa(targetPort)), true
+	return net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(p))), true
 }
 
 // lookupService resolves a service by namespace+name. It serves the
