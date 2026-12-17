@@ -689,4 +689,8 @@ func TestKeptMounts_GoesByTheVolumesThatExist(t *testing.T) {
 	require.Equal(t, map[string][]types.OwnerRef{"k": {volRef("data-db-1")}}, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc, "gone": nil}))
 	svc.Scale = 1
 	require.Empty(t, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc}))
+	svc.Volumes = append(svc.Volumes, types.VolumeMount{Name: "x", Claim: &types.VolumeClaim{Name: "shared"}})
+	require.Equal(t, map[string][]types.OwnerRef{"k": {volRef("shared")}}, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc}))
+	svc.Scale = 0
+	require.Empty(t, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc}))
 }
