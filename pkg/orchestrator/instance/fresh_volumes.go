@@ -95,12 +95,18 @@ func keepFromOlder(vol *types.Volume, svc *types.Service) (changed bool) {
 	if _, ok := vol.InitializedFor[volumeKey(svc)]; ok {
 		return false
 	}
+	setInitializedFor(vol, time.Time{}, volumeKey(svc))
+	return true
+}
+
+func setInitializedFor(vol *types.Volume, at time.Time, keys ...string) {
 	vol.InitializedFor = maps.Clone(vol.InitializedFor)
 	if vol.InitializedFor == nil {
 		vol.InitializedFor = map[string]time.Time{}
 	}
-	vol.InitializedFor[volumeKey(svc)] = time.Time{}
-	return true
+	for _, key := range keys {
+		vol.InitializedFor[key] = at
+	}
 }
 
 // initializingKey is the key a service has in Volume.Initializing. It has no
@@ -658,12 +664,7 @@ func (f *freshVolumes) settle(vol *types.Volume, name string) bool {
 		held := slices.ContainsFunc(f.mounts, func(o *initMount) bool { return o.held && o.place() == m.place() })
 		ran := len(vol.Initializing[initializingKey(f.service)].Dirs[m.sub()].StepsDone) > 0
 		if (ran && !held) || (m.initialized && older) {
-			vol.InitializedFor = maps.Clone(vol.InitializedFor)
-			if vol.InitializedFor == nil {
-				vol.InitializedFor = map[string]time.Time{}
-			}
-			at := time.Now().UTC()
-			vol.InitializedFor[key], vol.InitializedFor[volumeKey(f.service)] = at, at
+			setInitializedFor(vol, time.Now().UTC(), key, volumeKey(f.service))
 			changed = true
 		}
 		if held && keepFromOlder(vol, f.service) {
