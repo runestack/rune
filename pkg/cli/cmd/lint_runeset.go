@@ -104,7 +104,8 @@ func notFixable(f *format.ErrorFormatter) *format.ErrorFormatter {
 
 func prepareRuneset(root string, opts *castOptions) (types.RunesetContext, []string, map[string]interface{}, error) {
 	none := types.RunesetContext{}
-	if _, err := resolveCastSource([]string{root}, opts); err != nil {
+	// With an absolute path, as one that starts with github.com/ would be fetched.
+	if _, err := resolveCastSource([]string{absPath(root)}, opts); err != nil {
 		return none, nil, nil, err
 	}
 	mf, err := types.ParseRunesetManifest(filepath.Join(root, "runeset.yaml"))
@@ -169,9 +170,9 @@ func asRendered(err error) string {
 	return msg
 }
 
-var quotedByYAML = regexp.MustCompile("(!!\\w+) `[^`]*`|(unknown (?:anchor|top-level key)) '[^']*'")
+var quotedByYAML = regexp.MustCompile("(!!\\w+) `[^`]*`|(unknown (?:anchor|top-level key)) '[^']*'|(mapping key) \"(?:[^\"\\\\]|\\\\.)*\"")
 
 // withoutValues removes what YAML errors quote, which can be a secret value.
 func withoutValues(msg string) string {
-	return quotedByYAML.ReplaceAllString(msg, "$1$2")
+	return quotedByYAML.ReplaceAllString(msg, "$1$2$3")
 }

@@ -3,6 +3,8 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -109,6 +111,33 @@ func TestLintRuneset_CantBeRendered(t *testing.T) {
 	}
 }
 
+type noNetwork struct{ asked []string }
+
+func (n *noNetwork) RoundTrip(r *http.Request) (*http.Response, error) {
+	n.asked = append(n.asked, r.URL.String())
+	return nil, errors.New("no network in this test")
+}
+
+func TestLintRuneset_NeverFetches(t *testing.T) {
+	network, old := &noNetwork{}, http.DefaultTransport
+	http.DefaultTransport = network
+	t.Cleanup(func() { http.DefaultTransport = old })
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Chdir(t.TempDir())
+	writeTree(t, "github.com/org/app", map[string]string{"runeset.yaml": "name: app\n", "casts/web.yaml": "service: {name: web, image: x, scale: 1}\n"})
+
+	for _, args := range [][]string{{"github.com/org/app"}, {"github.com/org/app/runeset.yaml"}, {"./github.com/org/app"}} {
+		require.NoError(t, runLintCmd(nil, args), args)
+	}
+	lintRecursive = true
+	t.Cleanup(func() { lintRecursive = false })
+	require.NoError(t, runLintCmd(nil, []string{"."}))
+	require.Empty(t, network.asked)
+	left, err := os.ReadDir(os.TempDir())
+	require.NoError(t, err)
+	require.Empty(t, left)
+}
+
 func TestLintUnits_FilesNextToRunesets(t *testing.T) {
 	dir := t.TempDir()
 	loose := "service:\n  name: loose\n  image: x\n  scale: 1\n"
@@ -147,7 +176,8 @@ func TestLintRuneset_DoesNotShowValues(t *testing.T) {
 	t.Cleanup(func() { lintOutputFormat, color.Output = oldFormat, oldOut })
 	for _, lintOutputFormat = range []string{"text", "json"} {
 		for _, set := range [][]string{{"password=@hunter2", "user=u"}, {"password=hunter2", "user=a: b"},
-			{"password=*hunter2", "user=u"}, {"password=!!int hunter2", "user=u"}, {"password=a\nhunter2: b", "user=u"}} {
+			{"password=*hunter2", "user=u"}, {"password=!!int hunter2", "user=u"}, {"password=a\nhunter2: b", "user=u"},
+			{"password=a\n    hunter2: b\n    hunter2: c", "user=u"}} {
 			var shown bytes.Buffer
 			color.Output = &shown
 			shown.WriteString(captureStdout(t, func() {
@@ -206,6 +236,7 @@ func TestLint_WithoutValues(t *testing.T) {
 		"yaml: cannot decode !!str `hunter2` as a !!int":          "yaml: cannot decode !!str as a !!int",
 		"unknown top-level key 'hunter2' at line 6":               "unknown top-level key at line 6",
 		"unknown anchor 'hunter2' referenced":                     "unknown anchor referenced",
+		`mapping key "a\"hunter2" already defined at line 4`:      "mapping key already defined at line 4",
 		"invalid data value for key \"password\"":                 "invalid data value for key \"password\"",
 	} {
 		require.Equal(t, want, withoutValues(in))
