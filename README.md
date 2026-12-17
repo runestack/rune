@@ -32,10 +32,10 @@ Rune is a lightweight, powerful orchestration platform designed to simplify the 
 
 ```bash
 # CLI (your machine) — latest release, no root needed
-curl -fsSL https://get.runestack.io | sh
+curl -fsSL https://get.runestack.io | bash
 
 # Server (a node) — Docker + runed + systemd; latest release, requires root
-curl -fsSL https://install.runestack.io | sudo sh
+curl -fsSL https://install.runestack.io | sudo bash
 ```
 
 Both default to the latest release. Pin a version or tweak options by passing
@@ -43,11 +43,11 @@ flags after `-s --`:
 
 ```bash
 # Pin the CLI to a specific release, or install somewhere on your PATH
-curl -fsSL https://get.runestack.io | sh -s -- --version v0.0.1-dev.116
-curl -fsSL https://get.runestack.io | sh -s -- --install-dir ~/.local/bin
+curl -fsSL https://get.runestack.io | bash -s -- --version v0.0.1-dev.116
+curl -fsSL https://get.runestack.io | bash -s -- --install-dir ~/.local/bin
 
 # Pin the server version / set ports
-curl -fsSL https://install.runestack.io | sudo sh -s -- --version v0.0.1-dev.116 --http-port 7861
+curl -fsSL https://install.runestack.io | sudo bash -s -- --version v0.0.1-dev.116 --http-port 7861
 ```
 
 > The one-liners are served from `get.runestack.io` / `install.runestack.io`,

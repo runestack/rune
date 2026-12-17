@@ -63,6 +63,9 @@ type InstanceHealthStatus struct {
 type ServiceStatusInfo struct {
 	Status ServiceStatus
 
+	// Generation is the service's current generation
+	Generation int64 `json:"generation,omitempty" yaml:"generation,omitempty"`
+
 	// ObservedGeneration tracks which generation was last processed by the controller
 	ObservedGeneration int64 `json:"observedGeneration,omitempty" yaml:"observedGeneration,omitempty"`
 
@@ -71,6 +74,10 @@ type ServiceStatusInfo struct {
 
 	// RunningInstances is the number of instances that are currently running
 	RunningInstances int
+
+	// LiveInstances is the number of instances that count toward the scale,
+	// whatever their state, including ones still being torn down
+	LiveInstances int
 }
 
 // ExecOptions defines options for executing a command in a running instance

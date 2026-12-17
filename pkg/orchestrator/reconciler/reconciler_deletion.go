@@ -37,8 +37,25 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, service *types.Servi
 	// service-record remover in the system.
 	if len(fins) == 0 {
 		r.markDeletionOpCompleted(ctx, service)
-		if err := r.store.Delete(ctx, types.ResourceTypeService, ns, name); err != nil {
+		// Checked again in the delete's transaction: a release rollback can
+		// lift a teardown its own prune started, after service was read. One
+		// started over since has cleanup of its own to run first.
+		var fresh types.Service
+		changed := false
+		if err := r.store.DeleteFunc(ctx, types.ResourceTypeService, ns, name, &fresh, func() error {
+			changed = fresh.Metadata == nil || fresh.Metadata.DeletionTimestamp == nil || len(fresh.Metadata.Finalizers) > 0
+			if changed {
+				return store.ErrSkipUpdate
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("failed to remove tombstoned service record %s/%s: %w", ns, name, err)
+		}
+		if changed {
+			r.logger.Info("Service teardown changed before its record was removed; keeping it",
+				log.Str("service", name), log.Str("namespace", ns))
+			r.Enqueue(ns, name)
+			return nil
 		}
 		r.logger.Info("Service teardown complete; record removed",
 			log.Str("service", name), log.Str("namespace", ns))

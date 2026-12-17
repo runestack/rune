@@ -23,7 +23,8 @@ case $(uname -m) in x86_64) arch=amd64 ;; *) arch=arm64 ;; esac
 broken=v0.0.1-dev.901 # a release whose runed exits
 release() { # release <version> <dir with rune and runed>
   mkdir -p "$work/rel/$1"
-  tar -C "$2" -czf "$work/rel/$1/rune_linux_$arch.tar.gz" rune runed
+  # The installer sets the owner and mode itself.
+  tar -C "$2" --owner=nobody:65534 --group=nogroup:65534 --mode=4775 -czf "$work/rel/$1/rune_linux_$arch.tar.gz" rune runed
   tar -C "$2" -czf "$work/rel/$1/rune-cli_linux_$arch.tar.gz" rune
   (cd "$work/rel/$1" && sha256sum -- *.tar.gz | sed 's#  #  dist/#' > checksums.txt) # release.yml writes dist/ too
 }
@@ -78,6 +79,13 @@ has_net_admin() { # what runed needs to create service VIPs
   [ $((0x$eff >> 12 & 1)) -eq 1 ]
 }
 pid() { pgrep -x runed || echo 0; }
+dest=/usr/local/bin
+roots() { [ "$(stat -c '%u:%g %a' "$@" | sort -u)" = "0:0 755" ]; }
+change_owner() { chown 65534:65534 "$@" && chmod 0775 "$@"; }
+change_owners() { # of the binaries and their backups
+  for b in rune runed; do cp "$dest/$b" "$dest/.$b.bak"; done
+  change_owner "$dest"/{rune,runed,.rune.bak,.runed.bak}
+}
 lints() { /usr/local/bin/rune lint "$1" > "$out" 2>&1; }
 stays_up() { # the same process for longer than RestartSec
   local before; before=$(pid)
@@ -98,13 +106,25 @@ check "exits zero" test "$rc" -eq 0
 check "wrote $runefile" test -s "$runefile"
 check "this build knows every key and value" lints "$runefile"
 check "role is worker" grep -q '^role = "worker"' "$runefile"
+check "root owns the binaries" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 check "runed can create service VIPs" has_net_admin
 
 echo "--- install-server.sh re-run keeps the runefile and restarts runed"
 echo '# operator edit' >> "$runefile"
-before=$(pid); run install-server.sh
+data=/var/lib/rune
+mkdir -p "$data/volumes/default/db" "$data/mounts/default/v1"; touch "$data/volumes/default/db/PG_VERSION" "$data/mounts/default/v1/f"
+chown -R 999:999 "$data/volumes" "$data/mounts"
+install -m 0600 /dev/null "$data/kek.b64" # there only if secrets use a key file
+systemctl stop runed; chown -R root:root "$data/store" "$data/node-identity.json" # as if once run by root
+systemctl start runed; sleep 2
+check "runed can't start on root's files" not stays_up
+before=$(pid); change_owners; run install-server.sh
 check "exits zero" test "$rc" -eq 0
+check "root owns the binaries and backups" roots "$dest"/{rune,runed,.rune.bak,.runed.bak}
+check "gave runed its own files back" test -z "$(find "$data/store" "$data/kek.b64" "$data/node-identity.json" ! -user rune)"
+check "left volumes to their owner" test -z "$(find "$data/volumes" "$data/mounts" ! -user 999)"
+before=$(pid); run install-server.sh
 check "runefile untouched" grep -q '^# operator edit' "$runefile"
 check "runed restarted" test "$(pid)" != "$before"
 run install-server.sh --edge
@@ -220,16 +240,18 @@ check "installed a working CLI" quiet "$work/cli/rune" --help
 
 echo "--- upgrade-server.sh on a healthy host"
 wipe; run install-server.sh; printf x >> /usr/local/bin/runed # an older build
-run upgrade-server.sh --refresh-unit
+change_owners; run upgrade-server.sh --refresh-unit
 check "exits zero" test "$rc" -eq 0
+check "root owns the binaries and backups" roots "$dest"/{rune,runed,.rune.bak,.runed.bak}
 check "installed the new build" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
 check "runed stays up" stays_up
 
 echo "--- upgrade-server.sh on a Terraform-style unit: env file, root, no --config"
 systemctl stop runed; echo 'RUNE_SERVER_GRPC_ADDRESS=:7999' > /etc/rune/runed.env
 printf '[Service]\nEnvironmentFile=-/etc/rune/runed.env\nExecStart=/usr/local/bin/runed\nRestart=on-failure\nRestartSec=5s\n' > /etc/systemd/system/runed.service
-systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
+systemctl daemon-reload; systemctl start runed; change_owners; rm "$dest/rune"; run upgrade-server.sh
 check "exits zero" test "$rc" -eq 0
+check "root owns the backups, with rune missing before" roots "$dest"/{rune,runed,.rune.bak,.runed.bak}
 check "checked the env file's port" said "gRPC port 7999"
 
 echo "--- upgrade-server.sh on a unit that wraps runed and uses a variable"
@@ -242,6 +264,27 @@ systemctl stop runed; mkdir -p /opt/elsewhere; mv "$runefile" /opt/elsewhere/r.t
 sed -i 's#^ExecStart=.*#ExecStart=/usr/local/bin/runed -config /opt/elsewhere/r.toml#' /etc/systemd/system/runed.service
 systemctl daemon-reload; systemctl start runed; run upgrade-server.sh
 check "exits zero" test "$rc" -eq 0
+
+echo "--- both scripts find the runefile when a script starts runed"
+wipe; run install-server.sh; rm "$runefile"; mkdir /opt/elsewhere
+printf 'data_dir = "/var/lib/rune"\n[server]\ngrpc_address = ":7963"\n' > /opt/elsewhere/r.toml; chmod 644 /opt/elsewhere/r.toml
+printf '#!/bin/sh\nexec /usr/local/bin/runed --config /opt/elsewhere/r.toml\n' > /opt/elsewhere/start; chmod 755 /opt/elsewhere/start
+systemctl stop runed; sed -i 's#^ExecStart=.*#ExecStart=/opt/elsewhere/start#' /etc/systemd/system/runed.service
+systemctl daemon-reload; systemctl start runed; sleep 3
+for s in upgrade-server.sh install-server.sh; do
+  run $s
+  check "$s exits zero" test "$rc" -eq 0
+  check "$s checked that runefile's port" said "gRPC port 7963"
+done
+check "wrote no second runefile" not test -e "$runefile"
+
+echo "--- both scripts warn about a unit that can't create service VIPs"
+wipe; run install-server.sh; sed -i 's/ CAP_NET_ADMIN//' /etc/systemd/system/runed.service; systemctl daemon-reload
+for s in upgrade-server.sh install-server.sh; do
+  run $s
+  check "$s exits zero" test "$rc" -eq 0
+  check "$s warns" said "VIPs won't work"
+done
 
 echo "--- upgrade-server.sh --refresh-unit on a unit from before AmbientCapabilities"
 wipe; run install-server.sh; systemctl stop runed
@@ -279,11 +322,16 @@ check "says nothing was changed" said "Nothing was changed"
 check "left runed running" test "$(pid)" = "$before"
 
 echo "--- upgrade-server.sh rolls back a build that crash-loops"
-wipe; run install-server.sh; use=$broken run upgrade-server.sh
+wipe; run install-server.sh; change_owners
+# Change the backups too, once the broken build is in, to see what a rollback sets.
+{ for _ in $(seq 150); do cmp -s "$work/brokenbins/runed" "$dest/runed" && break; sleep 0.2; done; roots "$dest"/.rune{,d}.bak && touch "$work/backed-up"; change_owner "$dest"/.rune{,d}.bak; } &
+use=$broken run upgrade-server.sh; wait
 check "exits non-zero" test "$rc" -ne 0
 check "shows the build's error" said "ERR this build is broken"
 check "does not claim success" not grep -q 'Upgrade to .* complete' "$out"
 check "put the old build back" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
+check "root owned the backups" test -e "$work/backed-up"
+check "root owns what it put back" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 
 wipe; rm -rf "$work"
