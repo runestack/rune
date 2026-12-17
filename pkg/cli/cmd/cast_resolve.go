@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -87,8 +88,11 @@ func resolveCastSource(args []string, opts *castOptions) (*resolvedCast, error) 
 		// Reject mixing a runeset into a multi-arg inline cast — that is
 		// ambiguous (which manifest wins?).
 		for _, a := range args {
+			if strings.Contains(a, "://") && !strings.HasPrefix(a, "https://") {
+				return nil, fmt.Errorf("unsupported source %q: only https:// URLs are supported", showSource(a))
+			}
 			if isRunesetArg(a) {
-				return nil, fmt.Errorf("argument %q is a runeset; runesets cannot be combined with other sources in one cast", a)
+				return nil, fmt.Errorf("argument %q is a runeset; runesets cannot be combined with other sources in one cast", showSource(a))
 			}
 		}
 		return resolveInlineFiles(args, opts.releaseName, false, opts)
@@ -97,14 +101,17 @@ func resolveCastSource(args []string, opts *castOptions) (*resolvedCast, error) 
 	arg := args[0]
 
 	// Remote URL forms.
+	if strings.Contains(arg, "://") && !strings.HasPrefix(arg, "https://") {
+		return nil, fmt.Errorf("unsupported source %q: only https:// URLs are supported", showSource(arg))
+	}
 	if strings.HasPrefix(arg, "https://") {
-		if strings.HasSuffix(strings.ToLower(arg), ".runeset.tgz") {
+		if isArchiveURL(arg) {
 			return resolveRemoteArchive(arg, opts)
 		}
 		if strings.Contains(arg, "github.com/") {
 			return resolveGitHub(arg, opts)
 		}
-		return nil, fmt.Errorf("unsupported https source %q: expected a .runeset.tgz archive or a github.com URL", arg)
+		return nil, fmt.Errorf("unsupported https source %q: expected a .runeset.tgz archive or a github.com URL", showSource(arg))
 	}
 
 	// GitHub shorthand.
@@ -180,8 +187,7 @@ func isRunesetArg(arg string) bool {
 		return true
 	}
 	if strings.HasPrefix(arg, "https://") {
-		la := strings.ToLower(arg)
-		return strings.HasSuffix(la, ".runeset.tgz") || strings.Contains(arg, "github.com/")
+		return true
 	}
 	if strings.HasSuffix(strings.ToLower(arg), ".runeset.tgz") && utils.FileExists(arg) {
 		return true
@@ -190,6 +196,17 @@ func isRunesetArg(arg string) bool {
 		return true
 	}
 	return false
+}
+
+// isArchiveURL reports whether a URL names a package, in its path or, as with
+// some download links, at the end of its query.
+func isArchiveURL(source string) bool {
+	const suffix = ".runeset.tgz"
+	if strings.HasSuffix(strings.ToLower(source), suffix) {
+		return true
+	}
+	u, err := url.Parse(source)
+	return err == nil && strings.HasSuffix(strings.ToLower(u.Path), suffix)
 }
 
 // deriveNameFromPath turns a file or directory path into a release name: the
@@ -235,16 +252,17 @@ func resolveRunesetDir(root string, opts *castOptions) (*resolvedCast, error) {
 func resolveRemoteArchive(location string, opts *castOptions) (*resolvedCast, error) {
 	u, err := url.Parse(location)
 	if err != nil {
-		return nil, err
+		// Without the reason, which can quote the password.
+		return nil, errors.New("invalid package URL; special characters in a username or password must be percent-encoded")
 	}
 	tmpFile, err := downloadRunesetArchive(location)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", showSource(location), err)
 	}
-	tmpDir, links, err := extractRunesetArchive(tmpFile)
+	tmpDir, links, err := extractRunesetArchive(tmpFile, nil)
 	_ = os.Remove(tmpFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", showSource(location), err)
 	}
 	rc, err := resolveRunesetDir(tmpDir, opts)
 	if err == nil {
@@ -255,15 +273,14 @@ func resolveRemoteArchive(location string, opts *castOptions) (*resolvedCast, er
 		return nil, err
 	}
 	rc.source.Type = types.RunesetSourceTypeRemoteArchive
-	// The release records this, and anyone who can see the release can see it.
-	u.User = nil
-	rc.source.Location = u.String()
+	// Anyone who can see the release can see this.
+	rc.source.Location = publicURL(u)
 	rc.cleanup = func() { _ = os.RemoveAll(tmpDir) }
 	return rc, nil
 }
 
 func resolvePackageArchive(path string, opts *castOptions) (*resolvedCast, error) {
-	tmpDir, links, err := extractRunesetArchive(path)
+	tmpDir, links, err := extractRunesetArchive(path, nil)
 	if err != nil {
 		return nil, err
 	}

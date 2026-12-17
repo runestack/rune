@@ -96,7 +96,7 @@ func TestRuneset_ArchiveRoundTrip_Render(t *testing.T) {
 	require.NoError(t, tarGzDir(root, archive))
 
 	// extract and render
-	tmpDir, _, err := extractRunesetArchive(archive)
+	tmpDir, _, err := extractRunesetArchive(archive, nil)
 	require.NoError(t, err)
 	defer os.RemoveAll(tmpDir)
 
@@ -127,6 +127,6 @@ func TestExtractRunesetArchive_BlocksTraversal(t *testing.T) {
 	require.NoError(t, gw.Close())
 	require.NoError(t, f.Close())
 
-	_, _, err = extractRunesetArchive(archive)
+	_, _, err = extractRunesetArchive(archive, nil)
 	require.Error(t, err)
 }

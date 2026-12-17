@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -110,7 +112,7 @@ func TestExtractRunesetArchive_LeavesNothingBehindOnFailure(t *testing.T) {
 	} {
 		path := filepath.Join(t.TempDir(), "app.runeset.tgz")
 		require.NoError(t, os.WriteFile(path, archive, 0o600))
-		_, _, err := extractRunesetArchive(path)
+		_, _, err := extractRunesetArchive(path, nil)
 		require.Error(t, err, name)
 	}
 	clean()
@@ -125,6 +127,8 @@ func TestResolveGitHub(t *testing.T) {
 				// Neither is among the casts and values of sets/app.
 				"repo-sha/casts/shared.yaml -> ../shared.yaml", "repo-sha/sets/app/LICENSE -> ../../LICENSE",
 				"repo-sha/sets/linked/runeset.yaml", "repo-sha/sets/linked/casts/b.yaml -> ../../../shared/b.yaml"))
+		case "/org/repo/tar.gz/page":
+			_, _ = io.WriteString(w, "<html>")
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -147,22 +151,204 @@ func TestResolveGitHub(t *testing.T) {
 		require.Equal(t, types.ReleaseSource{Type: types.RunesetSourceTypeGitHub, Location: source, Ref: ref}, rc.source)
 		require.FileExists(t, filepath.Join(rc.runesetRoot, "runeset.yaml"))
 		require.True(t, strings.HasSuffix(rc.runesetRoot, "repo-sha/sets/app"), rc.runesetRoot)
+		require.NoFileExists(t, filepath.Join(rc.runesetRoot, "../../README.md"), "only the runeset is unpacked")
 		rc.cleanup()
 	}
 	for source, want := range map[string]string{
-		"github.com/org/repo@gone":                      "github.com/org/repo at gone: download failed: 404",
+		"github.com/org/repo@gone":                      `github.com/org/repo has no branch, tag or commit "gone", doesn't exist, or is private`,
+		"github.com/org/none":                           "is main without one",
+		"github.com/org/repo@page":                      "not a .tgz archive",
 		"github.com/org/repo/nothing@v1":                `no runeset.yaml in "/nothing" of github.com/org/repo at v1`,
 		"github.com/org/repo@v1":                        "casts/shared.yaml is a link",
 		"github.com/org/repo/sets/linked@v1":            "casts/b.yaml is a link",
 		"github.com/org/repo/../../..@v1":               "unsafe path",
 		"github.com/org":                                "expected github.com/org/repo/path@ref",
 		"https://example.com/github.com/org/repo/x@v1":  "expected github.com/org/repo/path@ref",
-		"https://me:hunter2@github.com/org/repo/app@v1": "expected github.com/org/repo/path@ref",
+		"https://me:hunter2@github.com/org/repo/app@v1": "without a username, password or query",
+		"https://github.com/org/repo/app@v1?token=x":    "without a username, password or query",
 	} {
 		_, err := resolveCastSource([]string{source}, &castOptions{})
 		require.ErrorContains(t, err, want, source)
+		require.NotContains(t, err.Error(), "hunter2")
 	}
 	clean()
+}
+
+// Anyone who can see a release can see its source, and CI logs keep errors.
+func TestPackageURLSecretsAreNotShownOrRecorded(t *testing.T) {
+	clean := remoteTemp(t)
+	archive := runesetArchive(t, "runeset.yaml")
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/page":
+			_, _ = io.WriteString(w, "<html>")
+		case r.URL.Query().Get("token") != "hunter2":
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			_, _ = w.Write(archive)
+		}
+	}))
+	defer srv.Close()
+	useTransport(t, srv)
+
+	for source, recorded := range map[string]string{
+		"/app.runeset.tgz?token=hunter2":                "/app.runeset.tgz",
+		"/App.Runeset.TGZ?token=hunter2#hunter2":        "/App.Runeset.TGZ",
+		"/download?token=hunter2&file=app.runeset.tgz":  "/download",
+		"/app.runeset.tgz?token=hunter2&x=.runeset.tgz": "/app.runeset.tgz",
+		"/app@1.2/app.runeset.tgz?token=hunter2":        "/app@1.2/app.runeset.tgz",
+	} {
+		rc, err := resolveCastSource([]string{srv.URL + source}, &castOptions{})
+		require.NoError(t, err, source)
+		require.Equal(t, srv.URL+recorded, rc.source.Location)
+		rc.cleanup()
+	}
+
+	gone := httptest.NewServer(nil)
+	gone.Close()
+	nobody := strings.TrimPrefix(gone.URL, "http://")
+	for _, source := range []string{
+		"https://hunter2@" + nobody + "/app.runeset.tgz",
+		"https://me:hunter2@" + nobody + "/app.runeset.tgz?token=hunter2",
+		"https://me:%zzhunter2@host/app.runeset.tgz",
+		"https://me:hunter2%zz@host/app.zip",
+		"https://me:hunter2@host/app.zip?hunter2#hunter2",
+		"https://me:/hunter2@github.com/org/repo/app.runeset.tgz",
+		"http://me:hunter2@host/app.runeset.tgz",
+		"HTTPS://me:hunter2@host/app.runeset.tgz",
+		srv.URL + "/page?token=hunter2&f=.runeset.tgz",
+		srv.URL + "/app.runeset.tgz?nottoken=hunter2",
+	} {
+		for _, args := range [][]string{{source}, {source, "other.yaml"}} {
+			_, err := resolveCastSource(args, &castOptions{releaseName: "app"})
+			require.Error(t, err, source)
+			require.NotContains(t, err.Error(), "hunter2")
+		}
+	}
+	clean()
+}
+
+func TestRollbackSaysURLSecretsAreNotStored(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	defer srv.Close()
+	_, err := reproducibleSource(types.ReleaseSource{Type: types.RunesetSourceTypeRemoteArchive, Location: srv.URL}, &castOptions{})
+	require.ErrorContains(t, err, "401")
+	require.ErrorContains(t, err, "aren't stored with the release")
+}
+
+// useTransport makes downloads trust srv.
+func useTransport(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	old := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = old })
+}
+
+func TestDownloadRunesetArchive_Redirects(t *testing.T) {
+	clean := remoteTemp(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Referer() != "" {
+			t.Errorf("%s was sent the previous URL: %s", r.URL, r.Referer())
+		}
+		left, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		if left == 0 {
+			_, _ = w.Write([]byte("x"))
+			return
+		}
+		http.Redirect(w, r, fmt.Sprintf("/%d?token=x", left-1), http.StatusFound)
+	}))
+	defer srv.Close()
+
+	path, err := downloadRunesetArchive(srv.URL + "/9?token=x")
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(path))
+	_, err = downloadRunesetArchive(srv.URL + "/10?token=x")
+	require.ErrorContains(t, err, "too many redirects")
+	clean()
+}
+
+func TestDownloadRunesetArchive_StopsOnlyWhenNothingArrives(t *testing.T) {
+	clean := remoteTemp(t)
+	old := downloadStall
+	downloadStall = 300 * time.Millisecond
+	defer func() { downloadStall = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/silent" {
+			<-r.Context().Done()
+			return
+		}
+		for range 8 { // longer than the limit in all
+			_, _ = w.Write([]byte("x"))
+			w.(http.Flusher).Flush()
+			time.Sleep(60 * time.Millisecond)
+		}
+		if r.URL.Path == "/stuck" {
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	path, err := downloadRunesetArchive(srv.URL + "/slow")
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(path))
+	for _, path := range []string{"/silent", "/stuck"} {
+		_, err := downloadRunesetArchive(srv.URL + path)
+		require.ErrorContains(t, err, "nothing received for 300ms", path)
+	}
+	clean()
+}
+
+func TestExtractRunesetArchive_Limits(t *testing.T) {
+	clean := remoteTemp(t)
+	oldBytes, oldEntries := maxUnpackedBytes, maxUnpackedEntries
+	defer func() { maxUnpackedBytes, maxUnpackedEntries = oldBytes, oldEntries }()
+	one := int64(len("name: app\nversion: 0.1.0\n"))
+	path := filepath.Join(t.TempDir(), "app.runeset.tgz")
+	require.NoError(t, os.WriteFile(path, runesetArchive(t, "top/a", "top/b", "top/app/c", "top/app/d -> x"), 0o600))
+	all := func(string) bool { return true }
+	app := githubSource{path: "app"}.holds
+
+	for _, tc := range []struct {
+		bytes   int64
+		entries int
+		wanted  func(string) bool
+		err     string
+	}{
+		{3 * one, 4, nil, ""},
+		{3*one - 1, 4, nil, "unpacks to more than"},
+		{3 * one, 3, all, "more than the limit of 3 files"},
+		{3 * one, 2, app, ""},
+		{3*one - 1, 2, app, "unpacks to more than"},
+	} {
+		maxUnpackedBytes, maxUnpackedEntries = tc.bytes, tc.entries
+		dir, _, err := extractRunesetArchive(path, tc.wanted)
+		if tc.err != "" {
+			require.ErrorContains(t, err, tc.err)
+			continue
+		}
+		require.NoError(t, err)
+		require.NoError(t, os.RemoveAll(dir))
+	}
+	clean()
+}
+
+func TestGitHubSource_Holds(t *testing.T) {
+	for source, held := range map[string]string{
+		"github.com/o/r/app":            "r-sha/app r-sha/app/ r-sha/app/casts/b.yaml ./r-sha/app/x",
+		"github.com/o/r":                "r-sha/ r-sha/app2/x r-sha/README.md",
+		"github.com/o/r/":               "r-sha/README.md",
+		"github.com/o/r/./a/../app/@v1": "r-sha/app/x",
+	} {
+		gh, err := parseGitHubSource(source)
+		require.NoError(t, err)
+		for _, name := range strings.Fields(held) {
+			require.True(t, gh.holds(name), "%s: %s", source, name)
+		}
+		if gh.path != "" {
+			require.False(t, gh.holds("r-sha/app2/x"), source)
+			require.False(t, gh.holds("app/x"), source)
+		}
+	}
 }
 
 func TestDownloadRunesetArchive_RefusesARedirectToHTTP(t *testing.T) {
@@ -177,9 +363,7 @@ func TestDownloadRunesetArchive_RefusesARedirectToHTTP(t *testing.T) {
 		http.Redirect(w, r, target, http.StatusFound)
 	}))
 	defer secure.Close()
-	old := http.DefaultTransport
-	http.DefaultTransport = secure.Client().Transport
-	defer func() { http.DefaultTransport = old }()
+	useTransport(t, secure)
 
 	target = plain.URL
 	_, err := downloadRunesetArchive(secure.URL)
