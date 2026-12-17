@@ -270,9 +270,7 @@ func pickRollbackTarget(revs []releaseRevision, current, to int) (releaseRevisio
 		return releaseRevision{}, "", fmt.Errorf("it is %s; pass --to with the revision to install again", status)
 	}
 	from := restoredFrom(revs)
-	if err := checkNotARepeat(revs, from); err != nil {
-		return releaseRevision{}, "", err
-	}
+	unclear := checkNotARepeat(revs, from)
 	basis := fmt.Sprintf("revision %d", revs[from].number)
 	if from > 0 {
 		basis += fmt.Sprintf(", which revision %d restored", current)
@@ -280,11 +278,16 @@ func pickRollbackTarget(revs []releaseRevision, current, to int) (releaseRevisio
 	target, ok := lastDifferent(revs, from)
 	if restored := revs[0].final.RollbackOf; restored != 0 && !revs[0].deployed {
 		further := "There is nothing further back"
-		if ok {
+		if unclear != nil {
+			further = "Otherwise: " + unclear.Error()
+		} else if ok {
 			further = fmt.Sprintf("To go further back, pass --to %d", target.number)
 		}
-		return releaseRevision{}, "", fmt.Errorf("revision %d was a rollback to revision %d that didn't finish.\n"+
+		return releaseRevision{}, "", fmt.Errorf("revision %d was a rollback to revision %d that hasn't finished.\n"+
 			"To try it again, pass --to %d. %s", current, restored, restored, further)
+	}
+	if unclear != nil {
+		return releaseRevision{}, "", unclear
 	}
 	if !ok {
 		return releaseRevision{}, "", fmt.Errorf("nothing different was deployed before %s", basis)

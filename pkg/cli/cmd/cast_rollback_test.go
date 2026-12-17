@@ -65,11 +65,16 @@ func TestPickRollbackTarget(t *testing.T) {
 				rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")), want: 1},
 		"after a failed rollback": {
 			history: history(rollbackOf(2, rev(4, failed, "B")), rev(3, ok, "C"), rev(2, ok, "B"), rev(1, ok, "A")),
-			err: "revision 4 was a rollback to revision 2 that didn't finish.\n" +
+			err: "revision 4 was a rollback to revision 2 that hasn't finished.\n" +
 				"To try it again, pass --to 2. To go further back, pass --to 1"},
 		"after a failed rollback to the first": {
 			history: history(rollbackOf(1, rev(3, failed, "A")), rev(2, ok, "B"), rev(1, ok, "A")),
 			err:     "pass --to 1. There is nothing further back"},
+		"after a failed rollback to one that may be a rollback": {
+			history: history(rollbackOf(4, rev(6, failed, "B")), rev(5, ok, "D"), rev(4, ok, "B"), rev(3, ok, "C"),
+				rev(2, ok, "B"), rev(1, ok, "A")),
+			err: "To try it again, pass --to 4. Otherwise: revision 4 has the same contents as revision 2, " +
+				"and isn't recorded as a rollback.\nIf it was one, pass --to 1. If not, pass --to 3"},
 		"restored one may be a rollback": {
 			history: history(rollbackOf(4, rev(6, ok, "B")), rev(5, ok, "D"), rev(4, ok, "B"), rev(3, ok, "C"),
 				rev(2, ok, "B"), rev(1, ok, "A")),
