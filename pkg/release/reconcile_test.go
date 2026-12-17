@@ -537,3 +537,25 @@ func TestExecute_CleanupEndsAfterTheCastsDeadline(t *testing.T) {
 		t.Errorf("nothing may be reverted past the cleanup window, got %v", applier.reverted)
 	}
 }
+
+// A rollback compares what it renders with the record saved when the cast
+// started, so a resource that the cast drops must not be in Owns there.
+func TestPrepare_RecordsOnlyWhatTheRevisionDeploys(t *testing.T) {
+	a, b := svcRef("default", "a"), svcRef("default", "b")
+	recs := newFakeRecords()
+	recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 1,
+		Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b}}
+	ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default"}}
+	spec := ReleaseSpec{Name: "rel", Namespace: "default", Resources: desired(a)}
+
+	prep, err := Prepare(context.Background(), spec, recs, fakeLive{a.Key(): ours, b.Key(): ours}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := prep.Plan.Counts()[ActionPrune]; n != 1 {
+		t.Fatalf("plan prunes %d resources, want b pruned", n)
+	}
+	if got := recs.rels["default/rel"]; got.Revision != 2 || len(got.Owns) != 1 || got.Owns[0] != a {
+		t.Errorf("revision %d records %v, want revision 2 with only %v", got.Revision, got.Owns, a)
+	}
+}

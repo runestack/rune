@@ -39,8 +39,10 @@ type ReleaseSpec struct {
 	Manifest       types.RunesetManifest
 	Values         map[string]interface{}
 	RenderedDigest string
-	Resources      []DesiredResource
-	Options        Options
+	// RollbackOf is the revision this cast restores, or 0.
+	RollbackOf int
+	Resources  []DesiredResource
+	Options    Options
 
 	// Detach requests create/update-only async completion (Decision C3). A
 	// detach spec whose plan prunes is rejected with ErrDetachWouldPrune.
@@ -160,6 +162,7 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		Manifest:       spec.Manifest,
 		Values:         spec.Values,
 		RenderedDigest: spec.RenderedDigest,
+		RollbackOf:     spec.RollbackOf,
 		Owns:           owns,
 		References:     refs,
 	}
