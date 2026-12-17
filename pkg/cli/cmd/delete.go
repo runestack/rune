@@ -566,16 +566,16 @@ func confirmDeletion(ctx context.Context, serviceClient *client.ServiceClient, s
 }
 
 // askYesNo asks a question before a delete. No answer is an error, not a no: a
-// script would otherwise take it for a delete that worked. Without a terminal,
-// anything but a yes or no is no answer either. It may be the next line of a
-// script that bash reads from the same input.
+// script would otherwise take it for a delete that worked. Other text is no
+// answer either: it may be the next line of a script that bash reads from the
+// same input. Only at a terminal does an empty line mean no.
 func askYesNo(in io.Reader, terminal bool, question string) (bool, error) {
 	fmt.Print(question)
 	line, err := readLine(in)
 	switch answer := strings.ToLower(strings.TrimSpace(line)); {
 	case answer == "y" || answer == "yes":
 		return true, nil
-	case answer == "n" || answer == "no", terminal && err == nil:
+	case answer == "n" || answer == "no", terminal && err == nil && answer == "":
 		return false, nil
 	}
 	fmt.Println()

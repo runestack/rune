@@ -75,8 +75,8 @@ func TestAskYesNo(t *testing.T) {
 	}{
 		{"y\n", "yes", "yes"}, {"YES\r\n", "yes", "yes"}, {"y", "yes", "yes"},
 		{"n\n", "no", "no"}, {"No", "no", "no"},
-		{"\n", unanswered, "no"}, {"sure\n", unanswered, "no"}, {"y n\n", unanswered, "no"},
-		{"rune delete service next\n", unanswered, "no"},
+		{"\n", unanswered, "no"}, {"sure\n", unanswered, unanswered}, {"y n\n", unanswered, unanswered},
+		{"rune delete service next\n", unanswered, unanswered},
 		{"", unanswered, unanswered}, {"sure", unanswered, unanswered},
 	} {
 		for terminal, want := range map[bool]string{false: tc.piped, true: tc.atPrompt} {
