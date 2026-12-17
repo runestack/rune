@@ -714,6 +714,11 @@ func (c *Controller) TryDeleteInstance(ctx context.Context, instance *types.Inst
 // keepIfRunning, it also does if the container could be neither stopped nor
 // removed, and the instance stays Terminating then.
 func (c *Controller) RetireInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error {
+	// Once runed is stopping, it gets no answer about any container and takes
+	// them all for broken.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	end, ok := c.teardowns.beginAlone(instance.ID)
 	if !ok {
 		return ErrInstanceKept
