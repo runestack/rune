@@ -152,10 +152,9 @@ type Volume struct {
 	// don't run on it again.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
 
-	// InitStartedFor is the same for when freshVolume steps started on this
-	// volume, until they all finish. What it holds may then be half written
-	// by them, so they run again although it isn't empty.
-	InitStartedFor map[string]time.Time `json:"initStartedFor,omitempty" yaml:"initStartedFor,omitempty"`
+	// Initializing holds, by the same key, what a service's init steps have
+	// begun on this volume and not finished.
+	Initializing map[string]VolumeInit `json:"initializing,omitempty" yaml:"initializing,omitempty"`
 
 	// Creation timestamp.
 	CreatedAt time.Time `json:"createdAt" yaml:"createdAt"`
@@ -270,6 +269,15 @@ type VolumeMount struct {
 	// ("0775", "0750") so leading zero survives YAML parsing.
 	// Idempotent — applied only when current mode differs.
 	FSMode string `json:"fsMode,omitempty" yaml:"fsMode,omitempty"`
+}
+
+// VolumeInit is one service's unfinished initialization of a volume.
+type VolumeInit struct {
+	// SubPaths were empty when it began ("." is the whole volume), and only
+	// init steps have written to them since.
+	SubPaths []string `json:"subPaths,omitempty" yaml:"subPaths,omitempty"`
+	// StepsDone are the steps that finished.
+	StepsDone []string `json:"stepsDone,omitempty" yaml:"stepsDone,omitempty"`
 }
 
 // VolumeClaim is a reference to an existing Volume.
@@ -562,7 +570,7 @@ func ZeroServerOwnedVolumeFields(v *Volume) {
 	v.StatusReason = ""
 	v.Message = ""
 	v.InitializedFor = nil
-	v.InitStartedFor = nil
+	v.Initializing = nil
 	v.OwnedBy = nil
 }
 
@@ -585,7 +593,7 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 	v.StatusReason = stored.StatusReason
 	v.Message = stored.Message
 	v.InitializedFor = stored.InitializedFor
-	v.InitStartedFor = stored.InitStartedFor
+	v.Initializing = stored.Initializing
 	v.OwnedBy = stored.OwnedBy
 }
 
