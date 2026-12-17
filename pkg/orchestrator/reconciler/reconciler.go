@@ -127,6 +127,7 @@ func (r *Reconciler) syncService(ctx context.Context, key string) error {
 		if errors.Is(err, store.ErrNotFound) {
 			// Deleted between enqueue and sync — finalizers and housekeeping
 			// own the cleanup; nothing to reconcile.
+			r.repairs.forget(key)
 			return nil
 		}
 		return fmt.Errorf("failed to get service %s: %w", key, err)

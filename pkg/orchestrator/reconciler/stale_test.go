@@ -24,6 +24,8 @@ type staleRunner struct {
 	err   error
 	// stuck makes every container impossible to stop or remove.
 	stuck bool
+	// unremovable lets them stop, but not be removed.
+	unremovable bool
 }
 
 func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Duration) error {
@@ -34,7 +36,7 @@ func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Dur
 }
 
 func (r *staleRunner) Remove(ctx context.Context, inst *types.Instance, force bool) error {
-	if r.stuck {
+	if r.stuck || r.unremovable {
 		return errors.New("daemon busy")
 	}
 	return r.TestRunner.Remove(ctx, inst, force)

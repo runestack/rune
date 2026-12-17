@@ -323,11 +323,12 @@ func registerIngress(b *boot, cp *controlPlane, a *agent.Agent, n *node) error {
 		return err
 	}
 
-	n.onceListening = append(n.onceListening, ictl.Run, func(ctx context.Context) {
+	n.routes = ictl.Run
+	n.certificates = func(ctx context.Context) {
 		if err := orch.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			b.logger.Warn("acme orchestrator stopped", log.Err(err))
 		}
-	})
+	}
 	b.logger.Info("Ingress + ACME enabled (edge node)",
 		log.Str("http", httpAddr),
 		log.Str("https", httpsAddr))
@@ -354,13 +355,16 @@ func ingressAddrs(httpAddr, httpsAddr string, dev bool) (string, string) {
 // returns the function that stops them during shutdown.
 func mustStartAgent(b *boot, cp *controlPlane, n *node) func() {
 	logger := b.logger
+	if n.routes != nil {
+		go n.routes(b.ctx)
+	}
 	if err := n.agent.Start(b.ctx); err != nil {
 		logger.Error("Failed to start agent", log.Err(err))
 		_ = cp.api.Stop()
 		os.Exit(1)
 	}
-	for _, run := range n.onceListening {
-		go run(b.ctx)
+	if n.certificates != nil {
+		go n.certificates(b.ctx)
 	}
 	identity := n.agent.Identity()
 	logger.Info("Agent started",

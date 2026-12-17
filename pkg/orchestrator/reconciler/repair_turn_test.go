@@ -88,7 +88,7 @@ func TestRepairs_AServiceBeingTornDownHasNotFinished(t *testing.T) {
 	ctx, _, _, r, services := staleServices(t, 2)
 	require.Empty(t, r.takeRepairTurn(ctx, services[0]))
 	assert.NotEmpty(t, r.takeRepairTurn(ctx, services[1]))
-	r.repairs.replaced(services[0], true)
+	r.repairs.replaced(true)
 	assert.Empty(t, r.takeRepairTurn(ctx, services[1]))
 }
 
@@ -171,7 +171,61 @@ func TestRepairs_RecordWhyAnInstanceIsHeldBack(t *testing.T) {
 	services[0].EnvFrom = []types.EnvFromSource{{SecretName: "gone", Namespace: "default"}}
 	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", "s0", services[0]))
 	reconcileAll(t, ctx, r, services)
-	assert.Contains(t, r.repairs.held["s0-0"], "no DNS")
-	assert.Contains(t, r.repairs.held["s0-0"], "gone")
-	assert.NotContains(t, r.repairs.held, "s1-0", "it was replaced")
+	assert.Contains(t, r.repairs.held["default/s0"]["s0-0"], "no DNS")
+	assert.Contains(t, r.repairs.held["default/s0"]["s0-0"], "gone")
+	assert.Empty(t, r.repairs.held["default/s1"], "it was replaced")
+
+	services[0].EnvFrom = nil
+	services[0].Dependencies = []types.DependencyRef{{Service: "absent", Namespace: "default"}}
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", "s0", services[0]))
+	reconcileAll(t, ctx, r, services[:1])
+	assert.Contains(t, r.repairs.held["default/s0"]["s0-0"], "dependencies")
+
+	require.NoError(t, st.Delete(ctx, types.ResourceTypeService, "default", "s0"))
+	require.NoError(t, r.syncService(ctx, "default/s0"))
+	assert.NotContains(t, r.repairs.held, "default/s0")
+}
+
+func TestRepairs_RecordAnInstanceHeldBackByItsSiblings(t *testing.T) {
+	ctx, st, _, r, svc := repairFixture(t, false)
+	inst, err := st.GetInstanceByID(ctx, "default", "api-0")
+	require.NoError(t, err)
+	inst.Status = types.InstanceStatusStalled
+	inst.ContainerEverCreatedAt = nil
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, inst))
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Contains(t, r.repairs.held["default/api"]["api-1"], "not all other instances")
+	assert.Contains(t, r.repairs.held["default/api"]["api-2"], "not all other instances")
+}
+
+// Only a container that may still run is a reason to create nothing. The
+// record of any other is gone, so the service would be down with its turn over.
+func TestRepairs_ContinueAfterAPartlyFailedTeardown(t *testing.T) {
+	ctx, st, sr, r, services := staleServices(t, 2)
+	sr.unremovable = true
+	reconcileAll(t, ctx, r, services)
+	assert.Equal(t, 1, staleLeft(t, ctx, st, sr))
+	assert.Len(t, liveInstances(t, ctx, st), 2)
+	assert.Equal(t, []string{"s0"}, notServing(ctx, r, services))
+	assert.Empty(t, r.repairs.notBefore)
+}
+
+// Draining can take an hour. It must not use up the time to become ready.
+func TestRepairs_TheLimitStartsOnceTheReplacementExists(t *testing.T) {
+	ctx, _, _, r, services := staleServices(t, 2)
+	require.Empty(t, r.takeRepairTurn(ctx, services[0]))
+	r.repairs.until = time.Now().Add(-time.Hour)
+	assert.NotEmpty(t, r.takeRepairTurn(ctx, services[1]), "still being replaced")
+	r.repairs.replaced(true)
+	assert.WithinDuration(t, time.Now().Add(repairTurnLimit), r.repairs.until, time.Minute)
+}
+
+// A service that fails hours after its repair didn't fail because of it.
+func TestRepairs_TheTurnEndsWithoutAnyoneWaiting(t *testing.T) {
+	ctx, st, sr, r, services := staleServices(t, 1)
+	reconcileAll(t, ctx, r, services)
+	require.Equal(t, "default/s0", r.repairs.holder)
+	settle(t, ctx, st, sr)
+	reconcileAll(t, ctx, r, services)
+	assert.Empty(t, r.repairs.holder)
 }

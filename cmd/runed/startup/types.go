@@ -77,8 +77,9 @@ type node struct {
 	dns       *dnssub.Subsystem
 	volumes   *volsub.Subsystem
 
-	// onceListening runs when every subsystem has started. A certificate
-	// asked for before ingress listens on :80 fails its check, and Let's
-	// Encrypt counts the attempt.
-	onceListening []func(context.Context)
+	// Both are nil unless this is an edge node. Routes are loaded before
+	// ingress listens, so that it knows them from the first request.
+	// Certificates are asked for afterwards: the check calls :80, and Let's
+	// Encrypt counts failures.
+	routes, certificates func(context.Context)
 }

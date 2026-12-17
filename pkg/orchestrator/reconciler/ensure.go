@@ -57,6 +57,7 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 	// restarts; stateless services get unique {service}-{shorthash} names per
 	// lifetime (#84). The two need different reconcile identity models — slot
 	// matching vs. count-based — so dispatch here.
+	r.endRepairTurn(ctx, service)
 	if serviceHasStableIdentity(service) {
 		// The stateful path only ever creates or replaces in-slot, so the
 		// old all-or-nothing gate is still the right shape for it.
@@ -75,7 +76,7 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 // is the StatefulSet-style model where the name *is* the slot key.
 func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) error {
 	views := r.classifyInstances(ctx, service, instanceData)
-	stale := takeStale(views)
+	stale := r.pickStale(service, views, false)
 
 	for i := 0; i < service.Scale; i++ {
 		// Generate instance name
@@ -153,7 +154,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	r.reapStuckTerminating(ctx, service, instanceData)
 
 	views := r.classifyInstances(ctx, service, instanceData)
-	stale := takeStale(views)
+	stale := r.pickStale(service, views, createsBlocked)
 	plan := planUpdate(updateInput{
 		Scale:          service.Scale,
 		Params:         service.ResolveUpdateParams(),
@@ -249,7 +250,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		}
 	}
 
-	if stale != nil && !createsBlocked && total+len(plan.Retire) == 0 {
+	if stale != nil && total+len(plan.Retire) == 0 {
 		return r.replaceStale(ctx, service, stale, generateHashInstanceName(service, taken), stale.Instance.Ordinal)
 	}
 	return nil

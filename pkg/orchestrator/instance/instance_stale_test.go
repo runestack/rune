@@ -114,6 +114,7 @@ func TestTryDeleteInstance(t *testing.T) {
 
 			err := c.TryDeleteInstance(ctx, inst)
 			assert.Equal(t, tc.stop != nil || tc.remove != nil, err != nil)
+			assert.Equal(t, tc.want == types.InstanceStatusRunning, errors.Is(err, ErrInstanceKept))
 			got, getErr := st.GetInstanceByID(ctx, "default", "db-0")
 			require.NoError(t, getErr)
 			assert.Equal(t, tc.want, got.Status)

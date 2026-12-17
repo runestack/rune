@@ -748,3 +748,28 @@ func TestHealthControllerNilContext(t *testing.T) {
 	err = controller.RemoveInstance("test-instance")
 	assert.NoError(t, err)
 }
+
+// An instance can be removed and added again. Loops left from before would
+// probe it too, and reach its failure threshold sooner.
+func TestRemoveInstance_StopsItsLoops(t *testing.T) {
+	ctx, _, _, controller := setupHealthController(t)
+	require.NoError(t, controller.Start(ctx))
+	hc := controller.(*healthController)
+	probe := &types.Probe{Type: "http", Path: "/", Port: 1, InitialDelaySeconds: 3600}
+	service := &types.Service{ID: "s", Name: "s", Namespace: "default",
+		Health: &types.HealthCheck{Liveness: probe, Readiness: probe}}
+	instance := &types.Instance{ID: "i", Name: "i", Namespace: "default", Status: types.InstanceStatusRunning}
+	for range 2 {
+		require.NoError(t, controller.AddInstance(service, instance))
+		time.Sleep(100 * time.Millisecond) // until they run
+		require.NoError(t, controller.RemoveInstance("i"))
+	}
+	stopped := make(chan struct{})
+	go func() { hc.wg.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("its loops are still running")
+	}
+	require.NoError(t, controller.Stop())
+}

@@ -1,6 +1,7 @@
 package startup
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -103,22 +104,30 @@ func TestSubsystemOrder(t *testing.T) {
 }
 
 // Let's Encrypt checks a host by calling it on :80 and counts failed tries, so
-// nothing may ask for a certificate while the node is only being built.
-func TestCertificatesAreRequestedOnceTheAgentHasStarted(t *testing.T) {
-	asked := make(chan struct{}, 100)
+// nothing may ask for a certificate before ingress listens there.
+func TestCertificatesAreRequestedOnceIngressListens(t *testing.T) {
+	free := func() int {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		return l.Addr().(*net.TCPAddr).Port
+	}
+	httpAddr := fmt.Sprintf("127.0.0.1:%d", free())
+	asked := make(chan error, 100)
 	ca := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		asked <- struct{}{}
+		conn, err := net.Dial("tcp", httpAddr)
+		if err == nil {
+			_ = conn.Close()
+		}
+		asked <- err
 		http.Error(w, "no", http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(ca.Close)
 	b, cp := testBoot(t, "edge", ca.URL)
-	b.flags.IngressHTTP, b.flags.IngressHTTPS = "127.0.0.1:0", "127.0.0.1:0"
-	free, err := net.Listen("tcp", "127.0.0.1:0") // the dataplane listens here
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := free.Addr().(*net.TCPAddr).Port
-	_ = free.Close()
+	b.flags.IngressHTTP, b.flags.IngressHTTPS = httpAddr, "127.0.0.1:0"
+	port := free() // the dataplane listens here
 	svc := &types.Service{ID: "web", Name: "web", Namespace: "default", Image: "web",
 		Ports:     []types.ServicePort{{Name: "http", Port: port}},
 		Discovery: &types.ServiceDiscovery{VIP: "127.0.0.1"},
@@ -128,15 +137,14 @@ func TestCertificatesAreRequestedOnceTheAgentHasStarted(t *testing.T) {
 	}
 
 	n := mustBuildNode(b, cp)
-	select {
-	case <-asked:
-		t.Fatal("asked for a certificate before the agent started")
-	case <-time.After(300 * time.Millisecond):
-	}
+	time.Sleep(300 * time.Millisecond) // building a node takes longer in reality
 	stop := mustStartAgent(b, cp, n)
 	defer stop()
 	select {
-	case <-asked:
+	case err := <-asked:
+		if err != nil {
+			t.Fatalf("asked for a certificate while ingress didn't listen: %v", err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("never asked for a certificate")
 	}

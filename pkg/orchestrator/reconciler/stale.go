@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/runestack/rune/pkg/log"
@@ -59,24 +60,29 @@ func (r *Reconciler) replaceStale(ctx context.Context, service *types.Service, v
 		r.logHeldBack(service, inst, v.Reason+"; "+wait)
 		return nil
 	}
-	done := false
-	defer func() { r.repairs.replaced(service, done) }()
+	kept := false
+	defer func() { r.repairs.replaced(!kept) }()
 
 	r.logger.Info("Replacing instance with stale settings",
 		log.Str("service", service.Name),
 		log.Str("instance", inst.Name),
 		log.Str("reason", v.Reason))
 	r.healthController.RemoveInstance(inst.ID)
-	if err := r.instanceController.TryDeleteInstance(ctx, inst); err != nil {
+	err := r.instanceController.TryDeleteInstance(ctx, inst)
+	if errors.Is(err, instancectl.ErrInstanceKept) {
 		// It may still be running, and a second container could write to the
 		// same volume. Nobody asked for this, so keep what there is.
+		kept = true
 		r.logHeldBack(service, inst, v.Reason+"; "+err.Error())
 		if service.Health != nil {
 			return r.healthController.AddInstance(service, inst)
 		}
 		return nil
 	}
-	done = true
+	if err != nil {
+		r.logger.Error("Failed to retire instance",
+			log.Str("instance", inst.ID), log.Err(err))
+	}
 	r.logHeldBack(service, inst, "")
 	r.emitService(ctx, service, types.EventLevelInfo, eventInstanceRetired,
 		fmt.Sprintf("retired %s: %s", inst.Name, v.Reason))

@@ -15,7 +15,7 @@ import (
 
 const (
 	// repairTurnLimit is how long a service may hold up the others' repairs
-	// while it isn't serving. Some are slow to become ready; some never do.
+	// once it has its replacement. Some are slow to serve; some never do.
 	repairTurnLimit = 3 * time.Minute
 	// repairRetryDelay is how long a service whose repair failed is left
 	// alone, so that each attempt doesn't cost it another instance.
@@ -34,15 +34,16 @@ const (
 type repairTurn struct {
 	mu     sync.Mutex
 	holder string // namespace/name, or "" if nobody's
-	// replacing is set while the holder's old instance is being torn down,
-	// when it may still look like it is serving.
+	// replacing is set until the holder has its new instance. It may still
+	// look like it is serving, and draining can take longer than the limit.
 	replacing bool
-	until     time.Time
+	until     time.Time // the limit, from then on
 	// notBefore holds the services whose last repair failed.
 	notBefore map[string]time.Time
 	waiting   map[string]struct{}
-	// held is why each stale instance hasn't been replaced, as last logged.
-	held map[string]string
+	// held is why each service's stale instances haven't been replaced, by
+	// instance ID, as last logged.
+	held map[string]map[string]string
 }
 
 // takeRepairTurn returns why service may not replace a stale instance now, or
@@ -51,13 +52,13 @@ type repairTurn struct {
 // the first replacement is waiting for.
 func (r *Reconciler) takeRepairTurn(ctx context.Context, service *types.Service) (wait string) {
 	t := &r.repairs
-	key := service.Namespace + "/" + service.Name
+	key := serviceKey(service)
 	now := time.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if t.holder != "" && (t.replacing || !r.isServing(ctx, t.holder)) {
-		if now.Before(t.until) {
+		if t.replacing || now.Before(t.until) {
 			if t.holder == key {
 				t.replacing = true
 				return ""
@@ -74,24 +75,44 @@ func (r *Reconciler) takeRepairTurn(ctx context.Context, service *types.Service)
 		return "its last repair failed, so the next one has to wait"
 	}
 	delete(t.notBefore, key)
-	t.holder, t.replacing, t.until = key, true, now.Add(repairTurnLimit)
+	t.holder, t.replacing = key, true
 	return ""
 }
 
-// replaced ends the part of service's turn in which it replaces an instance.
-// A failed one ends the turn.
-func (t *repairTurn) replaced(service *types.Service, ok bool) {
-	key := service.Namespace + "/" + service.Name
+// endRepairTurn ends service's turn if it serves again. Others find out for
+// themselves; this is for when nobody waits, as a failure long after the
+// repair has nothing to do with it.
+func (r *Reconciler) endRepairTurn(ctx context.Context, service *types.Service) {
+	t := &r.repairs
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !ok {
-		t.postpone(key, time.Now())
+	if t.holder == serviceKey(service) && !t.replacing && r.isServing(ctx, t.holder) {
+		t.holder = ""
 	}
-	if t.holder == key {
-		t.replacing = false
-		if !ok {
-			t.holder = ""
-		}
+}
+
+func serviceKey(service *types.Service) string {
+	return service.Namespace + "/" + service.Name
+}
+
+// forget drops what is kept about a service that is gone.
+func (t *repairTurn) forget(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.notBefore, key)
+	delete(t.held, key)
+}
+
+// replaced ends the part of service's turn in which it replaces an instance.
+// If that wasn't possible, the turn is over.
+func (t *repairTurn) replaced(ok bool) {
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.replacing, t.until = false, now.Add(repairTurnLimit)
+	if !ok {
+		t.postpone(t.holder, now)
+		t.holder = ""
 	}
 }
 
@@ -154,6 +175,26 @@ func (r *Reconciler) isServing(ctx context.Context, key string) bool {
 	return serving >= service.Scale
 }
 
+// pickStale is takeStale, and logs what holds the others back.
+func (r *Reconciler) pickStale(service *types.Service, views []instanceView, createsBlocked bool) *instanceView {
+	var stale []*instanceView
+	for i := range views {
+		if views[i].Class == instancectl.CompatStale {
+			stale = append(stale, &views[i])
+		}
+	}
+	pick, why := takeStale(views), "not all other instances of its service are serving"
+	if createsBlocked {
+		pick, why = nil, "its service's dependencies are not ready"
+	}
+	if pick == nil {
+		for _, v := range stale {
+			r.logHeldBack(service, v.Instance, v.Reason+"; "+why)
+		}
+	}
+	return pick
+}
+
 // logHeldBack says once why an instance that should be replaced isn't. It
 // runs, and looks healthy, so nothing else would show it. An empty why means
 // nothing holds it back.
@@ -161,17 +202,21 @@ func (r *Reconciler) logHeldBack(service *types.Service, inst *types.Instance, w
 	t := &r.repairs
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.held[inst.ID] == why {
+	key := serviceKey(service)
+	if t.held[key][inst.ID] == why {
 		return
 	}
 	if why == "" {
-		delete(t.held, inst.ID)
+		delete(t.held[key], inst.ID)
 		return
 	}
 	if t.held == nil {
-		t.held = map[string]string{}
+		t.held = map[string]map[string]string{}
 	}
-	t.held[inst.ID] = why
+	if t.held[key] == nil {
+		t.held[key] = map[string]string{}
+	}
+	t.held[key][inst.ID] = why
 	r.logger.Warn("Instance should be replaced, but not now",
 		log.Str("service", service.Name), log.Str("namespace", service.Namespace),
 		log.Str("instance", inst.Name), log.Str("reason", why))

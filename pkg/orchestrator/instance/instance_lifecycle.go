@@ -5,6 +5,7 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -674,9 +675,14 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	return c.deleteInstance(ctx, instance, false)
 }
 
+// ErrInstanceKept is what TryDeleteInstance returns for an instance it left
+// as it was.
+var ErrInstanceKept = errors.New("its container could be neither stopped nor removed")
+
 // TryDeleteInstance is DeleteInstance for a teardown that can wait. If the
 // container could be neither stopped nor removed, it may still be running, so
-// the instance goes back to what it was.
+// the instance goes back to what it was. Any other error is DeleteInstance's,
+// and the instance is gone.
 func (c *Controller) TryDeleteInstance(ctx context.Context, instance *types.Instance) error {
 	return c.deleteInstance(ctx, instance, true)
 }
@@ -746,7 +752,7 @@ func (c *Controller) deleteInstance(ctx context.Context, instance *types.Instanc
 	failedToStop, failedToRemove, err := c.stopAndRemove(ctx, instance)
 	if keepIfRunning && failedToStop && failedToRemove {
 		c.undoTeardown(ctx, owningService, instance, prevStatus, prevMessage)
-		return fmt.Errorf("failed to stop and remove instance; it was left as it is")
+		return ErrInstanceKept
 	}
 	if err != nil {
 		return err

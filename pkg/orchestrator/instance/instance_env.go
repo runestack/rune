@@ -6,6 +6,8 @@ package instance
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/runestack/rune/pkg/store/repos"
@@ -71,7 +73,8 @@ func (r *envResolver) prepareEnvVars(ctx context.Context, service *types.Service
 	}
 
 	// 2) Add service-defined environment variables with interpolation (override imported)
-	for key, value := range service.Env {
+	for _, key := range slices.Sorted(maps.Keys(service.Env)) { // the first error is always the same one
+		value := service.Env[key]
 		resolved, err := r.interpolateEnv(ctx, value, service.Namespace)
 		if err != nil {
 			return nil, fmt.Errorf("failed to interpolate env %s: %w", key, err)
