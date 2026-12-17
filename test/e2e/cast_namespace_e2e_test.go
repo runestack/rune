@@ -136,7 +136,7 @@ func TestCastNamespace(t *testing.T) {
 	t.Run("upgrade with -n", func(t *testing.T) {
 		app := []string{writeManifest(t, inNamespace("elsewhere")), "--release", "withflag"}
 		asBefore(t, "staging", app...)
-		refused(t, "To keep its resources there, add --override-namespace", append([]string{"cast", "-n", "staging"}, app...)...)
+		refused(t, "To keep them there, add --override-namespace", append([]string{"cast", "-n", "staging"}, app...)...)
 		cli.MustRun(t, append([]string{"cast", "-n", "staging", "--override-namespace"}, app...)...)
 		lives(t, "volume", "data", "staging", true)
 		lives(t, "volume", "data", "elsewhere", false)
@@ -178,6 +178,56 @@ func TestCastNamespace(t *testing.T) {
 			t.Errorf("not rolled back:\n%s", res)
 		}
 		lives(t, "service", "old", "demo", false)
+	})
+
+	t.Run("same name in two namespaces", func(t *testing.T) {
+		volume := "volume:\n  name: twin\n  namespace: NS\n  size: 1Gi\n  storageClassName: local\n  accessMode: ReadWriteOnce\n"
+		both := strings.ReplaceAll(volume, "NS", "default") + "---\n" + strings.ReplaceAll(volume, "NS", "other")
+		app := []string{"cast", writeManifest(t, both), "--release", "twins", "--yes"}
+		cli.MustRun(t, app...)
+		refused(t, "To update it, leave out -n", append(app, "-n", "default")...)
+		refused(t, "two resources in default as volume twin", append(app, "-n", "default", "--override-namespace")...)
+		refused(t, "two resources in default as volume twin", append(app, "-n", "default", "--override-namespace", "--move")...)
+
+		// One of them renamed in the file, so that only the release has both.
+		one := []string{"cast", writeManifest(t, strings.ReplaceAll(volume, "NS", "other")), "--release", "twins", "--yes"}
+		refused(t, "leave out --override-namespace", append(one, "-n", "default", "--override-namespace")...)
+		lives(t, "volume", "twin", "default", true)
+		lives(t, "volume", "twin", "other", true)
+		cli.MustRun(t, app...)
+	})
+
+	t.Run("cast where its files say", func(t *testing.T) {
+		dir := t.TempDir()
+		app := namespacePackage(t, filepath.Join(dir, "new.runeset.tgz"), "name: new\nversion: 0.1.0\nnamespace: base\n",
+			"volume:\n  name: kept\n  namespace: far\n  size: 1Gi\n  storageClassName: local\n  accessMode: ReadWriteOnce\n")
+		cli.MustRun(t, "cast", app)
+		refused(t, "To update it, leave out -n", "cast", app, "-n", "base")
+		refused(t, "leave out --override-namespace", "cast", app, "-n", "base", "--override-namespace", "--yes")
+		cli.MustRun(t, "cast", app)
+		lives(t, "volume", "kept", "far", true)
+		releases(t, "new", 1)
+	})
+
+	t.Run("roll back a move", func(t *testing.T) {
+		dir := t.TempDir()
+		pack := func(ver string) string {
+			return namespacePackage(t, filepath.Join(dir, ver+".runeset.tgz"), "name: mv\nversion: 0.1.0\n",
+				"service:\n  name: mv\n  namespace: there\n  image: nginx:alpine\n  scale: 0\n  env: {VERSION: \""+ver+"\"}\n")
+		}
+		asBefore(t, "default", pack("one"))
+		two := pack("two")
+		asBefore(t, "default", two)
+		cli.MustRun(t, "cast", two, "--yes", "--move")
+		lives(t, "service", "mv", "there", true)
+
+		back := []string{"release", "rollback", "mv", "--yes"}
+		refused(t, "service mv: there → default", back...)
+		cli.MustRun(t, append(back, "--move")...)
+		if res := cli.MustRun(t, "get", "service", "mv", "-o", "yaml"); !res.StdoutContains("VERSION: two") {
+			t.Errorf("not the version before the move:\n%s", res)
+		}
+		lives(t, "service", "mv", "there", false)
 	})
 }
 

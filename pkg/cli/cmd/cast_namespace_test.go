@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/client"
@@ -89,21 +91,63 @@ func TestCastNamespace_FlagContradictsFile(t *testing.T) {
 	opts := optsNS("staging", &castOptions{releaseName: "app", namespaceGiven: true})
 	r, err := renderIn(t, "", cast, opts)
 	require.NoError(t, err)
-	err = refuseContradiction(fakeReleases{}, "app", "staging", r)
+	err = refuseContradiction(fakeReleases{}, "app", "staging", "default", r)
 	for _, want := range []string{"-n staging", "service web is in prod", "volume data2 is in prod", "nothing was applied", "leave out -n"} {
 		require.ErrorContains(t, err, want)
 	}
 	require.NotContains(t, err.Error(), "fast", "a storage class has no namespace")
-	err = refuseContradiction(fakeReleases{"staging": types.ReleaseStatusDeployed}, "app", "staging", r)
+	require.NoError(t, refuseContradiction(fakeReleases{}, "app", "prod", "default", r))
+
+	before := fakeReleases{"staging": owning("staging", "staging")}
+	err = refuseContradiction(before, "app", "staging", "default", r)
 	require.ErrorContains(t, err, "add --override-namespace")
-	require.ErrorContains(t, err, "start a second release")
-	require.NoError(t, refuseContradiction(fakeReleases{}, "app", "prod", r))
+	require.ErrorContains(t, err, "start a second release next to it, in default")
+	require.NotContains(t, refuseContradiction(before, "app", "staging", "staging", r).Error(), "second release")
+	mixed := fakeReleases{"staging": owning("staging", "prod")}
+	err = refuseContradiction(mixed, "app", "staging", "staging", r)
+	require.True(t, strings.HasSuffix(err.Error(), "To update it, leave out -n"), err)
+	err = refuseContradiction(mixed, "app", "staging", "default", r)
+	require.ErrorContains(t, err, "leave out -n and use a context with staging as its default namespace")
+	require.NotContains(t, err.Error(), "--override-namespace")
+	require.ErrorContains(t, refuseContradiction(fakeReleases{"staging": errors.New("gone")}, "app", "staging", "default", r), "gone")
 
 	opts.overrideNamespace = true
 	r, err = renderIn(t, "", cast, opts)
 	require.NoError(t, err)
-	require.NoError(t, refuseContradiction(fakeReleases{}, "app", "staging", r))
+	require.NoError(t, refuseContradiction(fakeReleases{}, "app", "staging", "default", r))
 	require.Len(t, r.resources, 9)
+}
+
+// owning is a release with a resource in each of namespaces.
+func owning(namespaces ...string) *types.Release {
+	rel := &types.Release{Status: types.ReleaseStatusDeployed}
+	for _, ns := range namespaces {
+		rel.Owns = append(rel.Owns, types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: ns, Name: "data"})
+	}
+	return rel
+}
+
+func TestCastNamespace_OverrideMustNotMerge(t *testing.T) {
+	cast := `volumes:
+  - {name: data, namespace: a, storageClassName: local, size: 1Gi}
+  - {name: data, namespace: b, storageClassName: local, size: 2Gi}
+`
+	_, err := renderIn(t, "", cast, optsNS("a", &castOptions{releaseName: "app", namespaceGiven: true, overrideNamespace: true}))
+	require.ErrorContains(t, err, "two resources in a as volume data")
+	_, err = renderIn(t, "", cast, optsNS("a", &castOptions{releaseName: "app"}))
+	require.NoError(t, err)
+}
+
+func TestExplainDenied(t *testing.T) {
+	r, err := renderIn(t, "", fmt.Sprintf(everyKind, "namespace: demo,"), optsNS("default", &castOptions{releaseName: "app"}))
+	require.NoError(t, err)
+	denied := fmt.Errorf("%w: no", client.ErrPermissionDenied)
+	err = explainDenied(denied, "default", r)
+	require.ErrorIs(t, err, client.ErrPermissionDenied)
+	require.ErrorContains(t, err, "cast with -n default --override-namespace")
+	require.Equal(t, denied, explainDenied(denied, "demo", r))
+	other := errors.New("other")
+	require.Equal(t, other, explainDenied(other, "default", r))
 }
 
 func TestCastNamespace_InvalidInRuneset(t *testing.T) {
@@ -131,12 +175,12 @@ func TestRefuseMove(t *testing.T) {
 	}
 	old := change("prune", "volume", "default", "data")
 	for _, action := range []string{"create", "adopt"} {
-		err := refuseMove(&client.Plan{Changes: []client.PlannedChange{change(action, "volume", "prod", "data"), old}})
+		err := refuseMove(&client.Plan{Changes: []client.PlannedChange{change(action, "volume", "prod", "data"), old}}, false)
 		require.ErrorContains(t, err, "volume data: default → prod")
 		require.ErrorContains(t, err, "--move")
 	}
 	in := func(home string, changes ...client.PlannedChange) error {
-		return refuseMove(&client.Plan{Namespace: home, Changes: append(changes, change("create", "volume", "prod", "data"), old)})
+		return refuseMove(&client.Plan{Namespace: home, Changes: append(changes, change("create", "volume", "prod", "data"), old)}, false)
 	}
 	require.ErrorContains(t, in("default"), "cast with -n default --override-namespace")
 	require.NotContains(t, in("home").Error(), "--override-namespace", "the old one isn't in the release's namespace")
@@ -148,8 +192,10 @@ func TestRefuseMove(t *testing.T) {
 		"nothing new":      change("update", "volume", "prod", "x"),
 		"only a reference": change("reference", "volume", "prod", "data"),
 	} {
-		require.NoError(t, refuseMove(&client.Plan{Changes: []client.PlannedChange{other, old}}), name)
+		require.NoError(t, refuseMove(&client.Plan{Changes: []client.PlannedChange{other, old}}, false), name)
 	}
+	err := refuseMove(&client.Plan{Namespace: "prod", Changes: []client.PlannedChange{change("update", "volume", "prod", "data"), old}}, true)
+	require.ErrorContains(t, err, "leave out --override-namespace")
 }
 
 type fakeReleases map[string]any
@@ -160,6 +206,8 @@ func (f fakeReleases) GetRelease(namespace, _ string) (*types.Release, error) {
 		return nil, v
 	case types.ReleaseStatus:
 		return &types.Release{Status: v}, nil
+	case *types.Release:
+		return v, nil
 	}
 	return nil, fmt.Errorf("release %w", client.ErrNotFound)
 }
@@ -179,7 +227,7 @@ func TestRefuseSecondRelease(t *testing.T) {
 		"the usual one was uninstalled": {fakeReleases{"default": types.ReleaseStatusUninstalled}, "demo", ""},
 		"not allowed to look":           {fakeReleases{"default": fmt.Errorf("%w", client.ErrPermissionDenied)}, "demo", ""},
 		"can't tell":                    {fakeReleases{"default": broken}, "demo", "server gone"},
-		"only allowed in the usual one": {fakeReleases{"demo": fmt.Errorf("%w", client.ErrPermissionDenied)}, "demo", "use -n default"},
+		"only allowed in the usual one": {fakeReleases{"demo": fmt.Errorf("%w", client.ErrPermissionDenied)}, "demo", "cast with -n default"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := refuseSecondRelease(tc.releases, "app", "default", &renderedRelease{namespace: tc.home})
@@ -192,11 +240,26 @@ func TestRefuseSecondRelease(t *testing.T) {
 	}
 }
 
-func TestRefuseSecondRelease_AdviceWorks(t *testing.T) {
+func TestRefuseSecondRelease_Advice(t *testing.T) {
 	r, err := renderIn(t, "name: app\nversion: 1.0.0\nnamespace: demo\n", fmt.Sprintf(everyKind, "namespace: demo,"), optsNS("default", &castOptions{}))
 	require.NoError(t, err)
-	err = refuseSecondRelease(fakeReleases{"default": types.ReleaseStatusDeployed}, "app", "default", r)
+	err = refuseSecondRelease(fakeReleases{"default": owning("default")}, "app", "default", r)
 	require.ErrorContains(t, err, "cast with -n default --override-namespace")
+	err = refuseSecondRelease(fakeReleases{"default": owning("default", "demo")}, "app", "default", r)
+	require.ErrorContains(t, err, "take the namespace out of runeset.yaml", "its files already put something elsewhere")
+}
+
+func TestSameContents_ComparesNamespaces(t *testing.T) {
+	rev := func(digest string, namespaces ...string) releaseRevision {
+		rel := owning(namespaces...)
+		rel.RenderedDigest = digest
+		return releaseRevision{final: rel, intent: rel}
+	}
+	require.True(t, sameContents(rev("d", "a", "b"), rev("d", "b", "a")))
+	require.False(t, sameContents(rev("d", "a"), rev("d", "b")))
+	require.False(t, sameContents(rev("d", "a"), rev("d", "a", "b")))
+	require.False(t, sameContents(rev("d", "a"), rev("e", "a")))
+	require.False(t, sameContents(rev("", "a"), rev("", "a")))
 }
 
 func TestCast_OverrideNamespaceNeedsN(t *testing.T) {

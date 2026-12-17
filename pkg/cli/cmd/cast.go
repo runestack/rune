@@ -14,6 +14,7 @@ import (
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 	"github.com/spf13/cobra"
 )
 
@@ -114,7 +115,7 @@ func newCastCmd() *cobra.Command {
 
 	// Stateful-release flags (CAST_REFACTOR_PLAN §7)
 	cmd.Flags().BoolVar(&opts.adopt, "adopt", false, "Take over resources that are unmanaged or owned by another release")
-	cmd.Flags().BoolVar(&opts.overrideNamespace, "override-namespace", false, "Put every resource in the namespace given with -n, also those that name another one")
+	cmd.Flags().BoolVar(&opts.overrideNamespace, "override-namespace", false, "Put every resource in the namespace given with -n, also those that name another one. References between them aren't changed")
 	cmd.Flags().BoolVar(&opts.move, "move", false, "Let resources move to another namespace: the old ones are deleted, and their data isn't moved")
 	cmd.Flags().BoolVar(&opts.atomic, "atomic", false, "Roll back this cast's changes if it fails (note: a verify timeout also triggers rollback)")
 	cmd.Flags().BoolVar(&opts.yes, "yes", false, "Skip the confirmation prompt for plans that prune or adopt")
@@ -191,7 +192,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	rcl := client.NewReleaseClient(apiClient)
 
 	if opts.namespaceGiven {
-		err = refuseContradiction(rcl, rc.releaseName, opts.namespace, rendered)
+		err = refuseContradiction(rcl, rc.releaseName, opts.namespace, utils.PickFirstNonEmpty(rendered.manifest.Namespace, releaseNamespace("")), rendered)
 	} else {
 		err = refuseSecondRelease(rcl, rc.releaseName, opts.namespace, rendered)
 	}
@@ -207,13 +208,13 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	plan, err := rcl.PlanSpec(spec)
 	if err != nil {
-		return err
+		return explainDenied(err, opts.namespace, rendered)
 	}
 
 	// Decided here, but shown after the plan.
 	var moveErr error
 	if !opts.move {
-		moveErr = refuseMove(plan)
+		moveErr = refuseMove(plan, opts.overrideNamespace)
 	}
 
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).

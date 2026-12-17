@@ -35,19 +35,65 @@ func (r *renderedRelease) outside(ns string) []string {
 
 // refuseContradiction returns an error if a resource names a namespace other
 // than given, which came from -n. Picking either one would surprise somebody.
-func refuseContradiction(rcl releaseGetter, name, given string, r *renderedRelease) error {
+// without is where the release would be without -n.
+func refuseContradiction(rcl releaseGetter, name, given, without string, r *renderedRelease) error {
 	others := r.outside(given)
 	if len(others) == 0 {
 		return nil
 	}
-	advice := fmt.Sprintf("To use the file's, leave out -n. To put everything in %s, add --override-namespace", given)
-	// Only to give better advice, so it doesn't matter why it isn't found.
-	if there, _ := releaseInstalled(rcl, given, name); there {
-		advice = fmt.Sprintf("Release %[1]s is already in %[2]s. To keep its resources there, add --override-namespace. "+
-			"Earlier versions of rune always did that.\nLeaving out -n would start a second release next to it", name, given)
+	rel, err := installedRelease(rcl, given, name)
+	if err != nil {
+		return err
+	}
+	advice := fmt.Sprintf("To use the file's, leave out -n. To choose it with -n, remove it from the file or use {{ context:namespace }}. "+
+		"If you can't change the file, --override-namespace puts everything in %s, but references to other namespaces stay as they are", given)
+	switch {
+	case rel == nil:
+	case !ownsOnlyIn(rel, given):
+		// Its files decided that, so overriding them now would move something.
+		advice = fmt.Sprintf("Release %s in %s already has resources in other namespaces. To update it, leave out -n", name, given)
+		if r.manifest.Namespace != "" && without != given {
+			advice += fmt.Sprintf(" and set namespace: %s in runeset.yaml", given)
+		} else if without != given {
+			advice += fmt.Sprintf(" and use a context with %s as its default namespace", given)
+		}
+	default:
+		advice = fmt.Sprintf("Release %s already has its resources in %s. To keep them there, add --override-namespace. "+
+			"Earlier versions of rune always did that", name, given)
+		if without != given {
+			advice += ".\nLeaving out -n would start a second release next to it, in " + without
+		}
 	}
 	return fmt.Errorf("-n %s doesn't match the namespace in the file, nothing was applied:\n  - %s\n%s",
 		given, strings.Join(others, "\n  - "), advice)
+}
+
+// ownsOnlyIn reports whether all resources of rel are in namespace, where
+// earlier versions put them whatever the file said.
+func ownsOnlyIn(rel *types.Release, namespace string) bool {
+	for _, ref := range rel.Owns {
+		if ref.Namespace != namespace {
+			return false
+		}
+	}
+	return true
+}
+
+// refuseMerged returns an error if two resources are the same one after
+// overriding their namespaces. Only one of them would be deployed.
+func (r *renderedRelease) refuseMerged(override bool) error {
+	if !override {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, res := range r.resources {
+		if seen[res.Ref.Key()] {
+			return fmt.Errorf("--override-namespace would put two resources in %s as %s %s. Give them different names",
+				res.Ref.Namespace, res.Ref.ResourceType, res.Ref.Name)
+		}
+		seen[res.Ref.Key()] = true
+	}
+	return nil
 }
 
 // unresolvedNamespaces returns an error for each resource in cf whose namespace
@@ -75,8 +121,9 @@ func unresolvedNamespaces(cf *types.CastFile) []string {
 }
 
 // movedResources lists what plan replaces with a resource of the same name in
-// another namespace.
-func movedResources(plan *client.Plan) []string {
+// another namespace. The other one may exist already if overridden, as the file
+// didn't name it.
+func movedResources(plan *client.Plan, overridden bool) []string {
 	from := map[string]string{}
 	for _, ch := range plan.Changes {
 		if ch.Action == "prune" {
@@ -85,7 +132,7 @@ func movedResources(plan *client.Plan) []string {
 	}
 	var moves []string
 	for _, ch := range plan.Changes {
-		if ch.Action != "create" && ch.Action != "adopt" {
+		if ch.Action != "create" && ch.Action != "adopt" && (ch.Action != "update" || !overridden) {
 			continue
 		}
 		if old, ok := from[ch.ResourceType+" "+ch.Name]; ok {
@@ -98,27 +145,31 @@ func movedResources(plan *client.Plan) []string {
 // refuseMove returns an error if plan moves a resource to another namespace.
 // That looks like a small edit to the file, but it deletes the old resource,
 // volumes included.
-func refuseMove(plan *client.Plan) error {
-	moves := movedResources(plan)
+func refuseMove(plan *client.Plan, overridden bool) error {
+	moves := movedResources(plan, overridden)
 	if len(moves) == 0 {
 		return nil
 	}
+	why, keep := "", "leave out --override-namespace"
+	if !overridden {
+		why, keep = keepAdvice(plan)
+	}
 	return fmt.Errorf("this would move resources to another namespace, nothing was applied:\n  - %s\n"+
-		"The old ones would be deleted, and their data isn't moved. Earlier versions of rune ignored the namespace "+
-		"in the file, so it may never have been used.\n"+
+		"The old ones would be deleted, and their data isn't moved.%s\n"+
 		"To keep them where they are, %s. To move them, cast with --move",
-		strings.Join(moves, "\n  - "), keepAdvice(plan))
+		strings.Join(moves, "\n  - "), why, keep)
 }
 
-// keepAdvice says how to cast without moving anything.
-func keepAdvice(plan *client.Plan) string {
+// keepAdvice says how to cast without moving anything, and why it may be needed.
+func keepAdvice(plan *client.Plan) (why, keep string) {
 	for _, ch := range plan.Changes {
-		// Overriding would move these.
+		// Something is there because a file said so, and overriding would move it.
 		if (ch.Action == "prune" || ch.Action == "update") && ch.Namespace != plan.Namespace {
-			return "change the namespace in the file"
+			return "", "change the namespace in the file back"
 		}
 	}
-	return fmt.Sprintf("cast with -n %s --override-namespace, or change the namespace in the file", plan.Namespace)
+	return " Earlier versions of rune ignored the namespace in the file, so it may never have been used.",
+		fmt.Sprintf("cast with -n %s --override-namespace, or change the namespace in the file", plan.Namespace)
 }
 
 // refuseSecondRelease returns an error if the namespace in runeset.yaml would
@@ -129,43 +180,59 @@ func refuseSecondRelease(rcl releaseGetter, name, usual string, r *renderedRelea
 	if home == usual {
 		return nil
 	}
-	update := "-n " + usual
+	here, err := installedRelease(rcl, home, name)
+	denied := errors.Is(err, client.ErrPermissionDenied)
+	if here != nil || (err != nil && !denied) {
+		return err
+	}
+	there, thereErr := installedRelease(rcl, usual, name)
+	update := "cast with -n " + usual
 	if len(r.outside(usual)) > 0 {
 		update += " --override-namespace"
+		if there != nil && !ownsOnlyIn(there, usual) {
+			update = "take the namespace out of runeset.yaml again, as overriding it would move resources"
+		}
 	}
-	found, err := releaseInstalled(rcl, home, name)
-	if errors.Is(err, client.ErrPermissionDenied) {
+	if denied {
 		return fmt.Errorf("runeset.yaml puts release %s in namespace %s: %w.\n"+
-			"Earlier versions of rune ignored that namespace. To cast to %s, use %s", name, home, err, usual, update)
+			"Earlier versions of rune ignored that namespace. To use %s, %s", name, home, err, usual, update)
 	}
-	if err != nil || found {
-		return err
-	}
-	found, err = releaseInstalled(rcl, usual, name)
-	if errors.Is(err, client.ErrPermissionDenied) {
+	if errors.Is(thereErr, client.ErrPermissionDenied) {
 		return nil // a token for home only
 	}
-	if err != nil || !found {
-		return err
+	if there == nil {
+		return thereErr
 	}
 	return fmt.Errorf("runeset.yaml puts release %[1]s in namespace %[2]s, but it is already in %[3]s, nothing was applied.\n"+
-		"Earlier versions of rune ignored that namespace. Casting now would start a second release and leave the first one running.\n"+
-		"To update the one in %[3]s, cast with %[4]s. To have both, cast with another --release name. "+
+		"Casting now would start a second release and leave the first one running. "+
+		"Earlier versions of rune ignored the namespace in runeset.yaml.\n"+
+		"To update the one in %[3]s, %[4]s. To have both, cast with another --release name. "+
 		"To start over in %[2]s, run 'rune release uninstall %[1]s -n %[3]s' first, which deletes its resources, volumes included",
 		name, home, usual, update)
+}
+
+// explainDenied adds to a permission error that the file's namespaces may be
+// the cause, as earlier versions put everything in usual.
+func explainDenied(err error, usual string, r *renderedRelease) error {
+	if !errors.Is(err, client.ErrPermissionDenied) || len(r.outside(usual)) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w.\nThe file names other namespaces than %[2]s, which earlier versions of rune ignored. "+
+		"To put everything in %[2]s, cast with -n %[2]s --override-namespace", err, usual)
 }
 
 type releaseGetter interface {
 	GetRelease(namespace, name string) (*types.Release, error)
 }
 
-func releaseInstalled(rcl releaseGetter, namespace, name string) (bool, error) {
+// installedRelease returns nil if there is no such release or it was uninstalled.
+func installedRelease(rcl releaseGetter, namespace, name string) (*types.Release, error) {
 	rel, err := rcl.GetRelease(namespace, name)
 	if errors.Is(err, client.ErrNotFound) {
-		return false, nil
+		return nil, nil
 	}
-	if err != nil {
-		return false, err
+	if err != nil || rel.Status == types.ReleaseStatusUninstalled {
+		return nil, err
 	}
-	return rel.Status != types.ReleaseStatusUninstalled, nil
+	return rel, nil
 }

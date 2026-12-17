@@ -312,6 +312,9 @@ func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []strin
 	if len(lintErrs) > 0 {
 		return fmt.Errorf("validation failed:\n  - %s", strings.Join(lintErrs, "\n  - "))
 	}
+	if err := out.refuseMerged(override); err != nil {
+		return err
+	}
 	// Deterministic ordering of the desired set (the server orders applies, but a
 	// stable client digest/plan is nicer): sort by ref key.
 	sort.SliceStable(out.resources, func(i, j int) bool {
