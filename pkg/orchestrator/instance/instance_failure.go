@@ -31,9 +31,8 @@ import (
 // is gone). The Failed instance record IS the tombstone.
 //
 // The reconciler filters out Failed+FailedAt records when looking for a
-// live instance to occupy the service's name slot, so creating the
-// replacement next reconcile tick (or synchronously from RestartInstance)
-// will just work.
+// live instance to occupy the service's name slot, so it creates the
+// replacement.
 func (c *Controller) markInstanceFailedInPlace(ctx context.Context, instance *types.Instance, restartReason RestartReason) error {
 	// Capture the tail of the container's stdout/stderr before we
 	// freeze the record. Without this, `rune logs <id>` falls back
@@ -47,6 +46,9 @@ func (c *Controller) markInstanceFailedInPlace(ctx context.Context, instance *ty
 	// resurrect this Failed instance by clobbering it (RFC #129 Phase 1c).
 	var fresh types.Instance
 	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
+		if fresh.Status == types.InstanceStatusDeleted {
+			return store.ErrSkipUpdate
+		}
 		fresh.Status = types.InstanceStatusFailed
 		fresh.StatusMessage = msg
 		fresh.FailedAt = &now
