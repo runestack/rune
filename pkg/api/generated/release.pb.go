@@ -312,7 +312,11 @@ type Release struct {
 	HasValues bool `protobuf:"varint,14,opt,name=has_values,json=hasValues,proto3" json:"has_values,omitempty"`
 	// rollback_of is the revision this one restored, or 0 if it isn't a rollback.
 	// Without it the next rollback would return to the version this one left.
-	RollbackOf    int32 `protobuf:"varint,15,opt,name=rollback_of,json=rollbackOf,proto3" json:"rollback_of,omitempty"`
+	RollbackOf int32 `protobuf:"varint,15,opt,name=rollback_of,json=rollbackOf,proto3" json:"rollback_of,omitempty"`
+	// keep_volumes reports that an uninstall of this release keeps its volumes.
+	// Absent from servers whose uninstall doesn't keep the volumes that services
+	// make from a claimTemplate.
+	KeepVolumes   *bool `protobuf:"varint,17,opt,name=keep_volumes,json=keepVolumes,proto3,oneof" json:"keep_volumes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -443,6 +447,13 @@ func (x *Release) GetRollbackOf() int32 {
 		return x.RollbackOf
 	}
 	return 0
+}
+
+func (x *Release) GetKeepVolumes() bool {
+	if x != nil && x.KeepVolumes != nil {
+		return *x.KeepVolumes
+	}
+	return false
 }
 
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()
@@ -1349,7 +1360,10 @@ type DeleteReleaseRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Name      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Namespace string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	// keep_volumes overrides reclaim to retain volume data on uninstall.
+	// keep_volumes leaves every volume of the release, whatever its reclaim
+	// policy. The answer's details name them, each as "<namespace>/<name>" or
+	// "<namespace>/<name> <reclaim policy>". Its message says if it may have
+	// come too late for some.
 	KeepVolumes bool `protobuf:"varint,3,opt,name=keep_volumes,json=keepVolumes,proto3" json:"keep_volumes,omitempty"`
 	// purge removes the tombstone record entirely instead of soft-marking it.
 	Purge         bool `protobuf:"varint,4,opt,name=purge,proto3" json:"purge,omitempty"`
@@ -1614,7 +1628,7 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x12\x1c\n" +
 	"\tnamespace\x18\x04 \x01(\tR\tnamespace\x12#\n" +
-	"\rdefaults_json\x18\x05 \x01(\tR\fdefaultsJson\"\xfd\x03\n" +
+	"\rdefaults_json\x18\x05 \x01(\tR\fdefaultsJson\"\xb6\x04\n" +
 	"\aRelease\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
@@ -1636,7 +1650,9 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\n" +
 	"has_values\x18\x0e \x01(\bR\thasValues\x12\x1f\n" +
 	"\vrollback_of\x18\x0f \x01(\x05R\n" +
-	"rollbackOfJ\x04\b\b\x10\tR\vvalues_json\"\x9e\x04\n" +
+	"rollbackOf\x12&\n" +
+	"\fkeep_volumes\x18\x11 \x01(\bH\x00R\vkeepVolumes\x88\x01\x01B\x0f\n" +
+	"\r_keep_volumesJ\x04\b\b\x10\tR\vvalues_json\"\x9e\x04\n" +
 	"\x10RenderedPayloads\x12D\n" +
 	"\bservices\x18\x01 \x03(\v2(.rune.api.RenderedPayloads.ServicesEntryR\bservices\x12A\n" +
 	"\asecrets\x18\x02 \x03(\v2'.rune.api.RenderedPayloads.SecretsEntryR\asecrets\x12J\n" +
@@ -1855,6 +1871,7 @@ func file_pkg_api_proto_release_proto_init() {
 		return
 	}
 	file_pkg_api_proto_common_proto_init()
+	file_pkg_api_proto_release_proto_msgTypes[3].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

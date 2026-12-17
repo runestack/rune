@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,17 +31,19 @@ type CastPayloads struct {
 // (RUNESET_STATEFUL_RELEASES.md): list, get, history, diff (Plan), uninstall
 // (DeleteRelease), and rollback.
 type ReleaseClient struct {
-	client *Client
-	logger log.Logger
-	svc    generated.ReleaseServiceClient
+	client  *Client
+	logger  log.Logger
+	svc     generated.ReleaseServiceClient
+	volumes generated.VolumeServiceClient
 }
 
 // NewReleaseClient creates a new release client.
 func NewReleaseClient(client *Client) *ReleaseClient {
 	return &ReleaseClient{
-		client: client,
-		logger: client.logger.WithComponent("release-client"),
-		svc:    generated.NewReleaseServiceClient(client.conn),
+		client:  client,
+		logger:  client.logger.WithComponent("release-client"),
+		svc:     generated.NewReleaseServiceClient(client.conn),
+		volumes: generated.NewVolumeServiceClient(client.conn),
 	}
 }
 
@@ -429,7 +433,13 @@ func payloadsToProto(p CastPayloads) *generated.RenderedPayloads {
 }
 
 // DeleteRelease uninstalls a release (soft by default; purge to forget — D4).
-func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge bool) error {
+func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge bool) (KeptVolumes, error) {
+	none := KeptVolumes{}
+	if keepVolumes {
+		if err := c.canKeepVolumes(namespace, name); err != nil {
+			return none, err
+		}
+	}
 	req := &generated.DeleteReleaseRequest{
 		Name:        name,
 		Namespace:   namespace,
@@ -441,12 +451,69 @@ func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge
 	resp, err := c.svc.DeleteRelease(ctx, req)
 	if err != nil {
 		if st, ok := status.FromError(err); ok && st.Code() == codes.FailedPrecondition {
-			return errors.New(st.Message())
+			return none, errors.New(st.Message())
 		}
-		return convertGRPCError("delete release", err)
+		return none, convertGRPCError("delete release", err)
 	}
 	if resp.Code != int32(codes.OK) {
-		return fmt.Errorf("API error: %s", resp.Message)
+		return none, fmt.Errorf("API error: %s", resp.Message)
+	}
+	kept := KeptVolumes{Warning: resp.Message}
+	for _, d := range resp.Details {
+		volume, policy, _ := strings.Cut(d, " ")
+		ns, name, _ := strings.Cut(volume, "/")
+		kept.Volumes = append(kept.Volumes, KeptVolume{Namespace: ns, Name: name, ReclaimPolicy: types.ReclaimPolicy(policy)})
+	}
+	return kept, nil
+}
+
+// KeptVolumes are the volumes that the delete of a release left in place.
+type KeptVolumes struct {
+	Volumes []KeptVolume
+	// Warning says which volumes may be gone nevertheless.
+	Warning string
+}
+
+// KeptVolume is one of KeptVolumes.
+type KeptVolume struct {
+	Namespace, Name string
+	ReclaimPolicy   types.ReclaimPolicy
+}
+
+// canKeepVolumes returns an error if the server is one that accepts the request
+// to keep volumes, but would destroy some that the release's services made from
+// a claimTemplate.
+func (c *ReleaseClient) canKeepVolumes(namespace, name string) error {
+	ctx, cancel := c.client.Context()
+	defer cancel()
+	resp, err := c.svc.GetRelease(ctx, &generated.GetReleaseRequest{Name: name, Namespace: namespace})
+	if err != nil {
+		return convertGRPCError("check that the server can keep the volumes", err)
+	}
+	if resp.GetRelease().KeepVolumes != nil {
+		return nil
+	}
+	owners, namespaces := map[string]bool{}, map[string]bool{}
+	for _, ref := range resp.GetRelease().GetOwns() {
+		if ref.GetResourceType() == string(types.ResourceTypeService) {
+			owners[ref.GetNamespace()+"/"+ref.GetName()] = true
+			namespaces[ref.GetNamespace()] = true
+		}
+	}
+	var lost []string
+	for _, ns := range slices.Sorted(maps.Keys(namespaces)) {
+		vols, err := c.volumes.ListVolumes(ctx, &generated.ListVolumesRequest{Namespace: ns})
+		if err != nil {
+			return convertGRPCError("nothing was deleted: this server is too old to keep all volumes, and checking which ones failed", err)
+		}
+		for _, v := range vols.GetVolumes() {
+			if owners[v.GetOwnerService()] && v.GetReclaimPolicy() == string(types.ReclaimPolicyDelete) {
+				lost = append(lost, v.GetNamespace()+"/"+v.GetName())
+			}
+		}
+	}
+	if len(lost) > 0 {
+		return fmt.Errorf("nothing was deleted: this server is too old to keep the volumes that services made from a claimTemplate with reclaimPolicy: delete. It would destroy the data of %s. Upgrade the server first", strings.Join(lost, ", "))
 	}
 	return nil
 }
@@ -502,6 +569,7 @@ func protoToRelease(p *generated.Release) (*types.Release, error) {
 		}
 	}
 	rel.HasValues = p.GetHasValues()
+	rel.KeepVolumes = p.GetKeepVolumes()
 	for _, ref := range p.GetOwns() {
 		rel.Owns = append(rel.Owns, protoToOwnerRef(ref))
 	}

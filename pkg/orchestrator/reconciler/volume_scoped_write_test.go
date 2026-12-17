@@ -233,3 +233,57 @@ func TestCleanupServiceVolumesDeletesTheFreeOwnedVolumes(t *testing.T) {
 	assert.Equal(t, types.ServiceReasonUpdateStalled, s.StatusReason)
 	assert.Equal(t, "left from before the delete", s.StatusMessage)
 }
+
+// Nothing is destroyed, so there is nothing to wait for: a volume in use, or bound
+// meanwhile, stays as it is, and the teardown goes on.
+func TestReleaseServiceVolumes(t *testing.T) {
+	ctx := context.Background()
+	svc := &types.Service{Name: "db", Namespace: "default", Status: types.ServiceStatusDeleted}
+	get := func(ts *store.TestStore, name string) (v types.Volume) {
+		require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", name, &v))
+		return v
+	}
+	ts := store.NewTestStore()
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+	for name, claim := range map[string]string{"data-db-0": "default/db-0", "data-db-1": "default/web-0"} {
+		require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", name, &types.Volume{ID: name, Name: name, Namespace: "default", Handle: "/data",
+			Status: types.VolumeStatusBound, OwnerService: "default/db", ReclaimPolicy: types.ReclaimPolicyDelete, BoundNode: "node-a", BoundClaim: claim}))
+	}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data-other-0", &types.Volume{ID: "o", Name: "data-other-0", Namespace: "default",
+		OwnerService: "default/other", BoundNode: "node-a", BoundClaim: "default/other-0"}))
+	web := &types.Instance{ID: "i-w", Name: "web-0", Namespace: "default", ServiceName: "web", NodeID: "node-a", Status: types.InstanceStatusRunning}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeInstance, "default", web.ID, web))
+
+	require.NoError(t, (&Reconciler{store: ts, logger: log.NewLogger()}).releaseServiceVolumes(ctx, svc))
+	free, used := get(ts, "data-db-0"), get(ts, "data-db-1")
+	assert.Empty(t, free.BoundClaim)
+	assert.Empty(t, free.BoundNode)
+	assert.Equal(t, types.VolumeStatusAvailable, free.Status)
+	assert.Equal(t, "default/db", free.OwnerService)
+	assert.Equal(t, "default/web-0", used.BoundClaim)
+	another := get(ts, "data-other-0")
+	assert.Equal(t, "default/other-0", another.BoundClaim)
+	var s types.Service
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeService, "default", svc.Name, &s))
+	assert.Empty(t, s.StatusReason, "it waits for nothing")
+
+	rebind := func() {
+		v := get(ts, "data-db-0")
+		v.BoundNode, v.BoundClaim = "node-a", "default/web-1"
+		require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", v.Name, &v))
+	}
+	r := &Reconciler{store: &interleavingStore{Store: ts, before: rebind}, logger: log.NewLogger()}
+	require.NoError(t, r.releaseServiceVolumes(ctx, svc))
+	rebound := get(ts, "data-db-0")
+	assert.Equal(t, "default/web-1", rebound.BoundClaim)
+
+	touch := func() {
+		v := get(ts, "data-db-0")
+		v.UpdatedAt = v.UpdatedAt.Add(time.Second)
+		require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", v.Name, &v))
+	}
+	r = &Reconciler{store: &interleavingStore{Store: ts, before: touch}, logger: log.NewLogger()}
+	require.Error(t, r.releaseServiceVolumes(ctx, svc), "read again, as it may have a new user")
+	stays := get(ts, "data-db-0")
+	assert.Equal(t, "default/web-1", stays.BoundClaim)
+}

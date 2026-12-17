@@ -60,6 +60,11 @@ type Release struct {
 	// RollbackOf is the revision this one restored, or 0 if it isn't a rollback.
 	RollbackOf int `json:"rollbackOf,omitempty" yaml:"rollbackOf,omitempty"`
 
+	// KeepVolumes is set when an uninstall is to keep all volume data. It is
+	// stored before anything is deleted, so that a repeated uninstall keeps it
+	// too, also when it wasn't asked to.
+	KeepVolumes bool `json:"keepVolumes,omitempty" yaml:"keepVolumes,omitempty"`
+
 	// Owns is the authoritative set of resources this revision owns.
 	Owns []OwnerRef `json:"owns,omitempty" yaml:"owns,omitempty"`
 

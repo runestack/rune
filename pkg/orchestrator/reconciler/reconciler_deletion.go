@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -81,6 +82,11 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, service *types.Servi
 		r.setDeletionOpStatus(ctx, service, types.DeletionOperationStatusRunningFinalizers)
 		if err := r.cleanupServiceVolumes(ctx, service); err != nil {
 			return err // requeue; volumes must be reclaimed before the record is removed (#124)
+		}
+	case types.FinalizerTypeVolumeRelease:
+		r.setDeletionOpStatus(ctx, service, types.DeletionOperationStatusRunningFinalizers)
+		if err := r.releaseServiceVolumes(ctx, service); err != nil {
+			return err
 		}
 	default:
 		// Unknown finalizer: drop it so a bad value can't wedge teardown forever.
@@ -301,6 +307,35 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		return fmt.Errorf("owned volume cleanup incomplete for %s: %w", owner, errors.Join(deleteErrs...))
 	}
 	return nil
+}
+
+// releaseServiceVolumes unbinds the volumes of a service that is being deleted,
+// and keeps them. As it destroys nothing, it doesn't wait for another service
+// that uses one, but leaves that volume bound.
+func (r *Reconciler) releaseServiceVolumes(ctx context.Context, service *types.Service) error {
+	var vols []types.Volume
+	if err := r.store.List(ctx, types.ResourceTypeVolume, service.Namespace, &vols); err != nil {
+		return fmt.Errorf("failed to list volumes in %q: %w", service.Namespace, err)
+	}
+	var others []types.Instance
+	if err := r.store.ListAll(ctx, types.ResourceTypeInstance, &others); err != nil {
+		return fmt.Errorf("failed to list instances to check volume users: %w", err)
+	}
+	others = slices.DeleteFunc(others, func(in types.Instance) bool {
+		return in.ServiceName == service.Name && types.NS(in.Namespace) == types.NS(service.Namespace)
+	})
+
+	var errs []error
+	for i := range vols {
+		v := &vols[i]
+		if v.OwnerService != service.Namespace+"/"+service.Name || len(types.VolumeUsers(*v, others, "")) > 0 {
+			continue
+		}
+		if _, _, touched := r.releaseVolumeBinding(ctx, v); touched {
+			errs = append(errs, fmt.Errorf("volume %s changed during teardown; retrying", v.Name))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // releaseVolumeBinding clears v's binding on the record as stored, only if

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -224,9 +225,22 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 	if req == nil || req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
+	out := &generated.Status{Code: int32(codes.OK)}
 	err := s.ctl.Uninstall(ctx, req.Namespace, req.Name, releasectl.UninstallOptions{
 		KeepVolumes: req.GetKeepVolumes(),
 		Purge:       req.GetPurge(),
+		OnKept: func(kept releasectl.KeptVolumes) {
+			for _, v := range kept.Volumes {
+				out.Details = append(out.Details, strings.TrimSpace(v.Namespace+"/"+v.Name+" "+string(v.ReclaimPolicy)))
+			}
+			var late []string
+			for _, ref := range kept.AtRisk {
+				late = append(late, ref.Namespace+"/"+ref.Name)
+			}
+			if len(late) > 0 {
+				out.Message = "already being deleted before, so their volumes may be gone: " + strings.Join(late, ", ")
+			}
+		},
 	})
 	if err != nil {
 		if authz.IsDenied(err) {
@@ -240,7 +254,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		}
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}
-	return &generated.Status{Code: int32(codes.OK)}, nil
+	return out, nil
 }
 
 // Rollback rolls a release forward to a prior revision.
@@ -435,6 +449,7 @@ func toProtoRelease(r *types.Release) *generated.Release {
 		UpdatedAt:      r.UpdatedAt.Format(time.RFC3339),
 	}
 	out.HasValues = len(r.Values) > 0
+	out.KeepVolumes = &r.KeepVolumes
 	for _, ref := range r.Owns {
 		out.Owns = append(out.Owns, toProtoOwnerRef(ref))
 	}
