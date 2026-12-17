@@ -63,6 +63,8 @@ func TestListEvents_OfANamespace(t *testing.T) {
 	_, _, n, read = list(&generated.ListEventsRequest{Namespace: "prod", For: "service/api"})
 	assert.Equal(t, 20, n)
 	assert.Nil(t, read)
+	_, err = svc.ListEvents(ctx, &generated.ListEventsRequest{Namespace: "prod/Service"})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 	_, err = svc.ListEvents(ctx, &generated.ListEventsRequest{For: "service/api", AfterSeq: proto.Int64(0)})
 	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }

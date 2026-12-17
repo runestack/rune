@@ -52,6 +52,12 @@ func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEvents
 		return nil, status.Error(codes.InvalidArgument, "after_seq can't be used together with for")
 	}
 
+	if strings.Contains(req.Namespace, "/") {
+		// It becomes part of a key prefix, where "default/Service" would read
+		// the services of "default".
+		return nil, status.Errorf(codes.InvalidArgument, "invalid namespace %q", req.Namespace)
+	}
+
 	var (
 		out  []types.Event
 		last *int64

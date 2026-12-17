@@ -156,8 +156,9 @@ func (r *Recorder) restoreNextSeq() error {
 
 // Emit appends an event to the log, folding into the most recent
 // like-for-like event for the same (ns, kind, name) when the dedup
-// key matches. A folded event keeps its ID and FirstSeen, and gets a new
-// Seq, so that someone who follows the log sees the repetition.
+// key matches. A folded event keeps its ID and FirstSeen, gets a new Seq, so
+// that someone who follows the log sees the repetition, and takes the rest
+// from the repetition.
 func (r *Recorder) Emit(ctx context.Context, e types.Event) error {
 	if e.Kind == "" || e.Name == "" {
 		return errors.New("events: Kind and Name are required")
@@ -176,10 +177,10 @@ func (r *Recorder) Emit(ctx context.Context, e types.Event) error {
 	// Fold check: an event identical to the previous one replaces it.
 	if n := len(ring); n > 0 && sameFoldKey(ring[n-1], e) {
 		old := ring[n-1]
-		next := old
+		next := e
+		next.ID, next.FirstSeen, next.Count = old.ID, old.FirstSeen, old.Count+1
 		next.Seq = r.nextSeq
 		r.nextSeq++
-		next.Count++
 		next.LastSeen = now
 		if err := r.persist(next, resourceKey(old.Namespace, old.Kind, old.Name, old.Seq), seqKey(old.Seq)); err != nil {
 			return err

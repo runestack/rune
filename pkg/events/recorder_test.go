@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -59,7 +60,9 @@ func TestRecorder_Fold(t *testing.T) {
 	require.Len(t, first, 1)
 	emitN(t, r, "other", 1)
 	require.NoError(t, r.Emit(ctx, mkEvent("VolumeNotReady", "stalled")))
-	require.NoError(t, r.Emit(ctx, mkEvent("VolumeNotReady", "stalled")))
+	milder := mkEvent("VolumeNotReady", "stalled")
+	milder.Level = types.EventLevelWarn
+	require.NoError(t, r.Emit(ctx, milder))
 
 	again, last, err := r.ListSince(ctx, "shared", cursor, 10)
 	require.NoError(t, err)
@@ -81,6 +84,7 @@ func TestRecorder_Fold(t *testing.T) {
 	require.Len(t, got, 1, "three identical events fold into one")
 	assert.Equal(t, 3, got[0].Count)
 	assert.Equal(t, int64(4), got[0].Seq)
+	assert.Equal(t, types.EventLevelWarn, got[0].Level, "from the last one")
 }
 
 // A change in Reason breaks the fold.
@@ -244,6 +248,38 @@ func TestRecorder_ListSinceWhileWriting(t *testing.T) {
 	require.Len(t, got, n)
 	for i, e := range got {
 		require.Equal(t, fmt.Sprint(i), e.Message)
+	}
+}
+
+// Listing while others write, and following from there, shows each event once.
+func TestRecorder_ListLatestThenFollowWhileWriting(t *testing.T) {
+	ctx := context.Background()
+	for range 20 {
+		r := newTestRecorder(t)
+		const n = 300
+		started, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := range n {
+				assert.NoError(t, r.Emit(ctx, mkEvent("R", fmt.Sprint(i))))
+				if i == n/10 {
+					close(started)
+				}
+			}
+		}()
+		<-started
+		evs, last, err := r.ListLatest(ctx, "", n)
+		require.NoError(t, err)
+		<-done
+		after, _, err := r.ListSince(ctx, "", last, n)
+		require.NoError(t, err)
+		var want []int64
+		for i := range int64(n) {
+			want = append(want, i+1)
+		}
+		got := seqsOf(append(evs, after...))
+		slices.Sort(got)
+		require.Equal(t, want, got)
 	}
 }
 
