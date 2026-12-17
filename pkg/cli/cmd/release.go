@@ -189,7 +189,9 @@ reverse dependency order, then keeps a soft 'uninstalled' tombstone record by
 default (Decision D4) so the release stays visible in 'release list --all' and
 can be reinstalled or rolled back.
 
-  --keep-volumes  retain volume data instead of reclaiming it
+  --keep-volumes  keep the release's volumes. Refuses if its services made
+                  volumes that would be destroyed. If a delete was
+                  interrupted, repeat it with this flag
   --purge         remove the release record entirely (forget it)
 
 Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
@@ -221,7 +223,7 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
-	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Retain volume data instead of reclaiming it")
+	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Keep the release's volumes, or refuse if that isn't possible")
 	cmd.Flags().BoolVar(&purge, "purge", false, "Remove the release record entirely")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm destructive operation")
 	return cmd
