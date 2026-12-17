@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -480,7 +481,6 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	s.teardownServiceVIPs()
 	s.proxy.Shutdown(ctx)
 	s.nfm.Close()
 
@@ -494,6 +494,9 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	case <-done:
 	case <-ctx.Done():
 	}
+	// Last, because the connections being drained need their VIP to finish,
+	// and a service event still being handled can add one.
+	s.teardownServiceVIPs()
 	s.log.Info("dataplane stopped")
 	return nil
 }
@@ -506,7 +509,10 @@ func (s *Subsystem) hydrate(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	defer snap.Close()
-	if err := snap.Range([]byte("endpoints/"), func(_, value []byte) error {
+	const endpointsPrefix = "endpoints/"
+	recorded := map[string]bool{}
+	if err := snap.Range([]byte(endpointsPrefix), func(key, value []byte) error {
+		recorded[strings.TrimPrefix(string(key), endpointsPrefix)] = true
 		var se types.ServiceEndpoints
 		if err := decodePayload(value, &se); err != nil {
 			s.log.Warn("hydrate: skip malformed endpoints record", log.Err(err))
@@ -517,6 +523,13 @@ func (s *Subsystem) hydrate(ctx context.Context) (uint64, error) {
 		return nil
 	}); err != nil {
 		return 0, err
+	}
+	// Their delete events may be among those pruned from the log.
+	for _, cached := range s.cache.Snapshot() {
+		if !recorded[cached.ServiceID] {
+			s.cache.Delete(cached.ServiceID)
+			s.gauges.endpointsChanged(cached.ServiceID)
+		}
 	}
 	if err := snap.Range([]byte("local_instances/"), func(_, value []byte) error {
 		var li types.LocalInstances

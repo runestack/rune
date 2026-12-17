@@ -88,6 +88,38 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 		Metadata:    &types.InstanceMetadata{},
 	}
 
+	copyServiceSpec(instance, service)
+
+	// Store the service TEMPLATE generation in instance metadata — the
+	// counter that only advances on spec/template changes (cast), never on
+	// scale (issue #142). The compatibility check compares against it, so a
+	// later scale-up doesn't make this instance look stale. ServiceMetadata
+	// may be nil for hand-built services in tests; treat as generation 0.
+	if service.Metadata != nil {
+		instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
+	}
+
+	if service.Metadata != nil {
+		c.logger.Debug("Storing service template generation in instance",
+			log.Str("instance", instanceName),
+			log.Int64("template_generation", service.Metadata.TemplateGeneration))
+	}
+
+	// Save instance to store
+	if err := c.store.Create(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
+		return nil, fmt.Errorf("failed to create instance in store: %w", err)
+	}
+
+	if err := c.runCreateAttempt(ctx, service, instance); err != nil {
+		return nil, err
+	}
+	return instance, nil
+}
+
+// copyServiceSpec copies onto the instance what its container is created with
+// and reached by. A retry must repeat it: the spec may have changed since the
+// failed attempt, and traffic is sent to the ports stored here.
+func copyServiceSpec(instance *types.Instance, service *types.Service) {
 	// Denormalize the parent service's user labels onto the instance so they
 	// become queryable LogQL stream dimensions (e.g. {app="web"}) and the
 	// substrate for future affinity/topology-spread scheduling. A copy keeps the
@@ -97,6 +129,7 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 	// NodeID is always this node's own identity), merge the chosen Node's
 	// topology labels here too, so instances carry region/zone for
 	// region-aware log queries and spread.
+	instance.Labels = nil
 	if len(service.Labels) > 0 {
 		instance.Labels = make(map[string]string, len(service.Labels))
 		for k, v := range service.Labels {
@@ -113,37 +146,12 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 	// container. Init steps carry their own SecurityContext.
 	instance.SecurityContext = service.SecurityContext
 
-	// Store the service TEMPLATE generation in instance metadata — the
-	// counter that only advances on spec/template changes (cast), never on
-	// scale (issue #142). The compatibility check compares against it, so a
-	// later scale-up doesn't make this instance look stale. ServiceMetadata
-	// may be nil for hand-built services in tests; treat as generation 0.
-	if service.Metadata != nil {
-		instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
+	// Ports and expose spec, for the runner, endpoints and later status.
+	if instance.Metadata == nil {
+		instance.Metadata = &types.InstanceMetadata{}
 	}
-
-	// Propagate ports and expose spec for runner use and later status
-	if len(service.Ports) > 0 {
-		instance.Metadata.Ports = append(instance.Metadata.Ports, service.Ports...)
-	}
-	if service.Expose != nil {
-		instance.Metadata.Expose = service.Expose
-	}
-	if service.Metadata != nil {
-		c.logger.Debug("Storing service template generation in instance",
-			log.Str("instance", instanceName),
-			log.Int64("template_generation", service.Metadata.TemplateGeneration))
-	}
-
-	// Save instance to store
-	if err := c.store.Create(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
-		return nil, fmt.Errorf("failed to create instance in store: %w", err)
-	}
-
-	if err := c.runCreateAttempt(ctx, service, instance); err != nil {
-		return nil, err
-	}
-	return instance, nil
+	instance.Metadata.Ports = append([]types.ServicePort(nil), service.Ports...)
+	instance.Metadata.Expose = service.Expose
 }
 
 // RetryCreateInstance re-runs the CreateInstance pipeline against an
@@ -185,6 +193,8 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 		}
 	}
 
+	// Only now: a container that is still running keeps the spec it has.
+	copyServiceSpec(instance, service)
 	return c.runCreateAttempt(ctx, service, instance)
 }
 

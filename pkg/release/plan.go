@@ -7,7 +7,11 @@
 // server-side ReleaseController executes the plan (apply, verify, prune-last).
 package release
 
-import "github.com/runestack/rune/pkg/types"
+import (
+	"slices"
+
+	"github.com/runestack/rune/pkg/types"
+)
 
 // Action is the reconcile verb planned for a single resource.
 type Action string
@@ -49,6 +53,8 @@ type PlannedChange struct {
 	Ref      types.OwnerRef
 	Action   Action
 	Conflict *Conflict
+	// Owner is the release an adopted resource belongs to now, if any.
+	Owner string
 	// Notes are human-readable caveats about the change, e.g. parts of a
 	// service update that running instances only pick up when replaced.
 	Notes []string
@@ -59,7 +65,17 @@ type PlannedChange struct {
 type Plan struct {
 	Release   string
 	Namespace string
-	Changes   []PlannedChange
+	// Revision is the release's revision this was planned against, 0 if it has none.
+	Revision int
+	Changes  []PlannedChange
+}
+
+// Same reports whether both plans do the same things to the same revision.
+func (p *Plan) Same(other *Plan) bool {
+	return p.Revision == other.Revision &&
+		slices.EqualFunc(p.Changes, other.Changes, func(a, b PlannedChange) bool {
+			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner
+		})
 }
 
 // Applyable reports whether the plan is free of unresolved conflicts.
@@ -146,6 +162,7 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 	// Index the previous revision's owned set.
 	owned := map[string]bool{}
 	if current != nil {
+		plan.Revision = current.Revision
 		for _, ref := range current.Owns {
 			owned[ref.Key()] = true
 		}
@@ -174,7 +191,7 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 			// Ours, whether or not the record lists it.
 			plan.Changes = append(plan.Changes, PlannedChange{Ref: d.Ref, Action: ActionUpdate})
 		case opts.Adopt:
-			plan.Changes = append(plan.Changes, PlannedChange{Ref: d.Ref, Action: ActionAdopt})
+			plan.Changes = append(plan.Changes, PlannedChange{Ref: d.Ref, Action: ActionAdopt, Owner: ownerName(state.OwnedBy)})
 		default:
 			reason := "resource exists and is unmanaged; pass --adopt to take ownership"
 			if state.OwnedBy != nil {
@@ -213,6 +230,9 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 }
 
 func ownerName(o *types.OwnedBy) string {
+	if o == nil {
+		return ""
+	}
 	if o.Namespace == "" {
 		return o.Release
 	}

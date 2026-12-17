@@ -3,11 +3,16 @@ package cmd
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -450,145 +455,364 @@ func renderRunesetCasts(root string, castFiles []string, mergedValues map[string
 
 }
 
-// extractRunesetArchive extracts a .runeset.tgz into a temporary directory and returns the path.
-func extractRunesetArchive(archivePath string) (string, error) {
+// Limits on what a package unpacks to, since a small archive can hold a lot.
+// Tests lower them.
+var (
+	maxUnpackedBytes   int64 = 1 << 30
+	maxUnpackedEntries       = 10_000
+)
+
+// extractRunesetArchive extracts the entries of a .runeset.tgz that wanted
+// accepts, or all if it is nil, into a temporary directory. It leaves links out
+// and returns their paths, for refuseLinks to check.
+func extractRunesetArchive(archivePath string, wanted func(name string) bool) (dir string, links []string, err error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer f.Close()
 	gz, err := gzip.NewReader(f)
 	if err != nil {
-		return "", err
+		return "", nil, fmt.Errorf("not a .tgz archive (%w). If it was downloaded, the server may have sent a web page "+
+			"instead, such as a sign-in page", err)
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 
 	tmpDir, err := os.MkdirTemp("", "runeset-*")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
+	defer func() {
 		if err != nil {
 			_ = os.RemoveAll(tmpDir)
-			return "", err
+		}
+	}()
+
+	next := limitedEntries(tr, wanted)
+	for {
+		hdr, err := next()
+		if err == io.EOF {
+			return tmpDir, links, nil
+		}
+		if err != nil {
+			return "", nil, err
 		}
 		// Safely construct target path to prevent directory traversal
 		target, err := utils.SafePath(tmpDir, hdr.Name)
 		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", fmt.Errorf("unsafe archive entry: %w", err)
+			return "", nil, fmt.Errorf("unsafe archive entry: %w", err)
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0755); err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return "", err
-			}
+			err = os.MkdirAll(target, 0755)
 		case tar.TypeReg:
-			// Check file size to prevent decompression bombs
-			if hdr.Size > utils.MAX_FILE_SIZE {
-				_ = os.RemoveAll(tmpDir)
-				return "", fmt.Errorf("file too large: %s (%d bytes, max %d bytes)", hdr.Name, hdr.Size, utils.MAX_FILE_SIZE)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return "", err
-			}
-			out, err := os.Create(target)
-			if err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return "", err
-			}
-			// Use io.CopyN with file size limit to prevent decompression bombs
-			if _, err := io.CopyN(out, tr, hdr.Size); err != nil {
-				out.Close()
-				_ = os.RemoveAll(tmpDir)
-				return "", err
-			}
-			out.Close()
+			err = extractFile(tr, hdr, target)
+		case tar.TypeSymlink, tar.TypeLink:
+			links = append(links, target)
+		}
+		if err != nil {
+			return "", nil, err
 		}
 	}
-	return tmpDir, nil
 }
 
-func downloadRunesetArchive(url string) (string, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
-	req, err := http.NewRequest("GET", url, nil)
+// limitedEntries returns the entries of tr that wanted accepts, one per call,
+// and fails when they pass a limit. Parent directories count too, as they are
+// created whether or not the archive lists them. So does each repeat of a name.
+func limitedEntries(tr *tar.Reader, wanted func(name string) bool) func() (*tar.Header, error) {
+	var size int64
+	count := countEntries()
+	return func() (*tar.Header, error) {
+		for {
+			hdr, err := tr.Next()
+			if err != nil {
+				return nil, err
+			}
+			// Skipping an entry still means decompressing it.
+			if hdr.Size > maxUnpackedBytes-size {
+				return nil, fmt.Errorf("the archive unpacks to more than the limit of %d bytes", maxUnpackedBytes)
+			}
+			size += hdr.Size
+			if wanted != nil && !wanted(hdr.Name) {
+				continue
+			}
+			return hdr, count(hdr.Name)
+		}
+	}
+}
+
+// countEntries returns a function that takes the name of each entry in turn,
+// and fails when there are too many.
+func countEntries() func(name string) error {
+	var entries int
+	seen := map[string]bool{}
+	return func(name string) error {
+		for p := path.Clean(name); p != "." && p != "/" && !seen[p] && len(seen) <= maxUnpackedEntries; p = path.Dir(p) {
+			seen[p] = true
+		}
+		if entries++; max(entries, len(seen)) > maxUnpackedEntries {
+			return fmt.Errorf("the package holds more than the limit of %d files and directories", maxUnpackedEntries)
+		}
+		return nil
+	}
+}
+
+func extractFile(tr *tar.Reader, hdr *tar.Header, target string) error {
+	if hdr.Size > utils.MAX_FILE_SIZE {
+		return fmt.Errorf("file too large: %s (%d bytes, max %d bytes)", hdr.Name, hdr.Size, utils.MAX_FILE_SIZE)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		return err
+	}
+	out, err := os.Create(target)
+	if err != nil {
+		return err
+	}
+	if _, err := io.CopyN(out, tr, hdr.Size); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// refuseLinks returns an error if one of links is among the casts or values of
+// the runeset at root. Without it the cast would deploy less than it should, and
+// prune what is missing.
+func refuseLinks(root string, links []string) error {
+	for _, link := range links {
+		rel, err := filepath.Rel(root, link)
+		if err != nil {
+			return err
+		}
+		if dir, _, _ := strings.Cut(filepath.ToSlash(rel), "/"); dir == "casts" || dir == "values" {
+			return fmt.Errorf("%s is a link, which isn't supported in a package; replace it with what it points to", rel)
+		}
+	}
+	return nil
+}
+
+// publicURL is u without the parts that can hold a secret: the username,
+// password, query and fragment.
+func publicURL(u *url.URL) string {
+	public := *u
+	public.User, public.RawQuery, public.ForceQuery, public.Fragment, public.RawFragment = nil, "", false, "", ""
+	return public.String()
+}
+
+// urlScheme matches the start of a URL, also one with a slash missing. A single
+// letter is a Windows drive.
+var urlScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]+:/+`)
+
+// showSource is source as an error may show it.
+func showSource(source string) string {
+	scheme := urlScheme.FindString(source)
+	if scheme == "" {
+		if strings.HasPrefix(source, "github.com/") {
+			source, _, _ = strings.Cut(source, "?")
+		}
+		host, rest, _ := strings.Cut(source, "/")
+		if at := strings.LastIndex(host, "@"); at >= 0 && strings.Contains(host, ":") {
+			return host[at+1:] + "/" + rest
+		}
+		return source
+	}
+	u, err := url.Parse(source)
+	// With a / in it, a password counts as part of the path.
+	if err != nil || (u.Host != "github.com" && strings.Contains(u.Path, "@")) {
+		return scheme + "…"
+	}
+	return publicURL(u)
+}
+
+// checkRedirect refuses a redirect to plain http, which cast doesn't accept as a
+// source either: anyone on the way could change the package. It also keeps the
+// URL before it, which can hold a token, from the next server.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	req.Header.Del("Referer")
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing to be redirected from https to %s", req.URL.Scheme)
+	}
+	return nil
+}
+
+// downloadStall is how long a download may go without receiving anything.
+// Tests shorten it.
+var downloadStall = 30 * time.Second
+
+// stallReader cancels the download behind r when nothing arrives in time.
+type stallReader struct {
+	r     io.Reader
+	timer *time.Timer
+}
+
+func (s stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.timer.Reset(downloadStall)
+	}
+	return n, err
+}
+
+// statusError is an answer from the server other than 200.
+type statusError struct {
+	code   int
+	status string
+}
+
+func (e *statusError) Error() string {
+	if e.code == http.StatusTooManyRequests || e.code == http.StatusForbidden {
+		return e.status + " (rate limited or forbidden)"
+	}
+	return e.status
+}
+
+// downloadRunesetArchive saves the archive at location to a temp file, which
+// the caller removes. Its errors don't contain location.
+func downloadRunesetArchive(location string) (path string, err error) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	timer := time.AfterFunc(downloadStall, func() {
+		cancel(fmt.Errorf("nothing received for %s", downloadStall))
+	})
+	defer timer.Stop()
+	defer func() {
+		if err == nil {
+			return
+		}
+		// Its text has the URL in it.
+		var withURL *url.Error
+		if errors.As(err, &withURL) {
+			err = withURL.Err
+		}
+		// So does this one, with the URL redirected to.
+		if strings.Contains(err.Error(), "Location header") {
+			err = errors.New("the server sent an invalid redirect")
+		}
+		path, err = "", fmt.Errorf("download failed: %w", err)
+	}()
+
+	client := &http.Client{CheckRedirect: checkRedirect, Timeout: time.Hour}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", "rune-cli/1 runeset-fetch")
+	// Otherwise a server may label the archive as compressed, and it is unpacked here.
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
-		return "", fmt.Errorf("download failed: %s (rate limited or forbidden)", resp.Status)
-	}
+	timer.Reset(downloadStall)
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download failed: %s", resp.Status)
+		return "", &statusError{resp.StatusCode, resp.Status}
 	}
 	tmpFile, err := os.CreateTemp("", "runeset-*.tgz")
 	if err != nil {
 		return "", err
 	}
-	defer tmpFile.Close()
-	// Use io.CopyN with size limit to prevent decompression bombs
-	if _, err := io.CopyN(tmpFile, resp.Body, utils.MAX_FILE_SIZE); err != nil {
+	defer func() {
+		err = errors.Join(err, tmpFile.Close())
+		if err != nil {
+			_ = os.Remove(tmpFile.Name())
+		}
+	}()
+	if err := copyAtMost(tmpFile, stallReader{resp.Body, timer}, utils.MAX_FILE_SIZE); err != nil {
 		return "", err
 	}
 	return tmpFile.Name(), nil
 }
 
-// resolveGitHubRuneset supports github.com/org/repo/path@ref or full URLs returning archives.
-// It downloads the tarball for the given ref and extracts the specified subdirectory.
-func resolveGitHubRuneset(ref string) (string, error) {
-	// Expected form: github.com/org/repo/path/to/runeset@ref
-	parts := strings.Split(ref, "@")
-	repoPath := parts[0]
-	refName := "main"
-	if len(parts) > 1 && parts[1] != "" {
-		refName = parts[1]
-	}
-	segments := strings.Split(repoPath, "/")
-	if len(segments) < 3 {
-		return "", fmt.Errorf("invalid github ref: %s (expected github.com/org/repo/path@ref)", ref)
-	}
-	org := segments[1]
-	repo := segments[2]
-	subdir := ""
-	if len(segments) > 3 {
-		subdir = strings.Join(segments[3:], "/")
-	}
-
-	archiveURL := fmt.Sprintf("https://codeload.github.com/%s/%s/tar.gz/%s", org, repo, refName)
-	tmp, err := downloadRunesetArchive(archiveURL)
+// copyAtMost copies src to dst, and fails if src has more than limit bytes.
+func copyAtMost(dst io.Writer, src io.Reader, limit int64) error {
+	n, err := io.Copy(dst, io.LimitReader(src, limit+1))
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer os.Remove(tmp)
+	if n > limit {
+		return fmt.Errorf("larger than the limit of %d bytes", limit)
+	}
+	return nil
+}
 
-	root, err := extractRunesetArchive(tmp)
-	if err != nil {
-		return "", err
+// githubSource is a runeset in a GitHub repository, written as
+// github.com/org/repo/path@ref, with or without https:// in front.
+type githubSource struct {
+	org, repo, path, ref string
+}
+
+func parseGitHubSource(source string) (githubSource, error) {
+	trimmed := strings.TrimPrefix(source, "https://")
+	if host, _, _ := strings.Cut(trimmed, "/"); strings.Contains(host, "@") || strings.Contains(source, "?") {
+		return githubSource{}, fmt.Errorf("invalid GitHub source %q (expected github.com/org/repo/path@ref, "+
+			"without a username, password or query)", showSource(source))
 	}
-	entries, _ := os.ReadDir(root)
-	if len(entries) == 1 && entries[0].IsDir() {
+	location, ref, _ := strings.Cut(trimmed, "@")
+	if ref == "" {
+		ref = "main"
+	}
+	parts := strings.SplitN(location, "/", 4)
+	if len(parts) < 3 || parts[0] != "github.com" || parts[1] == "" || parts[2] == "" {
+		return githubSource{}, fmt.Errorf("invalid GitHub source %q (expected github.com/org/repo/path@ref)", showSource(source))
+	}
+	gh := githubSource{org: parts[1], repo: parts[2], ref: ref}
+	if len(parts) == 4 {
+		gh.path = strings.Trim(path.Clean("./"+parts[3]), "/")
+	}
+	if gh.path == "." {
+		gh.path = ""
+	}
+	return gh, nil
+}
+
+// holds reports whether an archive entry is in the runeset's directory. GitHub
+// puts the whole repository in one directory named after it and the ref.
+func (gh githubSource) holds(name string) bool {
+	_, name, _ = strings.Cut(strings.TrimPrefix(name, "./"), "/")
+	name = path.Clean(name)
+	return gh.path == "" || name == gh.path || strings.HasPrefix(name, gh.path+"/")
+}
+
+// githubArchives serves repositories as archives. Tests replace it.
+var githubArchives = "https://codeload.github.com"
+
+// fetch downloads the repository into tmpDir, which the caller removes, and
+// returns the runeset's directory in it.
+func (gh githubSource) fetch() (root, tmpDir string, err error) {
+	archive, err := downloadRunesetArchive(fmt.Sprintf("%s/%s/%s/tar.gz/%s", githubArchives, gh.org, gh.repo, (&url.URL{Path: gh.ref}).EscapedPath()))
+	var answer *statusError
+	if errors.As(err, &answer) && answer.code == http.StatusNotFound {
+		return "", "", fmt.Errorf("github.com/%s/%s has no branch, tag or commit %q, doesn't exist, or is private. "+
+			"The ref goes after an @, and is main without one", gh.org, gh.repo, gh.ref)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("github.com/%s/%s at %s: %w", gh.org, gh.repo, gh.ref, err)
+	}
+	defer os.Remove(archive)
+
+	tmpDir, links, err := extractRunesetArchive(archive, gh.holds)
+	if err != nil {
+		return "", "", fmt.Errorf("github.com/%s/%s at %s: %w", gh.org, gh.repo, gh.ref, err)
+	}
+	root = tmpDir
+	if entries, _ := os.ReadDir(root); len(entries) == 1 && entries[0].IsDir() {
 		root = filepath.Join(root, entries[0].Name())
 	}
-	if subdir != "" {
-		root = filepath.Join(root, subdir)
+	root, err = utils.SafePath(root, gh.path)
+	if err == nil && !utils.FileExists(filepath.Join(root, "runeset.yaml")) {
+		err = fmt.Errorf("no runeset.yaml in %q of github.com/%s/%s at %s", "/"+gh.path, gh.org, gh.repo, gh.ref)
 	}
-	if !utils.FileExists(filepath.Join(root, "runeset.yaml")) {
-		_ = os.RemoveAll(root)
-		return "", fmt.Errorf("runeset.yaml not found under %s (check path/ref)", root)
+	if err == nil {
+		err = refuseLinks(root, links)
 	}
-	return root, nil
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", "", err
+	}
+	return root, tmpDir, nil
 }
