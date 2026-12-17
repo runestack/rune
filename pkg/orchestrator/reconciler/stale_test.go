@@ -356,6 +356,7 @@ func TestReconcile_FinishesAnAbandonedTeardown(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, types.InstanceStatusDeleted, old.Status)
 				assert.Contains(t, sr.RemovedInstances, "api-1")
+				assert.Contains(t, r.healthController.(*health.FakeController).RemovedInstanceIDs(), "api-1")
 				assert.Len(t, sr.CreatedInstances, 4, "only the one that was leaving is created again")
 				assert.Len(t, liveInstances(t, ctx, st), 3)
 				if stateful {
