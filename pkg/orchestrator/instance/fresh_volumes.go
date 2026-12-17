@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/runestack/rune/pkg/store"
@@ -35,7 +36,8 @@ type initMount struct {
 	types.ResolvedVolumeMount
 	ns          string
 	initialized bool
-	fresh       bool
+	used        string // why the volume isn't fresh, or ""
+	shared      bool   // more than one container may write to it
 	stepsDone   []string
 }
 
@@ -64,82 +66,88 @@ func (c *Controller) beginInit(ctx context.Context, service *types.Service, inst
 			continue // host-only mount, no Volume resource to consult
 		}
 		m := initMount{ResolvedVolumeMount: rm, ns: initVolumeNamespace(instance, rm)}
-		var vol types.Volume
-		if err := c.store.Get(ctx, types.ResourceTypeVolume, m.ns, m.VolumeName, &vol); err != nil {
-			return nil, fmt.Errorf("read volume %s: %w", m.volume(), err)
-		}
-		_, m.initialized = vol.InitializedFor[f.serviceKey]
-		begun := vol.Initializing[f.serviceKey]
-		m.stepsDone = begun.StepsDone
-		if !m.initialized && !m.ReadOnly {
-			if err := f.begin(ctx, &m, vol, begun.SubPaths); err != nil {
-				return nil, err
-			}
+		if err := f.look(ctx, &m); err != nil {
+			return nil, err
 		}
 		f.mounts = append(f.mounts, m)
 	}
 	return f, nil
 }
 
-// begin decides whether m is fresh, and records it if so.
-func (f *freshVolumes) begin(ctx context.Context, m *initMount, vol types.Volume, recorded []string) error {
+// look decides whether m is fresh, and records it if so.
+func (f *freshVolumes) look(ctx context.Context, m *initMount) error {
+	var vol types.Volume
+	if err := f.c.store.Get(ctx, types.ResourceTypeVolume, m.ns, m.VolumeName, &vol); err != nil {
+		return fmt.Errorf("read volume %s: %w", m.volume(), err)
+	}
+	begun := vol.Initializing[f.serviceKey]
+	_, m.initialized = vol.InitializedFor[f.serviceKey]
+	m.stepsDone = begun.StepsDone
+	m.shared = vol.AccessMode == types.AccessModeRWX || vol.AccessMode == types.AccessModeROX
+	m.used = ""
+	if m.initialized || m.ReadOnly {
+		return nil
+	}
 	if m.Source == "" {
 		return fmt.Errorf("volume %s has no path on this node", m.volume())
 	}
-	dir, sub := filepath.Join(m.Source, m.SubPath), path.Clean(m.SubPath)
+
+	sub := path.Clean(m.SubPath)
 	// A step that had the whole volume can have made the directory.
-	retry := slices.ContainsFunc(recorded, func(p string) bool { return pathIn(sub, p) })
-	if !retry {
-		info, err := os.Stat(dir)
-		if errors.Is(err, os.ErrNotExist) {
+	if !slices.ContainsFunc(begun.SubPaths, func(p string) bool { return pathIn(sub, p) }) {
+		dir := filepath.Join(m.Source, m.SubPath)
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 			// Nothing can be mounted there. Not recorded, as the spec may name
 			// the wrong directory.
-			m.fresh = true
 			return nil
 		}
-		if err == nil && info.IsDir() {
-			m.fresh, err = emptyDir(dir)
-		}
+		empty, err := emptyDir(dir)
 		if err != nil {
 			return fmt.Errorf("check whether volume %s is empty: %w", m.volume(), err)
 		}
-		if !m.fresh {
+		if !empty {
+			m.used = "already holds data"
 			return nil
 		}
 		if err := f.record(ctx, *m, func(v *types.VolumeInit) { v.SubPaths = append(v.SubPaths, sub) }); err != nil {
 			return err
 		}
 	}
-	m.fresh = true
+	if !m.shared {
+		return nil
+	}
 
-	// A container that already runs can write to a shared volume at any time,
-	// so this can't count on it later. Checked once it is recorded: one that
-	// starts after that removes the record itself.
-	shared, err := f.shared(ctx, vol)
-	if err != nil || !shared {
+	// Checked once it is recorded: a container that starts after that removes
+	// the record itself.
+	writer, err := f.writer(ctx, vol, sub)
+	if err != nil || writer == "" {
 		return err
 	}
-	if retry {
-		if m.fresh, err = emptyDir(dir); err != nil {
-			return fmt.Errorf("check whether volume %s is empty: %w", m.volume(), err)
-		}
-	}
+	m.used = "is in use by " + writer
 	return f.record(ctx, *m, func(v *types.VolumeInit) {
 		v.SubPaths = slices.DeleteFunc(v.SubPaths, func(p string) bool { return pathsOverlap(p, sub) })
 	})
 }
 
-// shared reports whether another instance may have a container using vol. Rune
-// gives a ReadWriteOnce volume to one writer at a time.
-func (f *freshVolumes) shared(ctx context.Context, vol types.Volume) (bool, error) {
-	if vol.AccessMode == types.AccessModeRWO || vol.AccessMode == "" {
-		return false, nil
-	}
+// writer names an instance whose main container may write to sub on vol, if
+// there is one. Those that haven't got that far go through beforeMain first.
+func (f *freshVolumes) writer(ctx context.Context, vol types.Volume, sub string) (string, error) {
 	var instances []types.Instance
 	if err := f.c.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
-		return false, fmt.Errorf("check which instances use volume %s/%s: %w", vol.Namespace, vol.Name, err)
+		return "", fmt.Errorf("check which instances use volume %s/%s: %w", vol.Namespace, vol.Name, err)
 	}
-	return len(types.VolumeUsers(vol, instances, f.instance.ID)) > 0, nil
+	for _, in := range types.VolumeUsers(vol, instances, f.instance.ID) {
+		if in.Status == types.InstanceStatusPending || in.Status == types.InstanceStatusInitializing || in.Metadata == nil {
+			continue
+		}
+		for _, m := range in.Metadata.VolumeMounts {
+			if m.VolumeName == vol.Name && types.NS(initVolumeNamespace(&in, m)) == types.NS(vol.Namespace) &&
+				!m.ReadOnly && pathsOverlap(path.Clean(m.SubPath), sub) {
+				return in.Namespace + "/" + in.Name, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 func (f *freshVolumes) record(ctx context.Context, m initMount, change func(*types.VolumeInit)) error {
@@ -181,27 +189,33 @@ func (f *freshVolumes) of(step types.InitStep) []initMount {
 	return all
 }
 
-// skip says why a freshVolume step must not run, or "" if it should.
-func (f *freshVolumes) skip(step types.InitStep) string {
+// skip says why a freshVolume step must not run now, or "" if it should. It
+// looks at shared volumes again, as another service can have started since.
+func (f *freshVolumes) skip(ctx context.Context, step types.InitStep) (string, error) {
 	used := ""
 	for _, m := range f.of(step) {
+		if m.shared {
+			if err := f.look(ctx, &m); err != nil {
+				return "", err
+			}
+		}
 		if m.initialized {
-			return fmt.Sprintf("freshVolume: %s already initialised for %s", m.volume(), f.serviceKey)
+			return fmt.Sprintf("freshVolume: %s already initialised for %s", m.volume(), f.serviceKey), nil
 		}
 		if slices.Contains(m.stepsDone, step.Name) {
-			return "freshVolume: it finished in an earlier attempt"
+			return "freshVolume: it finished in an earlier attempt", nil
 		}
-		if !m.fresh && !m.ReadOnly {
-			used = m.volume()
+		if m.used != "" {
+			used = m.volume() + " " + m.used
 		}
 	}
 	if used == "" {
-		return ""
+		return "", nil
 	}
 	f.c.emit(types.EventLevelWarn, f.instance, "InitStepSkipped", fmt.Sprintf(
-		"Init step %q didn't run: volume %s already holds data, which the step could erase. To run it, empty the volume first",
+		"Init step %q didn't run: volume %s, and the step could erase data there. To run it, empty the volume first",
 		step.Name, used))
-	return fmt.Sprintf("freshVolume: %s already holds data", used)
+	return "freshVolume: " + used, nil
 }
 
 // done records that step finished, so that a retry after a later step fails
@@ -300,8 +314,8 @@ func initVolumeNamespace(instance *types.Instance, m types.ResolvedVolumeMount) 
 // lost+found, which doesn't count.
 func emptyDir(dir string) (bool, error) {
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrPermission) {
-		return false, nil // a database took it for itself
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil // a database took it for itself, or it is a file
 	}
 	if err != nil {
 		return false, err

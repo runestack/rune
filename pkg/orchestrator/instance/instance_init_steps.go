@@ -94,7 +94,9 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 
 		skipReason := ""
 		if onFreshVolume(step) {
-			skipReason = fresh.skip(step)
+			if skipReason, err = fresh.skip(ctx, step); err != nil {
+				return fail(step.Name, err.Error(), err)
+			}
 		} else {
 			_, skipReason = c.evaluateRunIf(step, instance)
 		}
@@ -109,7 +111,7 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 			continue
 		}
 
-		if err := c.executeInitStep(ctx, serviceRunner, instance, step, state); err != nil {
+		if err := c.executeInitStep(ctx, serviceRunner, instance, step, state, fresh); err != nil {
 			return fail(step.Name, state.Message, err)
 		}
 		if err := fresh.done(ctx, step); err != nil {
@@ -133,6 +135,7 @@ func (c *Controller) executeInitStep(
 	instance *types.Instance,
 	step types.InitStep,
 	state *types.InitStepState,
+	fresh *freshVolumes,
 ) error {
 	maxAttempts := 1
 	if step.RestartPolicy == types.InitStepRestartOnFailure || step.RestartPolicy == "" {
@@ -153,6 +156,19 @@ func (c *Controller) executeInitStep(
 			state.Message = "context cancelled"
 			c.persistInitStates(ctx, instance)
 			return ctx.Err()
+		}
+		if attempt > 1 && onFreshVolume(step) {
+			skip, err := fresh.skip(ctx, step)
+			if err == nil && skip != "" {
+				err = errors.New(skip)
+			}
+			if err != nil {
+				state.Status = types.InitStepStatusFailed
+				state.Reason = types.InitStepReasonRuntimeError
+				state.Message = "not tried again: " + err.Error()
+				c.persistInitStates(ctx, instance)
+				return err
+			}
 		}
 
 		state.Status = types.InitStepStatusRunning

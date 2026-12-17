@@ -225,38 +225,82 @@ func TestFreshVolume_AMissingDirectoryIsNotRecorded(t *testing.T) {
 	require.ErrorContains(t, c.runInitSteps(ctx, tr, f.svc, f.inst), "no path on this node")
 }
 
-// On a volume that several can write to, a container that already runs can
-// write at any time, also if it started without going through here.
-func TestFreshVolume_NoRetryNextToARunningWriter(t *testing.T) {
-	for _, mode := range []types.AccessMode{types.AccessModeRWX, types.AccessModeROX} {
-		for _, before := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s before=%v", mode, before), func(t *testing.T) {
-				ctx, ts, tr, c := setupTestController(t)
-				f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
-				v := f.volume()
-				v.AccessMode, v.BoundNode = mode, "n"
-				require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
-				web := &types.Instance{ID: "web-0", Name: "web-0", Namespace: "default", NodeID: "n",
-					Status: types.InstanceStatusRunning, Metadata: f.inst.Metadata}
-				if before {
+// On a volume that several can write to, the data there can be another
+// service's at any time, also between two tries of a step.
+func TestFreshVolume_NotNextToARunningWriter(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mode     types.AccessMode
+		status   types.InstanceStatus
+		readOnly bool
+		subPath  string
+		from     int // the call of a step during which it starts, 0 for before
+		runs     []string
+	}{
+		"RWX, before":                {mode: types.AccessModeRWX},
+		"ROX, before":                {mode: types.AccessModeROX},
+		"during the first try":       {mode: types.AccessModeROX, from: 1, runs: []string{"format"}},
+		"during the first step":      {mode: types.AccessModeROX, from: 2, runs: []string{"format", "format"}},
+		"it only reads":              {mode: types.AccessModeROX, readOnly: true, runs: []string{"format", "format", "seed"}},
+		"it uses another directory":  {mode: types.AccessModeROX, subPath: "other", runs: []string{"format", "format", "seed"}},
+		"it hasn't started its main": {mode: types.AccessModeROX, status: types.InstanceStatusInitializing, runs: []string{"format", "format", "seed"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ts, tr, c := setupTestController(t)
+			f := newFreshVolume(t, ts,
+				types.InitStep{Name: "format", Image: "x", Command: "x"},
+				types.InitStep{Name: "seed", Image: "x", Command: "x"})
+			require.NoError(t, os.Mkdir(filepath.Join(f.dir, "pg"), 0o755))
+			f.inst.Metadata.VolumeMounts[0].SubPath = "pg"
+			v := f.volume()
+			v.AccessMode, v.BoundNode = tc.mode, "n"
+			require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
+			web := &types.Instance{ID: "web-0", Name: "web-0", Namespace: "default", NodeID: "n", Status: types.InstanceStatusRunning}
+			if tc.status != "" {
+				web.Status = tc.status
+			}
+			mount := f.inst.Metadata.VolumeMounts[0]
+			mount.ReadOnly = tc.readOnly
+			if tc.subPath != "" {
+				mount.SubPath = tc.subPath
+			}
+			web.Metadata = &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{mount}}
+			if tc.from == 0 {
+				require.NoError(t, ts.CreateInstance(ctx, web))
+			}
+			var ran []string
+			tr.InitFunc = func(n int, step types.InitStep) (int, error) {
+				ran = append(ran, step.Name)
+				f.write("pg/" + step.Name)
+				if n == tc.from {
 					require.NoError(t, ts.CreateInstance(ctx, web))
 				}
-				tr.InitExitCode = 1
-				require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
-				require.Len(t, tr.InitCalls, 1)
-				f.write("rows")
-				if before { // it has stopped since
-					web.Status = types.InstanceStatusStopped
-					require.NoError(t, ts.Update(ctx, types.ResourceTypeInstance, "default", web.ID, web))
-				} else {
-					require.NoError(t, ts.CreateInstance(ctx, web))
+				if n == 1 {
+					return 1, nil // so format is tried twice
 				}
-				tr.InitCalls = nil
-				require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
-				assert.Empty(t, tr.InitCalls)
-			})
-		}
+				return 0, nil
+			}
+			err := c.runInitSteps(ctx, tr, f.svc, f.inst)
+			assert.Equal(t, tc.from == 1, err != nil, "%v", err)
+			assert.Equal(t, tc.runs, ran)
+		})
 	}
+}
+
+// A step that makes another's directory can fail before it does.
+func TestFreshVolume_ADirectoryNotMadeYet(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts, types.InitStep{Name: "mkdir", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
+	v := f.volume()
+	v.AccessMode, v.BoundNode = types.AccessModeROX, "n"
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
+	pg := f.inst.Metadata.VolumeMounts[0]
+	pg.Name, pg.SubPath = "pg", "pg"
+	f.inst.Metadata.VolumeMounts = []types.ResolvedVolumeMount{pg, f.inst.Metadata.VolumeMounts[0]}
+	tr.InitExitCode = 1
+	require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	tr.InitExitCode = 0
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Len(t, tr.InitCalls, 2)
 }
 
 // A step can make the directory that the next one works in.
