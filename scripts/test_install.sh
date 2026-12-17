@@ -36,6 +36,9 @@ release "$broken" "$work/brokenbins"
 silent=v0.0.1-dev.902 # a release whose runed exits without a word
 printf '#!/bin/sh\n[ "$1" = --version ] || { sleep 2; exit 1; }\n' > "$work/brokenbins/runed"
 release "$silent" "$work/brokenbins"
+chatty=v0.0.1-dev.903 # a release whose runed logs a lot before it says why it exits
+printf '#!/bin/sh\n[ "$1" = --version ] || { seq -f "line %%.0f" 600; sleep 2; echo "ERR the reason"; exit 1; }\n' > "$work/brokenbins/runed"
+release "$chatty" "$work/brokenbins"
 rel=$work/rel/$version
 # Docker lowers this inside containers, which hides a runed without
 # CAP_NET_BIND_SERVICE. Real hosts have 1024.
@@ -174,8 +177,27 @@ wipe; hold 127.0.0.1 7861; run install-server.sh; release_port
 check "refuses a taken HTTP port" said "port 7861 is already in use by python3 (pid $holder)"
 hold "$(hostname -I | cut -d' ' -f1)" 7861; run install-server.sh; release_port
 check "exits zero when only another address has it" test "$rc" -eq 0
-run install-server.sh --http-port 127.0.0.1:7963
-check "wants only the number of a port" said "take only the number"
+for p in "" 0 07963 65536 127.0.0.1:7963; do
+  run install-server.sh --http-port "$p"
+  check "refuses port '$p'" said "--http-port takes a port from 1 to 65535"
+done
+run install-server.sh --grpc-port ""
+check "refuses an empty gRPC port" said "--grpc-port takes a port from 1 to 65535"
+
+echo "--- both scripts show the end of a long log, not its start"
+for s in install-server.sh upgrade-server.sh; do
+  wipe; run install-server.sh; use=$chatty run $s
+  check "$s shows the error" said "ERR the reason"
+  check "$s shows the last lines" said "line 600"
+  check "$s doesn't show the first ones" not said "line 15"
+done
+
+echo "--- install-server.sh, interrupted just before it starts runed, leaves it running"
+wipe; run install-server.sh
+mkdir "$work/interrupt"; printf '#!/bin/sh\nkill -KILL $PPID\n' > "$work/interrupt/journalctl"; chmod +x "$work/interrupt/journalctl"
+PATH=$work/interrupt:$PATH run install-server.sh
+check "was interrupted" test "$rc" -eq 137
+check "runed is running" stays_up
 
 echo "--- install-server.sh uses an existing runefile.yaml"
 wipe; mkdir -p /etc/rune

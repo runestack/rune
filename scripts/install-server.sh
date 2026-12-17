@@ -460,11 +460,12 @@ wait_for_runed() {
 # start_runed starts runed, and remembers where its log begins: lines from
 # earlier starts say nothing about this one.
 start_runed() {
-  systemctl stop runed || true
   journalctl --sync || true
   LOG_CURSOR=$(journalctl -q -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p' || true)
-  systemctl start runed || true # require_runed_up reports a failed start
+  # Not stop and start: interrupted in between, that leaves the server down.
+  systemctl restart runed || true # require_runed_up reports a failed start
 }
+# No -n for the last lines: after a cursor, journalctl counts from there.
 runed_log() { journalctl -u runed --no-pager ${LOG_CURSOR:+"--after-cursor=$LOG_CURSOR"} "$@"; }
 
 # holder says who listens on port $2 ($1: t for TCP, u for UDP), only counting
@@ -498,10 +499,10 @@ require_runed_up() {
   # says why it is stopping.
   echo "--- runed's last errors" >&2
   local errors
-  errors=$(runed_log -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 || true)
+  errors=$(runed_log -o cat | tail -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 || true)
   echo "$errors" >&2
   echo "--- last journal lines (journalctl -u runed for more)" >&2
-  runed_log -n 15 >&2 || true
+  runed_log | tail -n 15 >&2 || true
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
 }
 # <<< runed checks
@@ -640,7 +641,7 @@ UNIT
   set_file_caps /usr/local/bin/runed
   warn_if_no_vips
   systemctl enable runed
-  start_runed # it stops runed first, or the old binary would stay running
+  start_runed
   log "Systemd service installed and enabled"
 }
 
@@ -668,6 +669,14 @@ verify_installation() {
   
 }
 
+check_port() { # check_port <flag> <value>
+  case "$2" in
+    '' | 0* | *[!0-9]* | ??????*) ;;
+    *) if [ "$2" -le 65535 ]; then return; fi ;;
+  esac
+  die "$1 takes a port from 1 to 65535, such as 7863"
+}
+
 main() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -685,7 +694,8 @@ main() {
     esac
   done
 
-  case "$GRPC_PORT$HTTP_PORT" in *[!0-9]*) die "--grpc-port and --http-port take only the number, such as 7863" ;; esac
+  check_port --grpc-port "$GRPC_PORT"
+  check_port --http-port "$HTTP_PORT"
 
   log "Starting Rune Complete Server Installation..."
   ensure_root

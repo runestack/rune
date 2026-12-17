@@ -290,11 +290,12 @@ wait_for_runed() {
 # start_runed starts runed, and remembers where its log begins: lines from
 # earlier starts say nothing about this one.
 start_runed() {
-  systemctl stop runed || true
   journalctl --sync || true
   LOG_CURSOR=$(journalctl -q -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p' || true)
-  systemctl start runed || true # require_runed_up reports a failed start
+  # Not stop and start: interrupted in between, that leaves the server down.
+  systemctl restart runed || true # require_runed_up reports a failed start
 }
+# No -n for the last lines: after a cursor, journalctl counts from there.
 runed_log() { journalctl -u runed --no-pager ${LOG_CURSOR:+"--after-cursor=$LOG_CURSOR"} "$@"; }
 
 # holder says who listens on port $2 ($1: t for TCP, u for UDP), only counting
@@ -328,10 +329,10 @@ require_runed_up() {
   # says why it is stopping.
   echo "--- runed's last errors" >&2
   local errors
-  errors=$(runed_log -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 || true)
+  errors=$(runed_log -o cat | tail -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 || true)
   echo "$errors" >&2
   echo "--- last journal lines (journalctl -u runed for more)" >&2
-  runed_log -n 15 >&2 || true
+  runed_log | tail -n 15 >&2 || true
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
 }
 # <<< runed checks
