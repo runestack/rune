@@ -50,6 +50,11 @@ To update a service, cast it.
 With no version, upgrades to the newest release. The server is upgraded
 first and verified healthy before the CLI replaces its own binary, so a
 failed server upgrade does not leave a newer CLI against an older server.
+
+A server must be set up for this once, by install-server.sh or
+upgrade-server.sh of a release that has it. If it isn't, the command to run on
+the host is printed.
+
 Passing a version older than the running one is a downgrade and asks for
 confirmation. On the server, root must also allow each downgrade once; if it
 hasn't, the command to run is printed.`,

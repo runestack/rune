@@ -89,9 +89,19 @@ bin/rune version
 `runed` needs a runefile to start: `bin/runed --config=/path/to/runefile.toml`
 (see [Configuration](#configuration)).
 
-### Upgrade runed
+### Upgrade
 
-#### Scripted upgrade (recommended)
+```bash
+rune upgrade            # the server your CLI is connected to, then the CLI
+```
+
+It rolls back if the new server doesn't stay up. A server that was last installed or
+upgraded with v0.0.1-dev.152 or older needs the script below first, once.
+Going back to an older version needs root's permission on the host; the command is printed.
+
+### Upgrade on the host
+
+#### With the script
 ```bash
 # Swaps the binaries, restarts runed, and rolls back if it doesn't stay up.
 # Keeps config and data.
