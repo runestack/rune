@@ -382,6 +382,45 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 	}
 }
 
+// Each volume counts. The message must not invite a cast that would overwrite
+// one volume's newer data because another's is gone anyway.
+func TestDataLoss_NamesEveryVolumeTheSnapshotFirst(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	require.NoError(t, c.classes.Create(ctx, &types.StorageClass{Name: "disk", Driver: "local"}))
+	svc := stateService("ID", "nginx:1", 1)
+	for name, policy := range map[string]types.ReclaimPolicy{
+		"cache": types.ReclaimPolicyDelete, "tmp": types.ReclaimPolicyDelete, "data": types.ReclaimPolicyRetain, "logs": types.ReclaimPolicyRetain,
+	} {
+		tpl := &types.VolumeClaimTemplate{StorageClassName: "disk", Size: "1Gi", ReclaimPolicy: policy}
+		if name == "data" {
+			tpl.Parameters = map[string]string{types.RestoreFromSnapshotParam: "default/old"}
+		}
+		svc.Volumes = append(svc.Volumes, types.VolumeMount{Name: name, MountPath: "/" + name, ClaimTemplate: tpl})
+		require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: name + "-web-0", Namespace: "default", StorageClassName: "disk",
+			Size: "1Gi", ReclaimPolicy: policy, OwnerService: "default/web", Handle: "/vols/" + name}))
+	}
+	require.NoError(t, c.orch.CreateService(ctx, svc))
+
+	why, err := c.dataLoss(ctx, svcRef("default", "web"))
+	require.NoError(t, err)
+	assert.Regexp(t, `^the data of data-web-0 is kept, .*snapshot.*Before you cast it again, remove rune.io/restoreFromSnapshot.*`+
+		`; also, the data of cache-web-0, tmp-web-0 is deleted`, why)
+	assert.NotContains(t, why, "logs-web-0")
+	assert.NotContains(t, why, "start with empty volumes")
+
+	// Without the snapshot, casting it again is what to do.
+	require.NoError(t, c.orch.UpdateServiceFunc(ctx, "default", "web", func(s *types.Service) error {
+		for i := range s.Volumes {
+			s.Volumes[i].ClaimTemplate.Parameters = nil
+		}
+		return nil
+	}))
+	why, err = c.dataLoss(ctx, svcRef("default", "web"))
+	require.NoError(t, err)
+	assert.Regexp(t, `^the data of cache-web-0, tmp-web-0 is deleted .*Cast it again`, why)
+}
+
 // ...but not one somebody else started. An operator deleting a service during
 // the release's verify window is their decision; a rollback that undoes it
 // lets releases:create cancel a services:delete.

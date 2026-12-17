@@ -365,3 +365,11 @@ func WithSession(s SessionOptions) Option {
 		opts.Session = s
 	}
 }
+
+// preservesLocalVolumes reports whether the local driver keeps the data of a
+// deleted volume whatever its reclaim policy. The setting exists for the whole
+// server and for the driver alone.
+func (o *Options) preservesLocalVolumes() bool {
+	driver, _ := o.StorageDriverConfigs["local"]["preserveOnDelete"].(bool)
+	return o.StoragePreserveOnDelete || driver
+}

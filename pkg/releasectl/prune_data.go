@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
@@ -31,13 +32,11 @@ func (c *Controller) dataLoss(ctx context.Context, ref types.OwnerRef) (string, 
 	if !svc.HasClaimTemplateVolume() {
 		return "", nil
 	}
-	fromSnapshot := slices.ContainsFunc(svc.Volumes, func(m types.VolumeMount) bool {
-		return m.ClaimTemplate != nil && m.ClaimTemplate.Parameters[types.RestoreFromSnapshotParam] != ""
-	})
 	vols, err := c.volumes.List(ctx, ref.Namespace)
 	if err != nil {
 		return "", fmt.Errorf("list the volumes of %s: %w", ref.Key(), err)
 	}
+	var deleted, refilled []string
 	owner := ref.Namespace + "/" + ref.Name
 	for _, v := range vols {
 		if v.OwnerService != owner || v.Handle == "" {
@@ -47,15 +46,43 @@ func (c *Controller) dataLoss(ctx context.Context, ref types.OwnerRef) (string, 
 		if err != nil {
 			class = &types.StorageClass{} // deleted since; judge by the volume alone
 		}
-		if v.ReclaimPolicy == types.ReclaimPolicyDelete && (!c.preserveLocal || class.Driver != "local") {
-			return "deleting it deletes its volumes' data (reclaimPolicy: delete)", nil
-		}
-		if fromSnapshot || class.Parameters[types.RestoreFromSnapshotParam] != "" {
-			return "its volumes' storage is kept, but creating them again, which casting it would also do, " +
-				"fills them from their snapshot and not with the newer data", nil
+		switch {
+		case v.ReclaimPolicy == types.ReclaimPolicyDelete && (!c.preserveLocal || class.Driver != "local"):
+			deleted = append(deleted, v.Name)
+		case filledFromSnapshot(svc, v, class):
+			refilled = append(refilled, v.Name)
 		}
 	}
-	return "", nil
+	slices.Sort(deleted)
+	slices.Sort(refilled)
+	// The snapshot goes first: casting the service again, which the other
+	// reason suggests, would overwrite what those volumes still hold.
+	var why []string
+	if len(refilled) > 0 {
+		why = append(why, fmt.Sprintf("the data of %s is kept, but creating the service again fills it from a snapshot, over newer data. "+
+			"Before you cast it again, remove %s from its volume or storage class, or save the data",
+			strings.Join(refilled, ", "), types.RestoreFromSnapshotParam))
+	}
+	if len(deleted) > 0 {
+		s := fmt.Sprintf("the data of %s is deleted with it (reclaimPolicy: delete)", strings.Join(deleted, ", "))
+		if len(refilled) == 0 {
+			s += ". Cast it again to start with empty volumes, or restore them from a snapshot first"
+		}
+		why = append(why, s)
+	}
+	return strings.Join(why, "; also, "), nil
+}
+
+// filledFromSnapshot reports whether v, created again from svc, starts from a
+// snapshot. The template counts, not v itself: it may have changed since.
+func filledFromSnapshot(svc *types.Service, v *types.Volume, class *types.StorageClass) bool {
+	if class.Parameters[types.RestoreFromSnapshotParam] != "" {
+		return true
+	}
+	return slices.ContainsFunc(svc.Volumes, func(m types.VolumeMount) bool {
+		return m.ClaimTemplate != nil && m.ClaimTemplate.Parameters[types.RestoreFromSnapshotParam] != "" &&
+			strings.HasPrefix(v.Name, m.Name+"-"+svc.Name+"-")
+	})
 }
 
 // errNotRestored reports a pruned service that a rollback leaves deleted.

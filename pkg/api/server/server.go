@@ -251,7 +251,7 @@ func (s *APIServer) Start() error {
 	// Stateful runeset releases (RUNESET_STATEFUL_RELEASES.md). The controller
 	// needs the live orchestrator (constructed just above) + store + logger, so
 	// it's wired here alongside the other services rather than in main.go.
-	s.releaseService = newReleaseService(s.orchestrator, s.store, s.volumeService, admissionGate, s.options.StoragePreserveOnDelete, s.logger)
+	s.releaseService = newReleaseService(s.orchestrator, s.store, s.volumeService, admissionGate, s.options.preservesLocalVolumes(), s.logger)
 
 	// Native observability (RuneSight). A nil ObserveStore means the
 	// runefile [observability] block was absent or disabled; the service

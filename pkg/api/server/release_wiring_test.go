@@ -90,3 +90,10 @@ func TestReleaseService_RollbackKnowsLocalVolumesArePreserved(t *testing.T) {
 		assert.Equal(t, preserve, err == nil, "preserve=%v: %v", preserve, err)
 	}
 }
+
+func TestOptions_PreservesLocalVolumes(t *testing.T) {
+	driver := map[string]map[string]any{"local": {"preserveOnDelete": true}}
+	assert.False(t, (&Options{}).preservesLocalVolumes())
+	assert.True(t, (&Options{StoragePreserveOnDelete: true}).preservesLocalVolumes())
+	assert.True(t, (&Options{StorageDriverConfigs: driver}).preservesLocalVolumes())
+}
