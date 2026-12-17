@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/containerd/errdefs"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/types"
@@ -42,6 +43,11 @@ const (
 	// runner.SettingsChecker). Nobody asked for that replacement, so leaving
 	// the instance alone is always allowed.
 	CompatStale
+
+	// CompatUnknown — the runner could not say whether the instance runs, for
+	// example because Docker is restarting. Replacing it could destroy a
+	// healthy instance, so the only right thing to do is to ask again later.
+	CompatUnknown
 )
 
 // CompatVerdict carries the class plus the human-facing reason that has
@@ -57,15 +63,17 @@ type CompatVerdict struct {
 func (v CompatVerdict) Compatible() bool { return v.Class == CompatOK }
 
 // instanceObservation is what observeInstance learned from the runner.
-// brokenReason, when non-empty, means observation itself failed (no runner,
-// or the instance is unknown to it) — classified CompatBroken as-is.
+// brokenReason, when non-empty, means the runner doesn't have the instance —
+// classified CompatBroken as-is. unknownReason, when non-empty, means the
+// runner gave no answer.
 //
 // staleReason, when non-empty, means the instance runs but with settings the
 // node has outgrown (see runner.SettingsChecker).
 type instanceObservation struct {
-	status       types.InstanceStatus
-	brokenReason string
-	staleReason  string
+	status        types.InstanceStatus
+	brokenReason  string
+	unknownReason string
+	staleReason   string
 }
 
 // preClassifyInstance is the store-only prefix of classification: the checks
@@ -124,13 +132,16 @@ func preClassifyInstance(instance *types.Instance, service *types.Service) (v Co
 func (c *Controller) observeInstance(ctx context.Context, instance *types.Instance) instanceObservation {
 	r, err := c.runnerManager.GetInstanceRunner(instance)
 	if err != nil {
-		return instanceObservation{brokenReason: fmt.Sprintf("failed to get runner: %v", err)}
+		return instanceObservation{unknownReason: fmt.Sprintf("failed to get runner: %v", err)}
 	}
 
 	prevContainerID := instance.ContainerID
 	status, err := r.Status(ctx, instance)
-	if err != nil {
+	if errdefs.IsNotFound(err) {
 		return instanceObservation{brokenReason: fmt.Sprintf("instance not found in runner: %v", err)}
+	}
+	if err != nil {
+		return instanceObservation{unknownReason: fmt.Sprintf("failed to get its status from the runner: %v", err)}
 	}
 	if instance.ContainerID != prevContainerID {
 		c.persistHealedContainerMapping(ctx, instance)
@@ -162,6 +173,9 @@ func (c *Controller) observeInstance(ctx context.Context, instance *types.Instan
 func classifyObserved(instance *types.Instance, service *types.Service, obs instanceObservation, logger log.Logger) CompatVerdict {
 	if obs.brokenReason != "" {
 		return CompatVerdict{CompatBroken, obs.brokenReason}
+	}
+	if obs.unknownReason != "" {
+		return CompatVerdict{CompatUnknown, obs.unknownReason}
 	}
 
 	// Alive in the store but terminal in the runner.

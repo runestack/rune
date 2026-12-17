@@ -80,7 +80,10 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 		return inst.Status == types.InstanceStatusDeleted
 	})
 
-	views := r.classifyInstances(ctx, service, instanceData)
+	views, err := r.classifyInstances(ctx, service, instanceData)
+	if err != nil {
+		return err
+	}
 	stale := r.pickStale(service, views, createsBlocked)
 	var restarted []string
 	if createsBlocked {
@@ -202,7 +205,10 @@ func (r *Reconciler) logWaiting(service *types.Service, instance string) {
 // Scale-down is part of the same decision (the planner returns excess
 // retirements), so there is no separate scale-down pass to fight the surge.
 func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, createsBlocked bool) error {
-	views := r.classifyInstances(ctx, service, instanceData)
+	views, err := r.classifyInstances(ctx, service, instanceData)
+	if err != nil {
+		return err
+	}
 	// Two of its instances would share a volume or a port. The plan counts one
 	// that is being torn down as gone.
 	exclusive := !service.IsSurgeCapable()
@@ -327,8 +333,9 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 }
 
 // classifyInstances classifies the service's instances, once per reconcile:
-// each classification hits the runner.
-func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) []instanceView {
+// each classification hits the runner. It fails if the runner can't say whether
+// one of them runs: without that, any change could replace or add too many.
+func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) ([]instanceView, error) {
 	params := service.ResolveUpdateParams()
 	now := time.Now()
 
@@ -336,6 +343,10 @@ func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Servi
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
 		verdict := r.instanceController.ClassifyInstance(ctx, inst, service)
+		if verdict.Class == instancectl.CompatUnknown {
+			return nil, fmt.Errorf("leaving the instances of %s/%s as they are, because it's unknown whether %s is running: %s",
+				service.Namespace, service.Name, inst.Name, verdict.Reason)
+		}
 		v := newInstanceView(inst, verdict.Class, params.MinReady, now)
 		v.Reason = verdict.Reason
 		switch verdict.Class {
@@ -354,7 +365,7 @@ func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Servi
 		}
 		views = append(views, v)
 	}
-	return views
+	return views, nil
 }
 
 // classNames renders a instancectl.CompatClass for logs.

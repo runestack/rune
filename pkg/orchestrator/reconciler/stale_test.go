@@ -28,6 +28,8 @@ type staleRunner struct {
 	stuck bool
 	// unremovable lets them stop, but not be removed.
 	unremovable bool
+	// noAnswer is what it says when asked how a container is.
+	noAnswer error
 	// gone is what the runner says once somebody else has removed them.
 	gone bool
 	// stops counts the attempts to stop one.
@@ -56,6 +58,16 @@ func (r *staleRunner) Remove(ctx context.Context, inst *types.Instance, force bo
 		return errors.New("daemon busy")
 	}
 	return r.TestRunner.Remove(ctx, inst, force)
+}
+
+func (r *staleRunner) Status(ctx context.Context, inst *types.Instance) (types.InstanceStatus, error) {
+	if r.noAnswer != nil {
+		return "", r.noAnswer
+	}
+	if _, ok := r.Instances[inst.ID]; !ok && r.gone {
+		return "", fmt.Errorf("inspect: %w", errdefs.ErrNotFound)
+	}
+	return r.TestRunner.Status(ctx, inst)
 }
 
 func (r *staleRunner) List(ctx context.Context, namespace string) ([]*types.Instance, error) {
