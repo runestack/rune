@@ -14,10 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type capturePublisher struct{ eps []types.Endpoint }
+type capturePublisher struct {
+	eps   []types.Endpoint
+	calls int
+}
 
 func (p *capturePublisher) PublishService(_ context.Context, _ *types.Service, eps []types.Endpoint) error {
 	p.eps = eps
+	p.calls++
 	return nil
 }
 
@@ -61,4 +65,35 @@ func TestRepublishService_UnreadyInstanceIsUnhealthy(t *testing.T) {
 		healthy[ep.InstanceID] = ep.Healthy
 	}
 	assert.Equal(t, map[string]bool{"legacy": true, "ready": true, "unready": false}, healthy)
+}
+
+// Each endpoint carries the ports its own instance was created with.
+func TestRepublishService_PublishesEachInstancesPorts(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	c := NewController(st, manager.NewTestRunnerManager(nil), log.NewLogger())
+	pub := &capturePublisher{}
+	c.SetEndpointPublisher(pub, "node-test")
+
+	older := []types.ServicePort{{Name: "http", Port: 8080, TargetPort: 3000}}
+	newer := []types.ServicePort{{Name: "http", Port: 8080, TargetPort: 4000}}
+	svc := &types.Service{ID: "api", Name: "api", Namespace: "default", Ports: newer}
+	require.NoError(t, st.CreateService(ctx, svc))
+	want := map[string][]types.ServicePort{"old": older, "new": newer, "unrecorded": nil}
+	for id, ports := range want {
+		require.NoError(t, st.CreateInstance(ctx, &types.Instance{
+			ID: id, Name: id, Namespace: "default", ServiceName: "api", Status: types.InstanceStatusRunning,
+			Metadata: &types.InstanceMetadata{ContainerIP: "10.0.0.1", Ports: ports}}))
+	}
+	c.republishService(ctx, svc)
+	got := map[string][]types.ServicePort{}
+	for _, ep := range pub.eps {
+		got[ep.InstanceID] = ep.Ports
+	}
+	assert.Equal(t, want, got)
+
+	c.republishService(ctx, svc)
+	assert.Equal(t, 1, pub.calls, "an unchanged set was published again")
+	a, b := []types.Endpoint{{InstanceID: "old", Ports: older}}, []types.Endpoint{{InstanceID: "old", Ports: newer}}
+	assert.NotEqual(t, endpointsSignature(a), endpointsSignature(b))
 }

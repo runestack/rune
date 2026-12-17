@@ -537,3 +537,65 @@ func TestExecute_CleanupEndsAfterTheCastsDeadline(t *testing.T) {
 		t.Errorf("nothing may be reverted past the cleanup window, got %v", applier.reverted)
 	}
 }
+
+// A rollback compares what it renders with the record saved when the cast
+// started, so a resource that the cast drops must not be in Owns there.
+func TestPrepare_RecordsOnlyWhatTheRevisionDeploys(t *testing.T) {
+	a, b := svcRef("default", "a"), svcRef("default", "b")
+	recs := newFakeRecords()
+	recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 1,
+		Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b}}
+	ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default"}}
+	spec := ReleaseSpec{Name: "rel", Namespace: "default", Resources: desired(a)}
+
+	prep, err := Prepare(context.Background(), spec, recs, fakeLive{a.Key(): ours, b.Key(): ours}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := prep.Plan.Counts()[ActionPrune]; n != 1 {
+		t.Fatalf("plan prunes %d resources, want b pruned", n)
+	}
+	if got := recs.rels["default/rel"]; got.Revision != 2 || len(got.Owns) != 1 || got.Owns[0] != a {
+		t.Errorf("revision %d records %v, want revision 2 with only %v", got.Revision, got.Owns, a)
+	}
+}
+
+func TestPrepare_AppliesOnlyTheExpectedPlan(t *testing.T) {
+	a, b, c := svcRef("default", "a"), svcRef("default", "b"), svcRef("default", "c")
+	update, prune := PlannedChange{Ref: a, Action: ActionUpdate}, PlannedChange{Ref: b, Action: ActionPrune}
+	for name, tc := range map[string]struct {
+		revision int
+		changes  []PlannedChange
+		ok       bool
+	}{
+		"same plan":          {revision: 3, changes: []PlannedChange{update, prune}, ok: true},
+		"newer revision":     {revision: 2, changes: []PlannedChange{update, prune}},
+		"one prune more":     {revision: 3, changes: []PlannedChange{update}},
+		"another prune":      {revision: 3, changes: []PlannedChange{update, {Ref: c, Action: ActionPrune}}},
+		"update, not create": {revision: 3, changes: []PlannedChange{{Ref: a, Action: ActionCreate}, prune}},
+		"nothing expected":   {},
+		"another owner":      {revision: 3, changes: []PlannedChange{{Ref: a, Action: ActionUpdate, Owner: "default/other"}, prune}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recs := newFakeRecords()
+			recs.rels["default/rel"] = &types.Release{
+				Name: "rel", Namespace: "default", Revision: 3, Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b},
+			}
+			ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default", Manager: types.ManagerRuneset}}
+			_, err := Prepare(context.Background(), ReleaseSpec{
+				Name: "rel", Namespace: "default", Resources: desired(a),
+				Expected: &Plan{Revision: tc.revision, Changes: tc.changes},
+			}, recs, fakeLive{a.Key(): ours, b.Key(): ours}, nil)
+			want, revision := ErrPlanChanged, 3
+			if tc.ok {
+				want, revision = nil, 4
+			}
+			if !errors.Is(err, want) {
+				t.Errorf("got error %v, want %v", err, want)
+			}
+			if got := recs.rels["default/rel"].Revision; got != revision {
+				t.Errorf("the record is at revision %d, want %d", got, revision)
+			}
+		})
+	}
+}

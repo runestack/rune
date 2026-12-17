@@ -457,6 +457,10 @@ func runServiceDelete(ctx context.Context, serviceName string, opts *deleteOptio
 			confirm = confirmAbandonFinalizers
 		}
 		if err := confirm(ctx, serviceClient, serviceName, opts.namespace); err != nil {
+			if opts.ignores(err) {
+				fmt.Printf("Service %s/%s not found (ignored)\n", opts.namespace, serviceName)
+				return nil
+			}
 			return err
 		}
 	}
