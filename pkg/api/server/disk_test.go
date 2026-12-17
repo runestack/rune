@@ -111,6 +111,7 @@ func TestDiskUnaryInterceptor(t *testing.T) {
 		{"SomeService/NotListed", nil, true, false, false},
 		{"ServiceService/DeleteService", nil, true, true, false},
 		{"ReleaseService/ListReleases", nil, true, true, true},
+		{"AuthService/Refresh", nil, true, true, true}, // refused later, see session.Manager
 		{"ServiceService/ScaleService", scale(4), true, false, false},
 		{"ServiceService/ScaleService", scale(0), true, true, false},
 	} {

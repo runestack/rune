@@ -248,6 +248,12 @@ func TestDiskGuard_SmallWritesGoOnLonger(t *testing.T) {
 		require.Equal(t, ok, g.AwaitWrite(SmallWrites(context.Background())) == nil, "%d MB", mb)
 		require.Error(t, g.AwaitWrite(context.Background()), "%d MB", mb)
 	}
+
+	g.minAll = 100 * testMB // Badger needs some room whatever the limit is
+	for mb, ok := range map[uint64]bool{99: true, 80: true, 79: false} {
+		free.Store(mb)
+		require.Equal(t, ok, g.AwaitWrite(SmallWrites(context.Background())) == nil, "%d MB", mb)
+	}
 }
 
 func TestDiskGuard_WaitingEndsWhenTheStoreCloses(t *testing.T) {

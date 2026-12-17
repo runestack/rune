@@ -68,9 +68,14 @@ func WithCancelWaitingForDisk(parent context.Context) (context.Context, context.
 
 type smallWritesKey struct{}
 
+// minFreeForStore is what Badger needs for JSON at most, with a margin: the
+// load tests never saw more than 50 MB.
+const minFreeForStore = 80 << 20
+
 // SmallWrites returns a context whose writes go on until half of the space is
-// left at which all others stop. It is for the few small records without which
-// nobody could look at a server whose disk is full, such as a renewed login.
+// left at which all others stop, but never below what Badger needs. It is for
+// the few small records without which nobody could look at a server whose disk
+// is full, such as a renewed login.
 func SmallWrites(ctx context.Context) context.Context {
 	return context.WithValue(ctx, smallWritesKey{}, true)
 }
@@ -216,7 +221,10 @@ func (g *DiskGuard) CheckWrite() error { return g.checkWrite(context.Background(
 
 func (g *DiskGuard) checkWrite(ctx context.Context) error {
 	free, ok := g.free()
-	if !ok || free >= g.minAll || ctx.Value(smallWritesKey{}) != nil && free >= g.minAll/2 {
+	if !ok || free >= g.minAll {
+		return nil
+	}
+	if ctx.Value(smallWritesKey{}) != nil && free >= max(minFreeForStore, g.minAll/2) {
 		return nil
 	}
 	return g.refuseAll(free)

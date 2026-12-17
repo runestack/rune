@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/repos"
+	"github.com/stretchr/testify/require"
 )
 
 // newRefreshTestServer builds an APIServer wired with a session manager — enough
@@ -153,4 +155,31 @@ func TestRefreshHandler_InvalidToken(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("invalid token should be 401, got %d", resp.StatusCode)
 	}
+}
+
+// The cookie must survive: the login goes on once there is space.
+func TestRefreshHandler_FullDisk(t *testing.T) {
+	ctx := context.Background()
+	var free atomic.Uint64
+	free.Store(2000)
+	st := store.OpenTestBadgerStore(t, &free)
+	_, secret, err := repos.NewTokenRepo(st).IssueRefreshGrant(ctx, "chrome", "alice", "user", time.Hour)
+	require.NoError(t, err)
+	s, err := New(WithStore(st), WithLogger(log.NewTestLogger()))
+	require.NoError(t, err)
+	ask := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, refreshMountPath, nil)
+		r.AddCookie(&http.Cookie{Name: refreshCookieName, Value: secret})
+		s.refreshHandler()(w, r)
+		return w
+	}
+
+	free.Store(50)
+	w := ask()
+	require.Equal(t, http.StatusInsufficientStorage, w.Code)
+	require.Empty(t, w.Result().Cookies())
+
+	free.Store(2000)
+	require.Equal(t, http.StatusOK, ask().Code)
 }
