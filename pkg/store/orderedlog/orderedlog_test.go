@@ -472,6 +472,14 @@ func TestWatch_DroppedThenCancelled(t *testing.T) {
 	require.NoError(t, be.Close()) // waits for the watch's goroutine
 }
 
+// publish can still hold a subscription that was closed meanwhile.
+func TestSubscription_SendAfterClose(t *testing.T) {
+	s := &subscription{ch: make(chan Event, 1)}
+	s.close()
+	require.NotPanics(t, func() { s.deliver(Event{Seq: 1}) })
+	require.NotPanics(t, s.close)
+}
+
 // The same two, and a send, in every order the scheduler finds.
 func TestSubscription_SendAndCloseTogether(t *testing.T) {
 	for range 2000 {

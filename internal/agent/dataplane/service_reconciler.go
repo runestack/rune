@@ -107,7 +107,8 @@ func (s *Subsystem) handleServiceWatchEvent(ctx context.Context, ev store.WatchE
 		if !ok || svc == nil {
 			return
 		}
-		if svc.Status == types.ServiceStatusDeleted {
+		svc, live := s.currentService(ctx, svc)
+		if !live {
 			s.unregisterServiceDataplane(svc)
 			return
 		}
@@ -118,6 +119,31 @@ func (s *Subsystem) handleServiceWatchEvent(ctx context.Context, ev store.WatchE
 				log.Err(err))
 		}
 	}
+}
+
+// currentService returns an event's service as it is stored now, and whether
+// it should still be served. The store emits after it commits, so an update
+// made just before a delete can arrive once the service is gone, and nothing
+// would undo registering it then.
+func (s *Subsystem) currentService(ctx context.Context, svc *types.Service) (current *types.Service, live bool) {
+	if s.cfg.Store == nil {
+		return svc, svc.Status != types.ServiceStatusDeleted
+	}
+	var stored types.Service
+	err := s.cfg.Store.Get(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, &stored)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return svc, false
+	case err != nil:
+		s.log.Warn("Failed to read a changed service; using the event's copy",
+			log.Str("namespace", svc.Namespace),
+			log.Str("service", svc.Name),
+			log.Err(err))
+		return svc, svc.Status != types.ServiceStatusDeleted
+	case stored.ID != svc.ID:
+		return svc, false
+	}
+	return &stored, stored.Status != types.ServiceStatusDeleted
 }
 
 func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service, backfillStore bool) error {

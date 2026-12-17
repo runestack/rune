@@ -6,6 +6,7 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -52,6 +53,8 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 		log.Int("desired", service.Scale),
 		log.Int("current", len(instanceData.Instances)))
 
+	r.endRepairTurn(ctx, service)
+
 	// Stateful services (per-replica volume claimTemplates) keep stable
 	// {service}-{ordinal} slot names so replicas rebind their volumes across
 	// restarts; stateless services get unique {service}-{shorthash} names per
@@ -74,6 +77,16 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 // is deleted and recreated in the same slot, and a missing one is created. This
 // is the StatefulSet-style model where the name *is* the slot key.
 func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) error {
+	// One that can't be stopped is kept: it may still be writing to the volume
+	// its replacement would get.
+	r.reapStuckTerminating(ctx, service, instanceData, true)
+	instanceData.Instances = slices.DeleteFunc(instanceData.Instances, func(inst types.Instance) bool {
+		return inst.Status == types.InstanceStatusDeleted
+	})
+
+	views := r.classifyInstances(ctx, service, instanceData)
+	stale := r.pickStale(service, views, false)
+
 	for i := 0; i < service.Scale; i++ {
 		// Generate instance name
 		instanceName := generateInstanceName(service, i)
@@ -82,16 +95,14 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 		var existingInstance *types.Instance
 		for j := range instanceData.Instances {
 			if instanceData.Instances[j].Name == instanceName {
-				// Use the existing compatibility check function
-				isCompatible, reason := r.instanceController.IsInstanceCompatibleWithService(ctx, &instanceData.Instances[j], service)
-				if isCompatible {
+				if views[j].Class == instancectl.CompatOK {
 					existingInstance = &instanceData.Instances[j]
 					break
 				} else {
 					r.logger.Info("Instance incompatible, will recreate",
 						log.Str("service", service.Name),
 						log.Str("instance", instanceName),
-						log.Str("reason", reason))
+						log.Str("reason", views[j].Reason))
 					// Always remove the old instance from health monitoring
 					// (regardless of current service.Health configuration)
 					r.healthController.RemoveInstance(instanceData.Instances[j].ID)
@@ -117,6 +128,7 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 			continue
 		}
 
+		stale = nil // one change at a time
 		r.logger.Info("creating new instance", log.Json("instanceName", instanceName))
 		// Create a new instance — i is the per-replica slot ordinal.
 		if err := r.createNewInstance(ctx, service, instanceName, i); err != nil {
@@ -128,6 +140,9 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 		}
 	}
 
+	if stale != nil {
+		return r.replaceStale(ctx, service, stale, stale.Instance.Name, slotOf(service, stale.Instance))
+	}
 	return nil
 }
 
@@ -143,11 +158,15 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 // Scale-down is part of the same decision (the planner returns excess
 // retirements), so there is no separate scale-down pass to fight the surge.
 func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, createsBlocked bool) error {
-	// Finish any teardown that was abandoned mid-flight before planning, or
-	// the stranded record occupies a slot no plan can free.
-	r.reapStuckTerminating(ctx, service, instanceData)
-
-	plan, views := r.planServiceUpdate(ctx, service, instanceData, createsBlocked)
+	views := r.classifyInstances(ctx, service, instanceData)
+	stale := r.pickStale(service, views, createsBlocked)
+	plan := planUpdate(updateInput{
+		Scale:          service.Scale,
+		Params:         service.ResolveUpdateParams(),
+		Instances:      views,
+		Now:            time.Now(),
+		CreatesBlocked: createsBlocked,
+	})
 
 	// 1. Retire, oldest/least-valuable first as the planner ordered them.
 	//
@@ -198,7 +217,8 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	taken := make(map[string]bool, len(views))
 	for i := range views {
 		inst := views[i].Instance
-		if retired[inst.ID] || views[i].Class == instancectl.CompatBroken {
+		if retired[inst.ID] || views[i].Class == instancectl.CompatBroken ||
+			views[i].Terminating { // step 4 replaces it
 			continue
 		}
 		if err := r.reconcileExistingInstance(ctx, service, inst); err != nil {
@@ -236,14 +256,20 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		}
 	}
 
+	// 5. Finish teardowns that were abandoned mid-flight. Last, because each
+	//    can take as long as a container takes to stop, and the plan doesn't
+	//    count on these instances anyway.
+	r.reapStuckTerminating(ctx, service, instanceData, false)
+
+	if stale != nil && total+len(plan.Retire) == 0 {
+		return r.replaceStale(ctx, service, stale, generateHashInstanceName(service, taken), stale.Instance.Ordinal)
+	}
 	return nil
 }
 
-// planServiceUpdate classifies the service's instances and asks the planner
-// what may happen this tick. Returns the plan and the classified views, which
-// the caller reuses so nothing is classified twice (each classification hits
-// the runner).
-func (r *Reconciler) planServiceUpdate(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, createsBlocked bool) (updatePlan, []instanceView) {
+// classifyInstances classifies the service's instances, once per reconcile:
+// each classification hits the runner.
+func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) []instanceView {
 	params := service.ResolveUpdateParams()
 	now := time.Now()
 
@@ -252,6 +278,14 @@ func (r *Reconciler) planServiceUpdate(ctx context.Context, service *types.Servi
 		inst := &instanceData.Instances[i]
 		verdict := r.instanceController.ClassifyInstance(ctx, inst, service)
 		v := newInstanceView(inst, verdict.Class, params.MinReady, now)
+		v.Reason = verdict.Reason
+		switch verdict.Class {
+		case instancectl.CompatOK:
+			r.logHeldBack(service, inst, verdict.Reason)
+		case instancectl.CompatStale: // takeStale decides
+		default:
+			r.logHeldBack(service, inst, "")
+		}
 		if verdict.Class != instancectl.CompatOK {
 			r.logger.Debug("Instance classified",
 				log.Str("service", service.Name),
@@ -261,14 +295,7 @@ func (r *Reconciler) planServiceUpdate(ctx context.Context, service *types.Servi
 		}
 		views = append(views, v)
 	}
-
-	return planUpdate(updateInput{
-		Scale:          service.Scale,
-		Params:         params,
-		Instances:      views,
-		Now:            now,
-		CreatesBlocked: createsBlocked,
-	}), views
+	return views
 }
 
 // classNames renders a instancectl.CompatClass for logs.
@@ -276,4 +303,5 @@ var classNames = map[instancectl.CompatClass]string{
 	instancectl.CompatOK:       "ok",
 	instancectl.CompatBroken:   "broken",
 	instancectl.CompatOutdated: "outdated",
+	instancectl.CompatStale:    "stale",
 }

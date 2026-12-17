@@ -168,10 +168,9 @@ func (s *Subsystem) Name() string { return "dns" }
 func (s *Subsystem) Ready() <-chan struct{} { return s.readyCh }
 
 // BindAddrs returns the resolved bind addresses (post-defaulting),
-// formatted as `host:port`. Used by the runed startup glue to wire
-// DNS injection: once this subsystem is Ready, we tell the docker
-// runner to inject these addresses into every subsequently-created
-// container so they can resolve `<service>.<namespace>.rune`.
+// formatted as `host:port`. They are known before the server is started:
+// runed has them injected into every container so it can resolve
+// `<service>.<namespace>.rune`.
 func (s *Subsystem) BindAddrs() []string {
 	out := make([]string, len(s.cfg.BindAddrs))
 	copy(out, s.cfg.BindAddrs)

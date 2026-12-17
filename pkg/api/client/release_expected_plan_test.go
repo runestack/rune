@@ -1,0 +1,28 @@
+package client
+
+import (
+	"testing"
+
+	"github.com/runestack/rune/pkg/api/generated"
+	"github.com/runestack/rune/pkg/release"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+)
+
+// The server compares what comes back with its own plan, so a cast must return
+// the one it was shown unchanged.
+func TestSpecToProto_ReturnsTheShownPlan(t *testing.T) {
+	shown := &generated.Plan{Release: "app", Namespace: "prod", Revision: 7, CreatedAt: "2026-12-17T04:00:00Z"}
+	for n := range generated.Action_name {
+		if n != 0 {
+			shown.Changes = append(shown.Changes, &generated.PlannedChange{
+				Ref:    &generated.OwnerRef{ResourceType: "service", Namespace: "prod", Name: "web"},
+				Action: generated.Action(n),
+				Owner:  "prod/other",
+			})
+		}
+	}
+	got := specToProto(release.ReleaseSpec{Expected: protoToPlan(shown).Expected()}).ExpectedPlan
+	require.True(t, proto.Equal(shown, got), "sent %v\nwant %v", got, shown)
+	require.Nil(t, specToProto(release.ReleaseSpec{}).ExpectedPlan)
+}

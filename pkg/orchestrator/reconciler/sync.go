@@ -241,7 +241,7 @@ func (r *Reconciler) reconcileExistingInstance(ctx context.Context, service *typ
 
 	// Stuck-in-create record: ContainerEverCreatedAt is nil so we
 	// know the runner never accepted a container for this UUID. The
-	// IsInstanceCompatibleWithService gate already routed it here
+	// classification already routed it here
 	// (the slot is held). Two branches:
 	//
 	//   * Status=Stalled       — retries exhausted. `rune restart <service>`

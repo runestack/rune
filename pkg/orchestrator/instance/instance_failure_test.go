@@ -389,3 +389,49 @@ func TestRetryCreateInstance_ContainerStartingAfterCheckIsKept(t *testing.T) {
 	assert.Equal(t, "container-1", got.ContainerID)
 	assert.Equal(t, "PreviousContainerRemoveFailed", got.FailureReason)
 }
+
+// The spec can change between a failed create and its retry. The container is
+// created from the new one, so the record must describe the new one too.
+func TestRetryCreateInstance_FollowsTheCurrentSpec(t *testing.T) {
+	ctx, testStore, controller, service, _ := setupStartFailing(t)
+
+	changed := *service
+	changed.Ports = []types.ServicePort{{Name: "http", Port: 80, TargetPort: 4000}}
+	changed.Expose = &types.ServiceExpose{Port: "http", Host: "new.example.com"}
+	changed.Labels = map[string]string{"version": "2"}
+	changed.Resources = types.Resources{Memory: types.ResourceLimit{Limit: "64Mi"}}
+	changed.SecurityContext = &types.SecurityContext{Privileged: true}
+
+	rec := storedOnly(ctx, t, testStore)
+	require.Error(t, controller.RetryCreateInstance(ctx, &changed, &rec))
+	got := storedOnly(ctx, t, testStore)
+	assert.Equal(t, changed.Ports, got.Metadata.Ports)
+	assert.Equal(t, changed.Expose, got.Metadata.Expose)
+	assert.Equal(t, changed.Labels, got.Labels)
+	assert.Equal(t, &changed.Resources, got.Resources)
+	assert.Equal(t, changed.SecurityContext, got.SecurityContext)
+
+	// What the spec no longer has goes away.
+	bare := *service
+	bare.Ports, bare.Expose, bare.Labels, bare.SecurityContext = nil, nil, nil, nil
+	bare.Resources = types.Resources{}
+	require.Error(t, controller.RetryCreateInstance(ctx, &bare, &got))
+	got = storedOnly(ctx, t, testStore)
+	assert.Empty(t, got.Metadata.Ports)
+	assert.Nil(t, got.Metadata.Expose)
+	assert.Empty(t, got.Labels)
+	assert.Equal(t, &bare.Resources, got.Resources)
+	assert.Nil(t, got.SecurityContext)
+}
+
+func TestRetryCreateInstance_RunningContainerKeepsItsPorts(t *testing.T) {
+	ctx, testStore, controller, service, r := setupStartFailing(t)
+	r.running["container-1"] = true
+	rec := storedOnly(ctx, t, testStore)
+	require.Empty(t, rec.Metadata.Ports)
+
+	changed := *service
+	changed.Ports = []types.ServicePort{{Name: "http", Port: 80, TargetPort: 4000}}
+	require.Error(t, controller.RetryCreateInstance(ctx, &changed, &rec))
+	assert.Empty(t, storedOnly(ctx, t, testStore).Metadata.Ports)
+}

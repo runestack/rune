@@ -112,6 +112,9 @@ var _ runner.Runner = &DockerRunner{}
 // Validate that DockerRunner implements the optional HealthChecker.
 var _ runner.HealthChecker = &DockerRunner{}
 
+// Validate that DockerRunner implements the optional SettingsChecker.
+var _ runner.SettingsChecker = &DockerRunner{}
+
 // HealthCheck pings the Docker daemon. A non-nil error means the daemon is
 // unreachable — the server keeps running and the store stays fine, but no
 // container can be created/started/restarted until Docker recovers. This is
@@ -138,12 +141,13 @@ type DockerRunner struct {
 	auth   *registryAuthResolver
 	mounts *mountMaterializer
 
-	// dnsMu guards dnsServers + dnsSearch which are toggled at
-	// runtime by the agent once the data path (RUNE-041) is healthy
-	// and the embedded DNS server (RUNE-063) has bound.
+	// dnsMu guards dnsServers + dnsSearch, which the orchestrator sets
+	// before it creates any container, and dnsOK, the IDs of containers
+	// StaleSettings found to have one of them.
 	dnsMu      sync.RWMutex
 	dnsServers []string
 	dnsSearch  []string
+	dnsOK      map[string]struct{}
 
 	// stats caches previous per-container CPU counters so InstanceStats
 	// (runner.StatsProvider) can compute deltas across calls without a
@@ -176,9 +180,8 @@ func (r *DockerRunner) NodeID() string {
 }
 
 // SetDNSInjection toggles --dns/--dns-search injection on subsequent
-// ContainerCreate calls. The agent calls this after the embedded DNS
-// server has bound (RUNE-063) and the data plane is healthy
-// (RUNE-041). Pass nil/empty servers to disable injection.
+// ContainerCreate calls. The orchestrator calls this before it starts
+// reconciling. Pass nil/empty servers to disable injection.
 //
 // Safe to call concurrently with container creates: only future
 // creates pick up the new value.
@@ -187,6 +190,7 @@ func (r *DockerRunner) SetDNSInjection(servers []string, search []string) {
 	defer r.dnsMu.Unlock()
 	r.dnsServers = append([]string(nil), servers...)
 	r.dnsSearch = append([]string(nil), search...)
+	r.dnsOK = nil
 }
 
 // NewDockerRunner creates a new DockerRunner instance.

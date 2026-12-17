@@ -13,6 +13,7 @@ import (
 
 	"github.com/runestack/rune/pkg/api/server"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -209,7 +210,7 @@ func (h *TestHelper) StartAPIServer() *server.APIServer {
 	apiServer, newErr := server.New(opts...)
 	require.NoError(h.t, newErr)
 
-	startErr := apiServer.Start()
+	startErr := apiServer.Start(wiring.Node{})
 	require.NoError(h.t, startErr)
 
 	h.apiServer = apiServer
@@ -233,7 +234,7 @@ func (h *TestHelper) startAPIServerWithAddrs(grpcAddr, httpAddr string) {
 	}
 	apiServer, newErr := server.New(opts...)
 	require.NoError(h.t, newErr)
-	require.NoError(h.t, apiServer.Start())
+	require.NoError(h.t, apiServer.Start(wiring.Node{}))
 	h.apiServer = apiServer
 }
 

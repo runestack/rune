@@ -158,6 +158,12 @@ ensure_user() {
   for own in store kek.b64 tls node-identity.json observe observe-spool.jsonl .rune; do
     if [ -e "$DATA_DIR/$own" ]; then chown -Rh "$RUNE_USER:" "$DATA_DIR/$own" || true; fi
   done
+  # The folders volumes are created in, if root made them, but no volume: older
+  # versions mounted disks directly in mounts/. find, not a glob: rune could make
+  # one of these a link to /etc. Its -execdir refuses a PATH with relative entries.
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin find "$DATA_DIR/volumes" "$DATA_DIR/mounts" -maxdepth 1 -user root \
+    \( -type d -o -name .parked.json \) ! \( -path "$DATA_DIR/mounts/*" -execdir mountpoint -q {} \; \) \
+    -execdir chown -h "$RUNE_USER:" {} + 2>/dev/null || true
   
   # Add rune user to docker group if Docker is installed
   if command -v docker >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then
@@ -175,26 +181,31 @@ resolve_latest() {
   echo "$tag"
 }
 
-install_from_release() {
-  local arch asset base tmp want have
-  arch=$(arch_normalize)
-  asset="rune_linux_${arch}.tar.gz"
-  base="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}"
-  tmp=$(mktemp -d)
-  log "Downloading $base/$asset"
-  curl -fsSL -o "$tmp/rune.tgz" "$base/$asset" || die "Failed to download $base/$asset"
-  curl -fsSL -o "$tmp/checksums.txt" "$base/checksums.txt" || die "Failed to download $base/checksums.txt"
-  want=$(awk -v asset="$asset" '$2 ~ ("(^|/|[*])" asset "$") { print $1; exit }' "$tmp/checksums.txt")
-  have=$(sha256sum "$tmp/rune.tgz" | awk '{ print $1 }')
-  [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
-  [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
+# place_binaries installs rune and runed from directory $1. root owns them, and
+# the backups upgrade-server.sh keeps beside them.
+place_binaries() {
+  local bak
+  install -o 0 -g 0 -m 0755 "$1/rune" "$1/runed" /usr/local/bin/
+  for bak in /usr/local/bin/.rune.bak /usr/local/bin/.runed.bak; do
+    if [ -f "$bak" ]; then chown 0:0 "$bak"; chmod 0755 "$bak"; fi
+  done
+}
 
-  tar -C /usr/local/bin -xzf "$tmp/rune.tgz" rune runed
-  rm -rf "$tmp"
+install_from_release() {
+  TMP=$(mktemp -d)
+  trap 'rm -rf "$TMP"' EXIT
+  fetch_release "$TMP"
+  tar -C "$TMP" -xzf "$TMP/rune.tgz" rune runed
+  place_binaries "$TMP"
+  rm -rf "$TMP"
   log "Installed Rune binaries from release ${RUNE_VERSION}"
 }
 
 install_from_source() {
+  # sudo's PATH usually leaves out /usr/local/go, so look before installing.
+  if ! command -v go >/dev/null 2>&1 && [ -x /usr/local/go/bin/go ]; then
+    export PATH="/usr/local/go/bin:$PATH"
+  fi
   if ! command -v go >/dev/null 2>&1; then
     install_go
   fi
@@ -212,8 +223,7 @@ install_from_source() {
   local src=/opt/rune
   rm -rf "$src" && git clone --branch "$BRANCH" --single-branch https://github.com/runestack/rune.git "$src"
   (cd "$src" && make build)
-  install -m 0755 "$src/bin/rune" /usr/local/bin/rune
-  install -m 0755 "$src/bin/runed" /usr/local/bin/runed
+  place_binaries "$src/bin"
   rm -rf "$src"
   log "Built and installed Rune binaries from source"
 }
@@ -241,7 +251,7 @@ install_go() {
   fi
   
   # Extract to /usr/local
-  rm -rf /usr/local/go && tar -C /usr/local -xzf "$tmp/go.tgz"
+  tar -C /usr/local -xzf "$tmp/go.tgz"
   
   # Add Go to PATH for current session
   export PATH="/usr/local/go/bin:$PATH"
@@ -299,6 +309,39 @@ setup_cli_access() {
 # upgrade-server.sh, which are each fetched on their own.
 # scripts/test_install.sh fails if they differ.
 
+# set_file_caps gives the runed binary $1 a file capability for ports below 1024
+# (its DNS, and the ingress) only under a unit without AmbientCapabilities. Under
+# any other unit a file capability makes the kernel drop the ambient ones, and
+# runed can no longer create service VIPs.
+set_file_caps() {
+  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
+  # The kernel won't start a binary with a capability that the unit rules out.
+  systemctl show -p CapabilityBoundingSet runed | grep cap_net_bind_service >/dev/null || return 0
+  if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
+    setcap -r "$1" 2>/dev/null || true
+  else
+    setcap 'cap_net_bind_service=+ep' "$1" ||
+      log "⚠️  runed can't use ports below 1024. Install setcap (libcap2-bin, or libcap on RHEL) and run this again."
+  fi
+}
+
+# fetch_release downloads this host's release tarball to $1/rune.tgz, and dies
+# unless it matches the release's checksums.txt. That catches a damaged or
+# incomplete download, not a malicious release: both files come from one place.
+fetch_release() {
+  local asset base want have
+  asset="rune_linux_$(arch_normalize).tar.gz"
+  base="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}"
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is needed to verify the download"
+  log "Downloading $base/$asset"
+  curl -fsSL -o "$1/rune.tgz" "$base/$asset" || die "Failed to download $base/$asset"
+  curl -fsSL -o "$1/checksums.txt" "$base/checksums.txt" || die "Failed to download $base/checksums.txt, so $asset can't be verified"
+  want=$(awk -v asset="$asset" '$2 ~ ("(^|/|[*])" asset "$") { print $1; exit }' "$1/checksums.txt")
+  have=$(sha256sum "$1/rune.tgz" | awk '{ print $1 }')
+  [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
+  [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
+}
+
 # runed_pid prints the PID of the runed the unit is running, which is not the
 # unit's main process if a wrapper started it.
 runed_pid() {
@@ -331,9 +374,13 @@ find_runefile() {
     # Or if the unit starts a script, which may pass its own.
     if [ -z "$expected" ] && ! systemctl show -p ExecStart runed | grep 'path=[^ ]*/runed ' >/dev/null; then
       expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true
-      [ -f "$expected" ] || expected=""
+      (cd "$cwd" && [ -f "$expected" ]) || expected=""
     fi
   fi
+  case "$expected" in ''|/*|*\$*) ;; *)
+    [ -n "$cwd" ] || cwd=$(systemctl show -p WorkingDirectory runed | sed 's/^[^=]*=!*//')
+    expected=${cwd%/}/$expected ;;
+  esac
   if [ -n "$expected" ] && [ -f "$expected" ]; then
     RUNEFILE=$expected
     return
@@ -410,6 +457,36 @@ wait_for_runed() {
   return 1
 }
 
+# start_runed starts runed, and remembers where its log begins: lines from
+# earlier starts say nothing about this one.
+start_runed() {
+  journalctl --sync || true
+  LOG_CURSOR=$(journalctl -q -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p' || true)
+  # Not stop and start: interrupted in between, that leaves the server down.
+  systemctl restart runed || true # require_runed_up reports a failed start
+}
+# No -n for the last lines: after a cursor, journalctl counts from there.
+runed_log() { journalctl -u runed --no-pager ${LOG_CURSOR:+"--after-cursor=$LOG_CURSOR"} "$@"; }
+
+# holder says who listens on port $2 ($1: t for TCP, u for UDP), only counting
+# addresses that match $3 if given. Nothing if it's free.
+holder() {
+  ss -Hln"$1"p "sport = :$2" 2>/dev/null | grep -E "${3:-.}" |
+    sed 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/; t; s/.*/another process/' | head -n 1 || true
+}
+
+# taken_port reads runed's errors. If the last one is about a port that is
+# still taken, it prints a sentence saying by whom.
+taken_port() {
+  local proto port who
+  read -r proto port <<EOF
+$(tail -n 1 | sed -n 's/.*listen \([tu]\)[a-z0-9]* [^ ]*:\([0-9]*\): bind: address already in use.*/\1 \2/p')
+EOF
+  [ -n "$port" ] || return 0
+  who=$(holder "$proto" "$port")
+  [ -z "$who" ] || echo " Port $port is already in use by $who."
+}
+
 # require_runed_up dies, showing why, unless runed comes up and stays up.
 require_runed_up() {
   PORT=""
@@ -421,12 +498,32 @@ require_runed_up() {
   # The errors first: runed logs dozens of shutdown lines after the one that
   # says why it is stopping.
   echo "--- runed's last errors" >&2
-  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 >&2 || true
+  local errors
+  errors=$(runed_log -o cat | tail -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 || true)
+  echo "$errors" >&2
   echo "--- last journal lines (journalctl -u runed for more)" >&2
-  journalctl -u runed --no-pager -n 15 >&2 || true
-  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
+  runed_log | tail -n 15 >&2 || true
+  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
 }
 # <<< runed checks
+
+# require_free_ports dies if something else has a port that a new runefile will
+# name. With an existing one, the ports may be set elsewhere.
+require_free_ports() {
+  local ports="$HTTP_PORT $GRPC_PORT" port who addresses
+  [ -z "$RUNEFILE" ] || return 0
+  [ "$EDGE" != true ] || ports="$ports 80 443"
+  # Without TLS, HTTP stays on 127.0.0.1. The others take every address.
+  addresses=" (127\.0\.0\.1|0\.0\.0\.0|\*):$HTTP_PORT "
+  for port in $ports; do
+    who=$(holder t "$port" "$addresses")
+    addresses=""
+    case "$who" in
+      ""|"runed "*) ;;
+      *) die "port $port is already in use by $who, and runed needs it. Nothing was installed." ;;
+    esac
+  done
+}
 
 # write_runefile writes a default runefile if there is none: runed exits
 # without one.
@@ -473,21 +570,10 @@ EOF
   log "Wrote $RUNEFILE (role=$role, cluster_cidr=$CLUSTER_CIDR${ACME_EMAIL:+, acme_email=$ACME_EMAIL})"
 }
 
-# set_file_caps gives runed a file capability for ports below 1024 (its DNS, and
-# the ingress) only under a unit without AmbientCapabilities. Under any other
-# unit a file capability makes the kernel drop the ambient ones, and runed can
-# no longer create service VIPs.
-set_file_caps() {
-  command -v setcap >/dev/null 2>&1 || return 0
-  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
-  if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
-    setcap -r /usr/local/bin/runed 2>/dev/null || true
-    systemctl show -p AmbientCapabilities runed | grep cap_net_admin >/dev/null ||
-      log "⚠️  Your runed unit doesn't grant CAP_NET_ADMIN, so service VIPs won't work. 'runed print-systemd' prints the current unit."
-  else
-    setcap 'cap_net_bind_service=+ep' /usr/local/bin/runed
-    log "⚠️  Your runed unit has no AmbientCapabilities, so service VIPs won't work. 'runed print-systemd' prints the current unit."
-  fi
+warn_if_no_vips() {
+  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac
+  systemctl show -p AmbientCapabilities runed | grep cap_net_admin >/dev/null ||
+    log "⚠️  Your runed unit doesn't grant CAP_NET_ADMIN, so service VIPs won't work. 'runed print-systemd' prints the current unit."
 }
 
 # ours_without_caps: the unit is, byte for byte, one an installer wrote before
@@ -552,11 +638,10 @@ UNIT
 
 
   systemctl daemon-reload
-  set_file_caps
+  set_file_caps /usr/local/bin/runed
+  warn_if_no_vips
   systemctl enable runed
-  # restart, not "enable --now", which leaves an already running runed on the
-  # old binary. require_runed_up reports a failed start.
-  systemctl restart runed || true
+  start_runed
   log "Systemd service installed and enabled"
 }
 
@@ -584,6 +669,14 @@ verify_installation() {
   
 }
 
+check_port() { # check_port <flag> <value>
+  case "$2" in
+    '' | 0* | *[!0-9]* | ??????*) ;;
+    *) if [ "$2" -le 65535 ]; then return; fi ;;
+  esac
+  die "$1 takes a port from 1 to 65535, such as 7863"
+}
+
 main() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -601,9 +694,14 @@ main() {
     esac
   done
 
+  check_port --grpc-port "$GRPC_PORT"
+  check_port --http-port "$HTTP_PORT"
+
   log "Starting Rune Complete Server Installation..."
   ensure_root
-  find_runefile # first: it can refuse, and must leave the host alone
+  # First: these two can refuse, and must leave the host alone.
+  find_runefile
+  require_free_ports
   install_docker
   ensure_user
   write_runefile

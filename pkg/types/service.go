@@ -280,6 +280,21 @@ type ServicePort struct {
 	HostPort int `json:"hostPort,omitempty" yaml:"hostPort,omitempty"`
 }
 
+// containerPort returns the port the container listens on: targetPort, or
+// port if that's unset.
+func (p ServicePort) containerPort() int {
+	if p.TargetPort != 0 {
+		return p.TargetPort
+	}
+	return p.Port
+}
+
+// sameProtocol reports whether p and other are both UDP or both TCP, which
+// is the default.
+func (p ServicePort) sameProtocol(other ServicePort) bool {
+	return strings.EqualFold(p.Protocol, "udp") == strings.EqualFold(other.Protocol, "udp")
+}
+
 // ServiceExpose defines how a service is exposed externally.
 type ServiceExpose struct {
 	// Port or port name to expose

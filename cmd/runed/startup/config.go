@@ -55,11 +55,9 @@ func mustInitRuntime(f *Flags) *boot {
 	}
 
 	// Node identity is read this early because everything keyed by node
-	// has to agree on one ID, and the orchestrator starts stamping
-	// Instance.NodeID during its first reconcile — which happens while
-	// the API server starts, before the agent exists. Reading
-	// <data-dir>/node-identity.json (minting it on first boot) needs
-	// neither the store nor the agent, so nothing forces it later.
+	// has to agree on one ID. Reading <data-dir>/node-identity.json
+	// (minting it on first boot) needs neither the store nor the agent, so
+	// nothing forces it later.
 	identity, minted, err := agent.LoadOrCreateIdentity(f.DataDir, f.NodeName)
 	if err != nil {
 		logger.Error("Failed to load node identity", log.Str("data_dir", f.DataDir), log.Err(err))

@@ -36,11 +36,12 @@ type InstanceOps interface {
 	UpdateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error
 	StopInstance(ctx context.Context, instance *types.Instance) error
 	DeleteInstance(ctx context.Context, instance *types.Instance) error
+	TryDeleteInstance(ctx context.Context, instance *types.Instance) error
+	FinishTeardown(ctx context.Context, instance *types.Instance, keepIfRunning bool) (bool, error)
 	WithdrawServiceInstances(ctx context.Context, service *types.Service, instances []*types.Instance)
 	RepublishService(ctx context.Context, service *types.Service)
 	ClassifyInstance(ctx context.Context, instance *types.Instance, service *types.Service) instancectl.CompatVerdict
 	CollectRunningInstances(ctx context.Context) (map[string]*instancectl.RunningInstance, error)
-	IsInstanceCompatibleWithService(ctx context.Context, instance *types.Instance, service *types.Service) (bool, string)
 }
 
 // Reconciler ensures the actual state of instances matches the desired state
@@ -63,6 +64,7 @@ type Reconciler struct {
 	events            events.EventLog
 	reconcileInterval time.Duration
 	queue             *queue.Queue
+	repairs           repairTurn
 	mu                sync.Mutex
 	isRunning         bool
 	ctx               context.Context
@@ -126,6 +128,7 @@ func (r *Reconciler) syncService(ctx context.Context, key string) error {
 		if errors.Is(err, store.ErrNotFound) {
 			// Deleted between enqueue and sync — finalizers and housekeeping
 			// own the cleanup; nothing to reconcile.
+			r.repairs.forget(key)
 			return nil
 		}
 		return fmt.Errorf("failed to get service %s: %w", key, err)
