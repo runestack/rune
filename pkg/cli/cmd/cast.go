@@ -236,6 +236,12 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		return fmt.Errorf("cast aborted by user")
 	}
 
+	// --yes accepts whatever the plan turns out to be. Otherwise only the one
+	// shown was accepted, or needed no asking.
+	if !opts.yes && !opts.detach {
+		spec.Expected = plan.Expected()
+	}
+
 	// 7) Apply via the Cast RPC (server reconciles: create → update → verify →
 	// prune-last; C1). A spinner shows activity while the blocking reconcile runs
 	// (rune-scale-style loading UX); detach returns near-instantly.
@@ -265,6 +271,12 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	if err != nil {
 		if errors.Is(err, client.ErrDetachWouldPrune) {
 			return fmt.Errorf("--detach is not allowed: this plan prunes resources (detach is create/update-only)")
+		}
+		if errors.Is(err, client.ErrPlanChanged) {
+			if !opts.outputJSON {
+				showNewPlan(os.Stdout, rcl, spec)
+			}
+			return fmt.Errorf("%w, so nothing was applied. Check the new plan and cast again", err)
 		}
 		return err
 	}

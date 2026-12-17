@@ -11,6 +11,7 @@ import (
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/cli/format"
+	"github.com/runestack/rune/pkg/release"
 	"golang.org/x/term"
 )
 
@@ -137,6 +138,18 @@ func planHasPrune(plan *client.Plan) bool {
 		}
 	}
 	return false
+}
+
+// showNewPlan shows what spec would do now, after a cast was refused because
+// the plan had changed. The refusal says what to do, so an error is left out.
+func showNewPlan(w io.Writer, rcl *client.ReleaseClient, spec release.ReleaseSpec) {
+	plan, err := rcl.PlanSpec(spec)
+	if err != nil {
+		return
+	}
+	fmt.Fprintln(w, "\nThe plan is now:")
+	renderPlanBlock(w, spec.Name, spec.Namespace, 0, plan)
+	fmt.Fprintln(w)
 }
 
 // confirmApply prompts the operator to confirm a plan before applying. It is

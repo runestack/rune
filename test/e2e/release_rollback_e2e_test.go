@@ -141,6 +141,7 @@ func TestReleaseRollback(t *testing.T) {
 		"failed":    rollbackAfterFailedCast,
 		"by-hand":   rollbackAfterCastingOldAgain,
 		"secrets":   rollbackSaysWhatSecretsGet,
+		"meanwhile": rollbackAppliesOnlyTheShownPlan,
 	} {
 		t.Run(name, func(t *testing.T) {
 			run(rollbackCase{T: t, cli: ctx.CLI, release: name, dir: t.TempDir()})
@@ -207,6 +208,34 @@ func rollbackAsksBeforePruning(c rollbackCase) {
 	c.live("one")
 	if res := c.cli.Run(c.T, "get", "service", c.release+"-db"); res.ExitCode == 0 {
 		c.Errorf("%s-db is still there:\n%s", c.release, res.Stdout)
+	}
+}
+
+// While each prompt shows one prune, another cast gives the release a second
+// thing to prune.
+func rollbackAppliesOnlyTheShownPlan(c rollbackCase) {
+	extra := func(n string) string {
+		return "configmap:\n  name: " + n + "\n  data:\n    - key: k\n      value: v\n"
+	}
+	one, two := c.pkg("one", "one"), c.pkg("two", "two", extra("first"))
+	three := c.pkg("three", "three", extra("first")+"---\n"+extra("second"))
+	for _, args := range [][]string{
+		{"cast", one, "--release", c.release}, // in the end revision 3
+		{"release", "rollback", c.release, "--to", "3"},
+	} {
+		c.cast(two)
+		res := c.cli.RunAtPrompt(c.T, "Only 'yes'", func() { c.cast(three) }, "yes", args...)
+		if res.ExitCode == 0 || !res.Contains("the plan has changed") || !res.Contains("second") {
+			c.Errorf("want it refused, with the new plan: %s", res)
+		}
+		c.live("three")
+		c.cli.MustRun(c.T, "get", "configmap", "first")
+		c.cli.MustRun(c.T, "get", "configmap", "second")
+
+		if res := c.cli.RunAtPrompt(c.T, "Only 'yes'", func() {}, "yes", args...); res.ExitCode != 0 {
+			c.Errorf("an unchanged plan was refused: %s", res)
+		}
+		c.live("one")
 	}
 }
 

@@ -69,10 +69,16 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	if err != nil {
 		return err
 	}
+	// Which revision to go back to was decided from the current one. An older
+	// server doesn't say what it planned against.
+	if plan.Revision != 0 && plan.Revision != current.Revision {
+		return rollbackOvertaken(errors.New("the release has changed since this started"), target.number)
+	}
 	if err := approveRollback(os.Stdout, name, namespace, plan, notes, &rollbackOpts); err != nil {
 		return err
 	}
 
+	spec.Expected = plan.Expected()
 	timeout, err := time.ParseDuration(opts.timeoutStr)
 	if err != nil {
 		return fmt.Errorf("invalid timeout value: %w", err)
@@ -88,6 +94,10 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 		}, timeout)
 		return castErr
 	})
+	if errors.Is(err, client.ErrPlanChanged) {
+		showNewPlan(os.Stdout, rcl, spec)
+		return rollbackOvertaken(err, target.number)
+	}
 	if err != nil {
 		return err
 	}
@@ -95,6 +105,12 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 		format.Success("✓"), namespace, name, target.number, rel.Revision)
 	printPlanNotes(os.Stdout, plan)
 	return nil
+}
+
+// rollbackOvertaken names the revision, since the default may be another one now.
+func rollbackOvertaken(err error, revision int) error {
+	return fmt.Errorf("%w, so nothing was rolled back. Check 'rune release history' and run it again, "+
+		"with --to %d if you still want that revision", err, revision)
 }
 
 // secretNotes says what a rollback to revision does to the release's secrets.
