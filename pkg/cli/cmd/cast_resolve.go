@@ -204,7 +204,11 @@ func refuseOtherURLs(source string) error {
 	if strings.HasPrefix(source, "https://") || utils.FileExists(source) {
 		return nil
 	}
-	if shown := showSource(source); strings.Contains(source, "://") || (shown != source && !strings.HasPrefix(source, "github.com/")) {
+	shown := showSource(source)
+	if scheme := urlScheme.FindString(source); scheme != "" {
+		shown = scheme + "…"
+	}
+	if shown != source && !strings.HasPrefix(source, "github.com/") {
 		return fmt.Errorf("unsupported source %q: a URL must start with https://", shown)
 	}
 	return nil

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -518,10 +519,10 @@ func extractRunesetArchive(archivePath string, wanted func(name string) bool) (d
 
 // limitedEntries returns the entries of tr that wanted accepts, one per call,
 // and fails when they pass a limit. Parent directories count too, as they are
-// created whether or not the archive lists them.
+// created whether or not the archive lists them. So does each repeat of a name.
 func limitedEntries(tr *tar.Reader, wanted func(name string) bool) func() (*tar.Header, error) {
 	var size int64
-	seen := map[string]bool{}
+	count := countEntries()
 	return func() (*tar.Header, error) {
 		for {
 			hdr, err := tr.Next()
@@ -536,13 +537,24 @@ func limitedEntries(tr *tar.Reader, wanted func(name string) bool) func() (*tar.
 			if wanted != nil && !wanted(hdr.Name) {
 				continue
 			}
-			for p := path.Clean(hdr.Name); p != "." && p != "/" && !seen[p]; p = path.Dir(p) {
-				if seen[p] = true; len(seen) > maxUnpackedEntries {
-					return nil, fmt.Errorf("the package holds more than the limit of %d files and directories", maxUnpackedEntries)
-				}
-			}
-			return hdr, nil
+			return hdr, count(hdr.Name)
 		}
+	}
+}
+
+// countEntries returns a function that takes the name of each entry in turn,
+// and fails when there are too many.
+func countEntries() func(name string) error {
+	var entries int
+	seen := map[string]bool{}
+	return func(name string) error {
+		for p := path.Clean(name); p != "." && p != "/" && !seen[p] && len(seen) <= maxUnpackedEntries; p = path.Dir(p) {
+			seen[p] = true
+		}
+		if entries++; max(entries, len(seen)) > maxUnpackedEntries {
+			return fmt.Errorf("the package holds more than the limit of %d files and directories", maxUnpackedEntries)
+		}
+		return nil
 	}
 }
 
@@ -588,10 +600,14 @@ func publicURL(u *url.URL) string {
 	return public.String()
 }
 
+// urlScheme matches the start of a URL, also one with a slash missing. A single
+// letter is a Windows drive.
+var urlScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]+:/+`)
+
 // showSource is source as an error may show it.
 func showSource(source string) string {
-	scheme, _, isURL := strings.Cut(source, "://")
-	if !isURL {
+	scheme := urlScheme.FindString(source)
+	if scheme == "" {
 		if strings.HasPrefix(source, "github.com/") {
 			source, _, _ = strings.Cut(source, "?")
 		}
@@ -604,7 +620,7 @@ func showSource(source string) string {
 	u, err := url.Parse(source)
 	// With a / in it, a password counts as part of the path.
 	if err != nil || (u.Host != "github.com" && strings.Contains(u.Path, "@")) {
-		return scheme + "://…"
+		return scheme + "…"
 	}
 	return publicURL(u)
 }

@@ -222,6 +222,8 @@ func TestPackageURLSecretsAreNotShownOrRecorded(t *testing.T) {
 		"http://me:hunter2@host/app.runeset.tgz",
 		"HTTPS://me:hunter2@host/app.runeset.tgz",
 		"me:hunter2@host/app.runeset.tgz",
+		"https:/me:hunter2@host/app.runeset.tgz",
+		"me:hunter2@host/app.runeset.tgz?u=https://host",
 		"github.com/org/repo/app@v1?token=hunter2",
 		srv.URL + "/redirect?f=.runeset.tgz",
 		srv.URL + "/page?token=hunter2&f=.runeset.tgz",
@@ -237,9 +239,11 @@ func TestPackageURLSecretsAreNotShownOrRecorded(t *testing.T) {
 }
 
 func TestResolveCastSource_OnlyHTTPSURLs(t *testing.T) {
-	for _, args := range [][]string{{"http://example.com/app.runeset.tgz"}, {"HTTPS://example.com/x", "a.yaml"}} {
-		_, err := resolveCastSource(args, &castOptions{releaseName: "app"})
-		require.ErrorContains(t, err, "must start with https://")
+	for source, shown := range map[string]string{"http://example.com/app.runeset.tgz": "http://…", "HTTPS://example.com/x": "HTTPS://…"} {
+		for _, args := range [][]string{{source}, {source, "a.yaml"}} {
+			_, err := resolveCastSource(args, &castOptions{releaseName: "app"})
+			require.ErrorContains(t, err, `"`+shown+`": a URL must start with https://`)
+		}
 	}
 }
 
@@ -349,6 +353,25 @@ func TestExtractRunesetArchive_Limits(t *testing.T) {
 		require.NoError(t, os.RemoveAll(dir))
 	}
 	clean()
+}
+
+func TestLimitedEntries_CountsRepeats(t *testing.T) {
+	old := maxUnpackedEntries
+	t.Cleanup(func() { maxUnpackedEntries = old })
+	maxUnpackedEntries = 2
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for range 3 {
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a"}))
+	}
+	require.NoError(t, tw.Close())
+	next := limitedEntries(tar.NewReader(&buf), nil)
+	for range 2 {
+		_, err := next()
+		require.NoError(t, err)
+	}
+	_, err := next()
+	require.ErrorContains(t, err, "more than the limit of 2 files")
 }
 
 // An entry can claim any size without holding that much.
