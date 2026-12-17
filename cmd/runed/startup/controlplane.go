@@ -117,6 +117,10 @@ func mustPrepareControlPlane(b *boot, cp *controlPlane) *controlPlane {
 	}
 
 	serverOpts := buildServerOptions(b.flags.GRPCAddr, b.flags.HTTPAddr, stateStore, appCfg, logger, b.identity.NodeID, vipAllocator, vipAllocator, eventLog, observeStore, watchRegistrar)
+	if stager := newUpgradeStager(b.flags.DataDir, b.identity.NodeID, eventLog, logger); stager != nil {
+		serverOpts = append(serverOpts, server.WithUpgradeStager(stager))
+		go watchUpgradeResult(b.ctx, eventLog, b.identity.NodeID, logger)
+	}
 	var tlsCfg config.TLS
 	if appCfg != nil {
 		tlsCfg = appCfg.Server.TLS

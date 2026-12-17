@@ -83,6 +83,7 @@ Behaviour:
      gRPC port listening.
   6. On verification failure: restores the backup binaries and (if
      refreshed) the previous unit, then restarts.
+  7. Sets the host up for 'rune upgrade', if this release has it.
 
 Example:
   curl -fsSL https://rune.sh/upgrade-server.sh | bash -s -- --version v0.0.1-dev.43
@@ -335,6 +336,37 @@ require_runed_up() {
   runed_log | tail -n 15 >&2 || true
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
 }
+
+# lock_out_upgrade keeps `rune upgrade` from replacing the same files while this
+# script runs, and stops if it is doing so now.
+lock_out_upgrade() {
+  install -d -m 0700 /var/lib/rune-upgrade
+  exec 9> /var/lib/rune-upgrade/lock
+  flock -n 9 || die "'rune upgrade' or another installer is working on this host right now. Wait for it to finish: journalctl -fu runed-upgrade"
+}
+
+# install_upgrader <runed> sets this host up for `rune upgrade`, or
+# takes that away again if this release can't do it. Call it once runed is up;
+# a problem here is no reason to fail.
+install_upgrader() {
+  rm -f /var/lib/rune-upgrade/pending.json # of an upgrade that this script replaced
+  # Searched for, not asked: an older runed takes an argument it doesn't know
+  # for none, and starts a second server.
+  if grep -qF rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b "$1"; then
+    if "$1" install-upgrader; then
+      log "This host is ready for 'rune upgrade'"
+    else
+      log "⚠️  'rune upgrade' won't work on this host until that is fixed"
+    fi
+  elif [ -e /etc/systemd/system/runed-upgrade.path ]; then
+    systemctl disable --now runed-upgrade.path || true
+    systemctl disable runed-upgrade-resume.service || true
+    rm -f /etc/systemd/system/runed-upgrade.path /etc/systemd/system/runed-upgrade.service \
+      /etc/systemd/system/runed-upgrade-resume.service /usr/local/lib/rune/apply-upgrade
+    systemctl daemon-reload || true
+    log "This release has no 'rune upgrade'; removed its units"
+  fi
+}
 # <<< runed checks
 
 # check_runefile refuses before anything changes: runed exits without a
@@ -529,6 +561,7 @@ main() {
   [ -n "$RUNE_VERSION" ] || die "--version is required (e.g. --version v0.0.1-dev.43)"
 
   ensure_root
+  lock_out_upgrade
   check_runefile
 
   log "Upgrading Rune server to $RUNE_VERSION"
@@ -542,6 +575,7 @@ main() {
   warn_if_unit_missing_ambient
   start_service
   verify
+  install_upgrader "$BIN_DIR/runed"
   cleanup_backups
 
   log "✅ Upgrade to $RUNE_VERSION complete"

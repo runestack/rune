@@ -1,0 +1,233 @@
+package cmd
+
+import (
+	"context"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/api/generated"
+	"github.com/runestack/rune/pkg/upgrade"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func TestWatchTimeoutDiagnosis(t *testing.T) {
+	from, target := "v0.0.1-dev.147", "v0.0.1-dev.150"
+	cases := []struct {
+		name          string
+		lastVersion   string
+		lastReady     bool
+		terminalEvent string
+		wantSubstring string
+	}{
+		{"still starting", target, false, "", "hasn't finished starting"},
+		{"rolled back", from, false, "UpgradeRolledBack: rolled-back v0.0.1-dev.147", "rolled back"},
+		// The stager's UpgradeStaged is emitted on EVERY attempt before
+		// the trigger exists, so only terminal events count — an empty
+		// terminalEvent must diagnose "never applied", not fall through.
+		{"no outcome recorded", from, false, "", "journalctl -u runed-upgrade"},
+		{"failed closed", from, false, "UpgradeFailed: sha mismatch", "journalctl -u runed-upgrade"},
+		{"given up on", target, true, "UpgradeRolledBack: rolled-back", "gave up on"},
+		{"nobody answering", "", false, "", "isn't answering"},
+	}
+	for _, tc := range cases {
+		err := watchTimeoutDiagnosis("prod", from, target, tc.lastVersion, tc.lastReady, tc.terminalEvent)
+		if err == nil || !strings.Contains(err.Error(), tc.wantSubstring) {
+			t.Fatalf("%s: got %v, want substring %q", tc.name, err, tc.wantSubstring)
+		}
+	}
+}
+
+func TestClassifyStageError(t *testing.T) {
+	const target = "v0.0.1-dev.150"
+	refused := func(reason, detail string) error {
+		return status.Error(codes.FailedPrecondition, (&upgrade.PreconditionError{Reason: reason, Detail: detail}).Error())
+	}
+	for _, c := range []struct {
+		name string
+		err  error
+		// What the CLI does: go on alone, stop, or (neither) watch the server.
+		skipped, stop string
+	}{
+		{"not an admin", status.Error(codes.PermissionDenied, "denied"), "admin token", ""},
+		{"no systemd", refused(upgrade.ReasonNoSystemd, "x"), "systemd", ""},
+		{"reply lost to the restart", status.Error(codes.Unavailable, "gone"), "", ""},
+		{"expired session", status.Error(codes.Unauthenticated, "expired"), "", "rune login"},
+		{"old server", status.Error(codes.Unimplemented, "old"), "", "scripts/upgrade-server.sh | sudo bash -s -- --version " + target},
+		{"units missing", refused(upgrade.ReasonUnitsMissing, "x"), "", "scripts/upgrade-server.sh | sudo bash -s -- --version " + target},
+		{"units stopped", refused(upgrade.ReasonUnitsStopped, "x"), "", "sudo systemctl enable --now runed-upgrade.path"},
+		{"downgrade not allowed", refused(upgrade.ReasonNeedsPermit, "x"), "", "echo " + target + " | sudo tee /etc/rune/allow-downgrade"},
+		{"in progress", refused(upgrade.ReasonInProgress, "x"), "", "in progress"},
+		{"host not ready", refused(upgrade.ReasonHost, "no runefile\x1b[2J\nRun this"), "", `The server says: "reason=host-not-ready: no runefile[2JRun this"`},
+		{"anything else", status.Error(codes.Internal, "disk\x1b[2J"), "", `The server says: "disk[2J"`},
+	} {
+		skipped, err := classifyStageError(c.err, target)
+		stop := ""
+		if err != nil {
+			stop = err.Error()
+		}
+		if (skipped == "") != (c.skipped == "") || !strings.Contains(skipped, c.skipped) ||
+			(stop == "") != (c.stop == "") || !strings.Contains(stop, c.stop) {
+			t.Errorf("%s: skipped %q, stop %q", c.name, skipped, stop)
+		}
+		if strings.Contains(stop, "--refresh-unit") {
+			t.Errorf("%s: the command would overwrite the host's own unit settings", c.name)
+		}
+	}
+}
+
+// The diagnosis must not claim more than the evidence supports: an absent
+// outcome means it was not recorded, which is not the same as an upgrade
+// that never ran, and the journal is the record that settles it.
+func TestWatchTimeoutDiagnosis_NamesTheHostAndDoesNotOverclaim(t *testing.T) {
+	err := watchTimeoutDiagnosis("prod", "v0.0.1-dev.147", "v0.0.1-dev.150", "v0.0.1-dev.147", false, "")
+	if err == nil {
+		t.Fatal("expected a diagnosis")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "prod") {
+		t.Fatalf("the diagnosis must name the host: %q", msg)
+	}
+	if strings.Contains(msg, "no upgrade was applied") {
+		t.Fatalf("must not assert the apply never happened: %q", msg)
+	}
+	if !strings.Contains(msg, "journalctl -u runed-upgrade") {
+		t.Fatalf("must point at the durable record: %q", msg)
+	}
+}
+
+// A server whose answers the test sets.
+type fakeServer struct {
+	generated.UnimplementedHealthServiceServer
+	generated.UnimplementedEventServiceServer
+	version, event string
+	ready          *bool
+	down           bool
+	events         []*generated.Event // instead of event
+}
+
+func (f *fakeServer) start(t *testing.T) (api *client.Client, stop func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := grpc.NewServer()
+	generated.RegisterHealthServiceServer(g, f)
+	generated.RegisterEventServiceServer(g, f)
+	go func() { _ = g.Serve(l) }()
+	t.Cleanup(g.Stop)
+	api, err = client.NewClient(&client.ClientOptions{Address: l.Addr().String(), DialTimeout: 10 * time.Second, CallTimeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = api.Close() })
+	return api, g.Stop
+}
+
+func (f *fakeServer) GetServerVersion(context.Context, *generated.GetServerVersionRequest) (*generated.GetServerVersionResponse, error) {
+	return &generated.GetServerVersionResponse{Version: f.version, Ready: f.ready}, nil
+}
+
+func (f *fakeServer) ListEvents(context.Context, *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
+	if f.events != nil {
+		return &generated.ListEventsResponse{Events: f.events}, nil
+	}
+	if f.event == "" {
+		return &generated.ListEventsResponse{}, nil
+	}
+	return &generated.ListEventsResponse{Events: []*generated.Event{{Seq: 1, Reason: f.event}}}, nil
+}
+
+// Success is only what the host has decided, or, from a release that has no
+// events for it, a server that answers and keeps answering.
+func TestServerWatch(t *testing.T) {
+	const from, target = "v0.0.1-dev.150", "v0.0.1-dev.151"
+	yes, no := true, false
+	long := upgradeSettled + time.Second
+	for _, c := range []struct {
+		name   string
+		server *fakeServer
+		good   time.Duration
+		done   bool
+		err    string
+	}{
+		{"the old version still runs", &fakeServer{version: from, ready: &yes}, 0, false, ""},
+		{"down", &fakeServer{down: true}, long, false, ""},
+		{"up, not decided", &fakeServer{version: target, ready: &yes}, 0, false, ""},
+		{"still starting", &fakeServer{version: target, ready: &no}, long, false, ""},
+		{"kept", &fakeServer{version: target, ready: &yes, event: "UpgradeApplied"}, 0, true, ""},
+		{"kept, with a note", &fakeServer{version: target, ready: &yes, event: "UpgradeAppliedWithNote"}, 0, true, ""},
+		{"a release that says neither", &fakeServer{version: target}, long, true, ""},
+		{"rolled back", &fakeServer{version: from, ready: &yes, event: "UpgradeRolledBack"}, 0, true, "UpgradeRolledBack"},
+		{"failed", &fakeServer{version: from, ready: &yes, event: "UpgradeFailed"}, 0, true, "UpgradeFailed"},
+		{"given up on, but still answering", &fakeServer{version: target, ready: &yes, event: "UpgradeRolledBack"}, long, true, "gave up on"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			api, stop := c.server.start(t)
+			if c.server.down {
+				stop()
+			}
+			w := serverWatch{api: api, from: from, target: target, version: from}
+			if c.good > 0 {
+				w.goodSince = time.Now().Add(-c.good)
+			}
+			done, err := w.poll(t.Context(), true)
+			if done != c.done || (err == nil) != (c.err == "") || (err != nil && !strings.Contains(err.Error(), c.err)) {
+				t.Errorf("done %v, %v", done, err)
+			}
+			if c.server.down && w.version != "" {
+				t.Errorf("says that a server which is down reports %s", w.version)
+			}
+		})
+	}
+}
+
+func TestLaterOf(t *testing.T) {
+	now := time.Now()
+	at := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
+	for _, c := range [][4]int{{12, 7, 27, 12}, {12, 20, 27, 20}, {20, 29, 27, 27}} {
+		if got := laterOf(at(c[0]), at(c[1]), at(c[2])); !got.Equal(at(c[3])) {
+			t.Errorf("%v: got %s", c, got.Sub(now))
+		}
+	}
+}
+
+// A server that answers as the target may still go back to the old version.
+func TestCheckDecided(t *testing.T) {
+	const target = "v0.0.1-dev.151"
+	yes, no := true, false
+	event := func(seq int64, reason, version string, ago time.Duration) *generated.Event {
+		return &generated.Event{Seq: seq, Reason: reason, LastSeen: time.Now().Add(-ago).UTC().Format(time.RFC3339),
+			Message: "Server upgrade to " + version + " staged by admin; applying now"}
+	}
+	for _, c := range []struct {
+		name      string
+		ready     *bool
+		events    []*generated.Event // newest first, as the server sends them
+		undecided bool
+		err       string
+	}{
+		{"no upgrade", &yes, nil, false, ""},
+		{"a release that doesn't report ready", nil, nil, false, ""},
+		{"still starting", &no, nil, true, ""},
+		{"not decided yet", &yes, []*generated.Event{event(2, "UpgradeStaged", target, time.Minute)}, true, ""},
+		{"kept", &yes, []*generated.Event{event(3, "UpgradeApplied", target, time.Minute), event(2, "UpgradeStaged", target, 2*time.Minute)}, false, ""},
+		{"staged again after a failure", &yes, []*generated.Event{event(4, "UpgradeStaged", target, time.Minute), event(3, "UpgradeFailed", target, time.Hour)}, true, ""},
+		{"the outcome was lost", &yes, []*generated.Event{event(2, "UpgradeStaged", target, 48*time.Hour)}, false, ""},
+		{"on its way to another version", &yes, []*generated.Event{event(2, "UpgradeStaged", "v0.0.1-dev.152", time.Minute)}, false, "in progress"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			api, _ := (&fakeServer{events: c.events}).start(t)
+			p := upgradePlan{target: target, server: &generated.GetServerVersionResponse{Version: target, Ready: c.ready}}
+			err := p.checkDecided(api)
+			if p.undecided != c.undecided || (err == nil) != (c.err == "") || (err != nil && !strings.Contains(err.Error(), c.err)) {
+				t.Errorf("undecided %v, %v", p.undecided, err)
+			}
+		})
+	}
+}
