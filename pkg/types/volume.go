@@ -148,8 +148,9 @@ type Volume struct {
 	Message string `json:"message,omitempty" yaml:"message,omitempty"`
 
 	// InitializedFor records when a service's init steps all finished on
-	// this volume, by "<namespace>/<service ID>". Their freshVolume steps
-	// don't run on it again.
+	// this volume, by "<namespace>/<service ID>:<directory>", so that the
+	// freshVolume ones don't run there again. The key without a directory is
+	// for older versions, which know no other and would run the steps.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
 
 	// InitReported holds, under the keys of InitializedFor, the init steps that
@@ -277,17 +278,24 @@ type VolumeMount struct {
 
 // VolumeInit is one service's unfinished initialization of a volume.
 type VolumeInit struct {
-	// SubPaths were empty when it began ("." is the whole volume), and only
-	// init steps have written to them since.
-	SubPaths []string `json:"subPaths,omitempty" yaml:"subPaths,omitempty"`
-	// Left sums up what each of SubPaths held when a step last finished or
-	// stopped there. One that runed couldn't read is missing.
-	Left map[string]string `json:"left,omitempty" yaml:"left,omitempty"`
-	// Running are the instances whose steps may have written since. Without
-	// any, a difference from Left is somebody else's work.
+	// Dirs are the directories that the service mounts, "." for all of the
+	// volume.
+	Dirs map[string]DirInit `json:"dirs,omitempty" yaml:"dirs,omitempty"`
+	// Running are the instances whose steps may be writing to Dirs.
 	Running []string `json:"running,omitempty" yaml:"running,omitempty"`
+}
+
+// DirInit is the state of a directory that was empty when its initialization
+// began. Only init steps have written there since.
+type DirInit struct {
+	// Used means that it wasn't empty, so the steps don't run there.
+	Used bool `json:"used,omitempty" yaml:"used,omitempty"`
 	// StepsDone identifies the steps that finished.
 	StepsDone []string `json:"stepsDone,omitempty" yaml:"stepsDone,omitempty"`
+	// Left sums up what the directory held when a step last finished or
+	// stopped. While none is running, a difference is somebody else's work.
+	// It is empty if runed couldn't read the directory.
+	Left string `json:"left,omitempty" yaml:"left,omitempty"`
 }
 
 // VolumeClaim is a reference to an existing Volume.

@@ -13,11 +13,11 @@ import (
 	"syscall"
 )
 
-// lookInside lists the directory sub of m's volume; one that doesn't exist is
+// lookInside lists the directory that m mounts; one that doesn't exist is
 // empty. It returns os.ErrPermission if runed can't read it, which says nothing
 // about what's in there: a database, a step or fsUser can have closed it.
-func lookInside(m initMount, sub string) ([]os.DirEntry, error) {
-	dir := filepath.Join(m.Source, sub)
+func lookInside(m *initMount) ([]os.DirEntry, error) {
+	dir := filepath.Join(m.Source, m.sub())
 	entries, err := readContents(dir)
 	if !errors.Is(err, os.ErrPermission) || m.shared {
 		return entries, err
@@ -54,10 +54,10 @@ func readContents(dir string) ([]os.DirEntry, error) {
 // nothingLeft is what whatIsLeft returns for an empty directory.
 const nothingLeft = "nothing"
 
-// whatIsLeft sums up what sub holds: the name, size and time of each entry. A
+// whatIsLeft sums up what m holds: the name, size and time of each entry. A
 // change deeper down goes unnoticed.
-func whatIsLeft(m initMount, sub string) (string, error) {
-	entries, err := lookInside(m, sub)
+func whatIsLeft(m *initMount) (string, error) {
+	entries, err := lookInside(m)
 	if err != nil || len(entries) == 0 {
 		return nothingLeft, err
 	}

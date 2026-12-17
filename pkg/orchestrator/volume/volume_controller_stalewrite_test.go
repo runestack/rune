@@ -126,7 +126,7 @@ func TestVolumeController_RestoreWritesItsHandle(t *testing.T) {
 	// An init step left something where the snapshot's data now goes.
 	handle := "/restored/" + name
 	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolumeInit, "", unfinishedInitName(handle), &unfinishedInit{
-		Handle: handle, Initializing: map[string]types.VolumeInit{"default/db": {SubPaths: []string{"."}}}}))
+		Handle: handle, Initializing: map[string]types.VolumeInit{"default/db": {Dirs: map[string]types.DirInit{".": {}}}}}))
 
 	vol := &types.Volume{
 		ID: "v-restore", Name: "restored", Namespace: "default", StorageClassName: "sc-restore",

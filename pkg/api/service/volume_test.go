@@ -742,7 +742,7 @@ func TestVolumeService_UpdateKeepsAnInitializationThatJustFinished(t *testing.T)
 	svc := NewVolumeService(st, log.GetDefaultLogger())
 	ctx := context.Background()
 	seedRawVolume(t, svc, &types.Volume{ID: "v", Name: "data", Namespace: "ns", Size: "1Gi", StorageClassName: "local",
-		AccessMode: types.AccessModeRWO, Initializing: map[string]types.VolumeInit{"default/db": {SubPaths: []string{"."}}}})
+		AccessMode: types.AccessModeRWO, Initializing: map[string]types.VolumeInit{"default/db": {Dirs: map[string]types.DirInit{".": {}}}}})
 	if _, err := svc.UpdateVolume(ctx, &generated.UpdateVolumeRequest{Volume: &generated.Volume{
 		Name: "data", Namespace: "ns", Size: "2Gi", StorageClassName: "local", AccessMode: string(types.AccessModeRWO),
 	}}); err != nil {

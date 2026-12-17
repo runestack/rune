@@ -81,6 +81,6 @@ func TestRecordInitKeepsConcurrentOwnedBy(t *testing.T) {
 
 	var v types.Volume
 	require.NoError(t, ts.Get(context.Background(), types.ResourceTypeVolume, "default", "data", &v))
-	assert.Equal(t, []string{"."}, v.Initializing["default/web"].SubPaths)
+	assert.Contains(t, v.Initializing["default/web"].Dirs, ".")
 	require.NotNil(t, v.OwnedBy, "the concurrent OwnedBy stamp must survive")
 }

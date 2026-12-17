@@ -17,7 +17,7 @@ import (
 // Only the next volume on that storage may learn of it, and only if no service
 // can have written there since.
 func TestUnfinishedInit_OutlivesTheRecord(t *testing.T) {
-	half := map[string]types.VolumeInit{"default/db": {SubPaths: []string{"."}, StepsDone: []string{"format"}}}
+	half := map[string]types.VolumeInit{"default/db": {Dirs: map[string]types.DirInit{".": {StepsDone: []string{"format"}}}}}
 	ctx := context.Background()
 	setup := func(t *testing.T) (*store.TestStore, func(name string, init map[string]types.VolumeInit) *types.Volume) {
 		_, _, ts, _, _ := setupVolumeController(t)
