@@ -438,7 +438,13 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	// Stores a copy so subsequent mutations to `merged` don't leak.
 	vol.DriverParameters = copyStringMap(merged)
 	c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-	return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters)
+	if err := c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters); err != nil {
+		// Only the log knows about the disk now.
+		c.logger.Error("Created a volume but could not record it",
+			log.Str("volume", volumeKey(vol.Namespace, vol.Name)), log.Str("handle", vol.Handle), log.Err(err))
+		return err
+	}
+	return nil
 }
 
 // handleProvisionFail records a Provision attempt failure, schedules a

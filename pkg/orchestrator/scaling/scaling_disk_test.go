@@ -39,3 +39,31 @@ func TestGradualScaling_GoesOnAfterTheDiskWasFull(t *testing.T) {
 	free.Store(2000)
 	require.Eventually(t, func() bool { return scale() == 0 }, 15*time.Second, 50*time.Millisecond)
 }
+
+// rescaledStore has the service scaled by someone else while a step waits.
+type rescaledStore struct {
+	*store.TestStore
+	scale int
+}
+
+func (s rescaledStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	var svc types.Service
+	if err := s.TestStore.UpdateFunc(ctx, rt, ns, name, &svc, func() error { svc.Scale = s.scale; return nil }); err != nil {
+		return err
+	}
+	return s.TestStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+func TestGradualScaling_StepsFromTheStoredScale(t *testing.T) {
+	ctx := context.Background()
+	st := rescaledStore{store.NewTestStore(), 20}
+	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", &types.Service{Name: "web", Namespace: "default", Scale: 9}))
+	op := &types.ScalingOperation{ID: "op", Namespace: "default", ServiceName: "web", CurrentScale: 10, TargetScale: 1, StepSize: 1,
+		Mode: types.ScalingModeGradual, Status: types.ScalingOperationStatusInProgress}
+	require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", "op", op))
+	c := NewController(st, log.NewTestLogger()).(*scalingController)
+	require.NoError(t, c.processScalingStep(ctx, op))
+	var svc types.Service
+	require.NoError(t, st.Get(ctx, types.ResourceTypeService, "default", "web", &svc))
+	require.Equal(t, 19, svc.Scale)
+}

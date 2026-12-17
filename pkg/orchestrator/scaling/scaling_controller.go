@@ -390,13 +390,13 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 		return c.completeOperation(ctx, &currentOp)
 	}
 
-	// Calculate next scale
-	var nextScale int
-	if op.TargetScale > service.Scale {
-		nextScale = min(service.Scale+op.StepSize, op.TargetScale)
-	} else {
-		nextScale = max(service.Scale-op.StepSize, op.TargetScale)
+	next := func(scale int) int {
+		if op.TargetScale > scale {
+			return min(scale+op.StepSize, op.TargetScale)
+		}
+		return max(scale-op.StepSize, op.TargetScale)
 	}
+	nextScale := next(service.Scale)
 
 	// Update service if scale changed
 	if service.Scale != nextScale {
@@ -413,6 +413,9 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 			if fresh.Metadata == nil {
 				fresh.Metadata = &types.ServiceMetadata{}
 			}
+			// From the stored scale: on a full disk the write may have waited
+			// for hours, and someone has scaled the service in between.
+			nextScale = next(fresh.Scale)
 			if fresh.Scale != nextScale {
 				// Persist the restart-restore hint. Use the OPERATION's
 				// endpoints, not the intermediate step: a gradual 5→0 must
