@@ -100,11 +100,8 @@ Group={{.Group}}
 SupplementaryGroups=docker
 # Ensure non-interactive stdin under systemd
 StandardInput=null
-# --config makes the resolved runefile path explicit and survives
-# anyone running 'systemctl status runed' / 'cat /etc/systemd/system/runed.service'
-# trying to figure out where config came from. If the file is absent
-# runed falls through to its built-in defaults; the auto-discovery
-# search order is unchanged.
+# --config makes the runefile path visible in 'systemctl status runed'.
+# The file is required: runed exits if it is missing.
 ExecStart={{.BinaryPath}}{{if .ConfigPath}} --config {{.ConfigPath}}{{end}}
 Restart=on-failure
 RestartSec=5
