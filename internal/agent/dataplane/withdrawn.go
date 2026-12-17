@@ -56,7 +56,8 @@ func (w *withdrawals) track(serviceID string, client, upstream net.Conn, ep type
 		w.conns[serviceID] = map[*openConn]struct{}{}
 	}
 	w.conns[serviceID][c] = struct{}{}
-	w.apply(serviceID, c) // the instance may have left while it was dialled
+	eps, _ := w.cache.Get(serviceID)
+	w.apply(serviceID, c, eps) // the instance may have left while it was dialled
 	return func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -72,14 +73,17 @@ func (w *withdrawals) track(serviceID string, client, upstream net.Conn, ep type
 func (w *withdrawals) endpointsChanged(serviceID string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(w.conns[serviceID]) == 0 {
+		return
+	}
+	eps, _ := w.cache.Get(serviceID) // a copy, so once for all of them
 	for c := range w.conns[serviceID] {
-		w.apply(serviceID, c)
+		w.apply(serviceID, c, eps)
 	}
 }
 
-func (w *withdrawals) apply(serviceID string, c *openConn) {
+func (w *withdrawals) apply(serviceID string, c *openConn, eps []types.Endpoint) {
 	withdrawn := true
-	eps, _ := w.cache.Get(serviceID)
 	for _, ep := range eps {
 		if ep.InstanceID == c.instanceID && ep.IP == c.ip {
 			withdrawn = false
