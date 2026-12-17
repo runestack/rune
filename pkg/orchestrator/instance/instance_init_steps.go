@@ -47,7 +47,7 @@ var initStepOnFailureBackoff = 1 * time.Second
 //   - freshVolume  → see freshVolumes
 func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runner, service *types.Service, instance *types.Instance) error {
 	if len(service.InitSteps) == 0 {
-		return c.beforeMain(ctx, instance, "", nil)
+		return c.beforeMain(ctx, instance, "")
 	}
 
 	// Move to Initializing so watchers (cast --wait, get service) can
@@ -117,7 +117,7 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 		}
 	}
 
-	if err := fresh.finish(ctx, service, instance); err != nil {
+	if err := fresh.finish(ctx); err != nil {
 		return fail(service.InitSteps[len(service.InitSteps)-1].Name, err.Error(), err)
 	}
 	return nil

@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -224,21 +225,95 @@ func TestFreshVolume_AMissingDirectoryIsNotRecorded(t *testing.T) {
 	require.ErrorContains(t, c.runInitSteps(ctx, tr, f.svc, f.inst), "no path on this node")
 }
 
-// On a ReadWriteMany volume, a container that already runs can write at any time.
+// On a volume that several can write to, a container that already runs can
+// write at any time, also if it started without going through here.
 func TestFreshVolume_NoRetryNextToARunningWriter(t *testing.T) {
+	for _, mode := range []types.AccessMode{types.AccessModeRWX, types.AccessModeROX} {
+		for _, before := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s before=%v", mode, before), func(t *testing.T) {
+				ctx, ts, tr, c := setupTestController(t)
+				f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
+				v := f.volume()
+				v.AccessMode, v.BoundNode = mode, "n"
+				require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
+				web := &types.Instance{ID: "web-0", Name: "web-0", Namespace: "default", NodeID: "n",
+					Status: types.InstanceStatusRunning, Metadata: f.inst.Metadata}
+				if before {
+					require.NoError(t, ts.CreateInstance(ctx, web))
+				}
+				tr.InitExitCode = 1
+				require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+				require.Len(t, tr.InitCalls, 1)
+				f.write("rows")
+				if before { // it has stopped since
+					web.Status = types.InstanceStatusStopped
+					require.NoError(t, ts.Update(ctx, types.ResourceTypeInstance, "default", web.ID, web))
+				} else {
+					require.NoError(t, ts.CreateInstance(ctx, web))
+				}
+				tr.InitCalls = nil
+				require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+				assert.Empty(t, tr.InitCalls)
+			})
+		}
+	}
+}
+
+// A step can make the directory that the next one works in.
+func TestFreshVolume_ADirectoryMadeByAStep(t *testing.T) {
 	ctx, ts, tr, c := setupTestController(t)
-	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
-	v := f.volume()
-	v.AccessMode, v.BoundNode = types.AccessModeRWX, "n"
-	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
-	require.NoError(t, ts.CreateInstance(ctx, &types.Instance{ID: "web-0", Name: "web-0", Namespace: "default", NodeID: "n",
-		Status: types.InstanceStatusRunning, Metadata: f.inst.Metadata}))
-	tr.InitExitCode = 1
+	f := newFreshVolume(t, ts,
+		types.InitStep{Name: "mkdir", Image: "x", Command: "x", Volumes: []string{"data"}},
+		types.InitStep{Name: "format", Image: "x", Command: "x", Volumes: []string{"pg"}, RestartPolicy: types.InitStepRestartNever})
+	pg := f.inst.Metadata.VolumeMounts[0]
+	pg.Name, pg.SubPath = "pg", "pg"
+	f.inst.Metadata.VolumeMounts = append(f.inst.Metadata.VolumeMounts, pg)
+	var ran []string
+	tr.InitFunc = func(n int, step types.InitStep) (int, error) {
+		ran = append(ran, step.Name)
+		f.write("pg/" + step.Name)
+		return n - 1, nil // only the first call succeeds
+	}
 	require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
-	f.write("rows")
-	tr.InitCalls = nil
+	tr.InitFunc = func(_ int, step types.InitStep) (int, error) {
+		ran = append(ran, step.Name)
+		return 0, nil
+	}
 	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
-	assert.Empty(t, tr.InitCalls)
+	assert.Equal(t, []string{"mkdir", "format", "format"}, ran)
+}
+
+// Replicas can share a read-only volume. The first one's step says nothing
+// about the others' own volumes.
+func TestFreshVolume_EachReplicaIsInitialized(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x"})
+	for i := range 2 {
+		name := fmt.Sprintf("data-%d", i)
+		require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", name, &types.Volume{ID: name, Name: name, Namespace: "default"}))
+		inst := &types.Instance{ID: fmt.Sprint("r", i), Name: fmt.Sprint("r", i), Namespace: "default", Metadata: &types.InstanceMetadata{
+			VolumeMounts: []types.ResolvedVolumeMount{
+				{Name: "conf", VolumeName: "data", Source: f.dir, ReadOnly: true},
+				{Name: "data", VolumeName: name, Source: t.TempDir()},
+			}}}
+		require.NoError(t, ts.CreateInstance(ctx, inst))
+		require.NoError(t, c.runInitSteps(ctx, tr, f.svc, inst))
+		assert.Len(t, tr.InitCalls, i+1)
+	}
+}
+
+// The warning says to empty the volume, so that must work.
+func TestFreshVolume_RunsOnceTheVolumeIsEmptied(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts,
+		types.InitStep{Name: "format", Image: "x", Command: "x"},
+		types.InitStep{Name: "check", Image: "x", Command: "x", RunIf: types.RunIf{Type: types.RunIfAlways}})
+	f.write("rows")
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	require.Len(t, tr.InitCalls, 1)
+	require.NoError(t, os.Remove(filepath.Join(f.dir, "rows")))
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Equal(t, "format", tr.InitCalls[1].Step.Name)
 }
 
 // Without the record, the next start would run the step on the service's data.
