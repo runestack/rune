@@ -16,9 +16,16 @@ import (
 //
 // Writes stop altogether at half of it. Badger needs that room after the last
 // write: it flushes 64 MB at a time and merges files by writing new ones
-// first. With data that doesn't compress, it survived with 256 MB free and
-// crashed with 160. On a disk smaller than 5 GB the default is a tenth of it.
+// first. In load tests JSON never needed more than 50 MB of it. Data that
+// doesn't compress, written by the hundreds of MB, rarely needed even more than
+// 384, so no limit makes a crash impossible.
 const DefaultMinFreeDiskMB = 512
+
+// defaultMinFree is a tenth of a disk smaller than 5 GB, but always leaves
+// the 80 MB that JSON needs.
+func defaultMinFree(total uint64) uint64 {
+	return min(DefaultMinFreeDiskMB<<20, max(160<<20, total/10))
+}
 
 const howToFreeSpace = "Free some space on the server: `docker system df` shows what Docker uses, " +
 	"and `docker image prune` removes leftover images."
@@ -90,7 +97,7 @@ func newDiskGuard(path string, minFreeMB *int, logger log.Logger) *DiskGuard {
 			log.Str("path", path), log.Err(err))
 		return nil
 	}
-	minFree := min(uint64(DefaultMinFreeDiskMB)<<20, total/10)
+	minFree := defaultMinFree(total)
 	if minFreeMB != nil {
 		minFree = uint64(*minFreeMB) << 20 //nolint:gosec // positive, checked above
 	}

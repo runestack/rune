@@ -76,9 +76,9 @@ func TestNewDiskGuard_Limits(t *testing.T) {
 	g := newDiskGuard(t.TempDir(), &set, logger)
 	require.Equal(t, []uint64{100 * testMB, 50 * testMB, 200 * testMB}, []uint64{g.minAdd, g.minAll, g.warn})
 
-	_, total, err := diskSpace(t.TempDir())
-	require.NoError(t, err)
-	require.Equal(t, min(512*testMB, total/10), newDiskGuard(t.TempDir(), nil, logger).minAdd)
+	for totalMB, want := range map[uint64]uint64{600: 160, 1600: 160, 3000: 300, 5120: 512, 100_000: 512} {
+		require.Equal(t, want, defaultMinFree(totalMB*testMB)/testMB, "%d MB disk", totalMB)
+	}
 }
 
 // At a full disk every poll would otherwise log, and so would free space that
