@@ -266,6 +266,8 @@ default, so a token sent to a remote server can be read on the way. See
 [Security](https://docs.runestack.io/operations/security#tls), then give the
 address as `grpcs://<host>:7863`.
 
+Then run `rune context trust local` on the server.
+
 `rune admin user` and `rune admin policy` commands run on the server.
 
 ```bash
