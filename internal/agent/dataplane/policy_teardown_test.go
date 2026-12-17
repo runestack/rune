@@ -232,6 +232,9 @@ func TestServiceTeardown_ResumedAtBoot(t *testing.T) {
 		if n := openListeners(dp)["web-id"]; n != 0 {
 			t.Errorf("%d listeners opened for a deleted service", n)
 		}
+		if dp.PolicyFor("web-id") == nil {
+			t.Error("its policy isn't registered")
+		}
 		if !webEgressDenied(dp) {
 			t.Fatal("egress is open while the service drains")
 		}
@@ -250,5 +253,46 @@ func TestServiceTeardown_ResumedAtBoot(t *testing.T) {
 		st, _ := stored(t)
 		dp := startDataplaneWithStore(t, teardownAfterList{st})
 		wantForgotten(t, dp, "web-id")
+	})
+}
+
+// An event can arrive after the service has left the store. Its copy still
+// lists the instance cleanup, and no later event says that it finished.
+func TestServiceTeardown_EventAfterTheServiceIsGone(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*Subsystem, store.Store, *types.Service) {
+		st := store.NewTestStore()
+		dp := startDataplaneWithStore(t, st)
+		return dp, st, deleting(webService(t, "old-id"), types.FinalizerTypeInstanceCleanup)
+	}
+
+	t.Run("its policy is dropped", func(t *testing.T) {
+		dp, _, late := setup(t)
+		sendUpdate(dp, late)
+		wantForgotten(t, dp, "old-id")
+	})
+
+	t.Run("its policy stays while a container is left", func(t *testing.T) {
+		dp, _, late := setup(t)
+		listWebInstance(dp, true)
+		sendUpdate(dp, late)
+		if !webEgressDenied(dp) || dp.PolicyFor("old-id") == nil {
+			t.Fatal("egress is open for a container that is still running")
+		}
+		listWebInstance(dp, false)
+		wantForgotten(t, dp, "old-id")
+	})
+
+	t.Run("a replacement has its name", func(t *testing.T) {
+		dp, st, late := setup(t)
+		if err := st.Create(ctx, types.ResourceTypeService, "prod", "web", webService(t, "new-id")); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "the replacement registers", func() bool { return dp.PolicyFor("new-id") != nil })
+		sendUpdate(dp, late)
+		wantForgotten(t, dp, "old-id")
+		if dp.PolicyFor("new-id") == nil {
+			t.Fatal("the new service lost its policy")
+		}
 	})
 }
