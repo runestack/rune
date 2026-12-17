@@ -45,7 +45,7 @@ service:
 EOF
 rune cast hello.yaml
 
-# 4. See it running
+# 4. See it running: hello shows Running, 1/1
 rune get services
 ```
 
@@ -261,12 +261,20 @@ rune deps graph api
 Every API call needs a token. Built-in policies are `admin`, `readwrite`, `cast`
 and `readonly`.
 
-```bash
-# A token for a teammate, read-only
-rune admin token create --name developer --policy readonly --out-file developer.token
+**Turn on TLS before anything logs in over a network.** gRPC is plaintext by
+default, so a token sent to a remote server can be read on the way. See
+[Security](https://docs.runestack.io/operations/security#tls), then give the
+address as `grpcs://<host>:7863`.
 
-# They log in with it
-rune login dev --server <host>:7863 --token-file developer.token
+`rune admin user` and `rune admin policy` commands run on the server.
+
+```bash
+# On the server: a read-only token for a teammate. Use a new name, because
+# --policy is ignored for a user that already exists.
+rune admin token create --name alice --policy readonly --ttl 720h --out-file alice.token
+
+# On their machine
+rune login dev --server grpcs://<host>:7863 --token-file alice.token
 rune whoami
 
 # Manage users, tokens and policies
@@ -290,12 +298,8 @@ For narrower access, write a policy as JSON. Resource names are plural, and
 
 ```bash
 rune admin policy create --file policy.json
-rune admin token create --name viewer --policy default-viewer --out-file viewer.token
+rune admin token create --name viewer --policy default-viewer --ttl 720h --out-file viewer.token
 ```
-
-gRPC is plaintext unless you turn on TLS; see
-[Security](https://docs.runestack.io/operations/security) before you log in over
-a network.
 
 ## Configuration
 
@@ -344,12 +348,16 @@ log:
 `RUNE_CLI_CONFIG` points somewhere else.
 
 ```bash
-rune login production --server <host>:7863 --token-file token
+rune login production --server grpcs://<host>:7863 --token-file token
 rune context list
 rune context use production
 ```
 
 ## CI/CD with GitHub Actions
+
+**Turn on TLS first.** The runner sends the deploy token over the internet, and
+gRPC is plaintext by default. Use a certificate the runner trusts
+([Security](https://docs.runestack.io/operations/security#tls)).
 
 Create a token for the pipeline:
 
@@ -373,7 +381,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: runestack/rune-cast-action@v1
         with:
-          server: ${{ vars.RUNED_HOST }}
+          server: ${{ vars.RUNED_HOST }} # grpcs://host:7863
           token: ${{ secrets.RUNE_TOKEN }}
           source: runeset
           values: runeset/values/prod.yaml
