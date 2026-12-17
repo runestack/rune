@@ -658,3 +658,23 @@ func formatAge(t time.Time) string {
 	years := int(duration.Hours() / 24 / 365)
 	return fmt.Sprintf("%dy", years)
 }
+
+// readLine reads up to and including the next newline, and nothing after it:
+// the rest of stdin can be for someone else, such as a script that bash reads
+// from the same input.
+func readLine(in io.Reader) (string, error) {
+	var line strings.Builder
+	b := make([]byte, 1)
+	for {
+		n, err := in.Read(b)
+		if n > 0 {
+			line.WriteByte(b[0])
+			if b[0] == '\n' {
+				return line.String(), nil
+			}
+		}
+		if err != nil {
+			return line.String(), err
+		}
+	}
+}

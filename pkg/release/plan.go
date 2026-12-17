@@ -9,6 +9,7 @@ package release
 
 import (
 	"slices"
+	"time"
 
 	"github.com/runestack/rune/pkg/types"
 )
@@ -67,12 +68,16 @@ type Plan struct {
 	Namespace string
 	// Revision is the release's revision this was planned against, 0 if it has none.
 	Revision int
-	Changes  []PlannedChange
+	// CreatedAt is when that release was created. A purged one that is cast
+	// again starts over at revision 1.
+	CreatedAt time.Time
+	Changes   []PlannedChange
 }
 
-// Same reports whether both plans do the same things to the same revision.
+// Same reports whether both plans do the same things to the same revision. Times
+// are compared in seconds, which is what the API carries.
 func (p *Plan) Same(other *Plan) bool {
-	return p.Revision == other.Revision &&
+	return p.Revision == other.Revision && p.CreatedAt.Unix() == other.CreatedAt.Unix() &&
 		slices.EqualFunc(p.Changes, other.Changes, func(a, b PlannedChange) bool {
 			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner
 		})
@@ -162,7 +167,7 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 	// Index the previous revision's owned set.
 	owned := map[string]bool{}
 	if current != nil {
-		plan.Revision = current.Revision
+		plan.Revision, plan.CreatedAt = current.Revision, current.CreatedAt
 		for _, ref := range current.Owns {
 			owned[ref.Key()] = true
 		}
@@ -191,11 +196,11 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 			// Ours, whether or not the record lists it.
 			plan.Changes = append(plan.Changes, PlannedChange{Ref: d.Ref, Action: ActionUpdate})
 		case opts.Adopt:
-			plan.Changes = append(plan.Changes, PlannedChange{Ref: d.Ref, Action: ActionAdopt, Owner: ownerName(state.OwnedBy)})
+			plan.Changes = append(plan.Changes, PlannedChange{Ref: d.Ref, Action: ActionAdopt, Owner: OwnerName(state.OwnedBy)})
 		default:
 			reason := "resource exists and is unmanaged; pass --adopt to take ownership"
 			if state.OwnedBy != nil {
-				reason = "resource is owned by release \"" + ownerName(state.OwnedBy) + "\"; pass --adopt to take ownership"
+				reason = "resource is owned by release \"" + OwnerName(state.OwnedBy) + "\"; pass --adopt to take ownership"
 			}
 			if owned[d.Ref.Key()] {
 				reason = "this release created it, but it has been replaced since: " + reason
@@ -229,7 +234,8 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 	return plan, nil
 }
 
-func ownerName(o *types.OwnedBy) string {
+// OwnerName identifies the release that owns a resource, empty for none.
+func OwnerName(o *types.OwnedBy) string {
 	if o == nil {
 		return ""
 	}

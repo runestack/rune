@@ -16,12 +16,9 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// mountBinder owns secret/config/volume mount resolution (RUNE-311
-// Phase 2). resolver and nodeID are read through the controller AT EACH
-// USE, never captured: runed wires the real MountResolver — and, via
-// SetEndpointPublisher, the node identity the mount path binds volumes
-// with — into a LIVE controller after start (cmd/runed), so a value
-// captured at construction would be the not-ready stub forever.
+// mountBinder owns secret/config/volume mount resolution. resolver and
+// nodeID are read through the controller at each use, never captured: the
+// orchestrator gets both when it starts, after the controller is built.
 type mountBinder struct {
 	store      store.Store
 	secretRepo *repos.SecretRepo
@@ -320,6 +317,35 @@ func applyVolumeOwnership(service *types.Service, instance *types.Instance) erro
 		}
 	}
 	return nil
+}
+
+// volumesMounted reports whether a replacement for the instance would get
+// the volumes it uses without waiting: each is in a state that can be
+// mounted, and mounted on this node right now.
+func (b *mountBinder) volumesMounted(ctx context.Context, service *types.Service, instance *types.Instance) bool {
+	if len(service.Volumes) == 0 {
+		return true
+	}
+	if instance.Metadata == nil || len(instance.Metadata.VolumeMounts) != len(service.Volumes) {
+		return false
+	}
+	resolver := b.resolver()
+	for _, m := range instance.Metadata.VolumeMounts {
+		var vol types.Volume
+		if err := b.store.Get(ctx, types.ResourceTypeVolume, m.VolumeNamespace, m.VolumeName, &vol); err != nil {
+			return false
+		}
+		if vol.Status != types.VolumeStatusAvailable && vol.Status != types.VolumeStatusBound {
+			return false
+		}
+		if resolver == nil {
+			continue // volume handles are used as paths
+		}
+		if target, ok := resolver.MountTargetFor(vol.MountKey()); !ok || target == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // mountedVolumeRef names the volume a service mount resolves to. A

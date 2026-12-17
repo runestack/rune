@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -87,7 +86,7 @@ func runContextTrust(arg string, yes bool) error {
 			return fmt.Errorf("stdin is not a terminal; re-run with --yes to pin %s", fp)
 		}
 		fmt.Print("Trust this certificate and pin it? [y/N]: ")
-		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		line, _ := readLine(os.Stdin)
 		if s := strings.ToLower(strings.TrimSpace(line)); s != "y" && s != "yes" {
 			fmt.Println("Not trusted; context unchanged.")
 			return nil

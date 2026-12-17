@@ -133,11 +133,9 @@ func (r *DockerRunner) instanceToContainerConfig(instance *runetypes.Instance) (
 		}
 	}
 
-	// Inject the agent's embedded DNS (RUNE-063) when it has been
-	// activated. Activation is gated by the agent on data-plane
-	// readiness so containers never resolve names to unreachable
-	// VIPs. --dns-search ensures bare names like "db" resolve to
-	// "db.<namespace>.rune".
+	// Inject the agent's embedded DNS when this node has one that
+	// containers can reach. --dns-search ensures bare names like "db"
+	// resolve to "db.<namespace>.rune".
 	r.dnsMu.RLock()
 	dnsServers := append([]string(nil), r.dnsServers...)
 	dnsSearch := append([]string(nil), r.dnsSearch...)

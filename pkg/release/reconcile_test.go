@@ -562,12 +562,15 @@ func TestPrepare_RecordsOnlyWhatTheRevisionDeploys(t *testing.T) {
 
 func TestPrepare_AppliesOnlyTheExpectedPlan(t *testing.T) {
 	a, b, c := svcRef("default", "a"), svcRef("default", "b"), svcRef("default", "c")
+	created := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
 	update, prune := PlannedChange{Ref: a, Action: ActionUpdate}, PlannedChange{Ref: b, Action: ActionPrune}
 	for name, tc := range map[string]struct {
 		revision int
 		changes  []PlannedChange
+		recast   time.Duration // how much later a purged release was cast again
 		ok       bool
 	}{
+		"purged, cast again": {revision: 3, changes: []PlannedChange{update, prune}, recast: time.Second},
 		"same plan":          {revision: 3, changes: []PlannedChange{update, prune}, ok: true},
 		"newer revision":     {revision: 2, changes: []PlannedChange{update, prune}},
 		"one prune more":     {revision: 3, changes: []PlannedChange{update}},
@@ -580,11 +583,12 @@ func TestPrepare_AppliesOnlyTheExpectedPlan(t *testing.T) {
 			recs := newFakeRecords()
 			recs.rels["default/rel"] = &types.Release{
 				Name: "rel", Namespace: "default", Revision: 3, Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b},
+				CreatedAt: created.Add(tc.recast + time.Millisecond),
 			}
 			ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default", Manager: types.ManagerRuneset}}
 			_, err := Prepare(context.Background(), ReleaseSpec{
 				Name: "rel", Namespace: "default", Resources: desired(a),
-				Expected: &Plan{Revision: tc.revision, Changes: tc.changes},
+				Expected: &Plan{Revision: tc.revision, CreatedAt: created, Changes: tc.changes},
 			}, recs, fakeLive{a.Key(): ours, b.Key(): ours}, nil)
 			want, revision := ErrPlanChanged, 3
 			if tc.ok {

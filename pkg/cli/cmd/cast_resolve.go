@@ -198,20 +198,33 @@ func isRunesetArg(arg string) bool {
 	return false
 }
 
-// refuseOtherURLs returns an error if source is a URL that isn't https, also one
-// with credentials but no scheme. Later errors would show it whole, as a file.
+// refuseOtherURLs returns an error if source is a URL that isn't https, or may
+// be one without its scheme. Later errors would show it whole, as a file.
 func refuseOtherURLs(source string) error {
-	if strings.HasPrefix(source, "https://") || utils.FileExists(source) {
+	if _, err := os.Stat(source); err == nil || strings.HasPrefix(source, "https://") {
 		return nil
 	}
-	shown := showSource(source)
 	if scheme := urlScheme.FindString(source); scheme != "" {
-		shown = scheme + "…"
+		return fmt.Errorf("unsupported source %q: a URL must start with https://", scheme+"…")
 	}
-	if shown != source && !strings.HasPrefix(source, "github.com/") {
-		return fmt.Errorf("unsupported source %q: a URL must start with https://", shown)
+	if path, github := strings.CutPrefix(source, "github.com/"); github && !credentialsInPath(path) {
+		return nil
 	}
-	return nil
+	if !strings.ContainsAny(source, "@?#%") {
+		return nil
+	}
+	if files, err := filepath.Glob(source); err == nil && len(files) > 0 {
+		return nil
+	}
+	return errors.New("source not found. It isn't shown here, because with an @, ?, # or % in it, it could be a URL " +
+		"with credentials. A URL must start with https://")
+}
+
+// credentialsInPath reports whether the first part of a GitHub path can't be an
+// owner, but may be credentials put in the wrong place.
+func credentialsInPath(path string) bool {
+	owner, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	return strings.ContainsAny(owner, ":@")
 }
 
 // isArchiveURL reports whether a URL names a package, in its path or, as with
