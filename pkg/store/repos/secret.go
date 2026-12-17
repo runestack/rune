@@ -24,6 +24,11 @@ type SecretRepo struct {
 	kek     []byte
 	kekErr  error
 
+	// keyGate, when set, is the shared startup verdict on the master key; while
+	// it reports blocked, reads and writes are refused so no caller writes a
+	// secret under a key that cannot be trusted. Deletes do not consult it.
+	keyGate *store.SecretKeyGate
+
 	// secret limits
 	secretLimits store.Limits
 }
@@ -39,11 +44,22 @@ func NewSecretRepo(core store.Store, opts ...SecretOption) *SecretRepo {
 	repo.kekOpts = o.KEKOptions
 	repo.secretLimits = o.SecretLimits
 	repo.kek = o.KEKBytes
+	repo.keyGate = o.KEKGate
 
 	for _, opt := range opts {
 		opt(repo)
 	}
 	return repo
+}
+
+// keyBlocked returns ErrKeyUnusable (wrapping the operator-facing reason) when
+// the startup gate has judged the master key unusable, else nil. Reads and
+// writes call it first; deletes do not, so a lost key can always be cleared.
+func (r *SecretRepo) keyBlocked() error {
+	if reason := r.keyGate.Blocked(); reason != "" {
+		return fmt.Errorf("%w: %s", ErrKeyUnusable, reason)
+	}
+	return nil
 }
 
 func WithSecretLimits(limits store.Limits) SecretOption {
@@ -64,8 +80,20 @@ func WithKEKBytes(key []byte) SecretOption {
 	}
 }
 
+// WithKEKGate sets the shared master-key gate, overriding whatever the store
+// carries. Used at wiring points that build a repo before the store's gate is
+// in place, and by tests that exercise the refusal directly.
+func WithKEKGate(gate *store.SecretKeyGate) SecretOption {
+	return func(r *SecretRepo) {
+		r.keyGate = gate
+	}
+}
+
 // Create using fields on secret (no ref required)
 func (r *SecretRepo) Create(ctx context.Context, s *types.Secret) error {
+	if err := r.keyBlocked(); err != nil {
+		return err
+	}
 	if s == nil || s.Name == "" || s.Namespace == "" {
 		return fmt.Errorf("invalid secret")
 	}
@@ -110,6 +138,9 @@ func (r *SecretRepo) CreateRef(ctx context.Context, ref string, s *types.Secret)
 }
 
 func (r *SecretRepo) Get(ctx context.Context, namespace, name string) (*types.Secret, error) {
+	if err := r.keyBlocked(); err != nil {
+		return nil, err
+	}
 	var stored types.StoredSecret
 	if err := r.base.core.Get(ctx, types.ResourceTypeSecret, namespace, name, &stored); err != nil {
 		return nil, err
@@ -118,11 +149,17 @@ func (r *SecretRepo) Get(ctx context.Context, namespace, name string) (*types.Se
 }
 
 func (r *SecretRepo) Update(ctx context.Context, namespace, name string, s *types.Secret, opts ...store.UpdateOption) error {
-	cur, err := r.Get(ctx, namespace, name)
-	if err != nil {
+	if err := r.keyBlocked(); err != nil {
 		return err
 	}
-	next := cur.Version + 1
+	// Read the stored record for its version and creation time only — no
+	// decrypt — so that with a usable key a secret that the key cannot read
+	// (one written under a different key) can still be replaced wholesale.
+	var stored types.StoredSecret
+	if err := r.base.core.Get(ctx, types.ResourceTypeSecret, namespace, name, &stored); err != nil {
+		return err
+	}
+	next := stored.Version + 1
 	if err := utils.ValidateDNS1123Name(s.Name); err != nil {
 		return fmt.Errorf("secret name validation failed: %w", err)
 	}
@@ -132,7 +169,13 @@ func (r *SecretRepo) Update(ctx context.Context, namespace, name string, s *type
 	if err := r.validateSecretData(s.Data); err != nil {
 		return err
 	}
-	s.CreatedAt = cur.CreatedAt
+	// Keep the stored owner when the caller doesn't set one — owner lives in
+	// plaintext metadata, so this holds even for a record the key can't read,
+	// letting a usable key replace an unreadable secret without losing its owner.
+	if s.OwnedBy == nil {
+		s.OwnedBy = stored.OwnedBy
+	}
+	s.CreatedAt = stored.CreatedAt
 	s.UpdatedAt = time.Now()
 	rec, err := r.encryptSecret(*s, next)
 	if err != nil {
@@ -144,8 +187,29 @@ func (r *SecretRepo) Update(ctx context.Context, namespace, name string, s *type
 // UpdateIf is Update with a precondition on the current secret, checked
 // inside the write's transaction: if the secret changes between the check and
 // the write, the transaction retries on the fresh record. check sees it
-// decrypted, and a check error aborts the write.
+// decrypted, and a check error aborts the write. If the stored record can't be
+// decrypted with the usable key, UpdateIf aborts with ErrUndecryptable — it
+// never hands check a data-less secret, so a check that reads the data can't be
+// fooled into writing back a record that drops it. Owner-only callers that want
+// to replace an unreadable record use UpdateIfOwner.
 func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *types.Secret, check func(current *types.Secret) error, opts ...store.UpdateOption) error {
+	return r.updateIf(ctx, namespace, name, s, check, false, opts...)
+}
+
+// UpdateIfOwner is UpdateIf for callers whose check reads ONLY the plaintext
+// owner. When the stored record can't be decrypted (written under a different
+// key, though the current key is usable), it runs check against metadata — real
+// name/owner/version, no data — so an owner can replace a record this key can't
+// read instead of being stranded. The caller must not read cur.Data: it is
+// empty and cur.Unreadable is set.
+func (r *SecretRepo) UpdateIfOwner(ctx context.Context, namespace, name string, s *types.Secret, check func(current *types.Secret) error, opts ...store.UpdateOption) error {
+	return r.updateIf(ctx, namespace, name, s, check, true, opts...)
+}
+
+func (r *SecretRepo) updateIf(ctx context.Context, namespace, name string, s *types.Secret, check func(current *types.Secret) error, tolerateUnreadable bool, opts ...store.UpdateOption) error {
+	if err := r.keyBlocked(); err != nil {
+		return err
+	}
 	if err := utils.ValidateDNS1123Name(s.Name); err != nil {
 		return fmt.Errorf("secret name validation failed: %w", err)
 	}
@@ -161,7 +225,14 @@ func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *ty
 		entered = true
 		cur, err := r.decryptSecret(stored)
 		if err != nil {
-			return err
+			if !errors.Is(err, ErrUndecryptable) || !tolerateUnreadable {
+				return err
+			}
+			// The usable key (the gate above didn't refuse) can't read this one
+			// record — it was written under a different key — but the owner is
+			// plaintext metadata, so an owner-only check still runs and the owner
+			// can replace it wholesale instead of being stranded.
+			cur = storedSecretMetadata(stored)
 		}
 		if err := check(cur); err != nil {
 			return err
@@ -187,15 +258,32 @@ func (r *SecretRepo) Delete(ctx context.Context, namespace, name string) error {
 }
 
 // DeleteIf deletes the secret only if check accepts it as stored, checked
-// inside the delete's transaction; a check error aborts the delete.
+// inside the delete's transaction; a check error aborts the delete. If the
+// stored record can't be decrypted it aborts with ErrUndecryptable; owner-only
+// callers that want to delete an unreadable record use DeleteIfOwner.
 func (r *SecretRepo) DeleteIf(ctx context.Context, namespace, name string, check func(current *types.Secret) error) error {
+	return r.deleteIf(ctx, namespace, name, check, false)
+}
+
+// DeleteIfOwner is DeleteIf for callers whose check reads ONLY the plaintext
+// owner. A record this key can't read is still deletable off its metadata owner
+// rather than stranded with no way to remove it. The caller must not read
+// cur.Data: it is empty and cur.Unreadable is set.
+func (r *SecretRepo) DeleteIfOwner(ctx context.Context, namespace, name string, check func(current *types.Secret) error) error {
+	return r.deleteIf(ctx, namespace, name, check, true)
+}
+
+func (r *SecretRepo) deleteIf(ctx context.Context, namespace, name string, check func(current *types.Secret) error, tolerateUnreadable bool) error {
 	var stored types.StoredSecret
 	var checkErr error
 	err := r.base.core.DeleteFunc(ctx, types.ResourceTypeSecret, namespace, name, &stored, func() error {
 		cur, err := r.decryptSecret(stored)
 		if err != nil {
-			checkErr = err
-			return err
+			if !errors.Is(err, ErrUndecryptable) || !tolerateUnreadable {
+				checkErr = err
+				return err
+			}
+			cur = storedSecretMetadata(stored)
 		}
 		checkErr = check(cur)
 		return checkErr
@@ -213,6 +301,9 @@ func (r *SecretRepo) DeleteIf(ctx context.Context, namespace, name string, check
 // includes plaintext data for each one — callers must therefore gate access
 // behind the secrets:reveal verb if they expose Data downstream.
 func (r *SecretRepo) ListVersions(ctx context.Context, namespace, name string) ([]*types.Secret, error) {
+	if err := r.keyBlocked(); err != nil {
+		return nil, err
+	}
 	hist, err := r.base.core.GetHistory(ctx, types.ResourceTypeSecret, namespace, name)
 	if err != nil {
 		return nil, err
@@ -225,7 +316,13 @@ func (r *SecretRepo) ListVersions(ctx context.Context, namespace, name string) (
 		}
 		s, err := r.decryptSecret(stored)
 		if err != nil {
-			return nil, err
+			if !errors.Is(err, ErrUndecryptable) {
+				return nil, err
+			}
+			// An older version written under a different key stays listable by
+			// its metadata (no data) — so `secret versions` still works after a
+			// usable key replaces a secret that this key couldn't read.
+			s = storedSecretMetadata(stored)
 		}
 		out = append(out, s)
 	}
@@ -244,14 +341,28 @@ func (r *SecretRepo) ListVersions(ctx context.Context, namespace, name string) (
 // GetVersionN returns a specific historical version of a secret. The version
 // numbers are the monotonically-increasing user-facing integers carried on
 // types.Secret.Version, NOT the opaque store version IDs.
+//
+// The target version is decrypted strictly: unlike ListVersions, which
+// tolerates an unreadable version so `secret versions` can still list it by
+// metadata, a caller that fetches one version wants its data. Rollback and
+// reveal-version both build on this, so an unreadable target returns
+// ErrUndecryptable rather than an empty secret — a rollback onto empty data
+// would silently wipe the secret's current value.
 func (r *SecretRepo) GetVersionN(ctx context.Context, namespace, name string, version int) (*types.Secret, error) {
-	versions, err := r.ListVersions(ctx, namespace, name)
+	if err := r.keyBlocked(); err != nil {
+		return nil, err
+	}
+	hist, err := r.base.core.GetHistory(ctx, types.ResourceTypeSecret, namespace, name)
 	if err != nil {
 		return nil, err
 	}
-	for _, s := range versions {
-		if s.Version == version {
-			return s, nil
+	for _, h := range hist {
+		stored, err := historyToStored(h.Resource)
+		if err != nil {
+			return nil, err
+		}
+		if stored.Version == version {
+			return r.decryptSecret(stored)
 		}
 	}
 	return nil, fmt.Errorf("version %d of secret %s/%s %w", version, namespace, name, store.ErrNotFound)
@@ -261,6 +372,9 @@ func (r *SecretRepo) GetVersionN(ctx context.Context, namespace, name string, ve
 // a NEW version (head+1). The old versions are retained in history. Returns
 // the freshly-written secret on success.
 func (r *SecretRepo) Rollback(ctx context.Context, namespace, name string, toVersion int, opts ...store.UpdateOption) (*types.Secret, error) {
+	if err := r.keyBlocked(); err != nil {
+		return nil, err
+	}
 	prior, err := r.GetVersionN(ctx, namespace, name, toVersion)
 	if err != nil {
 		return nil, err
@@ -309,23 +423,106 @@ func historyToStored(raw interface{}) (types.StoredSecret, error) {
 	return stored, nil
 }
 
+// PartialDecryptError reports that some stored secrets in a List could not be
+// decrypted — typically because they were written under a different master key.
+// List returns the readable secrets, plus a metadata-only entry (no Data) for
+// each unreadable one, alongside this error, so one unreadable secret does not
+// hide the rest. Callers surface the names and continue.
+type PartialDecryptError struct {
+	// Names holds the "namespace/name" of each secret that could not be decrypted.
+	Names []string
+}
+
+func (e *PartialDecryptError) Error() string {
+	return fmt.Sprintf("%d secret(s) could not be decrypted: %v", len(e.Names), e.Names)
+}
+
 func (r *SecretRepo) List(ctx context.Context, namespace string) ([]*types.Secret, error) {
+	// A blocked key must not hide the namespace: list every secret by its
+	// plaintext metadata so the operator can still see and delete them, and
+	// return the blocked reason alongside. Reads of the data itself stay refused
+	// (Get/Reveal), so nothing is read under an untrusted key.
+	blocked := r.keyBlocked()
+
 	var storedList []types.StoredSecret
 	if err := r.base.core.List(ctx, types.ResourceTypeSecret, namespace, &storedList); err != nil {
 		return nil, err
 	}
 	out := make([]*types.Secret, 0, len(storedList))
+	var failed []string
 	for _, rec := range storedList {
+		// A record with no name can't be addressed by a later get or delete, so
+		// skip it rather than emit a nameless entry; name it among the failures.
+		if rec.Name == "" {
+			failed = append(failed, rec.Namespace+"/<malformed record>")
+			continue
+		}
+		if blocked != nil {
+			out = append(out, storedSecretMetadata(rec))
+			continue
+		}
 		s, err := r.decryptSecret(rec)
 		if err != nil {
-			return nil, err
+			// Keep the secret visible by name (metadata is plaintext) rather
+			// than failing the whole list; the caller names the failures.
+			failed = append(failed, rec.Namespace+"/"+rec.Name)
+			out = append(out, storedSecretMetadata(rec))
+			continue
 		}
 		out = append(out, s)
+	}
+	if blocked != nil {
+		return out, blocked
+	}
+	if len(failed) > 0 {
+		return out, &PartialDecryptError{Names: failed}
 	}
 	return out, nil
 }
 
+// ProbeDecryptable reports how the repo's current key fares against every stored
+// secret in every namespace: readable is the count it decrypts, unreadable names
+// ("namespace/name") the rest, total is how many were seen. It drives the startup
+// decision to treat a key as usable (it opens at least one) or wrong (it opens
+// none). It ignores the key gate — it is what the gate's verdict is built from.
+func (r *SecretRepo) ProbeDecryptable(ctx context.Context) (readable int, unreadable []string, total int, err error) {
+	var storedList []types.StoredSecret
+	if err := r.base.core.ListAll(ctx, types.ResourceTypeSecret, &storedList); err != nil {
+		return 0, nil, 0, err
+	}
+	for _, rec := range storedList {
+		if _, derr := r.decryptSecret(rec); derr != nil {
+			unreadable = append(unreadable, rec.Namespace+"/"+rec.Name)
+			continue
+		}
+		readable++
+	}
+	return readable, unreadable, len(storedList), nil
+}
+
+// storedSecretMetadata builds a Secret from the plaintext fields of a stored
+// record, with no Data, for a record that could not be decrypted.
+func storedSecretMetadata(rec types.StoredSecret) *types.Secret {
+	return &types.Secret{
+		Name:       rec.Name,
+		Namespace:  rec.Namespace,
+		Version:    rec.Version,
+		CreatedAt:  rec.CreatedAt,
+		UpdatedAt:  rec.UpdatedAt,
+		Type:       "static",
+		OwnedBy:    rec.OwnedBy,
+		Unreadable: true,
+	}
+}
+
 func (r *SecretRepo) encryptSecret(s types.Secret, version int) (types.StoredSecret, error) {
+	// A metadata-only placeholder (a record this key couldn't decrypt) carries
+	// no data; re-encrypting it would replace the real ciphertext with empty
+	// values. Refuse it here so no write path — a mishandled pre-image, a
+	// copy/adopt/rotation that read then wrote — can quietly wipe a secret.
+	if s.Unreadable {
+		return types.StoredSecret{}, ErrUnreadableWriteback
+	}
 	pt, err := json.Marshal(s.Data)
 	if err != nil {
 		return types.StoredSecret{}, err
@@ -378,7 +575,9 @@ func (r *SecretRepo) decryptSecret(rec types.StoredSecret) (*types.Secret, error
 	}
 	dek, err := kekAEAD.Decrypt(rec.WrappedDEK, []byte(fmt.Sprintf("%s|%s|%d|dek", rec.Namespace, rec.Name, rec.Version)))
 	if err != nil {
-		return nil, err
+		// The DEK is wrapped under the master key; a failure here is the wrong
+		// master key, not a corrupt record, so mark it undecryptable.
+		return nil, fmt.Errorf("%w: %s/%s", ErrUndecryptable, rec.Namespace, rec.Name)
 	}
 	aead, err := crypto.NewAEADCipher(dek)
 	if err != nil {
@@ -386,7 +585,7 @@ func (r *SecretRepo) decryptSecret(rec types.StoredSecret) (*types.Secret, error
 	}
 	pt, err := aead.Decrypt(rec.Ciphertext, []byte(fmt.Sprintf("%s|%s|%d", rec.Namespace, rec.Name, rec.Version)))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %s/%s", ErrUndecryptable, rec.Namespace, rec.Name)
 	}
 	var data map[string]string
 	if err := json.Unmarshal(pt, &data); err != nil {
@@ -404,18 +603,22 @@ func (r *SecretRepo) decryptSecret(rec types.StoredSecret) (*types.Secret, error
 	}, nil
 }
 
-// ensureKEK loads or generates a KEK for secret repo
+// ensureKEK returns the repo's master key, loading it from the configured
+// source once if it was not injected. It never generates a key: runed decides
+// and generates the key at startup and hands it to every repo (WithKEKBytes /
+// the store's KEKBytes), so a repo reaching here with a missing key fails closed
+// rather than minting a fresh one that would strand the stored secrets.
 func (r *SecretRepo) ensureKEK() ([]byte, error) {
 	r.kekOnce.Do(func() {
 		if len(r.kek) == 32 {
-			// already injected via WithKEKBytes
+			// already injected via WithKEKBytes / the store's KEKBytes
 			return
 		}
 		if r.kekOpts == nil {
 			r.kekErr = fmt.Errorf("KEK options not configured in BaseRepo; use WithKEKOptions or WithKEKBytes")
 			return
 		}
-		r.kek, r.kekErr = crypto.LoadOrGenerateKEK(*r.kekOpts)
+		r.kek, r.kekErr = crypto.LoadKEK(*r.kekOpts)
 	})
 	return r.kek, r.kekErr
 }

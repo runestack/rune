@@ -35,12 +35,34 @@ func mustOpenStore(b *boot) *controlPlane {
 		os.Exit(1)
 	}
 
-	stateStore, _, err := openStateStore(logger, appCfg, b.flags.DataDir)
+	// The gate is shared (by pointer) with every SecretRepo built from this
+	// store, so the startup verdict on the master key is enforced the same way
+	// whichever subsystem reads or writes a secret. It is created before the
+	// store opens and decided just below, before any secret is touched.
+	keyGate := &store.SecretKeyGate{}
+	stateStore, _, err := openStateStore(logger, appCfg, b.flags.DataDir, keyGate)
 	if err != nil {
 		logger.Error("Failed to open state store", log.Err(err))
 		os.Exit(1)
 	}
 	closers.push("state-store", func() { stateStore.Close() })
+
+	// Decide once whether the configured master key may be used, before any
+	// subsystem reads a secret. A missing or wrong key does not stop the daemon;
+	// it only blocks secret reads and writes until the key is restored.
+	keyBytes, keyUsable, keyReason := decideSecretKey(b.ctx, stateStore, appCfg, logger)
+	keyGate.Set(keyUsable, keyReason)
+	if keyUsable && len(keyBytes) == 32 {
+		// Hand the key validated (or generated) at startup to every SecretRepo
+		// built from this store, so none re-reads the key file on first use —
+		// which could mint a new key if the file was removed or swapped while
+		// runed ran, stranding the secrets written under it. Set before the
+		// registry bootstrap below creates the first repo.
+		stateStore.SetKEKBytes(keyBytes)
+	}
+	if !keyUsable {
+		logger.Error("Secret master key unavailable — secret reads and writes are blocked until runed is restarted with the key restored", log.Str("reason", keyReason))
+	}
 
 	// Dev-mode storage overlay: when --dev-mode is on, force the
 	// local/local-host drivers into a laptop-friendly layout —
@@ -52,10 +74,17 @@ func mustOpenStore(b *boot) *controlPlane {
 		applyDevModeStorageOverlay(&appCfg.Storage, logger)
 	}
 
-	// Bootstrap and resolve registry secrets into viper before runner init
-	if err := bootstrapAndResolveRegistryAuth(appCfg, stateStore, logger); err != nil {
-		logger.Error("Failed to bootstrap/resolve registry auth", log.Err(err))
-		os.Exit(1)
+	// Bootstrap and resolve registry secrets into viper before runner init.
+	// Registry credentials are secrets, so when the master key is unavailable
+	// they cannot be read or written — log it and start without them rather
+	// than take the whole node down; a pull may fail, but the node still runs.
+	if keyUsable {
+		if err := bootstrapAndResolveRegistryAuth(appCfg, stateStore, logger); err != nil {
+			logger.Error("Failed to bootstrap/resolve registry auth", log.Err(err))
+			os.Exit(1)
+		}
+	} else {
+		logger.Warn("Starting without registry credentials because the secret master key is unavailable", log.Str("reason", keyReason))
 	}
 
 	return &controlPlane{store: stateStore, cfg: appCfg}
@@ -75,7 +104,7 @@ func loadRunefile(logger log.Logger, path string) (*config.Config, error) {
 	return appCfg, nil
 }
 
-func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string) (store.Store, string, error) {
+func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string, keyGate *store.SecretKeyGate) (store.Store, string, error) {
 	storeDir := filepath.Join(dataDirPath, "store")
 	if err := os.MkdirAll(storeDir, 0755); err != nil {
 		return nil, storeDir, fmt.Errorf("create data dir: %w", err)
@@ -87,6 +116,7 @@ func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string
 		Path:                    storeDir,
 		SecretEncryptionEnabled: appCfg.Secret.Encryption.Enabled,
 		KEKOptions:              appCfg.KEKOptions(),
+		KEKGate:                 keyGate,
 		SecretLimits:            appCfg.Secret.Limits,
 		ConfigLimits:            appCfg.ConfigResource.Limits,
 	})

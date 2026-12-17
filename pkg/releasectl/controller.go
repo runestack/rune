@@ -502,12 +502,18 @@ func deepCopy[T any](v *T) *T {
 // a revert restoring a Data-less pre-image would wipe the secret's values.
 func copySecret(s *types.Secret) *types.Secret {
 	out := deepCopy(s)
-	if out != nil && s.Data != nil {
-		data := make(map[string]string, len(s.Data))
-		for k, v := range s.Data {
-			data[k] = v
+	if out != nil {
+		// Unreadable (like Data) is json:"-", so the round-trip drops it; carry
+		// it over so a pre-image captured for a record the key couldn't read is
+		// recognisable and never restored over the cast's value.
+		out.Unreadable = s.Unreadable
+		if s.Data != nil {
+			data := make(map[string]string, len(s.Data))
+			for k, v := range s.Data {
+				data[k] = v
+			}
+			out.Data = data
 		}
-		out.Data = data
 	}
 	return out
 }
@@ -548,7 +554,7 @@ func (a *applier) Apply(ctx context.Context, change release.PlannedChange) error
 		// so a refused write leaves nothing for a revert to put back, and the
 		// pre-image is what the write actually replaced.
 		var before *types.Secret
-		err := a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, s, func(cur *types.Secret) error {
+		err := a.c.secrets.UpdateIfOwner(ctx, ref.Namespace, ref.Name, s, func(cur *types.Secret) error {
 			if err := a.ownerCheck(change)(cur.OwnedBy); err != nil {
 				return err
 			}
@@ -862,7 +868,7 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 		}
 		gone = func(err error) bool { return errors.Is(err, orchestrator.ErrServiceNotFound) }
 	case types.ResourceTypeSecret:
-		err = a.c.secrets.DeleteIf(ctx, ref.Namespace, ref.Name, func(cur *types.Secret) error {
+		err = a.c.secrets.DeleteIfOwner(ctx, ref.Namespace, ref.Name, func(cur *types.Secret) error {
 			return check(cur.OwnedBy)
 		})
 	case types.ResourceTypeConfigmap:
@@ -1115,7 +1121,16 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		if pi.Secret == nil {
 			return fmt.Errorf("pre-image for %s lost", ref.Key())
 		}
-		err := a.c.secrets.UpdateIf(ctx, ref.Namespace, ref.Name, pi.Secret, func(cur *types.Secret) error {
+		if pi.Secret.Unreadable {
+			// The pre-cast secret couldn't be read (written under a different
+			// master key), so only its metadata was captured. Restoring that
+			// would overwrite the cast's value with empty data. Leave the cast's
+			// value in place and report it, as a delete-policy volume does.
+			return fmt.Errorf("secret %s could not be read when the cast replaced it "+
+				"(written under a different master key); its previous value can't be restored, "+
+				"so the cast's value is left in place", ref.Key())
+		}
+		err := a.c.secrets.UpdateIfOwner(ctx, ref.Namespace, ref.Name, pi.Secret, func(cur *types.Secret) error {
 			return a.stillOurs(ref, cur.OwnedBy)
 		})
 		if err == nil || !errors.Is(err, repos.ErrNotFound) {

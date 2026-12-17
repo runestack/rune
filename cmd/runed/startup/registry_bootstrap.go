@@ -2,6 +2,7 @@ package startup
 
 import (
 	"context"
+	"errors"
 	"os"
 
 	"github.com/runestack/rune/internal/config"
@@ -137,6 +138,22 @@ func bootstrapRegistrySecret(fromSecretNS, fromSecretName string, auth config.Do
 	}
 
 	existing, err := secRepo.Get(context.Background(), fromSecretNS, fromSecretName)
+	if errors.Is(err, repos.ErrUndecryptable) {
+		// The secret exists but the current key cannot read it (it was written
+		// under a different key). Re-seed it from config so the registry works
+		// again — an overwrite, not a Create, which would fail as "exists".
+		if auth.Immutable || auth.Manage == "ignore" {
+			logger.Warn("Registry secret exists but cannot be read with the current master key; leaving it unchanged", log.Str("ref", fromSecretName))
+			return nil
+		}
+		s := &types.Secret{Name: fromSecretName, Namespace: fromSecretNS, Data: data, Type: "static"}
+		if uerr := secRepo.Update(context.Background(), fromSecretNS, fromSecretName, s); uerr != nil {
+			logger.Error("Failed to re-seed unreadable registry secret", log.Str("ref", fromSecretName), log.Err(uerr))
+			return uerr
+		}
+		logger.Info("Re-seeded registry secret that could not be read with the current master key", log.Str("ref", fromSecretName))
+		return nil
+	}
 	if err != nil {
 		// create
 		s := &types.Secret{Name: fromSecretName, Namespace: fromSecretNS, Data: data, Type: "static"}
@@ -166,6 +183,13 @@ func bootstrapRegistrySecret(fromSecretNS, fromSecretName string, auth config.Do
 // resolveRegistrySecret fetches a registry secret and populates the auth map with appropriate credentials
 func resolveRegistrySecret(fromSecretNS, fromSecretName string, secRepo *repos.SecretRepo, logger log.Logger, auth map[string]any) error {
 	s, err := secRepo.Get(context.Background(), fromSecretNS, fromSecretName)
+	if errors.Is(err, repos.ErrUndecryptable) {
+		// Unreadable under the current key: skip this registry's credentials
+		// rather than fail the node. A pull from it may fail until the key that
+		// wrote the secret is restored, or the secret is re-seeded.
+		logger.Warn("Registry secret cannot be read with the current master key; starting without its credentials", log.Str("ref", fromSecretName))
+		return nil
+	}
 	if err != nil {
 		logger.Error("Failed to fetch registry secret", log.Str("ref", fromSecretName), log.Err(err))
 		return err

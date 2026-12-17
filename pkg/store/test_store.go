@@ -90,6 +90,9 @@ func (s *TestStore) Close() error {
 // GetOpts returns test store options
 func (s *TestStore) GetOpts() StoreOptions { return s.opts }
 
+// SetKEKBytes sets the master key handed to SecretRepos built from this store.
+func (s *TestStore) SetKEKBytes(key []byte) { s.opts.KEKBytes = append([]byte(nil), key...) }
+
 func (s *TestStore) CreateResource(ctx context.Context, resourceType types.ResourceType, resource interface{}) error {
 	// Special case for Namespace resources
 	if resourceType == types.ResourceTypeNamespace {

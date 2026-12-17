@@ -2,6 +2,7 @@ package crypto
 
 import (
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -160,5 +161,47 @@ func TestLoadOrGenerateKEK_MissingRequiredFields(t *testing.T) {
 	_, err = LoadOrGenerateKEK(KEKOptions{Source: KEKSourceEnv})
 	if err == nil {
 		t.Fatal("expected error with missing env var")
+	}
+}
+
+// LoadKEK never generates, and reports ErrKEKMissing (not a decode error) when
+// the source holds no key — so callers can tell "no key yet" from "bad key".
+func TestLoadKEK_FileMissing_ErrKEKMissing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nope.b64")
+	if _, err := LoadKEK(KEKOptions{Source: KEKSourceFile, FilePath: path}); !errors.Is(err, ErrKEKMissing) {
+		t.Fatalf("missing file: err=%v, want ErrKEKMissing", err)
+	}
+}
+
+func TestLoadKEK_EnvEmpty_ErrKEKMissing(t *testing.T) {
+	t.Setenv("RUNE_MASTER_KEY", "")
+	if _, err := LoadKEK(KEKOptions{Source: KEKSourceEnv, EnvVar: "RUNE_MASTER_KEY"}); !errors.Is(err, ErrKEKMissing) {
+		t.Fatalf("empty env: err=%v, want ErrKEKMissing", err)
+	}
+}
+
+func TestLoadKEK_CorruptFile_NotMissing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kek.b64")
+	if err := os.WriteFile(path, []byte("not-base64-!!!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadKEK(KEKOptions{Source: KEKSourceFile, FilePath: path})
+	if err == nil {
+		t.Fatal("corrupt key must error")
+	}
+	if errors.Is(err, ErrKEKMissing) {
+		t.Fatalf("corrupt key must not be reported as missing: %v", err)
+	}
+}
+
+func TestLoadKEK_ValidFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kek.b64")
+	k := make([]byte, 32)
+	if err := os.WriteFile(path, []byte(base64.StdEncoding.EncodeToString(k)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadKEK(KEKOptions{Source: KEKSourceFile, FilePath: path})
+	if err != nil || len(got) != 32 {
+		t.Fatalf("valid file: got %d bytes, err=%v", len(got), err)
 	}
 }

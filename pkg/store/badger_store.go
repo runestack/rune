@@ -71,6 +71,10 @@ func (s *BadgerStore) Open(path string) error {
 // GetOpts returns the configured store options
 func (s *BadgerStore) GetOpts() StoreOptions { return s.opts }
 
+// SetKEKBytes sets the master key handed to SecretRepos built from this store.
+// Startup-only (before serving); not synchronized against concurrent GetOpts.
+func (s *BadgerStore) SetKEKBytes(key []byte) { s.opts.KEKBytes = append([]byte(nil), key...) }
+
 // DB returns the underlying *badger.DB. Intended for in-process
 // subsystems (notably pkg/store/orderedlog) that need to share the
 // same Badger instance for atomic writes against reserved key
