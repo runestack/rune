@@ -141,8 +141,8 @@ func TestDiskGuard_BackgroundWritesWait(t *testing.T) {
 	diskWaitInterval = time.Millisecond
 	var free atomic.Uint64
 	s := OpenTestBadgerStore(t, &free)
-	ctx, cancel := context.WithCancel(WaitForDisk(context.Background()))
-	create := func(name string) chan error {
+	ctx, cancel := WithCancelWaitingForDisk(context.Background())
+	create := func(ctx context.Context, name string) chan error {
 		done := make(chan error, 1)
 		go func() {
 			done <- s.Create(ctx, types.ResourceTypeConfigmap, "default", name, &types.Configmap{Name: name, Namespace: "default"})
@@ -150,7 +150,7 @@ func TestDiskGuard_BackgroundWritesWait(t *testing.T) {
 		return done
 	}
 
-	done := create("a")
+	done := create(ctx, "a")
 	select {
 	case err := <-done:
 		t.Fatalf("did not wait: %v", err)
@@ -160,11 +160,18 @@ func TestDiskGuard_BackgroundWritesWait(t *testing.T) {
 	require.NoError(t, <-done)
 
 	free.Store(0)
-	done = create("b")
+	done = create(ctx, "b")
+	uncancelled := create(context.WithoutCancel(ctx), "c")
 	cancel() // runed is stopping
 	err := <-done
 	require.ErrorIs(t, err, ErrDiskSpace)
 	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case err := <-uncancelled:
+		require.ErrorIs(t, err, ErrDiskSpace)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a write with context.WithoutCancel keeps runed from stopping")
+	}
 }
 
 func TestDiskGuard_StartAndStop(t *testing.T) {

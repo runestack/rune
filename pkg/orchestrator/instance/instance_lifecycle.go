@@ -266,9 +266,8 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Run init steps before the main container is created (RUNE-121).
 	// On failure this sets instance.Status=Failed and returns an error.
 	if err := c.runInitSteps(ctx, serviceRunner, service, instance); err != nil {
-		wrapped := fmt.Errorf("init steps failed: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
-		return wrapped
+		c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
+		return err
 	}
 
 	// Update instance with pending status
@@ -720,6 +719,11 @@ func (c *Controller) TryDeleteInstance(ctx context.Context, instance *types.Inst
 // keepIfRunning, it also does if the container could be neither stopped nor
 // removed, and the instance stays Terminating then.
 func (c *Controller) RetireInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error {
+	// Once runed is stopping, it gets no answer about any container and takes
+	// them all for broken.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	end, ok := c.teardowns.beginAlone(instance.ID)
 	if !ok {
 		return ErrInstanceKept

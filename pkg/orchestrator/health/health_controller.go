@@ -138,7 +138,7 @@ func (c *healthController) Start(ctx context.Context) error {
 
 	// Create a context with cancel for all background operations
 	c.ctxMu.Lock()
-	c.ctx, c.cancel = context.WithCancel(store.WaitForDisk(ctx))
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
 	c.ctxMu.Unlock()
 
 	return nil

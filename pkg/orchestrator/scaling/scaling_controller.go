@@ -50,7 +50,7 @@ func (c *scalingController) Start(ctx context.Context) error {
 	c.logger.Info("Starting scaling controller")
 
 	// Create context with cancel for all operations
-	c.ctx, c.cancel = context.WithCancel(store.WaitForDisk(ctx))
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
 
 	// Start watching scaling operations
 	operationWatchCh, err := c.store.Watch(c.ctx, types.ResourceTypeScalingOperation, "")

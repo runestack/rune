@@ -29,17 +29,19 @@ type CastPayloads struct {
 // (RUNESET_STATEFUL_RELEASES.md): list, get, history, diff (Plan), uninstall
 // (DeleteRelease), and rollback.
 type ReleaseClient struct {
-	client *Client
-	logger log.Logger
-	svc    generated.ReleaseServiceClient
+	client  *Client
+	logger  log.Logger
+	svc     generated.ReleaseServiceClient
+	volumes generated.VolumeServiceClient
 }
 
 // NewReleaseClient creates a new release client.
 func NewReleaseClient(client *Client) *ReleaseClient {
 	return &ReleaseClient{
-		client: client,
-		logger: client.logger.WithComponent("release-client"),
-		svc:    generated.NewReleaseServiceClient(client.conn),
+		client:  client,
+		logger:  client.logger.WithComponent("release-client"),
+		svc:     generated.NewReleaseServiceClient(client.conn),
+		volumes: generated.NewVolumeServiceClient(client.conn),
 	}
 }
 
@@ -430,6 +432,11 @@ func payloadsToProto(p CastPayloads) *generated.RenderedPayloads {
 
 // DeleteRelease uninstalls a release (soft by default; purge to forget — D4).
 func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge bool) error {
+	if keepVolumes {
+		if err := c.checkVolumesKept(namespace, name, purge); err != nil {
+			return err
+		}
+	}
 	req := &generated.DeleteReleaseRequest{
 		Name:        name,
 		Namespace:   namespace,
@@ -449,6 +456,36 @@ func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge
 		return fmt.Errorf("API error: %s", resp.Message)
 	}
 	return nil
+}
+
+// checkVolumesKept refuses what the server does too, as an older one doesn't.
+func (c *ReleaseClient) checkVolumesKept(namespace, name string, purge bool) error {
+	ctx, cancel := c.client.Context()
+	defer cancel()
+	resp, err := c.svc.GetRelease(ctx, &generated.GetReleaseRequest{Name: name, Namespace: namespace})
+	if err != nil {
+		return fmt.Errorf("%w: %w", types.ErrVolumesNotKept, convertGRPCError("look up the release", err))
+	}
+	rel, err := protoToRelease(resp.GetRelease())
+	if err != nil {
+		return fmt.Errorf("%w: read the release: %w", types.ErrVolumesNotKept, err)
+	}
+	var all []*types.Volume
+	seen := map[string]bool{}
+	for _, ref := range rel.Owns {
+		if ref.ResourceType != types.ResourceTypeService || seen[ref.Namespace] {
+			continue
+		}
+		seen[ref.Namespace] = true
+		vols, err := c.volumes.ListVolumes(ctx, &generated.ListVolumesRequest{Namespace: ref.Namespace})
+		if err != nil {
+			return fmt.Errorf("%w: %w", types.ErrVolumesNotKept, convertGRPCError("list the volumes", err))
+		}
+		for _, v := range vols.GetVolumes() {
+			all = append(all, &types.Volume{Namespace: v.GetNamespace(), Name: v.GetName(), OwnerService: v.GetOwnerService(), ReclaimPolicy: types.ReclaimPolicy(v.GetReclaimPolicy())})
+		}
+	}
+	return types.CheckVolumesKept(rel, purge, all)
 }
 
 // Rollback rolls a release forward to a prior revision. The server currently

@@ -123,6 +123,11 @@ func TestVolumeController_RestoreWritesItsHandle(t *testing.T) {
 		Name: "snap1", Namespace: "default", Phase: types.SnapshotPhaseReady, Driver: name, Handle: "s1",
 	}))
 
+	// An init step left something where the snapshot's data now goes.
+	handle := "/restored/" + name
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolumeInit, "", unfinishedInitName(handle), &unfinishedInit{
+		Handle: handle, Initializing: map[string]types.VolumeInit{"default/db": {Dirs: map[string]types.DirInit{".": {}}}}}))
+
 	vol := &types.Volume{
 		ID: "v-restore", Name: "restored", Namespace: "default", StorageClassName: "sc-restore",
 		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
@@ -132,7 +137,10 @@ func TestVolumeController_RestoreWritesItsHandle(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return loadVolume(t, ts, "default", "restored").Status == types.VolumeStatusAvailable
 	}, 3*time.Second, 10*time.Millisecond)
-	assert.Equal(t, "/restored/"+name, loadVolume(t, ts, "default", "restored").Handle)
+	got := loadVolume(t, ts, "default", "restored")
+	assert.Equal(t, handle, got.Handle)
+	assert.Empty(t, got.Initializing)
+	require.Error(t, ts.Get(ctx, types.ResourceTypeVolumeInit, "", unfinishedInitName(handle), &unfinishedInit{}))
 }
 
 // The #336 path end to end: reconcile reads the volume, Provision runs for a

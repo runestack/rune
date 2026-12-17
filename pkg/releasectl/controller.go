@@ -150,13 +150,16 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 
 // Cast runs a full reconcile for the given spec + rendered payloads. A
 // successful cast's plan carries notes for updates the running state will
-// not pick up; they are read before anything is applied. A failed cast
+// not pick up, which are read before anything is applied, and for init steps
+// that Rune skipped to protect a volume's data. A failed cast
 // gets none: its plan goes back to a caller who may just have been denied,
 // and the notes describe stored state.
 func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
 	notes := c.serviceNotes(ctx, p)
+	started := time.Now()
 	rel, plan, err := c.cast(ctx, spec, p)
 	if err == nil {
+		c.addSkippedInitSteps(ctx, notes, p, started)
 		annotatePlan(plan, notes)
 	}
 	return rel, plan, err
@@ -277,7 +280,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	live := &liveLookup{c: c}
 
 	if !spec.Detach {
-		ctx, cancel := context.WithDeadline(store.WaitForDisk(ctx), hold.Started.Add(c.castTimeout))
+		ctx, cancel := context.WithDeadline(store.WaitForDisk(ctx, nil), hold.Started.Add(c.castTimeout))
 		defer cancel()
 		return release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 	}
@@ -299,7 +302,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// payload set, so mark the detached apply as an already-admitted system
 	// write rather than letting the orchestrator gate deny it for having no
 	// subject. The deadline counts from the cast's start, as the lock's does.
-	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(context.Background())), hold.Started.Add(c.castTimeout))
+	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(context.Background(), nil)), hold.Started.Add(c.castTimeout))
 	unlockOnReturn = false
 	// The caller gets a copy: Execute keeps writing the record it holds.
 	pending := deepCopy(prep.Release)

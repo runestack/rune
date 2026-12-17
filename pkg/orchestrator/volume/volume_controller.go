@@ -198,7 +198,7 @@ func NewController(opts Options) (Controller, error) {
 // ---------------------------------------------------------------------------
 
 func (c *volumeController) Start(ctx context.Context) error {
-	c.ctx, c.cancel = context.WithCancel(store.WaitForDisk(ctx))
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
 	if err := c.seedBuiltInStorageClasses(ctx); err != nil {
 		// Seeding failure must not prevent the controller from starting:
 		// the watch loop is the source of truth and the operator can recover
@@ -402,6 +402,10 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 			return c.handleProvisionFail(ctx, vol, err)
 		}
 		vol.Handle = string(handle)
+		// The snapshot's data has replaced whatever init steps left there.
+		if _, err := c.takeUnfinishedInit(ctx, vol); err != nil {
+			return c.handleProvisionFail(ctx, vol, err)
+		}
 		c.clearRetry(volumeKey(vol.Namespace, vol.Name))
 		return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle)
 	}
@@ -432,13 +436,16 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	}
 
 	vol.Handle = string(handle)
+	if vol.Initializing, err = c.takeUnfinishedInit(ctx, vol); err != nil {
+		return c.handleProvisionFail(ctx, vol, err)
+	}
 	// Snapshot the merged driver parameters onto the Volume so that
 	// reclaim Delete / agent Detach / agent Unmount have something to
 	// consult even if the StorageClass is deleted before its volumes.
 	// Stores a copy so subsequent mutations to `merged` don't leak.
 	vol.DriverParameters = copyStringMap(merged)
 	c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-	if err := c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters); err != nil {
+	if err := c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters, withInitializing); err != nil {
 		// Only the log knows about the disk now.
 		c.logger.Error("Created a volume but could not record it",
 			log.Str("volume", volumeKey(vol.Namespace, vol.Name)), log.Str("handle", vol.Handle), log.Err(err))
@@ -617,6 +624,7 @@ func (c *volumeController) handleDeleted(ctx context.Context, vol *types.Volume)
 		// Never provisioned — nothing to clean up.
 		return nil
 	}
+	c.keepUnfinishedInit(ctx, vol)
 	switch vol.ReclaimPolicy {
 	case types.ReclaimPolicyRetain, "":
 		c.logger.Info("Retaining volume handle on delete",
@@ -1110,6 +1118,8 @@ func (c *volumeController) driverFor(name string) (driver.Driver, error) {
 type provisioned func(stored, vol *types.Volume)
 
 func withHandle(stored, vol *types.Volume) { stored.Handle = vol.Handle }
+
+func withInitializing(stored, vol *types.Volume) { stored.Initializing = vol.Initializing }
 
 func withDriverParameters(stored, vol *types.Volume) {
 	stored.DriverParameters = vol.DriverParameters

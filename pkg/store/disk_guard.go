@@ -45,8 +45,18 @@ type waitForDiskKey struct{}
 // controller that has just started a container or created a disk must not lose
 // the record of it. Never use it where runed starts, or a full disk would keep
 // it from coming up, nor while holding a lock that others need.
-func WaitForDisk(ctx context.Context) context.Context {
-	return context.WithValue(ctx, waitForDiskKey{}, true)
+//
+// The wait ends with ctx, and also with stop if that isn't nil: some writes
+// use context.WithoutCancel, and they must not keep runed from stopping.
+func WaitForDisk(ctx context.Context, stop <-chan struct{}) context.Context {
+	return context.WithValue(ctx, waitForDiskKey{}, stop)
+}
+
+// WithCancelWaitingForDisk is context.WithCancel for a controller whose writes
+// wait for free space. Its cancel ends every wait.
+func WithCancelWaitingForDisk(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	return WaitForDisk(ctx, ctx.Done()), cancel
 }
 
 // DiskLevel is how close the store's disk is to being full.
@@ -198,7 +208,11 @@ func (g *DiskGuard) CheckWrite() error {
 // from WaitForDisk.
 func (g *DiskGuard) AwaitWrite(ctx context.Context) error {
 	err := g.CheckWrite()
-	if err == nil || ctx.Value(waitForDiskKey{}) == nil {
+	if err == nil {
+		return nil
+	}
+	stop, wait := ctx.Value(waitForDiskKey{}).(<-chan struct{})
+	if !wait {
 		return err
 	}
 	t := time.NewTicker(diskWaitInterval)
@@ -207,6 +221,8 @@ func (g *DiskGuard) AwaitWrite(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return errors.Join(err, ctx.Err())
+		case <-stop:
+			return errors.Join(err, context.Canceled)
 		case <-t.C:
 			if err = g.CheckWrite(); err == nil {
 				return nil

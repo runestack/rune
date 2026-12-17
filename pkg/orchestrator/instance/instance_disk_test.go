@@ -53,7 +53,7 @@ func TestCreateInstance_IsRecordedOnceThereIsSpaceAgain(t *testing.T) {
 	var free atomic.Uint64
 	free.Store(2000)
 	st := store.OpenTestBadgerStore(t, &free)
-	ctx := store.WaitForDisk(context.Background())
+	ctx := store.WaitForDisk(context.Background(), nil)
 	service := &types.Service{ID: "web", Name: "web", Namespace: "default", Image: "nginx", Scale: 1, Runtime: types.RuntimeTypeContainer}
 	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", service))
 	rm := manager.NewTestRunnerManager(nil)

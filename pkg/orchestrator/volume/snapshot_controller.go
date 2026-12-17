@@ -69,7 +69,7 @@ func NewSnapshotController(opts SnapshotOptions) (SnapshotController, error) {
 }
 
 func (c *snapshotController) Start(ctx context.Context) error {
-	c.ctx, c.cancel = context.WithCancel(store.WaitForDisk(ctx))
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
 	watchCh, err := c.store.Watch(c.ctx, types.ResourceTypeSnapshot, "")
 	if err != nil {
 		return fmt.Errorf("snapshot controller: watch: %w", err)
