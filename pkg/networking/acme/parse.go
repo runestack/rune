@@ -9,25 +9,29 @@ import (
 	"time"
 )
 
-// parseFirstCertNotAfter walks the PEM blocks in p, decoding the
-// first CERTIFICATE block and returning its NotAfter. Any other
-// block types are skipped. Returns errNoCert if no certificate is
-// found.
+// parseFirstCertNotAfter returns the NotAfter of the first certificate in p.
 func parseFirstCertNotAfter(p []byte) (time.Time, error) {
+	c, err := parseFirstCert(p)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return c.NotAfter, nil
+}
+
+// parseFirstCert walks the PEM blocks in p and parses the first CERTIFICATE
+// block. Any other block types are skipped. Returns errNoCert if no
+// certificate is found.
+func parseFirstCert(p []byte) (*x509.Certificate, error) {
 	rest := p
 	for {
 		var blk *pem.Block
 		blk, rest = pem.Decode(rest)
 		if blk == nil {
-			return time.Time{}, errNoCert
+			return nil, errNoCert
 		}
 		if blk.Type != "CERTIFICATE" {
 			continue
 		}
-		c, err := x509.ParseCertificate(blk.Bytes)
-		if err != nil {
-			return time.Time{}, err
-		}
-		return c.NotAfter, nil
+		return x509.ParseCertificate(blk.Bytes)
 	}
 }

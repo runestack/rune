@@ -11,7 +11,6 @@ package ingressctl
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"net"
 	"strconv"
@@ -38,8 +37,9 @@ type Config struct {
 	// answer ingress.UpstreamResolver lookups. Required.
 	Cache *dataplane.Cache
 	// ACME is the optional certificate orchestrator. When non-nil,
-	// the controller submits a Request for every service whose
-	// Expose.TLS asks for ACME on each reconcile.
+	// the controller submits a Request on each reconcile for every
+	// service whose Expose.TLS asks for ACME, on hosts where no manual
+	// cert is used instead.
 	ACME *acme.Orchestrator
 	// Secrets, when set, lets the controller resolve `tls.mode:
 	// manual` exposes by reading the named Secret and pushing its
@@ -82,11 +82,8 @@ type Controller struct {
 	// hitting the store per request. Rebuilt every ReconcilePeriod.
 	svcSnapshot map[string]*types.Service
 
-	// manualPairs holds, per host and source secret, the secret last
-	// handled, so a pass does PEM work and writes only when it changes.
-	// Keying by source keeps services that share a host from overwriting
-	// each other's cert every pass.
-	manualPairs map[string]map[string]manualPair
+	// tls holds what decides each host's cert. Only reconcile uses it.
+	tls tlsState
 
 	// clientCAPushed is the (host, caSecret-version) last pushed to the
 	// ClientCAs registry, so a CA rotation re-pushes but steady state
@@ -104,15 +101,6 @@ type Controller struct {
 	// suppressed until ManualLogRepeat has elapsed (or the next
 	// successful push clears the entry).
 	manualLogged map[string]time.Time
-}
-
-// manualPair identifies a source secret's contents. createdAt tells a
-// secret deleted and created again from the one before it, since its version
-// starts over. err is why its cert and key were refused, or nil.
-type manualPair struct {
-	version   int
-	createdAt int64
-	err       error
 }
 
 // ManualLogRepeat is how often we re-emit "still failing" warnings
@@ -133,7 +121,7 @@ func New(cfg Config) *Controller {
 	return &Controller{
 		cfg:            cfg,
 		lastHosts:      map[string]struct{}{},
-		manualPairs:    map[string]map[string]manualPair{},
+		tls:            newTLSState(),
 		manualLogged:   map[string]time.Time{},
 		svcSnapshot:    map[string]*types.Service{},
 		clientCAPushed: map[string]int{},
@@ -258,7 +246,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 	routes := make([]ingress.Route, 0)
 	hosts := make(map[string]struct{})
 	clientCAHosts := make(map[string]struct{})
-	c.pruneManualPairs(svcs)
+	var routed []*types.Service
 	for i := range svcs {
 		s := &svcs[i]
 		if s.Expose == nil || s.Expose.Host == "" {
@@ -278,20 +266,13 @@ func (c *Controller) reconcile(ctx context.Context) {
 			RequireClientCert: s.Expose.ClientCert != nil && s.Expose.ClientCert.CASecret != "",
 		})
 		hosts[s.Expose.Host] = struct{}{}
-		if c.cfg.ACME != nil && s.Expose.TLS.IsACME() {
-			c.cfg.ACME.Submit(acme.Request{
-				Namespace: s.Namespace,
-				Name:      s.Name,
-				Host:      s.Expose.Host,
-			})
-		} else if usesManualTLS(s) {
-			c.applyManualTLS(ctx, s)
-		}
+		routed = append(routed, s)
 		if s.Expose.ClientCert != nil && s.Expose.ClientCert.CASecret != "" {
 			c.applyClientCert(ctx, s)
 			clientCAHosts[s.Expose.Host] = struct{}{}
 		}
 	}
+	c.syncTLS(ctx, routed)
 	c.cfg.Router.Apply(routes)
 	c.pruneClientCAs(clientCAHosts)
 
@@ -305,155 +286,6 @@ func (c *Controller) reconcile(ctx context.Context) {
 		c.cfg.Logger.Info("ingress routes applied",
 			log.Int("count", len(routes)),
 			log.Any("hosts", keys(hosts)))
-	}
-}
-
-// applyManualTLS loads the Secret referenced by Expose.TLS.Secret and
-// pushes its tls.crt / tls.key into the cert store. A secret already handled
-// for the host is skipped until it changes, so the steady state does no PEM
-// work or writes every 2 s.
-//
-// Expose.TLS.Secret accepts the three canonical resource-ref shapes
-// (see types.ParseResourceRefWithDefaults): bare name, ns/name
-// shorthand, FQDN secret ref. Non-secret types are rejected.
-//
-// Quiet on missing wiring (Secrets / Certs nil): the ingress route
-// is still applied so HTTP works; TLS handshakes will surface "no
-// cert for host" until the operator notices the missing secret. The
-// API-server validator is responsible for catching obvious cast-time
-// shapes (mode: manual + empty Secret).
-func (c *Controller) applyManualTLS(ctx context.Context, s *types.Service) {
-	if c.cfg.Secrets == nil || c.cfg.Certs == nil {
-		return
-	}
-	host := s.Expose.Host
-
-	ref, refErr := types.ParseResourceRefWithDefaults(s.Expose.TLS.Secret, types.ResourceTypeSecret, s.Namespace)
-	if refErr != nil {
-		c.warnManualOnce(host, "ref-parse", "manual TLS: secret ref parse failed",
-			log.Str("host", host),
-			log.Str("namespace", s.Namespace),
-			log.Str("secret", s.Expose.TLS.Secret),
-			log.Err(refErr))
-		return
-	}
-	if ref.Type != types.ResourceTypeSecret {
-		c.warnManualOnce(host, "ref-not-secret", "manual TLS: ref is not a secret",
-			log.Str("host", host),
-			log.Str("namespace", s.Namespace),
-			log.Str("secret", s.Expose.TLS.Secret),
-			log.Str("refType", string(ref.Type)))
-		return
-	}
-	source := ref.Namespace + "/" + ref.Name
-	secret, err := c.cfg.Secrets.Get(ctx, ref.Namespace, ref.Name)
-	if err != nil {
-		c.warnManualOnce(host, "secret-lookup", "manual TLS: secret lookup failed",
-			log.Str("host", host),
-			log.Str("namespace", s.Namespace),
-			log.Str("secret", ref.Namespace+"/"+ref.Name),
-			log.Err(err))
-		return
-	}
-	cert := secret.Data["tls.crt"]
-	key := secret.Data["tls.key"]
-	if cert == "" || key == "" {
-		c.warnManualOnce(host, "missing-keys", "manual TLS: secret missing tls.crt/tls.key data keys",
-			log.Str("host", host),
-			log.Str("namespace", s.Namespace),
-			log.Str("secret", ref.Namespace+"/"+ref.Name))
-		return
-	}
-
-	pair := manualPair{version: secret.Version, createdAt: secret.CreatedAt.UnixNano()}
-	c.mu.RLock()
-	prev, known := c.manualPairs[host][source]
-	c.mu.RUnlock()
-	known = known && prev.version == pair.version && prev.createdAt == pair.createdAt
-	if known && prev.err == nil {
-		return
-	}
-	if known {
-		pair = prev
-	} else {
-		// Set stores before it loads, so a pair that does not load must not
-		// reach it: it would replace the cert being served.
-		_, pair.err = tls.X509KeyPair([]byte(cert), []byte(key))
-		c.mu.Lock()
-		if c.manualPairs[host] == nil {
-			c.manualPairs[host] = map[string]manualPair{}
-		}
-		c.manualPairs[host][source] = pair
-		delete(c.manualLogged, host+"::bad-pair:"+source) // report each bad version at once
-		c.mu.Unlock()
-	}
-	if pair.err != nil {
-		c.warnManualOnce(host, "bad-pair:"+source,
-			"manual TLS: secret's tls.crt and tls.key do not load as a pair; not stored, the host keeps any cert it had",
-			log.Str("host", host),
-			log.Str("namespace", s.Namespace),
-			log.Str("secret", source),
-			log.Int("secretVersion", secret.Version),
-			log.Err(pair.err))
-		return
-	}
-
-	if err := c.cfg.Certs.Set(ctx, host, []byte(cert), []byte(key)); err != nil {
-		c.warnManualOnce(host, "cert-set", "manual TLS: cert store Set failed",
-			log.Str("host", host),
-			log.Str("namespace", s.Namespace),
-			log.Str("secret", ref.Namespace+"/"+ref.Name),
-			log.Err(err))
-		// Forget the version so the next tick retries, but not that the host
-		// uses this secret: its earlier cert may be the one stored, which
-		// pruneManualPairs must know if the service goes away.
-		c.mu.Lock()
-		c.manualPairs[host][source] = manualPair{}
-		c.mu.Unlock()
-		return
-	}
-	// On success: clear any prior warn-dedup entries for this host so
-	// the next failure (if there is one) logs immediately again, and
-	// emit the success line (which is always logged — it's rare).
-	c.clearManualWarns(host)
-	c.cfg.Logger.Info("manual TLS: cert loaded from secret",
-		log.Str("host", host),
-		log.Str("namespace", s.Namespace),
-		log.Str("secret", ref.Namespace+"/"+ref.Name),
-		log.Int("secretVersion", secret.Version))
-}
-
-// usesManualTLS reports whether s serves a cert from a secret it names.
-func usesManualTLS(s *types.Service) bool {
-	return s.Expose != nil && s.Expose.TLS != nil &&
-		s.Expose.TLS.Mode == types.ExposeTLSModeManual && s.Expose.TLS.Secret != ""
-}
-
-// pruneManualPairs forgets every secret of a host that stopped using one of
-// them. A secret the host returns to is then stored again, as is one whose
-// cert the dropped secret had replaced.
-func (c *Controller) pruneManualPairs(svcs []types.Service) {
-	type use struct{ host, source string }
-	used := make(map[use]struct{})
-	for i := range svcs {
-		s := &svcs[i]
-		if !usesManualTLS(s) {
-			continue
-		}
-		// applyManualTLS warns about a ref that does not parse.
-		if ref, err := types.ParseResourceRefWithDefaults(s.Expose.TLS.Secret, types.ResourceTypeSecret, s.Namespace); err == nil {
-			used[use{s.Expose.Host, ref.Namespace + "/" + ref.Name}] = struct{}{}
-		}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for host, pairs := range c.manualPairs {
-		for source := range pairs {
-			if _, ok := used[use{host, source}]; !ok {
-				delete(c.manualPairs, host)
-				break
-			}
-		}
 	}
 }
 
