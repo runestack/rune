@@ -167,16 +167,23 @@ func (r *Reconciler) Start(ctx context.Context) error {
 		// Continue despite error as this will be retried by the ticker
 	}
 
+	// Stopping many leftover containers takes minutes. The API, ingress and
+	// dataplane open only after Start returns, and services that failed to
+	// start are tried again by the resync, so neither waits for it.
+	swept := make(chan struct{})
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer close(swept)
+		r.runHousekeeping(r.ctx)
+	}()
+
 	// Start the periodic resync: re-enqueue every service (safety net for
 	// anything event-driven flow missed) and run the cross-service sweeps.
 	r.ticker = time.NewTicker(r.reconcileInterval)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-
-		// Not in Start: the API, ingress and dataplane open only after it
-		// returns, and stopping many leftover containers takes minutes.
-		r.runHousekeeping(r.ctx)
 
 		// Track the last time we ran garbage collection
 		// Initially run after 5 minutes to ensure system is stable
@@ -201,6 +208,12 @@ func (r *Reconciler) Start(ctx context.Context) error {
 				// Re-enqueue all services for reconciliation
 				if err := r.enqueueAllServices(r.ctx); err != nil {
 					r.logger.Error("Resync enqueue failed", log.Err(err))
+				}
+
+				select {
+				case <-swept:
+				default:
+					continue // the first sweep is still running
 				}
 
 				// Runner-orphan sweep (runtime drift). Deleted-service cleanup

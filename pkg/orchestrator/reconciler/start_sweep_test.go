@@ -26,8 +26,9 @@ func (l leftovers) CollectRunningInstances(context.Context) (map[string]*instanc
 	return l.running, nil, nil
 }
 
-// Nothing on the node answers before Start returns, so leftover containers
-// must not hold it up, and neither must they hold up Stop.
+// Nothing on the node answers before Start returns, and a service that failed
+// to start is tried again by the resync. So leftover containers must hold up
+// neither, nor Stop.
 func TestStart_DoesNotWaitForLeftoverContainers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
@@ -46,7 +47,7 @@ func TestStart_DoesNotWaitForLeftoverContainers(t *testing.T) {
 			begun.Add(1)
 			select {
 			case <-ctx.Done():
-			case <-time.After(10 * time.Second):
+			case <-time.After(20 * time.Second):
 				done.Add(1)
 			}
 			return ctx.Err()
@@ -57,7 +58,10 @@ func TestStart_DoesNotWaitForLeftoverContainers(t *testing.T) {
 		require.NoError(t, r.Start(ctx))
 		assert.Zero(t, time.Since(began))
 
-		time.Sleep(15 * time.Second)
+		time.Sleep(time.Second)
+		queued := r.queue.Stats().Adds
+		time.Sleep(34 * time.Second) // past the first resync
+		assert.Greater(t, r.queue.Stats().Adds, queued, "no resync")
 		assert.EqualValues(t, 1, done.Load())
 		stopping := time.Now()
 		r.Stop()
