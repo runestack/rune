@@ -46,6 +46,11 @@ func (r Result) Contains(needle string) bool {
 	return r.StdoutContains(needle) || r.StderrContains(needle)
 }
 
+// Count is how often needle occurs in both streams.
+func (r Result) Count(needle string) int {
+	return strings.Count(r.Stdout, needle) + strings.Count(r.Stderr, needle)
+}
+
 // String renders the invocation for failure messages.
 func (r Result) String() string {
 	return fmt.Sprintf("rune %s (exit %d)\n--- stdout ---\n%s\n--- stderr ---\n%s",

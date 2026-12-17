@@ -254,10 +254,16 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		rel, appliedPlan, e = rcl.Cast(spec, payloads, timeout)
 		return e
 	}
+	watched := func(show func(func(io.Writer))) error {
+		if opts.detach {
+			return apply()
+		}
+		return watchCrashes(apiClient, payloads.Services, show, apply)
+	}
 	if opts.outputJSON {
-		err = apply()
+		err = watched(func(print func(io.Writer)) { print(os.Stderr) })
 	} else {
-		err = runWithSpinner(applyLabel, apply)
+		err = runWithSpinner(applyLabel, watched)
 	}
 	if err != nil {
 		if errors.Is(err, client.ErrDetachWouldPrune) {

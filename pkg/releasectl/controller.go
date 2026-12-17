@@ -1188,7 +1188,11 @@ func (a *applier) Verify(ctx context.Context, refs []types.OwnerRef) error {
 			}
 			// At scale 0 it can only be about instances on their way out.
 			if st.Status == types.ServiceStatusFailed && st.DesiredInstances > 0 {
-				return fmt.Errorf("service %s entered Failed during release verify", r.Key())
+				reason := ""
+				if svc, err := a.c.orch.GetService(ctx, r.Namespace, r.Name); err == nil && svc.StatusMessage != "" {
+					reason = ": " + svc.StatusMessage
+				}
+				return fmt.Errorf("service %s entered Failed during release verify%s", r.Key(), reason)
 			}
 			if !verified(st) {
 				allReady = false

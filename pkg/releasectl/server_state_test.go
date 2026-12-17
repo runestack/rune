@@ -399,12 +399,14 @@ func TestVerify_ReportsAServiceThatEnteredFailed(t *testing.T) {
 
 	svc := stateService("STABLE-ID", "nginx:1", 1)
 	svc.Status = types.ServiceStatusFailed
+	svc.StatusMessage = "no such image"
 	require.NoError(t, c.orch.CreateService(ctx, svc))
 
 	a := &applier{c: c}
 	err := a.Verify(ctx, []types.OwnerRef{svcRef("default", "web")})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Failed")
+	assert.Contains(t, err.Error(), ": no such image")
 }
 
 func TestVerify_PassesOnARunningService(t *testing.T) {
