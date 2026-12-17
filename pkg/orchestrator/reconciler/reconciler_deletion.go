@@ -211,35 +211,15 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		return fmt.Errorf("failed to list volumes in %q: %w", service.Namespace, err)
 	}
 
-	// Instance names whose BoundClaim we must release (instance-cleanup already
-	// removed the instance records, but a volume row may still point at one).
-	instanceNames := make(map[string]struct{})
-	var instances []types.Instance
-	if err := r.store.List(ctx, types.ResourceTypeInstance, service.Namespace, &instances); err == nil {
-		for i := range instances {
-			if instances[i].ServiceName == service.Name {
-				instanceNames[service.Namespace+"/"+instances[i].Name] = struct{}{}
-			}
-		}
-	}
-
-	// Every other service's instances, in every namespace: one may share
-	// one of these volumes, and unbinding it would unmount it under them.
-	var all, others []types.Instance
-	if err := r.store.ListAll(ctx, types.ResourceTypeInstance, &all); err != nil {
-		return fmt.Errorf("failed to list instances to check volume users: %w", err)
-	}
-	for _, in := range all {
-		if in.ServiceName != service.Name || types.NS(in.Namespace) != types.NS(service.Namespace) {
-			others = append(others, in)
-		}
+	claims, others, err := r.volumeUsersFor(ctx, service)
+	if err != nil {
+		return err
 	}
 
 	var pass volumeCleanupPass
 	for i := range vols {
 		v := &vols[i]
-		_, claimed := instanceNames[v.BoundClaim]
-		if claimed || v.OwnerService == owner {
+		if claims[v.BoundClaim] || v.OwnerService == owner {
 			if stop, err := r.cleanupServiceVolume(ctx, service, v, keep, others, &pass); stop || err != nil {
 				return err
 			}
@@ -265,6 +245,26 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		return fmt.Errorf("owned volume cleanup incomplete for %s: %w", owner, errors.Join(pass.errs...))
 	}
 	return nil
+}
+
+// volumeUsersFor returns the claims of service's own instances, which a volume
+// may still point at although they are gone, and every other instance, in every
+// namespace: one may share a volume, and unbinding it would unmount it under
+// that instance.
+func (r *Reconciler) volumeUsersFor(ctx context.Context, service *types.Service) (claims map[string]bool, others []types.Instance, err error) {
+	var all []types.Instance
+	if err := r.store.ListAll(ctx, types.ResourceTypeInstance, &all); err != nil {
+		return nil, nil, fmt.Errorf("failed to list instances to check volume users: %w", err)
+	}
+	claims = map[string]bool{}
+	for _, in := range all {
+		if in.ServiceName == service.Name && types.NS(in.Namespace) == types.NS(service.Namespace) {
+			claims[service.Namespace+"/"+in.Name] = true
+		} else {
+			others = append(others, in)
+		}
+	}
+	return claims, others, nil
 }
 
 // volumeCleanupPass is what one pass over a service's volumes did and met.
@@ -325,12 +325,18 @@ func (r *Reconciler) cleanupServiceVolume(ctx context.Context, service *types.Se
 	if !owned || v.Kept != nil {
 		return false, nil
 	}
+	return r.deleteOwnedVolume(ctx, service, v, pass)
+}
+
+// deleteOwnedVolume deletes v once the service records that its volumes go. It
+// returns stop if the teardown was lifted before that.
+func (r *Reconciler) deleteOwnedVolume(ctx context.Context, service *types.Service, v *types.Volume, pass *volumeCleanupPass) (stop bool, err error) {
 	if !pass.mayDelete {
 		if pass.mayDelete, err = r.beginDeletingVolumes(ctx, service); err != nil || !pass.mayDelete {
 			return true, err
 		}
 	}
-	gone, err := r.deleteOwnedVolume(ctx, v)
+	gone, err := r.deleteVolumeOf(ctx, v)
 	if err != nil {
 		pass.errs = append(pass.errs, fmt.Errorf("delete owned volume %s: %w", v.Name, err))
 		return false, nil
@@ -359,9 +365,9 @@ func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume) error {
 	return nil
 }
 
-// deleteOwnedVolume deletes v, unless it is kept on purpose or was detached from
+// deleteVolumeOf deletes v, unless it is kept on purpose or was detached from
 // its service. Both can happen while the service is torn down.
-func (r *Reconciler) deleteOwnedVolume(ctx context.Context, v *types.Volume) (gone bool, err error) {
+func (r *Reconciler) deleteVolumeOf(ctx context.Context, v *types.Volume) (gone bool, err error) {
 	var stored types.Volume
 	err = r.store.DeleteFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
 		gone = stored.Kept == nil && stored.MadeBy(v.OwnerService)

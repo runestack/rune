@@ -315,8 +315,6 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 		preserve   bool
 		noTemplate bool
 		noHandle   bool
-		kept       bool
-		declared   bool
 		refused    string
 	}{
 		{name: "still on instances", teardown: onInstances, policy: types.ReclaimPolicyDelete},
@@ -333,9 +331,6 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 		{name: "server preserves local volumes", gone: true, policy: types.ReclaimPolicyDelete, preserve: true},
 		{name: "preserve is for local volumes only", gone: true, policy: types.ReclaimPolicyDelete, preserve: true, driver: "gce-pd", refused: "reclaimPolicy: delete"},
 		{name: "template dropped, so volumes stay", gone: true, policy: types.ReclaimPolicyDelete, noTemplate: true},
-		{name: "kept on purpose, gone", gone: true, policy: types.ReclaimPolicyDelete, kept: true},
-		{name: "kept on purpose, from a snapshot, gone", gone: true, policy: types.ReclaimPolicyRetain, snapshot: "default/old", kept: true},
-		{name: "declared by a release, gone", gone: true, policy: types.ReclaimPolicyDelete, declared: true},
 		{name: "never provisioned", gone: true, policy: types.ReclaimPolicyDelete, noHandle: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -360,12 +355,6 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 				ReclaimPolicy: tc.policy, OwnerService: "default/web", Handle: "/vols/web"}
 			if tc.noHandle {
 				vol.Handle = ""
-			}
-			if tc.kept {
-				vol.Keep(time.Now())
-			}
-			if tc.declared {
-				vol.OwnedBy = &types.OwnedBy{Release: "vols", Namespace: "default"}
 			}
 			require.NoError(t, c.volumes.Create(ctx, vol))
 			// Another service's volume says nothing about this one.
@@ -392,6 +381,30 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 			live := getErr == nil && after.Metadata.DeletionTimestamp == nil && !after.Metadata.DeletingVolumes
 			assert.Equal(t, tc.refused == "", live)
 		})
+	}
+}
+
+// The service finds these again, record and data.
+func TestDataLoss_LeavesOutVolumesThatStay(t *testing.T) {
+	for name, change := range map[string]func(*types.Volume){
+		"kept":     func(v *types.Volume) { v.Keep(time.Now()) },
+		"declared": func(v *types.Volume) { v.OwnedBy = &types.OwnedBy{Release: "vols", Namespace: "default"} },
+	} {
+		for _, snapshot := range []string{"", "default/old"} {
+			c, _ := newTestController(t)
+			ctx := context.Background()
+			svc := stateService("ID", "nginx:1", 1)
+			svc.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{StorageClassName: "disk", Size: "1Gi",
+				Parameters: map[string]string{types.RestoreFromSnapshotParam: snapshot}}}}
+			require.NoError(t, c.orch.CreateService(ctx, svc))
+			vol := &types.Volume{Name: "data-web-0", Namespace: "default", StorageClassName: "disk", Size: "1Gi",
+				ReclaimPolicy: types.ReclaimPolicyDelete, OwnerService: "default/web", Handle: "/vols/web"}
+			change(vol)
+			require.NoError(t, c.volumes.Create(ctx, vol))
+			why, err := c.dataLoss(ctx, svcRef("default", "web"))
+			require.NoError(t, err)
+			assert.Empty(t, why, "%s, snapshot %q", name, snapshot)
+		}
 	}
 }
 
