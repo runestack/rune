@@ -309,7 +309,13 @@ type Release struct {
 	// without disclosing it. Rollback uses it to decide whether it needs to call
 	// RevealReleaseValues at all, so rolling back a values-free release does not
 	// require releases:reveal.
-	HasValues     bool `protobuf:"varint,14,opt,name=has_values,json=hasValues,proto3" json:"has_values,omitempty"`
+	HasValues bool `protobuf:"varint,14,opt,name=has_values,json=hasValues,proto3" json:"has_values,omitempty"`
+	// rollback_of is the revision this one restored, or 0 if it isn't a rollback.
+	// Without it the next rollback would return to the version this one left.
+	RollbackOf int32 `protobuf:"varint,15,opt,name=rollback_of,json=rollbackOf,proto3" json:"rollback_of,omitempty"`
+	// pending_prune is what an unfinished cast still had to remove. The next cast
+	// or uninstall does.
+	PendingPrune  []*OwnerRef `protobuf:"bytes,16,rep,name=pending_prune,json=pendingPrune,proto3" json:"pending_prune,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -435,6 +441,20 @@ func (x *Release) GetHasValues() bool {
 	return false
 }
 
+func (x *Release) GetRollbackOf() int32 {
+	if x != nil {
+		return x.RollbackOf
+	}
+	return 0
+}
+
+func (x *Release) GetPendingPrune() []*OwnerRef {
+	if x != nil {
+		return x.PendingPrune
+	}
+	return nil
+}
+
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()
 // ("type/namespace/name"). Each is a JSON-encoded rendered resource so the
 // proto need not mirror every workload type field-for-field.
@@ -517,11 +537,12 @@ type ReleaseSpec struct {
 	Manifest       *RunesetManifest       `protobuf:"bytes,4,opt,name=manifest,proto3" json:"manifest,omitempty"`
 	ValuesJson     string                 `protobuf:"bytes,5,opt,name=values_json,json=valuesJson,proto3" json:"values_json,omitempty"`
 	RenderedDigest string                 `protobuf:"bytes,6,opt,name=rendered_digest,json=renderedDigest,proto3" json:"rendered_digest,omitempty"`
-	Resources      []*OwnerRef            `protobuf:"bytes,7,rep,name=resources,proto3" json:"resources,omitempty"` // desired resource refs
-	Adopt          bool                   `protobuf:"varint,8,opt,name=adopt,proto3" json:"adopt,omitempty"`        // take over unmanaged / foreign-owned resources
-	Detach         bool                   `protobuf:"varint,9,opt,name=detach,proto3" json:"detach,omitempty"`      // create/update-only async completion (C3)
-	Payloads       *RenderedPayloads      `protobuf:"bytes,10,opt,name=payloads,proto3" json:"payloads,omitempty"`  // populated for Cast; ignored by Plan
-	Atomic         bool                   `protobuf:"varint,11,opt,name=atomic,proto3" json:"atomic,omitempty"`     // roll back this revision's changes on failure (D3)
+	Resources      []*OwnerRef            `protobuf:"bytes,7,rep,name=resources,proto3" json:"resources,omitempty"`                       // desired resource refs
+	Adopt          bool                   `protobuf:"varint,8,opt,name=adopt,proto3" json:"adopt,omitempty"`                              // take over unmanaged / foreign-owned resources
+	Detach         bool                   `protobuf:"varint,9,opt,name=detach,proto3" json:"detach,omitempty"`                            // create/update-only async completion (C3)
+	Payloads       *RenderedPayloads      `protobuf:"bytes,10,opt,name=payloads,proto3" json:"payloads,omitempty"`                        // populated for Cast; ignored by Plan
+	Atomic         bool                   `protobuf:"varint,11,opt,name=atomic,proto3" json:"atomic,omitempty"`                           // roll back this revision's changes on failure (D3)
+	RollbackOf     int32                  `protobuf:"varint,12,opt,name=rollback_of,json=rollbackOf,proto3" json:"rollback_of,omitempty"` // the revision this cast restores, if it is a rollback
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -631,6 +652,13 @@ func (x *ReleaseSpec) GetAtomic() bool {
 		return x.Atomic
 	}
 	return false
+}
+
+func (x *ReleaseSpec) GetRollbackOf() int32 {
+	if x != nil {
+		return x.RollbackOf
+	}
+	return 0
 }
 
 // PlannedChange pairs a resource ref with its planned action and, when the
@@ -1562,7 +1590,7 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x12\x1c\n" +
 	"\tnamespace\x18\x04 \x01(\tR\tnamespace\x12#\n" +
-	"\rdefaults_json\x18\x05 \x01(\tR\fdefaultsJson\"\xdc\x03\n" +
+	"\rdefaults_json\x18\x05 \x01(\tR\fdefaultsJson\"\xb6\x04\n" +
 	"\aRelease\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
@@ -1582,7 +1610,10 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\r \x01(\tR\tupdatedAt\x12\x1d\n" +
 	"\n" +
-	"has_values\x18\x0e \x01(\bR\thasValuesJ\x04\b\b\x10\tR\vvalues_json\"\x9e\x04\n" +
+	"has_values\x18\x0e \x01(\bR\thasValues\x12\x1f\n" +
+	"\vrollback_of\x18\x0f \x01(\x05R\n" +
+	"rollbackOf\x127\n" +
+	"\rpending_prune\x18\x10 \x03(\v2\x12.rune.api.OwnerRefR\fpendingPruneJ\x04\b\b\x10\tR\vvalues_json\"\x9e\x04\n" +
 	"\x10RenderedPayloads\x12D\n" +
 	"\bservices\x18\x01 \x03(\v2(.rune.api.RenderedPayloads.ServicesEntryR\bservices\x12A\n" +
 	"\asecrets\x18\x02 \x03(\v2'.rune.api.RenderedPayloads.SecretsEntryR\asecrets\x12J\n" +
@@ -1601,7 +1632,7 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
 	"\fVolumesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa1\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc2\x03\n" +
 	"\vReleaseSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12/\n" +
@@ -1615,7 +1646,9 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x06detach\x18\t \x01(\bR\x06detach\x126\n" +
 	"\bpayloads\x18\n" +
 	" \x01(\v2\x1a.rune.api.RenderedPayloadsR\bpayloads\x12\x16\n" +
-	"\x06atomic\x18\v \x01(\bR\x06atomic\"\x9e\x01\n" +
+	"\x06atomic\x18\v \x01(\bR\x06atomic\x12\x1f\n" +
+	"\vrollback_of\x18\f \x01(\x05R\n" +
+	"rollbackOf\"\x9e\x01\n" +
 	"\rPlannedChange\x12$\n" +
 	"\x03ref\x18\x01 \x01(\v2\x12.rune.api.OwnerRefR\x03ref\x12(\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x10.rune.api.ActionR\x06action\x12'\n" +
@@ -1739,52 +1772,53 @@ var file_pkg_api_proto_release_proto_depIdxs = []int32{
 	3,  // 1: rune.api.Release.manifest:type_name -> rune.api.RunesetManifest
 	1,  // 2: rune.api.Release.owns:type_name -> rune.api.OwnerRef
 	1,  // 3: rune.api.Release.references:type_name -> rune.api.OwnerRef
-	23, // 4: rune.api.RenderedPayloads.services:type_name -> rune.api.RenderedPayloads.ServicesEntry
-	24, // 5: rune.api.RenderedPayloads.secrets:type_name -> rune.api.RenderedPayloads.SecretsEntry
-	25, // 6: rune.api.RenderedPayloads.configmaps:type_name -> rune.api.RenderedPayloads.ConfigmapsEntry
-	26, // 7: rune.api.RenderedPayloads.volumes:type_name -> rune.api.RenderedPayloads.VolumesEntry
-	2,  // 8: rune.api.ReleaseSpec.source:type_name -> rune.api.ReleaseSource
-	3,  // 9: rune.api.ReleaseSpec.manifest:type_name -> rune.api.RunesetManifest
-	1,  // 10: rune.api.ReleaseSpec.resources:type_name -> rune.api.OwnerRef
-	5,  // 11: rune.api.ReleaseSpec.payloads:type_name -> rune.api.RenderedPayloads
-	1,  // 12: rune.api.PlannedChange.ref:type_name -> rune.api.OwnerRef
-	0,  // 13: rune.api.PlannedChange.action:type_name -> rune.api.Action
-	7,  // 14: rune.api.Plan.changes:type_name -> rune.api.PlannedChange
-	6,  // 15: rune.api.CastRequest.spec:type_name -> rune.api.ReleaseSpec
-	4,  // 16: rune.api.CastResponse.release:type_name -> rune.api.Release
-	8,  // 17: rune.api.CastResponse.plan:type_name -> rune.api.Plan
-	27, // 18: rune.api.CastResponse.status:type_name -> rune.api.Status
-	6,  // 19: rune.api.PlanRequest.spec:type_name -> rune.api.ReleaseSpec
-	8,  // 20: rune.api.PlanResponse.plan:type_name -> rune.api.Plan
-	27, // 21: rune.api.PlanResponse.status:type_name -> rune.api.Status
-	4,  // 22: rune.api.ListReleasesResponse.releases:type_name -> rune.api.Release
-	27, // 23: rune.api.ListReleasesResponse.status:type_name -> rune.api.Status
-	4,  // 24: rune.api.ReleaseResponse.release:type_name -> rune.api.Release
-	27, // 25: rune.api.ReleaseResponse.status:type_name -> rune.api.Status
-	4,  // 26: rune.api.HistoryResponse.revisions:type_name -> rune.api.Release
-	27, // 27: rune.api.HistoryResponse.status:type_name -> rune.api.Status
-	27, // 28: rune.api.RevealReleaseValuesResponse.status:type_name -> rune.api.Status
-	9,  // 29: rune.api.ReleaseService.Cast:input_type -> rune.api.CastRequest
-	11, // 30: rune.api.ReleaseService.Plan:input_type -> rune.api.PlanRequest
-	13, // 31: rune.api.ReleaseService.ListReleases:input_type -> rune.api.ListReleasesRequest
-	15, // 32: rune.api.ReleaseService.GetRelease:input_type -> rune.api.GetReleaseRequest
-	17, // 33: rune.api.ReleaseService.History:input_type -> rune.api.HistoryRequest
-	19, // 34: rune.api.ReleaseService.DeleteRelease:input_type -> rune.api.DeleteReleaseRequest
-	22, // 35: rune.api.ReleaseService.Rollback:input_type -> rune.api.RollbackReleaseRequest
-	20, // 36: rune.api.ReleaseService.RevealReleaseValues:input_type -> rune.api.RevealReleaseValuesRequest
-	10, // 37: rune.api.ReleaseService.Cast:output_type -> rune.api.CastResponse
-	12, // 38: rune.api.ReleaseService.Plan:output_type -> rune.api.PlanResponse
-	14, // 39: rune.api.ReleaseService.ListReleases:output_type -> rune.api.ListReleasesResponse
-	16, // 40: rune.api.ReleaseService.GetRelease:output_type -> rune.api.ReleaseResponse
-	18, // 41: rune.api.ReleaseService.History:output_type -> rune.api.HistoryResponse
-	27, // 42: rune.api.ReleaseService.DeleteRelease:output_type -> rune.api.Status
-	16, // 43: rune.api.ReleaseService.Rollback:output_type -> rune.api.ReleaseResponse
-	21, // 44: rune.api.ReleaseService.RevealReleaseValues:output_type -> rune.api.RevealReleaseValuesResponse
-	37, // [37:45] is the sub-list for method output_type
-	29, // [29:37] is the sub-list for method input_type
-	29, // [29:29] is the sub-list for extension type_name
-	29, // [29:29] is the sub-list for extension extendee
-	0,  // [0:29] is the sub-list for field type_name
+	1,  // 4: rune.api.Release.pending_prune:type_name -> rune.api.OwnerRef
+	23, // 5: rune.api.RenderedPayloads.services:type_name -> rune.api.RenderedPayloads.ServicesEntry
+	24, // 6: rune.api.RenderedPayloads.secrets:type_name -> rune.api.RenderedPayloads.SecretsEntry
+	25, // 7: rune.api.RenderedPayloads.configmaps:type_name -> rune.api.RenderedPayloads.ConfigmapsEntry
+	26, // 8: rune.api.RenderedPayloads.volumes:type_name -> rune.api.RenderedPayloads.VolumesEntry
+	2,  // 9: rune.api.ReleaseSpec.source:type_name -> rune.api.ReleaseSource
+	3,  // 10: rune.api.ReleaseSpec.manifest:type_name -> rune.api.RunesetManifest
+	1,  // 11: rune.api.ReleaseSpec.resources:type_name -> rune.api.OwnerRef
+	5,  // 12: rune.api.ReleaseSpec.payloads:type_name -> rune.api.RenderedPayloads
+	1,  // 13: rune.api.PlannedChange.ref:type_name -> rune.api.OwnerRef
+	0,  // 14: rune.api.PlannedChange.action:type_name -> rune.api.Action
+	7,  // 15: rune.api.Plan.changes:type_name -> rune.api.PlannedChange
+	6,  // 16: rune.api.CastRequest.spec:type_name -> rune.api.ReleaseSpec
+	4,  // 17: rune.api.CastResponse.release:type_name -> rune.api.Release
+	8,  // 18: rune.api.CastResponse.plan:type_name -> rune.api.Plan
+	27, // 19: rune.api.CastResponse.status:type_name -> rune.api.Status
+	6,  // 20: rune.api.PlanRequest.spec:type_name -> rune.api.ReleaseSpec
+	8,  // 21: rune.api.PlanResponse.plan:type_name -> rune.api.Plan
+	27, // 22: rune.api.PlanResponse.status:type_name -> rune.api.Status
+	4,  // 23: rune.api.ListReleasesResponse.releases:type_name -> rune.api.Release
+	27, // 24: rune.api.ListReleasesResponse.status:type_name -> rune.api.Status
+	4,  // 25: rune.api.ReleaseResponse.release:type_name -> rune.api.Release
+	27, // 26: rune.api.ReleaseResponse.status:type_name -> rune.api.Status
+	4,  // 27: rune.api.HistoryResponse.revisions:type_name -> rune.api.Release
+	27, // 28: rune.api.HistoryResponse.status:type_name -> rune.api.Status
+	27, // 29: rune.api.RevealReleaseValuesResponse.status:type_name -> rune.api.Status
+	9,  // 30: rune.api.ReleaseService.Cast:input_type -> rune.api.CastRequest
+	11, // 31: rune.api.ReleaseService.Plan:input_type -> rune.api.PlanRequest
+	13, // 32: rune.api.ReleaseService.ListReleases:input_type -> rune.api.ListReleasesRequest
+	15, // 33: rune.api.ReleaseService.GetRelease:input_type -> rune.api.GetReleaseRequest
+	17, // 34: rune.api.ReleaseService.History:input_type -> rune.api.HistoryRequest
+	19, // 35: rune.api.ReleaseService.DeleteRelease:input_type -> rune.api.DeleteReleaseRequest
+	22, // 36: rune.api.ReleaseService.Rollback:input_type -> rune.api.RollbackReleaseRequest
+	20, // 37: rune.api.ReleaseService.RevealReleaseValues:input_type -> rune.api.RevealReleaseValuesRequest
+	10, // 38: rune.api.ReleaseService.Cast:output_type -> rune.api.CastResponse
+	12, // 39: rune.api.ReleaseService.Plan:output_type -> rune.api.PlanResponse
+	14, // 40: rune.api.ReleaseService.ListReleases:output_type -> rune.api.ListReleasesResponse
+	16, // 41: rune.api.ReleaseService.GetRelease:output_type -> rune.api.ReleaseResponse
+	18, // 42: rune.api.ReleaseService.History:output_type -> rune.api.HistoryResponse
+	27, // 43: rune.api.ReleaseService.DeleteRelease:output_type -> rune.api.Status
+	16, // 44: rune.api.ReleaseService.Rollback:output_type -> rune.api.ReleaseResponse
+	21, // 45: rune.api.ReleaseService.RevealReleaseValues:output_type -> rune.api.RevealReleaseValuesResponse
+	38, // [38:46] is the sub-list for method output_type
+	30, // [30:38] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_pkg_api_proto_release_proto_init() }

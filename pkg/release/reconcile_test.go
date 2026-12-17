@@ -572,7 +572,9 @@ func TestReconcile_AnUnfinishedCastStillOwnsWhatItHadToPrune(t *testing.T) {
 				_, err = prep.Execute(ctx, &tc.applier)
 				require.Error(t, err)
 			}
-			require.ElementsMatch(t, []types.OwnerRef{a, b, c}, recs.rels["default/rel"].Owns)
+			rec := recs.rels["default/rel"]
+			require.Equal(t, []types.OwnerRef{a}, rec.Owns)
+			require.ElementsMatch(t, []types.OwnerRef{b, c}, rec.PendingPrune)
 
 			// The next cast finishes the prunes, and only then lets go.
 			spec.Atomic = false
@@ -581,6 +583,58 @@ func TestReconcile_AnUnfinishedCastStillOwnsWhatItHadToPrune(t *testing.T) {
 			require.NoError(t, err)
 			require.ElementsMatch(t, []types.OwnerRef{b, c}, next.pruned)
 			require.Equal(t, []types.OwnerRef{a}, rel.Owns)
+			require.Empty(t, rel.PendingPrune)
 		})
+	}
+}
+
+// A rollback compares what it renders with the record saved when the cast
+// started, so a resource that the cast drops must not be in Owns there.
+func TestPrepare_RecordsOnlyWhatTheRevisionDeploys(t *testing.T) {
+	a, b := svcRef("default", "a"), svcRef("default", "b")
+	recs := newFakeRecords()
+	recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 1,
+		Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b}}
+	ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default"}}
+	spec := ReleaseSpec{Name: "rel", Namespace: "default", Resources: desired(a)}
+
+	prep, err := Prepare(context.Background(), spec, recs, fakeLive{a.Key(): ours, b.Key(): ours}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := prep.Plan.Counts()[ActionPrune]; n != 1 {
+		t.Fatalf("plan prunes %d resources, want b pruned", n)
+	}
+	if got := recs.rels["default/rel"]; got.Revision != 2 || len(got.Owns) != 1 || got.Owns[0] != a {
+		t.Errorf("revision %d records %v, want revision 2 with only %v", got.Revision, got.Owns, a)
+	}
+}
+
+// A cast that prunes nothing new still carries what earlier ones left, also
+// when its atomic rollback puts the record back.
+func TestReconcile_PendingPrunesCarryOver(t *testing.T) {
+	a, b, c := svcRef("default", "a"), svcRef("default", "b"), svcRef("default", "c")
+	ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default"}}
+	live := fakeLive{a.Key(): ours, b.Key(): ours, c.Key(): ours}
+	for _, atomic := range []bool{false, true} {
+		recs := newFakeRecords()
+		recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 2,
+			Status: types.ReleaseStatusFailed, Owns: []types.OwnerRef{a}, PendingPrune: []types.OwnerRef{b, c}}
+		spec := ReleaseSpec{Name: "rel", Namespace: "default", Atomic: atomic}
+
+		spec.Resources = desired(a)
+		_, _, err := Reconcile(context.Background(), spec, recs, live, &fakeApplier{failVerify: true}, nil)
+		require.Error(t, err)
+		require.Equal(t, []types.OwnerRef{a}, recs.rels["default/rel"].Owns)
+		require.ElementsMatch(t, []types.OwnerRef{b, c}, recs.rels["default/rel"].PendingPrune)
+
+		// One that the next cast wants again isn't pruned.
+		spec.Resources = desired(a, b)
+		next := &fakeApplier{}
+		rel, _, err := Reconcile(context.Background(), spec, recs, live, next, nil)
+		require.NoError(t, err)
+		require.Equal(t, []types.OwnerRef{c}, next.pruned)
+		require.ElementsMatch(t, []types.OwnerRef{a, b}, rel.Owns)
+		require.Empty(t, rel.PendingPrune)
 	}
 }

@@ -156,11 +156,44 @@ func (c *ReleaseClient) RevealValues(namespace, name string, revision int) (map[
 	if vj == "" {
 		return nil, nil
 	}
+	return decodeValues(vj)
+}
+
+// decodeValues keeps whole numbers as integers. As floats, large ones would
+// render in a template as 1e+06, not as they did when the revision was cast.
+func decodeValues(valuesJSON string) (map[string]interface{}, error) {
+	dec := json.NewDecoder(strings.NewReader(valuesJSON))
+	dec.UseNumber()
 	var values map[string]interface{}
-	if err := json.Unmarshal([]byte(vj), &values); err != nil {
+	if err := dec.Decode(&values); err != nil {
 		return nil, fmt.Errorf("decode release values: %w", err)
 	}
+	for k, v := range values {
+		values[k] = plainNumbers(v)
+	}
 	return values, nil
+}
+
+func plainNumbers(v interface{}) interface{} {
+	switch t := v.(type) {
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return i
+		}
+		if f, err := t.Float64(); err == nil {
+			return f
+		}
+		return t.String()
+	case map[string]interface{}:
+		for k, e := range t {
+			t[k] = plainNumbers(e)
+		}
+	case []interface{}:
+		for i, e := range t {
+			t[i] = plainNumbers(e)
+		}
+	}
+	return v
 }
 
 // Diff computes the reconcile plan for a release without applying it. Today the
@@ -265,6 +298,7 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		Source:         sourceToProto(spec.Source),
 		Manifest:       manifestToProto(spec.Manifest),
 		RenderedDigest: spec.RenderedDigest,
+		RollbackOf:     int32(spec.RollbackOf), //nolint:gosec // revision is a small monotonic counter
 		Adopt:          spec.Options.Adopt,
 		Detach:         spec.Detach,
 		Atomic:         spec.Atomic,
@@ -394,6 +428,7 @@ func protoToRelease(p *generated.Release) (*types.Release, error) {
 		Status:         types.ReleaseStatus(p.GetStatus()),
 		Revision:       int(p.GetRevision()),
 		RenderedDigest: p.GetRenderedDigest(),
+		RollbackOf:     int(p.GetRollbackOf()),
 	}
 	if src := p.GetSource(); src != nil {
 		rel.Source = types.ReleaseSource{
@@ -417,6 +452,9 @@ func protoToRelease(p *generated.Release) (*types.Release, error) {
 	rel.HasValues = p.GetHasValues()
 	for _, ref := range p.GetOwns() {
 		rel.Owns = append(rel.Owns, protoToOwnerRef(ref))
+	}
+	for _, ref := range p.GetPendingPrune() {
+		rel.PendingPrune = append(rel.PendingPrune, protoToOwnerRef(ref))
 	}
 	for _, ref := range p.GetReferences() {
 		rel.References = append(rel.References, protoToOwnerRef(ref))

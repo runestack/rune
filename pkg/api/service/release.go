@@ -261,6 +261,7 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 		Namespace:      p.GetNamespace(),
 		Source:         protoToSource(p.GetSource()),
 		RenderedDigest: p.GetRenderedDigest(),
+		RollbackOf:     int(p.GetRollbackOf()),
 		Options:        release.Options{Adopt: p.GetAdopt()},
 		Detach:         p.GetDetach(),
 		Atomic:         p.GetAtomic(),
@@ -397,12 +398,16 @@ func toProtoRelease(r *types.Release) *generated.Release {
 		Source:         toProtoSource(r.Source),
 		Manifest:       toProtoManifest(r.Manifest),
 		RenderedDigest: r.RenderedDigest,
+		RollbackOf:     int32(r.RollbackOf), //nolint:gosec // revision is a small monotonic counter
 		CreatedAt:      r.CreatedAt.Format(time.RFC3339),
 		UpdatedAt:      r.UpdatedAt.Format(time.RFC3339),
 	}
 	out.HasValues = len(r.Values) > 0
 	for _, ref := range r.Owns {
 		out.Owns = append(out.Owns, toProtoOwnerRef(ref))
+	}
+	for _, ref := range r.PendingPrune {
+		out.PendingPrune = append(out.PendingPrune, toProtoOwnerRef(ref))
 	}
 	for _, ref := range r.References {
 		out.References = append(out.References, toProtoOwnerRef(ref))

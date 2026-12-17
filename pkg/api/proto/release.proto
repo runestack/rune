@@ -67,6 +67,12 @@ message Release {
   // RevealReleaseValues at all, so rolling back a values-free release does not
   // require releases:reveal.
   bool has_values = 14;
+  // rollback_of is the revision this one restored, or 0 if it isn't a rollback.
+  // Without it the next rollback would return to the version this one left.
+  int32 rollback_of = 15;
+  // pending_prune is what an unfinished cast still had to remove. The next cast
+  // or uninstall does.
+  repeated OwnerRef pending_prune = 16;
 }
 
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()
@@ -94,6 +100,7 @@ message ReleaseSpec {
   bool detach = 9;                 // create/update-only async completion (C3)
   RenderedPayloads payloads = 10;  // populated for Cast; ignored by Plan
   bool atomic = 11;                // roll back this revision's changes on failure (D3)
+  int32 rollback_of = 12;          // the revision this cast restores, if it is a rollback
 }
 
 // Action mirrors release.Action — the reconcile verb for a single resource.

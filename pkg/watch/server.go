@@ -113,16 +113,16 @@ func (s *Server) Subscribe(req *pb.SubscribeRequest, stream pb.WatchService_Subs
 			return nil
 		case ev, ok := <-events:
 			if !ok {
-				// Channel closed by the backend (ctx cancel, orderedlog
-				// close, or slow-consumer drop). If our ctx isn't
-				// done, treat as slow consumer.
+				// Channel closed by the backend: ctx cancel, orderedlog
+				// close, or more events than it buffers. If our ctx
+				// isn't done, treat as the last.
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				_ = stream.Send(&pb.WatchEvent{
 					Payload: &pb.WatchEvent_Status{Status: &pb.WatchStatus{
 						Code:    pb.WatchStatus_CODE_SLOW_CONSUMER,
-						Message: "watcher dropped by backend (slow consumer)",
+						Message: "more events than the server buffers for one stream; resume from the last seq received",
 					}},
 				})
 				return status.Error(codes.ResourceExhausted, "slow consumer")

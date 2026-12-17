@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"time"
 
@@ -40,8 +39,10 @@ type ReleaseSpec struct {
 	Manifest       types.RunesetManifest
 	Values         map[string]interface{}
 	RenderedDigest string
-	Resources      []DesiredResource
-	Options        Options
+	// RollbackOf is the revision this cast restores, or 0.
+	RollbackOf int
+	Resources  []DesiredResource
+	Options    Options
 
 	// Detach requests create/update-only async completion (Decision C3). A
 	// detach spec whose plan prunes is rejected with ErrDetachWouldPrune.
@@ -150,12 +151,9 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	}
 
 	applies, prunes := splitForExecution(plan)
-	// What is to be pruned stays owned until every prune has run. A cast that
-	// stops before then would otherwise leave it running with no release that
-	// remembers to remove it.
-	tracked := slices.Clone(owns)
+	var pending []types.OwnerRef
 	for _, c := range prunes {
-		tracked = append(tracked, c.Ref)
+		pending = append(pending, c.Ref)
 	}
 
 	// Record intent up front so a crash — or the async detach handoff — is
@@ -170,7 +168,9 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		Manifest:       spec.Manifest,
 		Values:         spec.Values,
 		RenderedDigest: spec.RenderedDigest,
-		Owns:           tracked,
+		RollbackOf:     spec.RollbackOf,
+		Owns:           owns,
+		PendingPrune:   pending,
 		References:     refs,
 	}
 	if found && current.ID != "" {
@@ -223,7 +223,7 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 			return e.fail(ctx, applier, done, err)
 		}
 	}
-	e.rel.Owns = e.owns
+	e.rel.PendingPrune = nil
 	e.rel.Status = types.ReleaseStatusDeployed
 	if err := e.recs.Save(ctx, e.rel, e.rel.Revision); err != nil {
 		return e.rel, err
@@ -253,8 +253,9 @@ func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedCha
 			// failed record's owned set reflect that reality.
 			if e.prev != nil {
 				e.rel.Owns, e.rel.References = e.prev.Owns, e.prev.References
+				e.rel.PendingPrune = e.prev.PendingPrune
 			} else {
-				e.rel.Owns, e.rel.References = nil, nil
+				e.rel.Owns, e.rel.References, e.rel.PendingPrune = nil, nil, nil
 			}
 			cause = fmt.Errorf("%w (atomic: this revision's changes were rolled back)", cause)
 		}
