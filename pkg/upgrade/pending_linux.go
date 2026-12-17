@@ -119,6 +119,14 @@ func (p *pending) clear() error {
 	return syncDir(stateDir)
 }
 
+// discard is clear, and removes the backups too: nothing needs them any more.
+func (p *pending) discard() error {
+	if err := p.clear(); err != nil {
+		return err
+	}
+	return os.RemoveAll(backupDir())
+}
+
 // keep backs up files for a rollback.
 func (p *pending) keep(paths ...string) error {
 	if err := os.RemoveAll(backupDir()); err != nil {
@@ -150,6 +158,7 @@ func (p *pending) keep(paths ...string) error {
 func (p *pending) restore() error {
 	var errs []error
 	for _, k := range p.Files {
+		_ = os.Remove(tempName(k.Path)) // of a copy that was cut short
 		if k.Backup == "" {
 			if err := os.Remove(k.Path); !os.IsNotExist(err) {
 				errs = append(errs, err)
@@ -186,9 +195,13 @@ func writeSynced(dst string, b []byte, mode os.FileMode) error {
 	})
 }
 
+// tempName is fixed, so that what a power cut leaves behind can be cleared.
+func tempName(dst string) string {
+	return filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".new")
+}
+
 func replaceSynced(dst string, mode os.FileMode, fill func(*os.File) error) (err error) {
-	// A fixed name, so that what a power cut leaves behind is cleared next time.
-	name := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".new")
+	name := tempName(dst)
 	if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
 		return err
 	}

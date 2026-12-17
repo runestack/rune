@@ -117,7 +117,7 @@ func printVersionText(info versionInfo) {
 		// `rune upgrade`'s server-first ordering and its non-zero exit
 		// when the client half fails.
 		if info.Server.Version != info.Client.Version {
-			fmt.Println("\nNote: client and server versions differ — run 'rune upgrade' to align them.")
+			fmt.Println("\nNote: client and server versions differ — 'rune upgrade' upgrades both.")
 		}
 	} else if info.Note != "" {
 		fmt.Println(info.Note)

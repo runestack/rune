@@ -342,7 +342,7 @@ require_runed_up() {
 lock_out_upgrade() {
   install -d -m 0700 /var/lib/rune-upgrade
   exec 9> /var/lib/rune-upgrade/lock
-  flock -n 9 || die "'rune upgrade' is working on this host right now. Wait for it to finish: journalctl -fu runed-upgrade"
+  flock -n 9 || die "'rune upgrade' or another installer is working on this host right now. Wait for it to finish: journalctl -fu runed-upgrade"
 }
 
 # install_upgrader <runed> sets this host up for `rune upgrade`, or

@@ -63,7 +63,7 @@ func TestUpgradeServer_RefusedWithoutUnits(t *testing.T) {
 	if res.Contains("fetching checksums.txt") {
 		t.Skipf("could not reach the release on GitHub:\n%s", res)
 	}
-	if !res.Contains("upgrade helper isn't installed") || !res.Contains("upgrade-server.sh") {
+	if !res.Contains("upgrade helper isn't set up") || !res.Contains("upgrade-server.sh") {
 		t.Fatalf("want the units-missing explanation and the one-liner remedy, got:\n%s", res)
 	}
 }

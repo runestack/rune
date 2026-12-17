@@ -25,15 +25,21 @@ func (e *ErrBinaryNotWritable) Error() string {
 
 func (e *ErrBinaryNotWritable) Unwrap() error { return e.Err }
 
-// SelfUpdate downloads the CLI tarball for this platform, verifies it
-// against the provided digest, and atomically replaces the running binary
-// (write beside it, rename over — the standard self-replace).
-func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (string, error) {
+// OwnPath is the file that SelfUpdate replaces.
+func OwnPath() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+	return filepath.EvalSymlinks(exe)
+}
+
+// SelfUpdate downloads the CLI tarball for this platform, verifies it
+// against the provided digest, and atomically replaces the running binary
+// (write beside it, rename over — the standard self-replace).
+func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (string, error) {
+	exe, err := OwnPath()
+	if err != nil {
 		return "", err
 	}
 

@@ -14,7 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -37,9 +37,10 @@ type Applier struct {
 	StagingDir string // <data-dir>/upgrade, from the unit's ExecStart
 
 	// Replaced in tests.
-	fetchSums func(ctx context.Context, tag string) (Checksums, error)
-	readUnit  func() (LiveUnit, error)
-	healthy   func(ctx context.Context, addr, version string, requireReady bool, budget time.Duration) error
+	fetchSums  func(ctx context.Context, tag string) (Checksums, error)
+	readUnit   func() (LiveUnit, error)
+	serviceUID func() (uint32, error)
+	healthy    func(ctx context.Context, addr, version string, requireReady bool, budget time.Duration) error
 }
 
 // NewApplier returns the applier for a staging directory.
@@ -49,8 +50,9 @@ func NewApplier(stagingDir string) *Applier {
 		fetchSums: func(ctx context.Context, tag string) (Checksums, error) {
 			return FetchChecksums(ctx, &http.Client{Timeout: 2 * time.Minute}, tag)
 		},
-		readUnit: readLiveUnit,
-		healthy:  waitHealthy,
+		readUnit:   readLiveUnit,
+		serviceUID: serviceUID,
+		healthy:    waitHealthy,
 	}
 }
 
@@ -155,7 +157,7 @@ func (a *Applier) finishInterrupted(ctx context.Context, p *pending) error {
 				_ = os.Remove(permitPath)
 			}
 		}
-		if err := p.clear(); err != nil {
+		if err := p.discard(); err != nil {
 			return record("failed", p.From, p.To, err)
 		}
 		return record("failed", p.From, p.To, errors.New("the upgrade was interrupted before anything was replaced; nothing changed"))
@@ -216,14 +218,16 @@ func (a *Applier) prepare(ctx context.Context, m *Manifest, tarball string) (p *
 	// The backups first: the record names them. Then the record, then the
 	// permit, so that a reboot in between can't use the permit twice.
 	if err := p.keep(p.rune(), p.Runed, runedUnitPath()); err != nil {
+		_ = p.discard()
 		return p, "", err
 	}
 	if err := p.save(stepPrepared); err != nil {
+		_ = p.discard()
 		return p, "", err
 	}
 	if p.Downgrade {
 		if err := os.Remove(permitPath); err != nil {
-			_ = p.clear()
+			_ = p.discard()
 			return p, "", fmt.Errorf("using up %s: %w", permitPath, err)
 		}
 		_ = syncDir(filepath.Dir(permitPath))
@@ -243,6 +247,7 @@ func (a *Applier) replace(p *pending) error {
 			return err
 		}
 	}
+	oldTemplate, oldErr := printUnit(p.unit)
 	if err := copySynced(p.newRune, p.rune(), 0o755); err != nil {
 		return err
 	}
@@ -251,7 +256,8 @@ func (a *Applier) replace(p *pending) error {
 	}
 	logf("installed the %s binaries in %s", p.To, filepath.Dir(p.Runed))
 	if p.HasApplier {
-		p.Note = refreshRunedUnit(p.unit)
+		newTemplate, err := printUnit(p.unit)
+		p.Note = refreshRunedUnit(oldTemplate, newTemplate, errors.Join(oldErr, err))
 	}
 	if err := p.save(stepReplaced); err != nil {
 		return err
@@ -261,8 +267,7 @@ func (a *Applier) replace(p *pending) error {
 
 // conclude decides the outcome of an upgrade whose files are all in place.
 func (a *Applier) conclude(ctx context.Context, p *pending) error {
-	// A release without an applier may not report `ready` either.
-	if err := a.healthy(ctx, p.GRPCAddr, p.To, p.HasApplier, verifyBudget); err != nil {
+	if err := a.healthy(ctx, p.GRPCAddr, p.To, true, verifyBudget); err != nil {
 		return a.rollback(ctx, p, err)
 	}
 	if err := a.updateApplier(p); err != nil {
@@ -270,10 +275,9 @@ func (a *Applier) conclude(ctx context.Context, p *pending) error {
 		p.Note = joinNotes(p.Note, err.Error())
 	}
 	_ = writeResult("success", p.From, p.To, p.Note)
-	if err := p.clear(); err != nil {
+	if err := p.discard(); err != nil {
 		return err
 	}
-	_ = os.RemoveAll(backupDir())
 	logf("✅ upgrade to %s complete", p.To)
 	return nil
 }
@@ -290,12 +294,12 @@ func (a *Applier) updateApplier(p *pending) error {
 		return err
 	}
 	if err := VerifyDigest(got, p.RunedSHA); err != nil {
-		return fmt.Errorf("%s changed since it was installed, so the upgrade helper stays at its old version: %w", p.Runed, err)
+		return fmt.Errorf("%s changed since it was installed, so `rune upgrade` keeps its old helper: %w", p.Runed, err)
 	}
 	cmd := exec.Command(p.Runed, "install-upgrader") // #nosec G204 -- root's own binary, digest checked above
 	cmd.Env = append(os.Environ(), "HOME=/root")     // systemd doesn't set it; the default data dir depends on it
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("the upgrade helper stays at its old version: %v: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("setting this host up for the next `rune upgrade`: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -303,6 +307,11 @@ func (a *Applier) updateApplier(p *pending) error {
 func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
 	logf("❌ %v", cause)
 	logf("rolling back to %s", p.from())
+	// So that a resume goes on with this, and doesn't take files that are partly
+	// old again for the new release.
+	if err := p.save(stepReplacing); err != nil {
+		logf("⚠️  %v", err)
+	}
 	if err := p.restore(); err != nil {
 		// The record stays, so the next boot tries again.
 		return record("failed", p.From, p.To, fmt.Errorf("%w; rolling back failed too: %w; the old files are in %s", cause, err, backupDir()))
@@ -314,7 +323,7 @@ func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
 		}
 	}
 	if rerr == nil {
-		// By version only: the old release may not report `ready`.
+		// Answering is enough: there is nothing better to go back to.
 		rerr = a.healthy(ctx, p.GRPCAddr, p.From, false, rollbackVerifyBudget)
 	}
 	outcome, reason := "rolled-back", cause
@@ -322,10 +331,13 @@ func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
 		outcome, reason = "failed", fmt.Errorf("%w; %s is back in place but didn't come up: %w; its files are also in %s", cause, p.from(), rerr, backupDir())
 	}
 	err := record(outcome, p.From, p.To, reason)
-	if cerr := p.clear(); cerr != nil {
+	forget := p.discard
+	if rerr != nil {
+		forget = p.clear
+	}
+	if cerr := forget(); cerr != nil {
 		logf("⚠️  %v", cerr)
 	} else if rerr == nil {
-		_ = os.RemoveAll(backupDir())
 		logf("rolled back to %s and verified", p.from())
 	}
 	return err
@@ -353,6 +365,8 @@ func restartRuned() error {
 	if err := systemctl("daemon-reload"); err != nil {
 		return err
 	}
+	// A release that kept crashing may have used up the starts systemd allows.
+	_ = systemctl("reset-failed", runedUnit)
 	logf("restarting %s; the API drops here", runedUnit)
 	return systemctl("restart", runedUnit)
 }
@@ -378,30 +392,22 @@ func (a *Applier) checkPermit(target, installed string) error {
 func (a *Applier) consume() (*Manifest, string, error) {
 	// The staging directory itself is rune-writable, so even the unlinks
 	// must not traverse it by path (a swapped-in symlink would point
-	// root's unlinkat elsewhere): open it once, O_NOFOLLOW, and do
-	// everything through the dirfd. Residual (availability-only): if the
-	// service account replaces the whole dir with a symlink, this open
-	// fails ELOOP before the unlink defers exist and `ready` survives at
-	// the symlink's target — the refire is then contained by systemd's
-	// trigger limit rather than consumed.
-	dirfd, err := syscall.Open(a.StagingDir, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	// root's unlinkat elsewhere): open it once and do everything through the
+	// dirfd. If rune replaced the whole directory, `ready` stays where it is;
+	// systemd's trigger limit then ends the loop.
+	dirfd, uid, err := a.openStaging()
 	if err != nil {
-		return nil, "", fmt.Errorf("staging dir: %w", err)
+		return nil, "", err
 	}
 	defer syscall.Close(dirfd)
 	defer unlinkStaged(dirfd)
 
-	var dirStat syscall.Stat_t
-	if err := syscall.Fstat(dirfd, &dirStat); err != nil {
-		return nil, "", fmt.Errorf("staging dir: %w", err)
-	}
-
-	manifestBytes, err := consumeFileAt(dirfd, a.StagingDir, manifestName, dirStat.Uid, "")
+	manifestBytes, err := consumeFileAt(dirfd, a.StagingDir, manifestName, uid, "")
 	if err != nil {
 		return nil, "", err
 	}
 	tarLocal := filepath.Join(workDir(), tarballName)
-	if _, err := consumeFileAt(dirfd, a.StagingDir, tarballName, dirStat.Uid, tarLocal); err != nil {
+	if _, err := consumeFileAt(dirfd, a.StagingDir, tarballName, uid, tarLocal); err != nil {
 		return nil, "", err
 	}
 
@@ -430,12 +436,49 @@ func unlinkStaged(dirfd int) {
 
 // dropStaged removes a staged upgrade without looking at it.
 func (a *Applier) dropStaged() {
-	dirfd, err := syscall.Open(a.StagingDir, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	dirfd, _, err := a.openStaging()
 	if err != nil {
-		return
+		return // most often it isn't there
 	}
 	defer syscall.Close(dirfd)
 	unlinkStaged(dirfd)
+}
+
+// openStaging opens the staging directory if it belongs to the service user.
+// That user chooses where the data directory is, so without the check, it could
+// have root delete files in a directory of somebody else's.
+func (a *Applier) openStaging() (dirfd int, uid uint32, err error) {
+	if uid, err = a.serviceUID(); err != nil {
+		return 0, 0, err
+	}
+	dirfd, err = syscall.Open(a.StagingDir, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, 0, fmt.Errorf("staging dir: %w", err)
+	}
+	var st syscall.Stat_t
+	if err = syscall.Fstat(dirfd, &st); err == nil && st.Uid != uid {
+		err = fmt.Errorf("owned by uid %d, but runed runs as uid %d", st.Uid, uid)
+	}
+	if err != nil {
+		_ = syscall.Close(dirfd)
+		return 0, 0, fmt.Errorf("staging dir %s: %w", a.StagingDir, err)
+	}
+	return dirfd, uid, nil
+}
+
+// serviceUID is the user id that runed.service runs as.
+func serviceUID() (uint32, error) {
+	unit, err := readLiveUnit()
+	if err != nil || unit.User == "" {
+		return 0, err
+	}
+	// Not os/user, which knows only /etc/passwd in a static build.
+	out, err := exec.Command("id", "-u", "--", unit.User).Output() // #nosec G204 -- from runed's own unit
+	if err != nil {
+		return 0, fmt.Errorf("looking up runed's user %s: %w", unit.User, err)
+	}
+	uid, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 32)
+	return uint32(uid), err
 }
 
 // consumeFileAt opens name relative to the staging dirfd with O_NOFOLLOW,
@@ -522,40 +565,63 @@ func (a *Applier) verifyAndUnpack(ctx context.Context, m *Manifest, tarLocal str
 	return newRune, newRuned, nil
 }
 
-// refreshRunedUnit rewrites runed.service from the new binary's template, keeping
-// the live unit's user, binary and config. It leaves the unit alone, and says
-// why, if that would lose something; a failed upgrade restores the backup.
-func refreshRunedUnit(unit LiveUnit) (note string) {
-	runedUnitPath := runedUnitPath()
-	if unit.User == "" {
-		return leftUnchanged("it runs runed as root, and the new one wouldn't")
-	}
-	// Writing here when systemd loads the unit from elsewhere would hide that
-	// one instead of refreshing it.
-	if liveFragmentPath() != runedUnitPath {
-		return leftUnchanged("systemd loads runed.service from elsewhere")
-	}
-	out, err := exec.Command(unit.BinaryPath, "print-systemd", "--user", unit.User, "--group", unit.Group, // #nosec G204 -- root's own binary, just installed from verified bytes
-		"--binary", unit.BinaryPath, "--config", unit.ConfigPath).Output()
-	if err != nil {
-		return leftUnchanged(fmt.Sprintf("the new build couldn't print its unit: %v", err))
-	}
-	current, err := os.ReadFile(runedUnitPath)
+// refreshRunedUnit brings runed.service up to the new release's template if that
+// differs from the old release's. A unit that isn't exactly the old template is
+// the operator's, whether they changed a limit or wrote all of it: it stays, and
+// the note says so.
+func refreshRunedUnit(oldTemplate, newTemplate string, err error) (note string) {
 	if err != nil {
 		return leftUnchanged(err.Error())
 	}
-	if string(current) == string(out) {
+	path := runedUnitPath()
+	b, err := os.ReadFile(path)
+	current := string(b)
+	if unitSettings(newTemplate) == unitSettings(oldTemplate) || unitSettings(newTemplate) == unitSettings(current) {
 		return ""
 	}
-	if reason := unitRefreshUnsafe(string(current), string(out)); reason != "" {
-		return leftUnchanged(reason)
-	}
-	if err := writeSynced(runedUnitPath, out, 0o644); err != nil {
+	if err != nil {
 		return leftUnchanged(err.Error())
 	}
-	logf("refreshed %s; changes:", runedUnitPath)
-	journalDiff(string(current), string(out))
+	if unitSettings(current) != unitSettings(oldTemplate) {
+		return leftUnchanged("it isn't what the old release would have written; compare it with `runed print-systemd`")
+	}
+	if err := writeSynced(path, []byte(newTemplate), 0o644); err != nil {
+		return leftUnchanged(err.Error())
+	}
+	logf("refreshed %s; changes:", path)
+	journalDiff(current, newTemplate)
 	return ""
+}
+
+// printUnit asks the installed runed for its unit template, with the settings
+// this host uses.
+func printUnit(unit LiveUnit) (string, error) {
+	user, group := unit.User, unit.Group
+	if user == "" {
+		user = "root"
+	}
+	if group == "" {
+		group = user
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, unit.BinaryPath, "print-systemd", "--user", user, "--group", group, // #nosec G204 -- root's own binary
+		"--binary", unit.BinaryPath, "--config", unit.ConfigPath).Output()
+	if err != nil {
+		return "", fmt.Errorf("asking runed for its unit template: %w", err)
+	}
+	return string(out), nil
+}
+
+// unitSettings is a unit file without comments and blank lines.
+func unitSettings(unit string) string {
+	var lines []string
+	for _, l := range strings.Split(unit, "\n") {
+		if l = strings.TrimSpace(l); l != "" && l[0] != '#' && l[0] != ';' {
+			lines = append(lines, l)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func leftUnchanged(reason string) string {
@@ -566,131 +632,14 @@ func leftUnchanged(reason string) string {
 	return note
 }
 
-// liveFragmentPath returns the unit file systemd actually loaded runed
-// from, or "" when it cannot be determined.
-func liveFragmentPath() string {
-	out, err := exec.Command("systemctl", "show", runedUnit, "-p", "FragmentPath", "--value").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
-// unitRefreshUnsafe reports why the live runed unit must not be replaced by
-// a print-systemd render, or "" when the refresh is safe.
-//
-// The check is derived from the render rather than a hardcoded list, so it
-// stays correct as the template grows: a directive the live unit sets and
-// the render does not is one the refresh would silently drop. It compares
-// names and ExecStart flags, not values — a hand-tuned RestartSec= is reset
-// to the template's, which journalDiff records.
-//
-// Units written by an out-of-tree provisioner are the real case:
-// EnvironmentFile= carrying credentials, or no User= because runed runs as
-// root there. Dropping either while still reporting a successful upgrade is
-// the worst outcome this applier can produce.
-func unitRefreshUnsafe(current, rendered string) string {
-	if strings.TrimSpace(current) == "" {
-		return ""
-	}
-	cur, ren := unitDirectives(current), unitDirectives(rendered)
-	var dropped []string
-	for d := range cur {
-		if !ren[d] && !benignDirectives[d] {
-			dropped = append(dropped, d)
-		}
-	}
-	if len(dropped) > 0 {
-		sort.Strings(dropped)
-		return "it sets " + strings.Join(dropped, ", ") + ", which this build's unit template cannot express"
-	}
-	if !cur["User"] && ren["User"] {
-		return "it runs runed as root (no User=), and the refresh would change the service user"
-	}
-	return ""
-}
-
-// benignDirectives are inert: losing one changes nothing about how the
-// service runs, so it must not disable the refresh for ever over a cosmetic
-// line. examples/config/runed.service ships Documentation=. Alias= is
-// deliberately absent: it creates a working second name for the unit.
-var benignDirectives = map[string]bool{
-	"Documentation": true,
-}
-
-// joinContinuations folds systemd's backslash line continuations into one
-// logical line each. Skipping the wrapped lines instead would drop the
-// flags they carry — a long ExecStart is normally written wrapped, and
-// that is precisely where --data-dir lives.
-func joinContinuations(unit string) []string {
-	var out []string
-	var cur strings.Builder
-	for _, line := range strings.Split(unit, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasSuffix(t, "\\") {
-			cur.WriteString(strings.TrimSuffix(t, "\\"))
-			cur.WriteString(" ")
-			continue
-		}
-		if cur.Len() > 0 {
-			cur.WriteString(t)
-			out = append(out, cur.String())
-			cur.Reset()
-			continue
-		}
-		out = append(out, t)
-	}
-	if cur.Len() > 0 {
-		out = append(out, cur.String())
-	}
-	return out
-}
-
-// unitDirectives returns what a unit file sets: every directive name, plus
-// each flag in an ExecStart command line as "ExecStart --<flag>", dashes
-// normalised.
-//
-// The flags matter as much as the directive names. runed takes two dozen
-// daemon flags and the template reproduces one of them, so a unit started with
-// e.g. --data-dir would come back pointing at the default store: the server
-// would restart on an empty database, pass verification, and report a
-// successful upgrade.
-func unitDirectives(unit string) map[string]bool {
-	out := map[string]bool{}
-	for _, line := range joinContinuations(unit) {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "[") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		out[k] = true
-		if k == "ExecStart" {
-			for _, f := range strings.Fields(v) {
-				if !strings.HasPrefix(f, "-") {
-					continue
-				}
-				// "--flag=value" and "--flag value" are the same flag, and
-				// Go's flag package accepts "-flag" for "--flag".
-				name, _, _ := strings.Cut(f, "=")
-				out["ExecStart --"+strings.TrimLeft(name, "-")] = true
-			}
-		}
-	}
-	return out
-}
-
 // waitHealthy asks the server at addr for its version until it answers with the
-// one wanted ("" accepts any) and, if requireReady, says that it has finished
+// one wanted ("" accepts any) and, if requireReady, doesn't say that it is still
 // starting. Then it waits and asks again, and checks that systemd didn't restart
 // runed in between: a crash-looping runed answers for a few seconds each time.
 func waitHealthy(ctx context.Context, addr, version string, requireReady bool, budget time.Duration) error {
 	probe := func() bool {
 		resp := serverVersion(ctx, addr)
-		return resp != nil && (version == "" || resp.GetVersion() == version) && (!requireReady || resp.GetReady())
+		return resp != nil && (version == "" || resp.GetVersion() == version) && (!requireReady || resp.Ready == nil || resp.GetReady())
 	}
 	deadline := time.Now().Add(budget)
 	for !probe() {

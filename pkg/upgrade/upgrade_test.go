@@ -139,8 +139,8 @@ func TestUntarBinaries_ExtractsOnlyWanted(t *testing.T) {
 }
 
 func TestParseLiveUnit(t *testing.T) {
-	u := ParseLiveUnit("User=custom\nGroup=customgrp\nAmbientCapabilities=cap_net_admin\nMainPID=42\n" +
-		"ExecStart={ path=/opt/rune/runed ; argv[]=/opt/rune/runed --config /etc/rune/custom.toml ; ignore_errors=no }\n")
+	u := ParseLiveUnit("User=custom\nGroup=customgrp\nAmbientCapabilities=cap_net_admin\nMainPID=42\n"+
+		"ExecStart={ path=/opt/rune/runed ; argv[]=/opt/rune/runed --config /etc/rune/custom.toml ; ignore_errors=no }\n", nil)
 	want := LiveUnit{Ambient: "cap_net_admin", MainPID: "42", WorkingDir: "/"}
 	want.User, want.Group, want.BinaryPath, want.ConfigPath = "custom", "customgrp", "/opt/rune/runed", "/etc/rune/custom.toml"
 	if u != want {
@@ -160,7 +160,7 @@ func TestParseLiveUnit_BindAddress(t *testing.T) {
 		flag + env:                            "127.0.0.1:9999",
 		"ExecStart={ path=/x ; argv[]=/x }\n": "",
 	} {
-		if got := ParseLiveUnit(out).GRPCAddr; got != want {
+		if got := ParseLiveUnit(out, nil).GRPCAddr; got != want {
 			t.Errorf("%q: got %q, want %q", out, got, want)
 		}
 	}
@@ -180,9 +180,19 @@ func TestLiveUnit_StagingDir(t *testing.T) {
 		{fmt.Sprintf(exec, filepath.Base(runefile), "") + "WorkingDirectory=" + filepath.Dir(runefile) + "\n", "/from/runefile/upgrade"},
 		{fmt.Sprintf(exec, runefile, "--data-dir data") + "WorkingDirectory=/srv\n", "/srv/data/upgrade"},
 	} {
-		if got, err := ParseLiveUnit(c.unit).stagingDir(); err != nil || got != c.want {
+		if got, err := ParseLiveUnit(c.unit, nil).stagingDir(); err != nil || got != c.want {
 			t.Errorf("%q: got %q, %v; want %q", c.unit, got, err, c.want)
 		}
+	}
+}
+
+// systemd lets an EnvironmentFile= win over Environment=, and only the running
+// process shows what the file says.
+func TestParseLiveUnit_ProcessEnvironmentWins(t *testing.T) {
+	out := "ExecStart={ path=/x ; argv[]=/x }\nEnvironment=RUNE_DATA_DIR=/unit RUNE_SERVER_GRPC_ADDRESS=:1\nEnvironmentFiles=/etc/rune/env (ignore_errors=no)\n"
+	u := ParseLiveUnit(out, []string{"RUNE_DATA_DIR=/file", ""})
+	if u.DataDir != "/file" || u.GRPCAddr != ":1" || u.EnvironmentFile == "" {
+		t.Errorf("got %+v", u)
 	}
 }
 
@@ -192,15 +202,13 @@ func TestSanitizeServerDetail(t *testing.T) {
 	}
 }
 
-// unitRefreshUnsafe normalises "--flag=value" to "--flag"; this parser must
-// agree, or the guard certifies a refresh whose render then drops the value.
 func TestParseLiveUnit_InlineValues(t *testing.T) {
 	for _, out := range []string{
 		"ExecStart={ path=/x ; argv[]=/x --config=/etc/rune/rune.yaml --grpc-addr=:9443 }\n",
 		"ExecStart={ path=/x ; argv[]=/x -config=/etc/rune/rune.yaml -grpc-addr=:9443 }\n",
 		"ExecStart={ path=/x ; argv[]=/x --config /etc/rune/rune.yaml --grpc-addr :9443 }\n",
 	} {
-		u := ParseLiveUnit(out)
+		u := ParseLiveUnit(out, nil)
 		cfg, addr := u.ConfigPath, u.GRPCAddr
 		if cfg != "/etc/rune/rune.yaml" {
 			t.Fatalf("config from %q = %q", out, cfg)
@@ -211,17 +219,15 @@ func TestParseLiveUnit_InlineValues(t *testing.T) {
 	}
 }
 
-// execStartFlag must agree with unitDirectives about what a flag is, and
-// must match Go's flag package on which occurrence wins — the applier uses
-// the result to decide which runefile runed reads.
+// As Go's flag package reads it: that's what runed uses.
 func TestExecStartFlag_ValuesAndPrecedence(t *testing.T) {
 	// A bare value that happens to read like a flag name is not a flag.
-	cfg := ParseLiveUnit("ExecStart={ path=/x ; argv[]=/x --log-level config --dev-mode }\n").ConfigPath
+	cfg := ParseLiveUnit("ExecStart={ path=/x ; argv[]=/x --log-level config --dev-mode }\n", nil).ConfigPath
 	if cfg != "" {
 		t.Fatalf("a dash-less token must not be taken for --config, got %q", cfg)
 	}
 	// Go's flag package takes the last occurrence; so must we.
-	cfg = ParseLiveUnit("ExecStart={ path=/x ; argv[]=/x --config /etc/a.toml --config /etc/b.toml }\n").ConfigPath
+	cfg = ParseLiveUnit("ExecStart={ path=/x ; argv[]=/x --config /etc/a.toml --config /etc/b.toml }\n", nil).ConfigPath
 	if cfg != "/etc/b.toml" {
 		t.Fatalf("last occurrence must win, got %q", cfg)
 	}

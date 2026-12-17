@@ -3,6 +3,7 @@
 package upgrade
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,66 +20,12 @@ func TestConsume_ErrorStillConsumesReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := NewApplier(staging)
+	a.serviceUID = func() (uint32, error) { return uint32(os.Getuid()), nil }
 	if _, _, err := a.consume(); err == nil {
 		t.Fatal("consume with no manifest must error")
 	}
 	if _, err := os.Stat(filepath.Join(staging, readyName)); !os.IsNotExist(err) {
 		t.Fatal("a failed consume must still remove the ready trigger")
-	}
-}
-
-// A unit an out-of-tree provisioner authored — EnvironmentFile= for
-// credentials, no User= because runed runs as root — must not be refreshed
-// away: rendering the canonical template over it drops both, and the
-// upgrade would still report success.
-func TestUnitRefreshUnsafe(t *testing.T) {
-	const terraform = `[Unit]
-Description=Rune Server
-
-[Service]
-Type=simple
-EnvironmentFile=-/etc/rune/runed.env
-ExecStart=/usr/local/bin/runed
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-`
-	const rendered = `[Unit]
-Description=Rune Server
-
-[Service]
-Type=simple
-User=rune
-Group=rune
-ExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml
-Restart=on-failure
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-
-[Install]
-WantedBy=multi-user.target
-`
-	if why := unitRefreshUnsafe(terraform, rendered); why == "" {
-		t.Fatal("a unit carrying EnvironmentFile= must not be refreshed")
-	} else if !strings.Contains(why, "EnvironmentFile") {
-		t.Fatalf("the reason must name the directive at risk, got %q", why)
-	}
-
-	// Same unit minus the foreign directive still runs as root, so the
-	// refresh would silently demote the service user.
-	rootOnly := strings.Replace(terraform, "EnvironmentFile=-/etc/rune/runed.env\n", "", 1)
-	if why := unitRefreshUnsafe(rootOnly, rendered); why == "" {
-		t.Fatal("a root-running unit must not be silently given User=")
-	}
-
-	// A unit this template authored refreshes freely — that is the drift
-	// fix the refresh exists for.
-	ours := strings.Replace(rendered, "AmbientCapabilities=CAP_NET_BIND_SERVICE\n", "", 1)
-	if why := unitRefreshUnsafe(ours, rendered); why != "" {
-		t.Fatalf("adding a directive must stay safe, got %q", why)
-	}
-	if why := unitRefreshUnsafe("", rendered); why != "" {
-		t.Fatalf("absent unit must be safe to write, got %q", why)
 	}
 }
 
@@ -103,54 +50,34 @@ func TestParseManifest_RejectsNonSemverVersion(t *testing.T) {
 	}
 }
 
-// A dropped ExecStart flag is the worst shape of all: the server restarts
-// against the default data dir, opens an empty store, passes verification
-// and reports success with every service gone.
-func TestUnitRefreshUnsafe_ExecStartFlags(t *testing.T) {
-	render := "[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml\n"
-	for _, live := range []string{
-		"[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --data-dir /mnt/data\n",
-		"[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml --http-addr :9000\n",
-		"[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --dev-mode\n",
-		// The equals form is the same flag and must be caught too.
-		"[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --data-dir=/mnt/data\n",
-		// Only on a continuation line — a long ExecStart is normally
-		// written this way, and skipping wrapped lines instead of joining
-		// them made every flag on them invisible while every single-line
-		// case still refused, so nothing failed.
-		"[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed \\\n  --data-dir /mnt/data \\\n  --config /etc/rune/runefile.toml\n",
+// An upgrade may only rewrite a unit that nobody has changed.
+func TestRefreshRunedUnit(t *testing.T) {
+	const old = "# old comment\n[Service]\nUser=rune\nLimitNOFILE=65536\n"
+	const now = "# new comment\n[Service]\nUser=rune\nLimitNOFILE=65536\nAmbientCapabilities=CAP_NET_ADMIN\n"
+	for _, c := range []struct {
+		name, unit, old, now string
+		err                  error
+		want                 string // the unit afterwards
+		note                 bool
+	}{
+		{"as the old release wrote it", old, old, now, nil, now, false},
+		{"with other comments, as the installer writes it", "[Service]\nUser=rune\n\nLimitNOFILE=65536\n", old, now, nil, now, false},
+		{"another value", strings.Replace(old, "65536", "1048576", 1), old, now, nil, strings.Replace(old, "65536", "1048576", 1), true},
+		{"one more setting", old + "EnvironmentFile=/etc/rune/env\n", old, now, nil, old + "EnvironmentFile=/etc/rune/env\n", true},
+		{"one more setting, but the template didn't change", old + "Nice=1\n", old, "#\n" + old, nil, old + "Nice=1\n", false},
+		{"already has what is new", "#\n" + now, old, now, nil, "#\n" + now, false},
+		{"template unknown", old, "", now, errors.New("no template"), old, true},
 	} {
-		if why := unitRefreshUnsafe(live, render); why == "" {
-			t.Fatalf("a flag the render cannot reproduce must block the refresh:\n%s", live)
-		}
-	}
-	// The flags the render does reproduce are not a reason to refuse —
-	// including in the equals form, which is the same flag written
-	// differently and must not read as one the template cannot express.
-	for _, same := range []string{
-		"[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml\n",
-		"[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --config=/etc/rune/runefile.toml\n",
-	} {
-		if why := unitRefreshUnsafe(same, render); why != "" {
-			t.Fatalf("a flag the render does reproduce must stay safe, got %q\n%s", why, same)
-		}
-	}
-}
-
-func TestUnitRefreshUnsafe_FalsePositives(t *testing.T) {
-	render := "[Unit]\nDescription=Rune Server\n\n[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml\n"
-
-	// Documentation= is shipped in examples/config/runed.service and changes
-	// nothing about how the service runs; refusing on it would disable the
-	// refresh for ever over a cosmetic line.
-	doc := "[Unit]\nDescription=Rune Server\nDocumentation=https://runestack.io\n\n[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed --config /etc/rune/runefile.toml\n"
-	if why := unitRefreshUnsafe(doc, render); why != "" {
-		t.Fatalf("Documentation= must not block the refresh, got %q", why)
-	}
-
-	// A wrapped ExecStart is one directive, not two.
-	wrapped := "[Unit]\nDescription=Rune Server\n\n[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed \\\n  --config=/etc/rune/runefile.toml\n"
-	if why := unitRefreshUnsafe(wrapped, render); strings.Contains(why, "--config") {
-		t.Fatalf("a continuation line must not register as a directive: %q", why)
+		t.Run(c.name, func(t *testing.T) {
+			h := newHost(t)
+			h.write(t, "units/"+runedUnit, c.unit)
+			note := refreshRunedUnit(c.old, c.now, c.err)
+			if (note != "") != c.note {
+				t.Errorf("note %q", note)
+			}
+			if b, _ := os.ReadFile(h.path("units/" + runedUnit)); string(b) != c.want {
+				t.Errorf("the unit is now:\n%s", b)
+			}
+		})
 	}
 }

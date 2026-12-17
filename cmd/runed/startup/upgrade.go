@@ -2,6 +2,7 @@ package startup
 
 import (
 	"context"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -19,6 +20,9 @@ import (
 func newUpgradeStager(dataDir, nodeID string, eventLog events.EventLog, logger log.Logger) *upgrade.Stager {
 	if runtime.GOOS != "linux" {
 		return nil
+	}
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dataDir = abs // as the path unit names it
 	}
 	return &upgrade.Stager{
 		DataDir:  dataDir,

@@ -326,6 +326,7 @@ func (s *HealthService) getStoreHealth(ctx context.Context, _ *generated.GetHeal
 // binary. Intentionally cheap and unauthenticated so `rune version` can
 // report it before the user has logged in.
 func (s *HealthService) GetServerVersion(_ context.Context, _ *generated.GetServerVersionRequest) (*generated.GetServerVersionResponse, error) {
+	ready := s.ready.Load()
 	return &generated.GetServerVersionResponse{
 		Version:   version.Version,
 		Commit:    version.Commit,
@@ -333,7 +334,7 @@ func (s *HealthService) GetServerVersion(_ context.Context, _ *generated.GetServ
 		GoVersion: runtime.Version(),
 		Os:        runtime.GOOS,
 		Arch:      runtime.GOARCH,
-		Ready:     s.ready.Load(),
+		Ready:     &ready,
 	}, nil
 }
 

@@ -25,27 +25,27 @@ type LiveUnit struct {
 	WorkingDir string
 	// MainPID is the unit's main process, "0" if it isn't running.
 	MainPID string
+	// EnvironmentFile is set if the unit has any EnvironmentFile=.
+	EnvironmentFile string
 }
 
 // readLiveUnit asks systemd about runed.service.
 func readLiveUnit() (LiveUnit, error) {
 	out, err := exec.Command("systemctl", "show", runedUnit, "-p", "User", "-p", "Group", "-p", "ExecStart",
-		"-p", "Environment", "-p", "AmbientCapabilities", "-p", "WorkingDirectory", "-p", "MainPID").Output()
+		"-p", "Environment", "-p", "EnvironmentFiles", "-p", "AmbientCapabilities", "-p", "WorkingDirectory", "-p", "MainPID").Output()
 	if err != nil {
 		return LiveUnit{}, fmt.Errorf("systemctl show %s: %w", runedUnit, err)
 	}
-	u := ParseLiveUnit(string(out))
 	// systemctl doesn't show what an EnvironmentFile= sets. The process has it.
-	if env, err := os.ReadFile(filepath.Join("/proc", u.MainPID, "environ")); err == nil {
-		u.fromEnv(strings.Split(string(env), "\x00"))
-	}
-	return u, nil
+	env, _ := os.ReadFile(filepath.Join("/proc", ParseLiveUnit(string(out), nil).MainPID, "environ"))
+	return ParseLiveUnit(string(out), strings.Split(string(env), "\x00")), nil
 }
 
-// ParseLiveUnit parses `systemctl show` output. ExecStart's format is:
+// ParseLiveUnit parses `systemctl show` output. processEnv is the environment of
+// the running runed, if known. ExecStart's format is:
 //
 //	ExecStart={ path=/usr/local/bin/runed ; argv[]=/usr/local/bin/runed --config /etc/rune/runefile.toml ; ignore_errors=no ; ... }
-func ParseLiveUnit(out string) LiveUnit {
+func ParseLiveUnit(out string, processEnv []string) LiveUnit {
 	u := LiveUnit{WorkingDir: "/"}
 	var args, env []string
 	for _, line := range strings.Split(out, "\n") {
@@ -67,16 +67,19 @@ func ParseLiveUnit(out string) LiveUnit {
 			u.BinaryPath, args = parseExecStartShow(v)
 		case "Environment":
 			env = strings.Fields(v)
+		case "EnvironmentFiles":
+			u.EnvironmentFile = v
 		}
 	}
 	u.ConfigPath = u.abs(execStartFlag(args, "--config"))
 	u.GRPCAddr = execStartFlag(args, "--grpc-addr")
 	u.DataDir = execStartFlag(args, "--data-dir")
+	u.fromEnv(processEnv) // first, because an EnvironmentFile= outranks Environment=
 	u.fromEnv(env)
 	return u
 }
 
-// fromEnv takes settings from runed's environment, which a flag outranks.
+// fromEnv takes the settings that aren't known yet.
 func (u *LiveUnit) fromEnv(env []string) {
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -144,7 +147,7 @@ func (u LiveUnit) config() (*config.Config, error) {
 		}
 	}
 	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
 			return config.Load(p)
 		}
 	}
@@ -179,19 +182,12 @@ func parseExecStartShow(body string) (binPath string, args []string) {
 	return binPath, args
 }
 
-// execStartFlag finds want in an ExecStart argv, accepting both
-// "--flag value" and "--flag=value", and a single leading dash for either
-// (Go's flag package does). unitRefreshUnsafe normalises the same way: if
-// the two disagree, the guard certifies a refresh whose render then drops
-// the value.
+// execStartFlag finds want in an ExecStart argv as Go's flag package would:
+// "--flag value" or "--flag=value", with one dash or two.
 func execStartFlag(args []string, want string) string {
 	val := ""
 	for i, a := range args {
-		// Only actual flags: without this a bare value that happens to
-		// read "config" would be taken for the flag, and the token after
-		// it for its value. unitDirectives guards the same way, and the
-		// two must agree or the guard certifies a refresh whose render
-		// then drops the value.
+		// Without this, a value that happens to read "config" would pass for the flag.
 		if !strings.HasPrefix(a, "-") {
 			continue
 		}

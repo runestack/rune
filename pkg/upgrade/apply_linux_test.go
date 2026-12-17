@@ -75,6 +75,7 @@ func newHost(t *testing.T) *host {
 		u.User, u.Group, u.BinaryPath, u.ConfigPath = "rune", "rune", h.path("bin/runed"), h.path("etc/runefile.toml")
 		return u, nil
 	}
+	h.serviceUID = func() (uint32, error) { return uint32(os.Getuid()), nil }
 	h.healthy = func(_ context.Context, addr, version string, _ bool, _ time.Duration) error {
 		if addr != "127.0.0.1:7999" {
 			t.Errorf("health check asked %q", addr)
@@ -239,6 +240,70 @@ func TestResume_KeepsTheResult(t *testing.T) {
 	}
 	if r, _, err := ReadResult(); err != nil || r.Outcome != "failed" {
 		t.Errorf("got %+v, %v", r, err)
+	}
+}
+
+// A rollback that is cut short is continued, even if the new runed, still in
+// place, happens to look healthy by then.
+func TestResume_FinishesARollback(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	h.unhealthy = after
+	died := errors.New("power cut")
+	setVar(t, &systemctl, func(args ...string) error {
+		if args[0] == "restart" && h.exists("state/pending.json") {
+			b, _ := os.ReadFile(h.path("state/pending.json"))
+			if h.version(t) == before && strings.Contains(string(b), stepReplacing) {
+				panic(died) // after the files are back, before runed restarts
+			}
+		}
+		return nil
+	})
+	func() {
+		defer func() {
+			if r := recover(); r != died {
+				t.Fatalf("got %v", r)
+			}
+		}()
+		_ = h.Apply(t.Context())
+	}()
+	stateLock.Close()
+	// Only half of the files made it to the disk.
+	h.write(t, "bin/runed", "#!/bin/sh\n# runed "+after+"\n")
+	h.unhealthy = ""
+	setVar(t, &systemctl, func(...string) error { return nil })
+	if err := h.Resume(t.Context()); err == nil {
+		t.Error("want the reason for the rollback")
+	}
+	h.done(t, "rolled-back", before)
+}
+
+func TestApply_LeavesNoBackupIfNothingWasReplaced(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	if err := os.MkdirAll(h.path("state/.pending.json.new/x"), 0o755); err != nil { // the record can't be written
+		t.Fatal(err)
+	}
+	if err := h.Apply(t.Context()); err == nil {
+		t.Fatal("want an error")
+	}
+	if h.exists("state/backup") {
+		t.Error("the backups are still there")
+	}
+	h.done(t, "failed", before)
+}
+
+// The service user chooses the data directory, so it may name one of root's.
+func TestDropStaged_OnlyInTheServiceUsersDirectory(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	h.serviceUID = func() (uint32, error) { return uint32(os.Getuid()) + 1, nil }
+	h.dropStaged()
+	if err := h.Apply(t.Context()); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+		t.Errorf("got %v", err)
+	}
+	if !h.exists("data/upgrade/"+readyName) || !h.exists("data/upgrade/"+manifestName) {
+		t.Error("removed files from a directory that isn't the service user's")
 	}
 }
 

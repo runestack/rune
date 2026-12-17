@@ -178,15 +178,13 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, opts *upgradeOptions
 }
 
 func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
-	if (!plan.doServer || plan.serverAtTarget) && !plan.clientAtTarget {
-		// A downgrade that only touches the client (no server half, or
-		// the server already at target) deserves the same pause.
-		if err := confirmDowngrade(version.Version, plan.target, opts.yes); err != nil {
+	if !plan.clientAtTarget && !opts.serverOnly {
+		if err := confirmDowngrade("client", version.Version, plan.target, opts.yes); err != nil {
 			return err
 		}
 	}
 	if plan.doServer && !plan.serverAtTarget {
-		if err := confirmDowngrade(plan.server.GetVersion(), plan.target, opts.yes); err != nil {
+		if err := confirmDowngrade("server", plan.server.GetVersion(), plan.target, opts.yes); err != nil {
 			return err
 		}
 		fmt.Println("Ingress and service-to-service traffic pause while the server restarts —")
@@ -239,7 +237,7 @@ func executeUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client
 	}
 	if skipped != "" {
 		// Not a failure: nothing here is for this user to fix.
-		fmt.Printf("CLI upgraded to %s; server still on %s.\n", plan.target, plan.server.GetVersion())
+		fmt.Printf("The CLI is on %s now; the server is still on %s.\n", plan.target, plan.server.GetVersion())
 		return nil
 	}
 	fmt.Printf("✓ now on %s\n", plan.target)
@@ -388,7 +386,7 @@ func (b eventBaseline) newerThan(seq int64, lastSeen string) bool {
 // is not yet when the new version answers: a crash-looping one does too, for a
 // few seconds each time, and the host then goes back to the old one.
 func watchServerUpgrade(ctx context.Context, api *client.Client, fromVersion, target string, since eventBaseline) error {
-	w := serverWatch{api: api, from: fromVersion, target: target, since: since, requireReady: watchRequiresReady(target, fromVersion)}
+	w := serverWatch{api: api, from: fromVersion, target: target, since: since}
 	for poll := 1; poll <= int(upgradeWatchDeadline/watchInterval); poll++ {
 		if done, err := w.poll(ctx, poll%5 == 0); done {
 			return err
@@ -412,9 +410,8 @@ type serverWatch struct {
 	api          *client.Client
 	from, target string
 	since        eventBaseline
-	requireReady bool
 
-	version string // what the server last answered
+	version string // what the server answered just now, "" if it didn't
 	ready   bool
 	// downSince is when it first stopped answering, cameUp whether the new
 	// version has answered since, and downFor how long that took.
@@ -434,14 +431,14 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 	defer cancel()
 	resp, err := generated.NewHealthServiceClient(w.api.Conn()).GetServerVersion(pctx, &generated.GetServerVersionRequest{})
 	if err != nil {
-		w.goodSince = time.Time{}
+		w.version, w.goodSince = "", time.Time{}
 		if w.downSince.IsZero() {
 			w.downSince = time.Now()
 		}
 		return false, nil
 	}
-	w.version, w.ready = upgrade.SanitizeServerDetail(resp.GetVersion()), resp.GetReady()
-	good := w.version == w.target && (w.ready || !w.requireReady)
+	w.version, w.ready = upgrade.SanitizeServerDetail(resp.GetVersion()), resp.Ready == nil || resp.GetReady()
+	good := w.version == w.target && w.ready
 	if !good {
 		w.goodSince = time.Time{}
 	} else if w.goodSince.IsZero() {
@@ -486,12 +483,6 @@ const upgradeSettled = 40 * time.Second
 // eventApplied starts the reason of every event for an upgrade that was kept.
 const eventApplied = "UpgradeApplied"
 
-// watchRequiresReady: an older release may not report that it's ready.
-func watchRequiresReady(target, fromVersion string) bool {
-	older, err := upgrade.IsOlder(target, fromVersion)
-	return err != nil || !older
-}
-
 func printWatchSuccess(target string, downFor time.Duration, event string) {
 	down := ""
 	if downFor > 0 {
@@ -512,7 +503,7 @@ func printWatchSuccess(target string, downFor time.Duration, event string) {
 func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastReady bool, terminalEvent string) error {
 	switch {
 	case lastVersion == target && terminalEvent != "":
-		return fmt.Errorf("the host gave up on %s and is going back to %s — see: journalctl -u runed-upgrade on %s\n(%s)", target, fromVersion, host, terminalEvent)
+		return fmt.Errorf("the host gave up on %s — see: journalctl -u runed-upgrade on %s\n(%s)", target, host, terminalEvent)
 	case lastVersion == target && !lastReady:
 		return fmt.Errorf("server is running %s but has not finished starting after %s — it may be crash-looping; on %s check: journalctl -u runed -n 50", target, upgradeWatchDeadline, host)
 	case lastVersion == fromVersion && strings.Contains(terminalEvent, "rolled-back"):
@@ -522,7 +513,7 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 	case lastVersion == fromVersion:
 		return fmt.Errorf("server still reports %s (%s) — see journalctl -u runed-upgrade on %s", fromVersion, terminalEvent, host)
 	default:
-		return fmt.Errorf("server did not answer within %s — it may still be mid-rollback; on %s check: journalctl -u runed -u runed-upgrade -n 80", upgradeWatchDeadline, host)
+		return fmt.Errorf("the server wasn't answering after %s — on %s check: systemctl status runed, then journalctl -u runed -u runed-upgrade -n 80", upgradeWatchDeadline, host)
 	}
 }
 
@@ -591,10 +582,17 @@ func upgradeClient(ctx context.Context, hc *http.Client, checksums upgrade.Check
 	if err != nil {
 		return err
 	}
+	// On the server's own host, that upgrade has already replaced this file.
+	if path, err := upgrade.OwnPath(); err == nil {
+		if v, _ := upgrade.InstalledVersion(path); v == target {
+			fmt.Printf("  client: %s is already %s\n", path, target)
+			return nil
+		}
+	}
 	path, err := upgrade.SelfUpdate(ctx, hc, target, digest)
 	var notWritable *upgrade.ErrBinaryNotWritable
 	if errors.As(err, &notWritable) {
-		return fmt.Errorf("cannot replace %s (installed by root?) — run:  sudo rune upgrade --client %s", path, target)
+		return fmt.Errorf("cannot replace %s (installed by root?) — run:  sudo %s upgrade --client %s", path, path, target)
 	}
 	if err != nil {
 		return err
@@ -603,7 +601,7 @@ func upgradeClient(ctx context.Context, hc *http.Client, checksums upgrade.Check
 	return nil
 }
 
-func confirmDowngrade(from, target string, yes bool) error {
+func confirmDowngrade(what, from, target string, yes bool) error {
 	older, err := upgrade.IsOlder(target, from)
 	if err != nil {
 		// The server's version may be unparseable (a from-source build);
@@ -613,11 +611,11 @@ func confirmDowngrade(from, target string, yes bool) error {
 	if !older {
 		return nil
 	}
-	fmt.Printf("⚠️  %s is OLDER than the current %s — this is a downgrade.\n", target, from)
+	fmt.Printf("⚠️  %s is OLDER than the %s's %s — this is a downgrade.\n", target, what, from)
 	if yes {
 		return nil
 	}
-	if !confirmPrompt("Downgrade?") {
+	if !confirmPrompt(fmt.Sprintf("Downgrade the %s?", what)) {
 		return fmt.Errorf("aborted")
 	}
 	return nil

@@ -19,6 +19,10 @@ func InstallApplier() error {
 	if err != nil {
 		return err
 	}
+	if runed.MainPID == "0" && runed.EnvironmentFile != "" {
+		self, _ := os.Executable()
+		return fmt.Errorf("%s isn't running, and its data directory may be set in an EnvironmentFile=; start it, then run:  sudo %s install-upgrader", runedUnit, self)
+	}
 	stagingDir, err := runed.stagingDir()
 	if err != nil {
 		return err

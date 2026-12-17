@@ -26,7 +26,7 @@ func TestWatchTimeoutDiagnosis(t *testing.T) {
 		{"no outcome recorded", from, false, "", "journalctl -u runed-upgrade"},
 		{"failed closed", from, false, "UpgradeFailed: sha mismatch", "journalctl -u runed-upgrade"},
 		{"given up on", target, true, "UpgradeRolledBack: rolled-back", "gave up on"},
-		{"nobody answering", "", false, "", "mid-rollback"},
+		{"nobody answering", "", false, "", "wasn't answering"},
 	}
 	for _, tc := range cases {
 		err := watchTimeoutDiagnosis("prod", from, target, tc.lastVersion, tc.lastReady, tc.terminalEvent)
