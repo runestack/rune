@@ -62,3 +62,18 @@ func TestReconcile_ReplacesAContainerThatIsGone(t *testing.T) {
 		})
 	}
 }
+
+// A replacement waits for a container that may be running. Pending is how the
+// runner lists one that was created and never started.
+func TestMayBeRunning(t *testing.T) {
+	for status, want := range map[types.InstanceStatus]bool{
+		types.InstanceStatusRunning: true,
+		"":                          true, // paused, say
+		types.InstanceStatusPending: false,
+		types.InstanceStatusStopped: false,
+		types.InstanceStatusFailed:  false,
+		types.InstanceStatusExited:  false,
+	} {
+		assert.Equal(t, want, mayBeRunning(&types.Instance{Status: status}), "%q", status)
+	}
+}
