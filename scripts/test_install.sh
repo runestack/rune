@@ -48,6 +48,9 @@ release "$older" "$work/olderbins"
 # Docker lowers this inside containers, which hides a runed without
 # CAP_NET_BIND_SERVICE. Real hosts have 1024.
 sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
+# GitHub's runners let every user write here, and the installers rightly don't set
+# up `rune upgrade` on such a host.
+chmod go-w /usr/local /usr/local/bin /usr/local/lib
 for s in install-server.sh install.sh install-cli.sh upgrade-server.sh; do
   sed -E -e "s#https://github.com/(runestack/rune|\\$\{REPO\})/releases/download/#file://$work/rel/#" \
     -e "s#https://raw.githubusercontent.com/runestack/rune/dev/scripts/#file://$work/#" "$here/$s" > "$work/$s"
