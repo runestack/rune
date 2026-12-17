@@ -138,3 +138,18 @@ func TestPrintPlanNotes(t *testing.T) {
 	}), nil)
 	require.Equal(t, []string{"n"}, out.Plan[0].Notes)
 }
+
+func TestExpectedPlan(t *testing.T) {
+	plan := planWith(ch("create", "service", "web"))
+	require.NotNil(t, expectedPlan(plan, &castOptions{}))
+	require.Nil(t, expectedPlan(plan, &castOptions{yes: true}), "--yes accepts any plan")
+	require.Nil(t, expectedPlan(plan, &castOptions{detach: true}))
+}
+
+func TestRenderPlanBlock_NamesWhoAnAdoptedResourceIsTakenFrom(t *testing.T) {
+	change := ch("adopt", "configmap", "shared")
+	change.Owner = "prod/other"
+	var out bytes.Buffer
+	renderPlanBlock(&out, "app", "default", 0, planWith(change))
+	require.Contains(t, out.String(), "configmap/shared from release prod/other")
+}

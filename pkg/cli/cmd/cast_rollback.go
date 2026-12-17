@@ -69,9 +69,13 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	if err != nil {
 		return err
 	}
-	// Which revision to go back to was decided from the current one. An older
-	// server doesn't say what it planned against.
-	if plan.Revision != 0 && plan.Revision != current.Revision {
+	// Which revision to go back to was decided from the current one, and fetching
+	// its package can take a while. From here on, the server checks the plan.
+	now, err := rcl.GetRelease(namespace, name)
+	if err != nil && !errors.Is(err, client.ErrNotFound) {
+		return err
+	}
+	if !unchangedRelease(current, now) {
 		return rollbackOvertaken(errors.New("the release has changed since this started"), target.number)
 	}
 	if err := approveRollback(os.Stdout, name, namespace, plan, notes, &rollbackOpts); err != nil {
@@ -105,6 +109,12 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 		format.Success("✓"), namespace, name, target.number, rel.Revision)
 	printPlanNotes(os.Stdout, plan)
 	return nil
+}
+
+// unchangedRelease reports whether now, nil if it is gone, is still the release
+// that then was. Uninstalling it keeps the revision, and a purged one starts again at 1.
+func unchangedRelease(then, now *types.Release) bool {
+	return now != nil && now.Revision == then.Revision && now.Status == then.Status && now.CreatedAt.Equal(then.CreatedAt)
 }
 
 // rollbackOvertaken names the revision, since the default may be another one now.

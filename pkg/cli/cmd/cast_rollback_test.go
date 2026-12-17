@@ -300,6 +300,22 @@ func TestRenderRevision_RefusesWithoutAPackageOrDigest(t *testing.T) {
 	}
 }
 
+func TestUnchangedRelease(t *testing.T) {
+	then := &types.Release{Revision: 3, Status: types.ReleaseStatusDeployed, CreatedAt: releaseCreated}
+	same := *then
+	require.True(t, unchangedRelease(then, &same))
+	require.False(t, unchangedRelease(then, nil), "purged")
+	for name, change := range map[string]func(*types.Release){
+		"cast":                  func(r *types.Release) { r.Revision++ },
+		"uninstalled":           func(r *types.Release) { r.Status = types.ReleaseStatusUninstalled },
+		"purged and cast again": func(r *types.Release) { r.CreatedAt = releaseCreated.Add(time.Hour) },
+	} {
+		now := *then
+		change(&now)
+		require.False(t, unchangedRelease(then, &now), name)
+	}
+}
+
 func TestApproveRollback(t *testing.T) {
 	prune := &client.Plan{Applyable: true, Changes: []client.PlannedChange{
 		{Action: "update", ResourceType: "service", Name: "web"},

@@ -18,6 +18,7 @@ func TestSpecToProto_ReturnsTheShownPlan(t *testing.T) {
 			shown.Changes = append(shown.Changes, &generated.PlannedChange{
 				Ref:    &generated.OwnerRef{ResourceType: "service", Namespace: "prod", Name: "web"},
 				Action: generated.Action(n),
+				Owner:  "prod/other",
 			})
 		}
 	}

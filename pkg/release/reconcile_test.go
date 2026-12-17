@@ -574,6 +574,7 @@ func TestPrepare_AppliesOnlyTheExpectedPlan(t *testing.T) {
 		"another prune":      {revision: 3, changes: []PlannedChange{update, {Ref: c, Action: ActionPrune}}},
 		"update, not create": {revision: 3, changes: []PlannedChange{{Ref: a, Action: ActionCreate}, prune}},
 		"nothing expected":   {},
+		"another owner":      {revision: 3, changes: []PlannedChange{{Ref: a, Action: ActionUpdate, Owner: "default/other"}, prune}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			recs := newFakeRecords()

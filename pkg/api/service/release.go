@@ -295,6 +295,7 @@ func protoToExpectedPlan(p *generated.Plan) *release.Plan {
 		out.Changes = append(out.Changes, release.PlannedChange{
 			Ref:    protoToOwnerRef(ch.GetRef()),
 			Action: protoToAction(ch.GetAction()),
+			Owner:  ch.GetOwner(),
 		})
 	}
 	return out
@@ -489,6 +490,7 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 			Ref:    toProtoOwnerRef(ch.Ref),
 			Action: toProtoAction(ch.Action),
 			Notes:  ch.Notes,
+			Owner:  ch.Owner,
 		}
 		if ch.Conflict != nil {
 			pc.ConflictReason = ch.Conflict.Reason

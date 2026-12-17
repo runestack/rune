@@ -47,6 +47,9 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 	byAction := map[string][]string{}
 	for _, ch := range plan.Changes {
 		ref := fmt.Sprintf("%s/%s", strings.TrimSuffix(ch.ResourceType, "_class")+classSuffix(ch.ResourceType), ch.Name)
+		if ch.Owner != "" {
+			ref += " from release " + ch.Owner
+		}
 		byAction[ch.Action] = append(byAction[ch.Action], ref)
 	}
 
@@ -141,10 +144,11 @@ func planHasPrune(plan *client.Plan) bool {
 }
 
 // showNewPlan shows what spec would do now, after a cast was refused because
-// the plan had changed. The refusal says what to do, so an error is left out.
+// the plan had changed.
 func showNewPlan(w io.Writer, rcl *client.ReleaseClient, spec release.ReleaseSpec) {
 	plan, err := rcl.PlanSpec(spec)
 	if err != nil {
+		fmt.Fprintf(w, "\nCouldn't get the new plan: %v\n", err)
 		return
 	}
 	fmt.Fprintln(w, "\nThe plan is now:")
@@ -196,6 +200,7 @@ type castJSONChange struct {
 	Namespace    string   `json:"namespace"`
 	Name         string   `json:"name"`
 	Conflict     string   `json:"conflict,omitempty"`
+	Owner        string   `json:"owner,omitempty"`
 	Notes        []string `json:"notes,omitempty"`
 }
 
@@ -223,6 +228,7 @@ func buildCastJSON(releaseName, namespace string, dryRun bool, plan *client.Plan
 				Namespace:    ch.Namespace,
 				Name:         ch.Name,
 				Conflict:     ch.Conflict,
+				Owner:        ch.Owner,
 				Notes:        ch.Notes,
 			})
 			out.Counts[ch.Action]++

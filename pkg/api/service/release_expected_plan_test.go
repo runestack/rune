@@ -44,8 +44,9 @@ func TestProtoToExpectedPlan_KeepsEveryAction(t *testing.T) {
 			continue
 		}
 		got := protoToExpectedPlan(&generated.Plan{Changes: []*generated.PlannedChange{
-			{Ref: &generated.OwnerRef{Name: "web"}, Action: generated.Action(n)},
+			{Ref: &generated.OwnerRef{Name: "web"}, Action: generated.Action(n), Owner: "prod/other"},
 		}})
+		require.Equal(t, "prod/other", got.Changes[0].Owner)
 		require.Equal(t, generated.Action(n), toProtoAction(got.Changes[0].Action), name)
 	}
 }

@@ -671,6 +671,7 @@ type PlannedChange struct {
 	// Caveats about the change, e.g. parts of a service update that running
 	// instances only pick up when they are next replaced.
 	Notes         []string `protobuf:"bytes,4,rep,name=notes,proto3" json:"notes,omitempty"`
+	Owner         string   `protobuf:"bytes,5,opt,name=owner,proto3" json:"owner,omitempty"` // the release an adopted resource belongs to now, if any
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -731,6 +732,13 @@ func (x *PlannedChange) GetNotes() []string {
 		return x.Notes
 	}
 	return nil
+}
+
+func (x *PlannedChange) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
 }
 
 // Plan is the full set of changes a cast revision would make, in apply order.
@@ -1656,12 +1664,13 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x06atomic\x18\v \x01(\bR\x06atomic\x12\x1f\n" +
 	"\vrollback_of\x18\f \x01(\x05R\n" +
 	"rollbackOf\x123\n" +
-	"\rexpected_plan\x18\r \x01(\v2\x0e.rune.api.PlanR\fexpectedPlan\"\x9e\x01\n" +
+	"\rexpected_plan\x18\r \x01(\v2\x0e.rune.api.PlanR\fexpectedPlan\"\xb4\x01\n" +
 	"\rPlannedChange\x12$\n" +
 	"\x03ref\x18\x01 \x01(\v2\x12.rune.api.OwnerRefR\x03ref\x12(\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x10.rune.api.ActionR\x06action\x12'\n" +
 	"\x0fconflict_reason\x18\x03 \x01(\tR\x0econflictReason\x12\x14\n" +
-	"\x05notes\x18\x04 \x03(\tR\x05notes\"\xab\x01\n" +
+	"\x05notes\x18\x04 \x03(\tR\x05notes\x12\x14\n" +
+	"\x05owner\x18\x05 \x01(\tR\x05owner\"\xab\x01\n" +
 	"\x04Plan\x12\x18\n" +
 	"\arelease\x18\x01 \x01(\tR\arelease\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x121\n" +
