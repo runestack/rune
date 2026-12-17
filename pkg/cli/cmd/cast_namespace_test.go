@@ -101,7 +101,8 @@ func TestCastNamespace_FlagContradictsFile(t *testing.T) {
 	before := fakeReleases{"staging": owning("staging", "staging")}
 	err = refuseContradiction(before, "app", "staging", "default", r)
 	require.ErrorContains(t, err, "add --override-namespace")
-	require.ErrorContains(t, err, "start a second release next to it, in default")
+	require.ErrorContains(t, err, "Only leaving out -n would start a second release next to it, in default")
+	require.ErrorContains(t, err, "leave out -n and use a context with staging as its default namespace, and add --move")
 	require.NotContains(t, refuseContradiction(before, "app", "staging", "staging", r).Error(), "second release")
 	mixed := fakeReleases{"staging": owning("staging", "prod")}
 	err = refuseContradiction(mixed, "app", "staging", "staging", r)
@@ -127,15 +128,47 @@ func owning(namespaces ...string) *types.Release {
 	return rel
 }
 
-func TestCastNamespace_OverrideMustNotMerge(t *testing.T) {
-	cast := `volumes:
-  - {name: data, namespace: a, storageClassName: local, size: 1Gi}
-  - {name: data, namespace: b, storageClassName: local, size: 2Gi}
-`
-	_, err := renderIn(t, "", cast, optsNS("a", &castOptions{releaseName: "app", namespaceGiven: true, overrideNamespace: true}))
-	require.ErrorContains(t, err, "two resources in a as volume data")
-	_, err = renderIn(t, "", cast, optsNS("a", &castOptions{releaseName: "app"}))
+func TestRefuseContradiction_RunesetNamespace(t *testing.T) {
+	r, err := renderIn(t, "name: app\nversion: 1.0.0\nnamespace: demo\n", fmt.Sprintf(everyKind, "namespace: prod,"),
+		optsNS("staging", &castOptions{namespaceGiven: true}))
 	require.NoError(t, err)
+	err = refuseContradiction(fakeReleases{"staging": owning("staging", "prod")}, "app", "staging", "demo", r)
+	require.ErrorContains(t, err, "leave out -n and set namespace: staging in runeset.yaml")
+}
+
+func TestRefuseDuplicates(t *testing.T) {
+	twins := `volumes:
+  - {name: data, storageClassName: fast, size: 1Gi}
+  - {name: data, namespace: b, storageClassName: fast, size: 2Gi}
+storageclass: {name: fast, driver: local}
+---
+storageclass: {name: fast, driver: local}
+`
+	for name, tc := range map[string]struct {
+		opts castOptions
+		want string
+	}{
+		"other namespaces": {castOptions{}, ""},
+		"after -n":         {castOptions{namespaceGiven: true}, "volume data is there twice in namespace b, and"},
+		"after overriding": {castOptions{namespaceGiven: true, overrideNamespace: true}, "in namespace b after overriding"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ns := "a"
+			if tc.opts.namespaceGiven {
+				ns = "b"
+			}
+			tc.opts.releaseName = "app"
+			r, err := renderIn(t, "", twins, optsNS(ns, &tc.opts))
+			require.NoError(t, err, "a rollback renders what an earlier version deployed")
+			require.Len(t, r.resources, 4)
+			err = r.refuseDuplicates(tc.opts.overrideNamespace)
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
 }
 
 func TestExplainDenied(t *testing.T) {

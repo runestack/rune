@@ -186,8 +186,11 @@ func TestCastNamespace(t *testing.T) {
 		app := []string{"cast", writeManifest(t, both), "--release", "twins", "--yes"}
 		cli.MustRun(t, app...)
 		refused(t, "To update it, leave out -n", append(app, "-n", "default")...)
-		refused(t, "two resources in default as volume twin", append(app, "-n", "default", "--override-namespace")...)
-		refused(t, "two resources in default as volume twin", append(app, "-n", "default", "--override-namespace", "--move")...)
+		refused(t, "volume twin is there twice in namespace default", append(app, "-n", "default", "--override-namespace")...)
+		refused(t, "volume twin is there twice in namespace default", append(app, "-n", "default", "--override-namespace", "--move")...)
+
+		merged := strings.Replace(both, "  namespace: other\n", "", 1)
+		refused(t, "volume twin is there twice in namespace default", "cast", writeManifest(t, merged), "--release", "twins", "--yes")
 
 		// One of them renamed in the file, so that only the release has both.
 		one := []string{"cast", writeManifest(t, strings.ReplaceAll(volume, "NS", "other")), "--release", "twins", "--yes"}

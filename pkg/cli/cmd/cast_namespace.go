@@ -52,20 +52,29 @@ func refuseContradiction(rcl releaseGetter, name, given, without string, r *rend
 	case !ownsOnlyIn(rel, given):
 		// Its files decided that, so overriding them now would move something.
 		advice = fmt.Sprintf("Release %s in %s already has resources in other namespaces. To update it, leave out -n", name, given)
-		if r.manifest.Namespace != "" && without != given {
-			advice += fmt.Sprintf(" and set namespace: %s in runeset.yaml", given)
-		} else if without != given {
-			advice += fmt.Sprintf(" and use a context with %s as its default namespace", given)
-		}
+		advice += r.stayIn(given, without)
 	default:
 		advice = fmt.Sprintf("Release %s already has its resources in %s. To keep them there, add --override-namespace. "+
-			"Earlier versions of rune always did that", name, given)
+			"Earlier versions of rune always did that.\nTo move them to the file's, leave out -n%s, and add --move. "+
+			"That deletes the old ones, volumes included", name, given, r.stayIn(given, without))
 		if without != given {
-			advice += ".\nLeaving out -n would start a second release next to it, in " + without
+			advice += ".\nOnly leaving out -n would start a second release next to it, in " + without
 		}
 	}
 	return fmt.Errorf("-n %s doesn't match the namespace in the file, nothing was applied:\n  - %s\n%s",
 		given, strings.Join(others, "\n  - "), advice)
+}
+
+// stayIn continues "leave out -n" with what else is needed for the release to
+// stay in namespace, if it would otherwise be in without.
+func (r *renderedRelease) stayIn(namespace, without string) string {
+	switch {
+	case without == namespace:
+		return ""
+	case r.manifest.Namespace != "":
+		return fmt.Sprintf(" and set namespace: %s in runeset.yaml", namespace)
+	}
+	return fmt.Sprintf(" and use a context with %s as its default namespace", namespace)
 }
 
 // ownsOnlyIn reports whether all resources of rel are in namespace, where
@@ -79,17 +88,20 @@ func ownsOnlyIn(rel *types.Release, namespace string) bool {
 	return true
 }
 
-// refuseMerged returns an error if two resources are the same one after
-// overriding their namespaces. Only one of them would be deployed.
-func (r *renderedRelease) refuseMerged(override bool) error {
-	if !override {
-		return nil
-	}
+// refuseDuplicates returns an error if two resources are the same one. Only
+// one of them would be deployed, and if the release had both, the other deleted.
+func (r *renderedRelease) refuseDuplicates(overridden bool) error {
 	seen := map[string]bool{}
 	for _, res := range r.resources {
+		if res.Ref.Namespace == "" {
+			continue // shared, and only referenced
+		}
 		if seen[res.Ref.Key()] {
-			return fmt.Errorf("--override-namespace would put two resources in %s as %s %s. Give them different names",
-				res.Ref.Namespace, res.Ref.ResourceType, res.Ref.Name)
+			msg := fmt.Sprintf("%s %s is there twice in namespace %s", res.Ref.ResourceType, res.Ref.Name, res.Ref.Namespace)
+			if overridden {
+				msg += " after overriding"
+			}
+			return fmt.Errorf("%s, and only one of them would be deployed. Give them different names or namespaces", msg)
 		}
 		seen[res.Ref.Key()] = true
 	}

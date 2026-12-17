@@ -179,6 +179,9 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	if err := rendered.lint(); err != nil {
 		return err
 	}
+	if err := rendered.refuseDuplicates(opts.overrideNamespace); err != nil {
+		return err
+	}
 
 	spec := rendered.toReleaseSpec(rc.releaseName, rc.source, opts)
 
@@ -208,7 +211,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	plan, err := rcl.PlanSpec(spec)
 	if err != nil {
-		return explainDenied(err, opts.namespace, rendered)
+		return explainDenied(err, rendered.namespace, rendered)
 	}
 
 	// Decided here, but shown after the plan.
