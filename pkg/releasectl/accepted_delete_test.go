@@ -1,0 +1,85 @@
+package releasectl
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/require"
+)
+
+// opsOrchestrator answers with fixed deletion operations.
+type opsOrchestrator struct {
+	*orchestrator.FakeOrchestrator
+	ops []*types.DeletionOperation
+	err error
+}
+
+func (o *opsOrchestrator) ListDeletionOperations(context.Context, string) ([]*types.DeletionOperation, error) {
+	return o.ops, o.err
+}
+
+// prunedService is a service this release created and then pruned.
+func prunedService(t *testing.T, tombstone bool) (*Controller, *opsOrchestrator, *applier, types.OwnerRef) {
+	t.Helper()
+	ctx := context.Background()
+	c, _ := newTestController(t)
+	o := &opsOrchestrator{FakeOrchestrator: c.orch.(*orchestrator.FakeOrchestrator)}
+	c.orch = o
+	o.TombstoneOnDelete(tombstone)
+	require.NoError(t, o.CreateService(ctx, stateService("STABLE-ID", "nginx:1", 1)))
+	ref := svcRef("default", "web")
+	a := &applier{c: c, stamp: appStamp}
+	require.NoError(t, a.Prune(ctx, ref))
+	return c, o, a, ref
+}
+
+// An operator's delete that Rune accepted stands, though the release started
+// the teardown and then rolled back.
+func TestRevert_LeavesADeleteSomeoneElseAlsoAskedFor(t *testing.T) {
+	ctx := context.Background()
+	c, _, a, ref := prunedService(t, true)
+	resp, err := c.orch.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "web"})
+	require.NoError(t, err)
+	require.True(t, resp.AlreadyDeleting)
+
+	require.NoError(t, a.Revert(ctx, ref))
+	svc, err := c.orch.GetService(ctx, "default", "web")
+	require.NoError(t, err)
+	require.NotNil(t, svc.Metadata.DeletionTimestamp, "the rollback undid an accepted delete")
+}
+
+// The same once the teardown has finished and the record is gone.
+func TestRevert_DoesNotRecreateADeleteSomeoneElseAlsoAskedFor(t *testing.T) {
+	ctx := context.Background()
+	op := func(id string, requested bool) *types.DeletionOperation {
+		return &types.DeletionOperation{ServiceName: "web", ServiceID: id, Requested: requested}
+	}
+	for name, tc := range map[string]struct {
+		op    *types.DeletionOperation
+		comes bool
+	}{
+		"asked for":             {op("STABLE-ID", true), false},
+		"only the release did":  {op("STABLE-ID", false), true},
+		"an earlier service's":  {op("EARLIER-ID", true), true},
+		"another service's own": {&types.DeletionOperation{ServiceName: "api", ServiceID: "STABLE-ID", Requested: true}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, o, a, ref := prunedService(t, false)
+			o.ops = []*types.DeletionOperation{tc.op}
+			require.NoError(t, a.Revert(ctx, ref))
+			_, err := c.orch.GetService(ctx, "default", "web")
+			require.Equal(t, tc.comes, err == nil)
+		})
+	}
+
+	t.Run("unknown", func(t *testing.T) {
+		c, o, a, ref := prunedService(t, false)
+		o.err = errors.New("store is closed")
+		require.ErrorContains(t, a.Revert(ctx, ref), "store is closed")
+		_, err := c.orch.GetService(ctx, "default", "web")
+		require.Error(t, err)
+	})
+}

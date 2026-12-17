@@ -70,4 +70,5 @@ func testTeardownChanged(t *testing.T, now types.ServiceMetadata) {
 	var got types.Service
 	require.NoError(t, st.Get(ctx, types.ResourceTypeService, "default", "web", &got), "the service was removed")
 	assert.Equal(t, now.Finalizers, got.Metadata.Finalizers)
+	assert.Equal(t, 1, r.queue.Len(), "nothing would look at the service again")
 }
