@@ -2,10 +2,14 @@ package releasectl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/release"
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -30,7 +34,16 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	if found {
 		prev = current
 	}
-	return release.BuildPlan(spec.Name, spec.Namespace, spec.Resources, prev, &liveLookup{c: c}, spec.Options)
+	plan, err := release.BuildPlan(spec.Name, spec.Namespace, spec.Resources, prev, &liveLookup{c: c}, spec.Options)
+	if err != nil {
+		return nil, err
+	}
+	// A plan says which resources exist and which release owns them, so
+	// previewing one needs read access to everything it names.
+	if err := c.admission.AdmitReleaseReads(ctx, plan.Changes); err != nil {
+		return nil, err
+	}
+	return plan, nil
 }
 
 // Uninstall removes the resources owned by a release in reverse dependency
@@ -46,20 +59,63 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 // (currently the applier's volume Prune deletes the record; retain → release
 // is a deeper change tracked alongside the DeletionOperation reclaim work).
 func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts UninstallOptions) error {
+	hold, unlock, err := c.locks.acquire(namespace, name, opUninstall, c.castTimeout+c.castGrace)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	ctx, cancel := context.WithDeadline(ctx, hold.Started.Add(c.castTimeout))
+	defer cancel()
+
 	rel, err := c.releases.GetByName(ctx, namespace, name)
 	if err != nil {
-		return fmt.Errorf("release %s/%s not found: %w", namespace, name, err)
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("release %s/%s not found: %w", namespace, name, err)
+		}
+		// Not "not found": a store error worded as one reads as absence to
+		// anything matching that text.
+		return fmt.Errorf("look up release %s/%s: %w", namespace, name, err)
+	}
+	c.locks.setRevision(hold, rel.Revision)
+
+	// Admit every prune before touching anything: uninstall deletes what the
+	// release owns, so it needs the same delete verbs a direct delete would.
+	order := reverseDependencyOrder(rel.Owns)
+	prunes := make([]release.PlannedChange, 0, len(order))
+	for _, ref := range order {
+		if opts.KeepVolumes && ref.ResourceType == types.ResourceTypeVolume {
+			continue
+		}
+		prunes = append(prunes, release.PlannedChange{Ref: ref, Action: release.ActionPrune})
+	}
+	if err := c.admission.AdmitReleaseChanges(ctx, prunes); err != nil {
+		return err
 	}
 
-	// Mark uninstalling so a crash mid-prune is diagnosable.
-	if err := c.releases.SetStatus(ctx, namespace, name, types.ReleaseStatusUninstalling); err != nil {
-		c.log.Warn("failed to set uninstalling status", log.Str("release", name), log.Err(err))
+	// Take the record for this uninstall, and mark it so a crash mid-prune is
+	// diagnosable. A cast that lost its lock to this uninstall then fails its
+	// next write instead of reviving what this one pruned.
+	op := uuid.New().String()
+	err = c.releases.UpdateFunc(ctx, namespace, name, func(cur *types.Release) error {
+		if cur.Revision != rel.Revision {
+			return fmt.Errorf("%w: %s/%s moved to revision %d before uninstall of revision %d",
+				release.ErrReleaseConflict, namespace, name, cur.Revision, rel.Revision)
+		}
+		cur.Operation = op
+		cur.Status = types.ReleaseStatusUninstalling
+		return nil
+	})
+	if errors.Is(err, repos.ErrNotFound) {
+		return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
+	}
+	if err != nil {
+		return fmt.Errorf("mark %s/%s uninstalling: %w", namespace, name, err)
 	}
 
 	// Prune in reverse dependency order: services first, volumes last. We reuse
 	// the same applier prune path the reconcile loop uses.
-	a := &applier{c: c}
-	for _, ref := range reverseDependencyOrder(rel.Owns) {
+	a := &applier{c: c, op: op, stamp: types.OwnedBy{Release: name, Namespace: namespace, Revision: rel.Revision}}
+	for _, ref := range order {
 		if opts.KeepVolumes && ref.ResourceType == types.ResourceTypeVolume {
 			c.log.Info("keeping volume on uninstall", log.Str("volume", ref.Key()))
 			continue
@@ -72,14 +128,37 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	}
 
 	if opts.Purge {
-		return c.releases.Delete(ctx, namespace, name)
+		err := c.releases.DeleteIf(ctx, namespace, name, func(cur *types.Release) error {
+			if cur.Operation != op {
+				return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
+			}
+			return nil
+		})
+		if errors.Is(err, repos.ErrNotFound) {
+			return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
+		}
+		if err != nil && !errors.Is(err, release.ErrReleaseConflict) {
+			return fmt.Errorf("purge release %s/%s: %w", namespace, name, err)
+		}
+		return err
 	}
 
 	// Soft tombstone: clear the owned set (everything was pruned) and mark
 	// uninstalled, retaining the record for history/reinstall (Decision D4).
-	rel.Owns = nil
-	rel.Status = types.ReleaseStatusUninstalled
-	return c.releases.Update(ctx, rel)
+	// Only if no cast landed meanwhile: its resources were not pruned, and
+	// clearing Owns would orphan them.
+	err = c.releases.UpdateFunc(ctx, namespace, name, func(cur *types.Release) error {
+		if cur.Operation != op {
+			return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
+		}
+		cur.Owns = nil
+		cur.Status = types.ReleaseStatusUninstalled
+		return nil
+	})
+	if errors.Is(err, repos.ErrNotFound) {
+		return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
+	}
+	return err
 }
 
 // reverseDependencyOrder returns the owned refs ordered for deletion: the

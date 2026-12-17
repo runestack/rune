@@ -116,6 +116,50 @@ func TestScaleService(t *testing.T) {
 	}
 }
 
+// A `claim:` volume cannot be shared by several replicas: cast refuses it,
+// and so must a later scale.
+func TestScaleService_RefusesAClaimPastOneReplica(t *testing.T) {
+	ctx := context.Background()
+	fakeOrchestrator := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fakeOrchestrator, nil, log.NewTestLogger())
+	require.NoError(t, fakeOrchestrator.CreateService(ctx, &types.Service{
+		ID: "svc-id", Name: "api", Namespace: "default", Scale: 1, Metadata: &types.ServiceMetadata{},
+		Volumes: []types.VolumeMount{{Name: "data", MountPath: "/data", Claim: &types.VolumeClaim{Name: "data"}}},
+	}))
+
+	_, err := svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "api", Namespace: "default", Scale: 2})
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.InvalidArgument, st.Code())
+	assert.Contains(t, st.Message(), "claim references a single volume but scale=2")
+
+	_, err = svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "api", Namespace: "default", Scale: 0})
+	require.NoError(t, err, "scaling down is fine")
+}
+
+// Only scaling up is checked, and only against the claim rule: a service
+// stored before the rule, or with a spec cast would now refuse, can shrink.
+func TestScaleService_LegacyServiceCanScaleDown(t *testing.T) {
+	ctx := context.Background()
+	fakeOrchestrator := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fakeOrchestrator, nil, log.NewTestLogger())
+	require.NoError(t, fakeOrchestrator.CreateService(ctx, &types.Service{
+		ID: "svc-a", Name: "api", Namespace: "default", Scale: 3, Metadata: &types.ServiceMetadata{},
+		Volumes: []types.VolumeMount{{Name: "data", MountPath: "/data", Claim: &types.VolumeClaim{Name: "data"}}},
+	}))
+	require.NoError(t, fakeOrchestrator.CreateService(ctx, &types.Service{
+		ID: "svc-b", Name: "sys", Namespace: "default", Scale: 1, Metadata: &types.ServiceMetadata{},
+		Volumes: []types.VolumeMount{{Name: "proc", MountPath: "/proc"}},
+	}))
+
+	_, err := svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "api", Namespace: "default", Scale: 2})
+	require.NoError(t, err, "a claim service already past one replica can shrink")
+	_, err = svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "sys", Namespace: "default", Scale: 0})
+	require.NoError(t, err, "a spec failing the mount blocklist can still scale to 0")
+	_, err = svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "sys", Namespace: "default", Scale: 2})
+	require.NoError(t, err, "scaling up checks only the claim rule")
+}
+
 func TestCreateService_DependencyCycleValidation(t *testing.T) {
 	ctx := context.Background()
 	logger := log.NewTestLogger()
@@ -131,7 +175,7 @@ func TestCreateService_DependencyCycleValidation(t *testing.T) {
 	require.NoError(t, fake.CreateService(ctx, b))
 
 	// Attempt to create c that depends on a (ok)
-	cProto := &generated.Service{Name: "c", Namespace: "default", Dependencies: []*generated.DependencyRef{{Service: "a", Namespace: "default"}}}
+	cProto := &generated.Service{Name: "c", Namespace: "default", Image: "nginx:1", Dependencies: []*generated.DependencyRef{{Service: "a", Namespace: "default"}}}
 	_, err := svc.CreateService(ctx, &generated.CreateServiceRequest{Service: cProto})
 	require.NoError(t, err)
 
@@ -159,12 +203,12 @@ func TestCreateService_DependencyCycleValidation_CreatePath(t *testing.T) {
 	require.NoError(t, fake.CreateService(ctx, b))
 
 	// Try to create c that depends on a (ok)
-	cProto := &generated.Service{Name: "c", Namespace: "default", Dependencies: []*generated.DependencyRef{{Service: "a", Namespace: "default"}}}
+	cProto := &generated.Service{Name: "c", Namespace: "default", Image: "nginx:1", Dependencies: []*generated.DependencyRef{{Service: "a", Namespace: "default"}}}
 	_, err := svc.CreateService(ctx, &generated.CreateServiceRequest{Service: cProto})
 	require.NoError(t, err)
 
 	// Now try to create d that depends on c (ok), then update a to depend on d (cycle)
-	dProto := &generated.Service{Name: "d", Namespace: "default", Dependencies: []*generated.DependencyRef{{Service: "c", Namespace: "default"}}}
+	dProto := &generated.Service{Name: "d", Namespace: "default", Image: "nginx:1", Dependencies: []*generated.DependencyRef{{Service: "c", Namespace: "default"}}}
 	_, err = svc.CreateService(ctx, &generated.CreateServiceRequest{Service: dProto})
 	require.NoError(t, err)
 
@@ -199,4 +243,57 @@ func TestDeleteService_BlocksWhenDependentsExist(t *testing.T) {
 	// Now with force (simulating --no-dependencies)
 	_, err = svc.DeleteService(ctx, &generated.DeleteServiceRequest{Name: "db", Namespace: "default", Force: true})
 	require.NoError(t, err)
+}
+
+type abandonRecordingOrchestrator struct {
+	*orchestrator.FakeOrchestrator
+	got *types.DeletionRequest
+	err error
+}
+
+func (o *abandonRecordingOrchestrator) DeleteService(_ context.Context, req *types.DeletionRequest) (*types.DeletionResponse, error) {
+	o.got = req
+	if o.err != nil {
+		return nil, o.err
+	}
+	return &types.DeletionResponse{Status: "in_progress"}, nil
+}
+
+// Abandoning finalizers acts on a deletion that already passed the
+// dependents check, so it must not be blocked by it; a service that is not
+// being deleted comes back as FailedPrecondition, not Internal.
+func TestDeleteService_AbandonFinalizers(t *testing.T) {
+	ctx := context.Background()
+	fake := &abandonRecordingOrchestrator{FakeOrchestrator: orchestrator.NewFakeOrchestrator()}
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+
+	require.NoError(t, fake.CreateService(ctx, &types.Service{Name: "db", Namespace: "default"}))
+	require.NoError(t, fake.CreateService(ctx, &types.Service{Name: "api", Namespace: "default",
+		Dependencies: []types.DependencyRef{{Service: "db", Namespace: "default"}}}))
+
+	_, err := svc.DeleteService(ctx, &generated.DeleteServiceRequest{Name: "db", Namespace: "default", AbandonFinalizers: true})
+	require.NoError(t, err)
+	require.NotNil(t, fake.got)
+	assert.True(t, fake.got.AbandonFinalizers)
+
+	fake.err = types.NewValidationError("service default/db is not being deleted")
+	_, err = svc.DeleteService(ctx, &generated.DeleteServiceRequest{Name: "db", Namespace: "default", AbandonFinalizers: true})
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.FailedPrecondition, st.Code())
+}
+
+// Precondition is for in-process callers. Nothing in an API request may set
+// it, however the request is filled in.
+func TestDeleteService_TheAPINeverSetsAPrecondition(t *testing.T) {
+	ctx := context.Background()
+	fake := &abandonRecordingOrchestrator{FakeOrchestrator: orchestrator.NewFakeOrchestrator()}
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	require.NoError(t, fake.CreateService(ctx, &types.Service{Name: "db", Namespace: "default"}))
+
+	_, err := svc.DeleteService(ctx, &generated.DeleteServiceRequest{Name: "db", Namespace: "default",
+		Force: true, Detach: true, GracePeriod: 5, Now: true, IgnoreNotFound: true, Finalizers: []string{"x"}})
+	require.NoError(t, err)
+	require.NotNil(t, fake.got)
+	assert.Nil(t, fake.got.Precondition)
 }

@@ -1015,10 +1015,14 @@ func (x *UpdateVolumeRequest) GetVolume() *Volume {
 	return nil
 }
 
+// DeleteVolumeRequest deletes a volume row. Without force it is refused
+// while an instance that may be running uses the volume. With force=true
+// it is deleted anyway, and the caller assumes the data-loss risk.
 type DeleteVolumeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Namespace     string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Force         bool                   `protobuf:"varint,3,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1065,6 +1069,13 @@ func (x *DeleteVolumeRequest) GetNamespace() string {
 		return x.Namespace
 	}
 	return ""
+}
+
+func (x *DeleteVolumeRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
 }
 
 type ListVolumesRequest struct {
@@ -1294,10 +1305,9 @@ func (x *RetryProvisionVolumeRequest) GetNamespace() string {
 }
 
 // DetachVolumeRequest clears bind state on a volume so a replacement
-// instance may attach it. Without force the volume must already be
-// Released (or never bound). With force=true the bind state is cleared
-// regardless of current status — caller assumes responsibility for any
-// data-loss risk if the previous holder is still alive.
+// instance may attach it. Without force it is refused while an instance on
+// the volume's node uses it. With force=true the bind state is cleared
+// anyway, and the caller assumes the data-loss risk.
 type DetachVolumeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -2031,10 +2041,11 @@ const file_pkg_api_proto_storage_proto_rawDesc = "" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"?\n" +
 	"\x13UpdateVolumeRequest\x12(\n" +
-	"\x06volume\x18\x01 \x01(\v2\x10.rune.api.VolumeR\x06volume\"G\n" +
+	"\x06volume\x18\x01 \x01(\v2\x10.rune.api.VolumeR\x06volume\"]\n" +
 	"\x13DeleteVolumeRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
-	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"\x96\x03\n" +
+	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x14\n" +
+	"\x05force\x18\x03 \x01(\bR\x05force\"\x96\x03\n" +
 	"\x12ListVolumesRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12V\n" +
 	"\x0elabel_selector\x18\x02 \x03(\v2/.rune.api.ListVolumesRequest.LabelSelectorEntryR\rlabelSelector\x12V\n" +

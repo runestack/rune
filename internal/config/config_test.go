@@ -22,7 +22,6 @@ func TestLoad_DecodesYAMLTagKeys(t *testing.T) {
 	path := filepath.Join(dir, "runefile.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(`
 data_dir: /custom/data
-namespace: staging
 server:
   grpc_address: ":9999"
   http_address: ":9998"
@@ -102,7 +101,6 @@ failed_instance_retention:
 	assert.True(t, cfg.Observability.ClickHouse.AutoMigrate, "clickhouse.auto_migrate defaults true when unset")
 
 	// Single-word keys that worked before must keep working.
-	assert.Equal(t, "staging", cfg.Namespace, "namespace")
 	assert.True(t, cfg.Observability.Enabled, "observability.enabled")
 	assert.Equal(t, "loki", cfg.Observability.Backend, "observability.backend")
 }
@@ -152,5 +150,26 @@ func TestLoad_MissingFileReturnsDefaults(t *testing.T) {
 	require.NoError(t, err)
 	def := Default()
 	assert.Equal(t, def.UI.HandoffTTL, cfg.UI.HandoffTTL)
-	assert.Equal(t, def.Namespace, cfg.Namespace)
+	assert.Equal(t, def.Log.Level, cfg.Log.Level)
+}
+
+// The documented snake_case limit keys must reach the store options; they
+// were silently ignored when store.Limits had no yaml tags.
+func TestLoad_DecodesSecretAndConfigLimits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runefile.toml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+[secret.limits]
+max_object_bytes = 2048
+max_key_name_length = 64
+
+[config.limits]
+max_object_bytes = 4096
+max_key_name_length = 128
+`), 0o600))
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	require.Equal(t, 2048, cfg.Secret.Limits.MaxObjectBytes)
+	require.Equal(t, 64, cfg.Secret.Limits.MaxKeyNameLength)
+	require.Equal(t, 4096, cfg.ConfigResource.Limits.MaxObjectBytes)
+	require.Equal(t, 128, cfg.ConfigResource.Limits.MaxKeyNameLength)
 }

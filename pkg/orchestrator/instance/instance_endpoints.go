@@ -78,27 +78,27 @@ func (c *Controller) instanceEndpointIP(ctx context.Context, inst *types.Instanc
 // persistInstanceIP records ip on both Instance.IP (the operator-facing
 // field surfaced by `rune get`/`describe`) and Metadata.ContainerIP (used
 // for VIP routing / probes). Historically only ContainerIP was written,
-// leaving Instance.IP permanently empty in CLI output. The write targets
-// a freshly-loaded copy — the in-hand `inst` was listed earlier in the
-// republish pass and writing it back whole would clobber a concurrent
-// status update (the store has no CAS); same load-modify-write discipline
-// promoteToRunningOnReady uses. The in-hand copy is kept in sync so the
-// rest of this pass sees the IP even if the store write is skipped/fails.
+// leaving Instance.IP permanently empty in CLI output. CAS via UpdateFunc:
+// the in-hand `inst` was listed earlier in the republish pass, and writing
+// it back whole would clobber a concurrent status or readiness write. The
+// in-hand copy is kept in sync so the rest of this pass sees the IP even if
+// the store write is skipped/fails.
 func (c *Controller) persistInstanceIP(ctx context.Context, inst *types.Instance, ip string) {
 	var fresh types.Instance
-	if err := c.store.Get(ctx, types.ResourceTypeInstance, inst.Namespace, inst.ID, &fresh); err == nil {
+	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, inst.Namespace, inst.ID, &fresh, func() error {
 		if fresh.Metadata == nil {
 			fresh.Metadata = &types.InstanceMetadata{}
 		}
-		if fresh.Metadata.ContainerIP != ip || fresh.IP != ip {
-			fresh.Metadata.ContainerIP = ip
-			fresh.IP = ip
-			if err := c.store.Update(ctx, types.ResourceTypeInstance, fresh.Namespace, fresh.ID, &fresh); err != nil {
-				c.logger.Debug("persistInstanceIP: persist failed",
-					log.Str("instance", inst.Name),
-					log.Err(err))
-			}
+		if fresh.Metadata.ContainerIP == ip && fresh.IP == ip {
+			return store.ErrSkipUpdate
 		}
+		fresh.Metadata.ContainerIP = ip
+		fresh.IP = ip
+		return nil
+	}); err != nil {
+		c.logger.Debug("persistInstanceIP: persist failed",
+			log.Str("instance", inst.Name),
+			log.Err(err))
 	}
 	if inst.Metadata == nil {
 		inst.Metadata = &types.InstanceMetadata{}
@@ -158,12 +158,8 @@ func (c *Controller) republishService(ctx context.Context, service *types.Servic
 			log.Err(err))
 		return
 	}
-	// The endpoint set carries only the service's primary (first)
-	// port. That is sufficient because each dataplane VIP listener
-	// derives its own target port from the service spec (see
-	// openListener) rather than from the endpoint — the endpoint just
-	// needs to advertise the container IP. Multi-port services are
-	// therefore routed correctly without per-port endpoint entries.
+	// Port is only the service's first port. Traffic is sent to the port
+	// Endpoint.TargetPortFor picks from the instance's own Ports.
 	primaryPort := 0
 	primaryProto := "TCP"
 	if len(service.Ports) > 0 {
@@ -191,13 +187,21 @@ func (c *Controller) republishService(ctx context.Context, service *types.Servic
 		if nodeID != "" {
 			md["node_id"] = nodeID
 		}
+		var ports []types.ServicePort
+		if inst.Metadata != nil {
+			ports = inst.Metadata.Ports
+		}
 		eps = append(eps, types.Endpoint{
 			InstanceID: inst.ID,
+			Ports:      ports,
 			IP:         ip,
 			Port:       primaryPort,
 			Protocol:   primaryProto,
 			Metadata:   md,
-			Healthy:    true,
+			// An unready instance stays published but unhealthy: the
+			// dataplane routes only to healthy endpoints, so it is withdrawn
+			// from traffic without changing its lifecycle Status.
+			Healthy: inst.IsReady(),
 		})
 	}
 	// Skip the publish when the endpoint set is byte-identical to the
@@ -231,8 +235,8 @@ func (c *Controller) republishService(ctx context.Context, service *types.Servic
 func endpointsSignature(eps []types.Endpoint) string {
 	parts := make([]string, 0, len(eps))
 	for _, ep := range eps {
-		parts = append(parts, fmt.Sprintf("%s|%s|%d|%s|%t",
-			ep.InstanceID, ep.IP, ep.Port, ep.Protocol, ep.Healthy))
+		parts = append(parts, fmt.Sprintf("%s|%s|%d|%s|%t|%v",
+			ep.InstanceID, ep.IP, ep.Port, ep.Protocol, ep.Healthy, ep.Ports))
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ",")

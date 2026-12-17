@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -20,12 +21,15 @@ func MakeVersionKey(resourceType types.ResourceType, namespace, name, version st
 }
 
 // MakePrefix creates a prefix for listing resources by type and namespace.
+// An empty namespace, "all" and "*" list every namespace, which callers such
+// as ListAll rely on. A named namespace ends in the separator, so "prod" does
+// not also match "production".
 func MakePrefix(resourceType types.ResourceType, namespace string) []byte {
-	if namespace == "all" || namespace == "*" {
+	if namespace == "" || namespace == "all" || namespace == "*" {
 		return []byte(fmt.Sprintf("%s/", resourceType))
 	}
 
-	return []byte(fmt.Sprintf("%s/%s", resourceType, namespace))
+	return []byte(fmt.Sprintf("%s/%s/", resourceType, namespace))
 }
 
 // MakeVersionPrefix creates a prefix for listing resource versions.
@@ -131,6 +135,12 @@ func UnmarshalResource(source interface{}, target interface{}) error {
 func IsAlreadyExistsError(err error) bool {
 	return strings.Contains(err.Error(), "already exists")
 }
+
+// ErrNotFound is wrapped by every store error for a key that does not exist.
+// Match it with errors.Is where "absent" leads to dropping or recreating
+// state: IsNotFoundError matches by message, and Badger's own errors, such as
+// a missing value-log file, say "not found" too.
+var ErrNotFound = errors.New("not found")
 
 // IsNotFoundError checks if an error is a not found error.
 func IsNotFoundError(err error) bool {

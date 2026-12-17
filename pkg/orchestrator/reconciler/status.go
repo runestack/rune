@@ -167,7 +167,7 @@ func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Ser
 				// Without this the planner's actual sentence ("waiting for
 				// replacements to become ready") never reached the log, and a
 				// held update was undiagnosable from logs alone.
-				log.Str("message", newMessage))
+				log.Str("detail", newMessage))
 		}
 
 		// Apply ONLY the status fields (+ ObservedGeneration), atomically, on the
@@ -292,10 +292,16 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 		return nil, false
 	}
 
+	// A block from another template generation describes a different roll:
+	// inherit nothing from it, including its peaks, or this roll reads as
+	// stalled until it beats the old one's high-water marks.
 	prev := service.Update
+	if prev != nil && prev.TemplateGeneration != templateGen {
+		prev = nil
+	}
 	next.StartedAt = now
 	next.LastProgressAt = now
-	if prev != nil && prev.TemplateGeneration == templateGen {
+	if prev != nil {
 		next.StartedAt = prev.StartedAt
 		next.LastProgressAt = prev.LastProgressAt
 		// Ask BEFORE raising the marks, or every tick would trivially match

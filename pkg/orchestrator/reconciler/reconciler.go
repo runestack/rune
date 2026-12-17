@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -122,7 +123,7 @@ func (r *Reconciler) syncService(ctx context.Context, key string) error {
 
 	var service types.Service
 	if err := r.store.Get(ctx, types.ResourceTypeService, namespace, name, &service); err != nil {
-		if store.IsNotFoundError(err) {
+		if errors.Is(err, store.ErrNotFound) {
 			// Deleted between enqueue and sync — finalizers and housekeeping
 			// own the cleanup; nothing to reconcile.
 			return nil

@@ -5,6 +5,8 @@ package harness
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,6 +19,7 @@ import (
 	"github.com/runestack/rune/pkg/api/generated"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
@@ -25,7 +28,10 @@ const (
 	defaultReadyTimeout = 60 * time.Second
 	readyPollInterval   = 100 * time.Millisecond
 	shutdownGrace       = 5 * time.Second
+	maxStartAttempts    = 3
 )
+
+var errExitedEarly = errors.New("runed exited before becoming ready")
 
 // Server is a real runed process owned by a single test.
 type Server struct {
@@ -37,6 +43,7 @@ type Server struct {
 	cmd     *exec.Cmd
 	logFile *os.File
 	stopped bool
+	tls     bool
 
 	// waitDone closes once the single Wait goroutine reaps the
 	// process; waitErr is valid after that. One reaper avoids the
@@ -46,8 +53,40 @@ type Server struct {
 }
 
 // startServer builds (once), configures and spawns runed, then blocks
-// until the gRPC HealthService answers. Cleanup is registered on t.
+// until it is ready. Cleanup is registered on t.
 func startServer(t *testing.T, opts Options) *Server {
+	t.Helper()
+	s, err := launchServer(t, opts, pickServerAddrs)
+	if err != nil {
+		// Cleanup will dump the log; fail with the proximate cause.
+		t.Fatalf("harness: runed not ready: %v", err)
+	}
+	return s
+}
+
+// launchServer starts runed on the addresses pick returns. Another process
+// can take one of them before runed binds it, so that failure alone is
+// retried on new addresses; any other is returned at once.
+func launchServer(t *testing.T, opts Options, pick func(*testing.T) serverAddrs) (*Server, error) {
+	t.Helper()
+	for attempt := 1; ; attempt++ {
+		addrs := pick(t)
+		s := spawnServer(t, opts, addrs)
+		err := s.waitReady(readyTimeout())
+		if attempt == maxStartAttempts || !errors.Is(err, errExitedEarly) {
+			return s, err
+		}
+		if logs, logErr := s.Logs(); logErr != nil || !addrs.takenIn(logs) {
+			return s, err
+		}
+		t.Logf("harness: a port picked for runed was taken; starting it again on new ones (attempt %d failed)", attempt)
+		s.Stop()
+	}
+}
+
+// spawnServer configures and starts one runed process in its own directory.
+// Cleanup is registered on t.
+func spawnServer(t *testing.T, opts Options, addrs serverAddrs) *Server {
 	t.Helper()
 	runed, _ := binaries(t)
 
@@ -58,18 +97,12 @@ func startServer(t *testing.T, opts Options) *Server {
 	}
 
 	s := &Server{
-		GRPCAddr: freeAddr(t),
-		HTTPAddr: freeAddr(t),
+		GRPCAddr: addrs.grpc,
+		HTTPAddr: addrs.http,
 		DataDir:  dataDir,
 		LogPath:  dir + "/runed.log",
+		tls:      opts.TLS,
 	}
-	// The ingress subsystem defaults to :8080/:8443 in dev mode, which
-	// is shared state the rest of the harness carefully avoids: a second
-	// runed (or any unrelated process on 8080) makes the agent fail to
-	// start and every test in the package fails at New(). Pin ingress to
-	// OS-assigned loopback ports so instances stay isolated.
-	ingressHTTP := freeAddr(t)
-	ingressHTTPS := freeAddr(t)
 
 	runefilePath := dir + "/runefile.toml"
 	runefile := renderRunefile(opts, dataDir, s.GRPCAddr, s.HTTPAddr)
@@ -83,9 +116,14 @@ func startServer(t *testing.T, opts Options) *Server {
 	}
 	s.logFile = logFile
 
+	// The ingress subsystem defaults to :8080/:8443 in dev mode, which
+	// is shared state the rest of the harness carefully avoids: a second
+	// runed (or any unrelated process on 8080) makes the agent fail to
+	// start and every test in the package fails at New(). Pin ingress to
+	// OS-assigned loopback ports so instances stay isolated.
 	cmd := exec.Command(runed, "--config", runefilePath, "--dev-mode",
-		"--ingress-http-addr", ingressHTTP,
-		"--ingress-https-addr", ingressHTTPS,
+		"--ingress-http-addr", addrs.ingressHTTP,
+		"--ingress-https-addr", addrs.ingressHTTPS,
 	)
 	cmd.Dir = dir
 	// Hermetic environment: the user's shell may carry RUNE_*
@@ -108,7 +146,6 @@ func startServer(t *testing.T, opts Options) *Server {
 		s.waitErr = cmd.Wait()
 		close(s.waitDone)
 	}()
-
 	t.Cleanup(func() {
 		s.Stop()
 		if t.Failed() {
@@ -116,10 +153,6 @@ func startServer(t *testing.T, opts Options) *Server {
 		}
 	})
 
-	if err := s.waitReady(readyTimeout()); err != nil {
-		// Cleanup will dump the log; fail with the proximate cause.
-		t.Fatalf("harness: runed not ready: %v", err)
-	}
 	return s
 }
 
@@ -134,11 +167,18 @@ func readyTimeout() time.Duration {
 
 // waitReady polls the gRPC HealthService until it answers — stronger
 // than a TCP probe because it proves the API layer is serving, not
-// just that the socket is bound. One lazy connection is reused across
+// just that the socket is bound. It also waits for runed to log that its
+// agent started: HTTP and ingress are bound after gRPC, so a runed that
+// answers can still exit because one of those ports is taken. One lazy connection is reused across
 // polls; gRPC redials it as the server comes up.
 func (s *Server) waitReady(timeout time.Duration) error {
-	conn, err := grpc.NewClient(s.GRPCAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	creds := insecure.NewCredentials()
+	if s.tls {
+		// Readiness only: the tests that enable TLS verify the
+		// certificate themselves.
+		creds = credentials.NewTLS(&tls.Config{InsecureSkipVerify: true}) //nolint:gosec // readiness probe
+	}
+	conn, err := grpc.NewClient(s.GRPCAddr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return fmt.Errorf("create probe client: %w", err)
 	}
@@ -150,7 +190,7 @@ func (s *Server) waitReady(timeout time.Duration) error {
 	for time.Now().Before(deadline) {
 		select {
 		case <-s.waitDone:
-			return fmt.Errorf("runed exited before becoming ready: %v", s.waitErr)
+			return fmt.Errorf("%w: %v", errExitedEarly, s.waitErr)
 		default:
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -159,7 +199,10 @@ func (s *Server) waitReady(timeout time.Duration) error {
 		// Unauthenticated still proves the server is up and serving;
 		// the bootstrap token doesn't exist yet at this point.
 		if herr == nil || status.Code(herr) == codes.Unauthenticated {
-			return nil
+			if s.LogsContain(`"message":"Agent started"`) {
+				return nil
+			}
+			herr = errors.New("the API answers but the agent has not started")
 		}
 		lastErr = herr
 		time.Sleep(readyPollInterval)

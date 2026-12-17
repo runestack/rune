@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/types"
@@ -710,4 +711,89 @@ func TestWriteSecretFiles_Base64Decoding(t *testing.T) {
 	if string(gotPlain) != "just-text" {
 		t.Fatalf("plain content mismatch. want %q got %q", "just-text", string(gotPlain))
 	}
+}
+
+// A failed Start must not strand the instance: the orchestrator's retry
+// is Create then Start, and Create used to answer "already exists"
+// forever.
+func TestProcessRunner_RetryAfterFailedStart(t *testing.T) {
+	r := newTestRunner(t)
+	ctx := context.Background()
+	instance := &types.Instance{
+		ID: "retry", Name: "retry", NodeID: "local", ServiceID: "svc",
+		Process: &types.ProcessSpec{Command: "true", WorkingDir: filepath.Join(t.TempDir(), "missing")},
+	}
+	require.NoError(t, r.Create(ctx, instance))
+	err := r.Start(ctx, instance)
+	require.Error(t, err, "chdir into a missing directory fails the start")
+
+	instance.Process.WorkingDir = t.TempDir()
+	require.NoError(t, r.Create(ctx, instance), "the retry's Create must not find a leftover instance")
+	require.NoError(t, r.Start(ctx, instance))
+	t.Cleanup(func() { _ = r.Remove(context.Background(), instance, true) })
+}
+
+// Starting a Stopped instance fails (a Cmd runs once), but that instance
+// holds the previous run's log and must not be released.
+func TestProcessRunner_StartAfterStopKeepsInstance(t *testing.T) {
+	r := newTestRunner(t)
+	ctx := context.Background()
+	instance := &types.Instance{
+		ID: "rerun", Name: "rerun", NodeID: "local", ServiceID: "svc",
+		Process: &types.ProcessSpec{Command: "sh", Args: []string{"-c", "echo first-run"}},
+	}
+	require.NoError(t, r.Create(ctx, instance))
+	require.NoError(t, r.Start(ctx, instance))
+	t.Cleanup(func() { _ = r.Remove(context.Background(), instance, true) })
+	require.Eventually(t, func() bool {
+		st, err := r.Status(ctx, instance)
+		return err == nil && st == types.InstanceStatusStopped
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Error(t, r.Start(ctx, instance))
+	_, err := r.Status(ctx, instance)
+	require.NoError(t, err, "the instance is still known")
+	logs, err := r.GetLogs(ctx, instance, runner.LogOptions{})
+	require.NoError(t, err)
+	defer logs.Close()
+	b, _ := io.ReadAll(logs)
+	assert.Contains(t, string(b), "first-run", "the previous run's log survives")
+}
+
+func TestProcessRunner_NotFoundIsErrdefs(t *testing.T) {
+	r := newTestRunner(t)
+	_, err := r.Status(context.Background(), &types.Instance{ID: "nope"})
+	assert.True(t, errdefs.IsNotFound(err))
+}
+
+// Every way of asking for an instance the runner does not know says
+// "not found" in a form callers can test with errdefs.
+func TestProcessRunner_NotFoundEverywhere(t *testing.T) {
+	r := newTestRunner(t)
+	ctx := context.Background()
+	ghost := &types.Instance{ID: "ghost"}
+	_, err := r.Exec(ctx, ghost, runner.ExecOptions{Command: []string{"true"}})
+	assert.True(t, errdefs.IsNotFound(err), "Exec: %v", err)
+	_, err = r.GetLogs(ctx, ghost, runner.LogOptions{})
+	assert.True(t, errdefs.IsNotFound(err), "GetLogs: %v", err)
+	_, err = r.Dial(ctx, ghost, 8080)
+	assert.True(t, errdefs.IsNotFound(err), "Dial: %v", err)
+}
+
+// A reader that found the instance just before a release removed its
+// workspace sees the log gone, which is "not found" too.
+func TestProcessRunner_GetLogsAfterWorkspaceGone(t *testing.T) {
+	r := newTestRunner(t)
+	ctx := context.Background()
+	inst := &types.Instance{ID: "gone", Name: "gone", NodeID: "local", ServiceID: "svc",
+		Process: &types.ProcessSpec{Command: "true"}}
+	require.NoError(t, r.Create(ctx, inst))
+	t.Cleanup(func() { _ = r.Remove(context.Background(), inst, true) })
+	r.mu.RLock()
+	logPath := r.processes[inst.ID].logFile.Name()
+	r.mu.RUnlock()
+	require.NoError(t, os.Remove(logPath))
+
+	_, err := r.GetLogs(ctx, inst, runner.LogOptions{})
+	assert.True(t, errdefs.IsNotFound(err), "GetLogs: %v", err)
 }

@@ -122,3 +122,37 @@ func mustHomeRel(t *testing.T) string {
 	}
 	return filepath.Join(home, ".rune", "volumes")
 }
+
+// Operator values must survive the overlay when they come from a real
+// runefile, where viper has lowercased every key. The test above builds the
+// map by hand in camelCase, which is why it never caught this.
+func TestApplyDevModeStorageOverlay_RespectsRunefileValues(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "runefile.yaml")
+	if err := os.WriteFile(p, []byte(`storage:
+  drivers:
+    local:
+      localVolumeRoot: /srv/rune/volumes
+    local-host:
+      allowCreateMissing: false
+      hostPathAllowlist: ["/srv/data"]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyDevModeStorageOverlay(&cfg.Storage, log.GetDefaultLogger())
+
+	local, host := cfg.Storage.Drivers["local"], cfg.Storage.Drivers["local-host"]
+	if len(local) != 1 || local["localvolumeroot"] != "/srv/rune/volumes" {
+		t.Errorf("local: want only the operator's localvolumeroot, got %#v", local)
+	}
+	if len(host) != 2 || host["allowcreatemissing"] != false {
+		t.Errorf("local-host: want allowcreatemissing kept false and no camelCase twin, got %#v", host)
+	}
+	allow, _ := host["hostpathallowlist"].([]any)
+	if len(allow) != 2 || allow[0] != "/srv/data" {
+		t.Errorf("hostpathallowlist: want the operator's entry plus the dev root, got %#v", host["hostpathallowlist"])
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -36,8 +37,25 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, service *types.Servi
 	// service-record remover in the system.
 	if len(fins) == 0 {
 		r.markDeletionOpCompleted(ctx, service)
-		if err := r.store.Delete(ctx, types.ResourceTypeService, ns, name); err != nil {
+		// Checked again in the delete's transaction: a release rollback can
+		// lift a teardown its own prune started, after service was read. One
+		// started over since has cleanup of its own to run first.
+		var fresh types.Service
+		changed := false
+		if err := r.store.DeleteFunc(ctx, types.ResourceTypeService, ns, name, &fresh, func() error {
+			changed = fresh.Metadata == nil || fresh.Metadata.DeletionTimestamp == nil || len(fresh.Metadata.Finalizers) > 0
+			if changed {
+				return store.ErrSkipUpdate
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("failed to remove tombstoned service record %s/%s: %w", ns, name, err)
+		}
+		if changed {
+			r.logger.Info("Service teardown changed before its record was removed; keeping it",
+				log.Str("service", name), log.Str("namespace", ns))
+			r.Enqueue(ns, name)
+			return nil
 		}
 		r.logger.Info("Service teardown complete; record removed",
 			log.Str("service", name), log.Str("namespace", ns))
@@ -196,33 +214,63 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		}
 	}
 
+	// Every other service's instances, in every namespace: one may share
+	// one of these volumes, and unbinding it would unmount it under them.
+	var all, others []types.Instance
+	if err := r.store.ListAll(ctx, types.ResourceTypeInstance, &all); err != nil {
+		return fmt.Errorf("failed to list instances to check volume users: %w", err)
+	}
+	for _, in := range all {
+		if in.ServiceName != service.Name || types.NS(in.Namespace) != types.NS(service.Namespace) {
+			others = append(others, in)
+		}
+	}
+
 	var deleteErrs []error
+	var inUse []string
 	unbound, deleted := 0, 0
 	for i := range vols {
 		v := &vols[i]
-
-		// Step 1: release bind state on any volume claimed by one of our
-		// (now-removed) instances or owned by this service — including
-		// operator-managed `claim:` volumes, so no stale BoundClaim lingers.
-		if _, claimed := instanceNames[v.BoundClaim]; claimed || v.OwnerService == owner {
-			if v.BoundNode != "" || v.BoundClaim != "" {
-				v.BoundNode = ""
-				v.BoundClaim = ""
-				if v.Handle != "" {
-					v.Status = types.VolumeStatusAvailable
-				}
-				if err := r.store.Update(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, v); err != nil {
-					r.logger.Warn("Failed to release volume bind state during teardown",
-						log.Str("volume", v.Name), log.Err(err))
-				} else {
-					unbound++
-				}
-			}
+		_, claimed := instanceNames[v.BoundClaim]
+		owned := v.OwnerService == owner
+		if !claimed && !owned {
+			continue
 		}
 
-		// Step 2: delete owned (claimTemplate) volume rows. Operator-managed
-		// `claim:` volumes (no OwnerService match) are intentionally retained.
-		if v.OwnerService != owner {
+		// Unbinding or deleting a volume another service's instance uses
+		// would unmount it under that instance, so it stays as it is.
+		if users := types.VolumeUsers(*v, others, ""); len(users) > 0 {
+			u := users[0]
+			r.logger.Info("Leaving volume in place: another instance still uses it",
+				log.Str("volume", v.Name), log.Str("instance", u.Namespace+"/"+u.Name))
+			if owned {
+				inUse = append(inUse, fmt.Sprintf("volume %s/%s still in use by instance %s/%s of service %s",
+					v.Namespace, v.Name, u.Namespace, u.Name, u.ServiceName))
+			}
+			continue
+		}
+
+		released, moved, touched := r.releaseVolumeBinding(ctx, v)
+		if released {
+			unbound++
+		}
+		if touched {
+			// Same binding, but written since it was listed: a bind that
+			// shares the volume writes it, and may bring a user not checked.
+			deleteErrs = append(deleteErrs, fmt.Errorf("volume %s changed during teardown; retrying", v.Name))
+			continue
+		}
+		if moved {
+			// Bound since it was listed; its users were not checked.
+			if owned {
+				deleteErrs = append(deleteErrs, fmt.Errorf("volume %s was bound during teardown; retrying", v.Name))
+			}
+			continue
+		}
+
+		// Delete owned (claimTemplate) volume rows. Operator-managed
+		// `claim:` volumes (no OwnerService match) are retained.
+		if !owned {
 			continue
 		}
 		if err := r.store.Delete(ctx, types.ResourceTypeVolume, v.Namespace, v.Name); err != nil {
@@ -239,11 +287,80 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		log.Str("namespace", service.Namespace),
 		log.Int("unbound", unbound), log.Int("deleted", deleted))
 
+	// Waiting on another service is the one teardown stall an operator can
+	// act on, so it goes on the service where `rune get` shows it.
+	wait := ""
+	if len(inUse) > 0 {
+		wait = strings.Join(inUse, "; ") + ". Stop that instance, or delete with --abandon-finalizers to leave the volume behind"
+		deleteErrs = append(deleteErrs, errors.New(wait))
+	}
+	r.setTeardownWait(ctx, service, wait)
+
 	if len(deleteErrs) > 0 {
 		// Do NOT pop the finalizer: retry until every owned volume is gone.
 		return fmt.Errorf("owned volume cleanup incomplete for %s: %w", owner, errors.Join(deleteErrs...))
 	}
 	return nil
+}
+
+// releaseVolumeBinding clears v's binding on the record as stored, only if
+// it is still the binding v was listed with and the row is unchanged since.
+// moved reports that the binding changed: the volume was bound since, by an
+// instance whose use was never checked. touched reports the same binding
+// rewritten, which a bind that shares the volume does.
+func (r *Reconciler) releaseVolumeBinding(ctx context.Context, v *types.Volume) (released, moved, touched bool) {
+	var stored types.Volume
+	err := r.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+		released, moved, touched = false, false, false // UpdateFunc re-runs this on a conflict
+		if stored.BoundNode != v.BoundNode || stored.BoundClaim != v.BoundClaim {
+			moved = true
+			return store.ErrSkipUpdate
+		}
+		if !stored.UpdatedAt.Equal(v.UpdatedAt) {
+			touched = true
+			return store.ErrSkipUpdate
+		}
+		if stored.BoundNode == "" && stored.BoundClaim == "" {
+			return store.ErrSkipUpdate
+		}
+		stored.BoundNode = ""
+		stored.BoundClaim = ""
+		if stored.Handle != "" {
+			stored.Status = types.VolumeStatusAvailable
+		}
+		released = true
+		return nil
+	})
+	if err != nil {
+		r.logger.Warn("Failed to release volume bind state during teardown",
+			log.Str("volume", v.Name), log.Err(err))
+		return false, false, false
+	}
+	return released, moved, touched
+}
+
+// setTeardownWait records on the tombstoned service why its teardown is
+// waiting, or clears a reason it set earlier when msg is empty.
+func (r *Reconciler) setTeardownWait(ctx context.Context, service *types.Service, msg string) {
+	reason := ""
+	if msg != "" {
+		reason = types.ServiceReasonVolumeInUse
+	}
+	var fresh types.Service
+	err := r.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
+		if reason == "" && fresh.StatusReason != types.ServiceReasonVolumeInUse {
+			return store.ErrSkipUpdate
+		}
+		if fresh.StatusReason == reason && fresh.StatusMessage == msg {
+			return store.ErrSkipUpdate
+		}
+		fresh.StatusReason = reason
+		fresh.StatusMessage = msg
+		return nil
+	}, store.WithOrchestrator())
+	if err != nil {
+		r.logger.Debug("Failed to record teardown wait on service", log.Err(err))
+	}
 }
 
 // --- GetDeletionStatus compatibility shim ---------------------------------

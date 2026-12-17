@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -55,11 +57,21 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid payloads: %v", err)
 	}
+	if err := releasectl.ValidatePayloads(payloads); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
 	rel, plan, err := s.ctl.Cast(ctx, spec, payloads)
 	if err != nil {
 		if authz.IsDenied(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		if errors.Is(err, types.ErrReservedLabel) || errors.Is(err, releasectl.ErrInvalidPayload) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if errors.Is(err, releasectl.ErrReleaseBusy) {
+			// Unprefixed: CI logs show it as the whole failure.
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
 		// A conflict plan is an actionable client error, not an internal fault.
 		resp := &generated.CastResponse{Plan: toProtoPlan(plan)}
@@ -83,6 +95,9 @@ func (s *ReleaseService) Plan(ctx context.Context, req *generated.PlanRequest) (
 	}
 	plan, err := s.ctl.Plan(ctx, spec)
 	if err != nil {
+		if authz.IsDenied(err) {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
 		return nil, status.Errorf(codes.Internal, "plan: %v", err)
 	}
 	return &generated.PlanResponse{Plan: toProtoPlan(plan), Status: &generated.Status{Code: int32(codes.OK)}}, nil
@@ -211,6 +226,15 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		Purge:       req.GetPurge(),
 	})
 	if err != nil {
+		if authz.IsDenied(err) {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		if errors.Is(err, releasectl.ErrReleaseBusy) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if errors.Is(err, release.ErrReleaseConflict) {
+			return nil, status.Errorf(codes.FailedPrecondition, "uninstall: %v", err)
+		}
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}
 	return &generated.Status{Code: int32(codes.OK)}, nil
@@ -237,6 +261,7 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 		Namespace:      p.GetNamespace(),
 		Source:         protoToSource(p.GetSource()),
 		RenderedDigest: p.GetRenderedDigest(),
+		RollbackOf:     int(p.GetRollbackOf()),
 		Options:        release.Options{Adopt: p.GetAdopt()},
 		Detach:         p.GetDetach(),
 		Atomic:         p.GetAtomic(),
@@ -272,6 +297,9 @@ func protoToPayloads(p *generated.RenderedPayloads) (releasectl.Payloads, error)
 		if err := json.Unmarshal([]byte(v), &svc); err != nil {
 			return out, err
 		}
+		if err := payloadMatchesKey(k, types.ResourceTypeService, svc.Namespace, svc.Name); err != nil {
+			return out, err
+		}
 		out.Services[k] = &svc
 	}
 	for k, v := range p.GetSecrets() {
@@ -281,11 +309,17 @@ func protoToPayloads(p *generated.RenderedPayloads) (releasectl.Payloads, error)
 		if err != nil {
 			return out, err
 		}
+		if err := payloadMatchesKey(k, types.ResourceTypeSecret, sec.Namespace, sec.Name); err != nil {
+			return out, err
+		}
 		out.Secrets[k] = sec
 	}
 	for k, v := range p.GetConfigmaps() {
 		var cm types.Configmap
 		if err := json.Unmarshal([]byte(v), &cm); err != nil {
+			return out, err
+		}
+		if err := payloadMatchesKey(k, types.ResourceTypeConfigmap, cm.Namespace, cm.Name); err != nil {
 			return out, err
 		}
 		out.Configmaps[k] = &cm
@@ -295,9 +329,23 @@ func protoToPayloads(p *generated.RenderedPayloads) (releasectl.Payloads, error)
 		if err := json.Unmarshal([]byte(v), &vol); err != nil {
 			return out, err
 		}
+		if err := payloadMatchesKey(k, types.ResourceTypeVolume, vol.Namespace, vol.Name); err != nil {
+			return out, err
+		}
 		out.Volumes[k] = &vol
 	}
 	return out, nil
+}
+
+// payloadMatchesKey rejects a payload whose own namespace or name differs
+// from the ref it is filed under. Authorization checks the ref's namespace
+// while the applier writes the payload, so the two must name the same
+// object or a namespace-pinned caller could write outside its namespace.
+func payloadMatchesKey(key string, rt types.ResourceType, ns, name string) error {
+	if want := (types.OwnerRef{ResourceType: rt, Namespace: ns, Name: name}).Key(); key != want {
+		return fmt.Errorf("payload %q describes %q", key, want)
+	}
+	return nil
 }
 
 func protoToSource(p *generated.ReleaseSource) types.ReleaseSource {
@@ -350,6 +398,7 @@ func toProtoRelease(r *types.Release) *generated.Release {
 		Source:         toProtoSource(r.Source),
 		Manifest:       toProtoManifest(r.Manifest),
 		RenderedDigest: r.RenderedDigest,
+		RollbackOf:     int32(r.RollbackOf), //nolint:gosec // revision is a small monotonic counter
 		CreatedAt:      r.CreatedAt.Format(time.RFC3339),
 		UpdatedAt:      r.UpdatedAt.Format(time.RFC3339),
 	}
@@ -409,6 +458,7 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 		pc := &generated.PlannedChange{
 			Ref:    toProtoOwnerRef(ch.Ref),
 			Action: toProtoAction(ch.Action),
+			Notes:  ch.Notes,
 		}
 		if ch.Conflict != nil {
 			pc.ConflictReason = ch.Conflict.Reason

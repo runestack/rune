@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,7 +32,21 @@ type Orchestrator interface {
 
 	// Service operations
 	CreateService(ctx context.Context, service *types.Service) error
-	UpdateService(ctx context.Context, service *types.Service) error
+
+	// UpdateService writes desired over the stored service of the same name in
+	// one transaction. merge carries what desired does not own from stored onto
+	// next, a copy of desired; it runs under UpdateServiceFunc's rules for
+	// mutate. Returns ErrServiceBeingDeleted for a service being deleted.
+	UpdateService(ctx context.Context, desired *types.Service, merge func(stored, next *types.Service) error) error
+
+	// UpdateServiceFunc reads the stored service, runs mutate on it and writes
+	// it back atomically. Anything whose result depends on what was read — a
+	// counter derived from the stored value, a guard on a field — must use this
+	// rather than GetService followed by a write, which silently discards
+	// whatever another writer changed in between. mutate may run more than once,
+	// on a target re-read each time, and must not call back into the store.
+	// Returns ErrServiceNotFound, and only that, when the service is absent.
+	UpdateServiceFunc(ctx context.Context, namespace, name string, mutate func(stored *types.Service) error) error
 	DeleteService(ctx context.Context, request *types.DeletionRequest) (*types.DeletionResponse, error)
 	GetService(ctx context.Context, namespace, name string) (*types.Service, error)
 	ListServices(ctx context.Context, namespace string) ([]*types.Service, error)
@@ -85,6 +100,11 @@ type Orchestrator interface {
 	// run (the instance controller swaps the pair atomically).
 	SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string)
 
+	// BindsVolumes reports whether instance creates bind the volumes they
+	// mount to this node, which they do once SetEndpointPublisher has
+	// given them a node identity.
+	BindsVolumes() bool
+
 	// SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)
 	// into the instance controller. Optional; nil-safe. LATE-BOUND: a
 	// not-ready stub is wired at construction and runed swaps in the
@@ -111,6 +131,7 @@ type instanceOps interface {
 	RestartInstance(ctx context.Context, instance *types.Instance, reason instancectl.RestartReason) error
 	StopInstance(ctx context.Context, instance *types.Instance) error
 	SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string)
+	BindsVolumes() bool
 	SetMountResolver(resolver wiring.MountResolver)
 }
 
@@ -476,29 +497,95 @@ func (o *orchestrator) CreateService(ctx context.Context, service *types.Service
 	return nil
 }
 
-func (o *orchestrator) UpdateService(ctx context.Context, service *types.Service) error {
+func (o *orchestrator) UpdateServiceFunc(ctx context.Context, namespace, name string, mutate func(*types.Service) error) error {
+	var fresh types.Service
+	// Wrapped so a caller's own error is never mistaken for absence, even one
+	// that wraps store.ErrNotFound: callers answer "no such service" by
+	// creating one.
+	err := o.store.UpdateFunc(ctx, types.ResourceTypeService, namespace, name, &fresh, func() error {
+		if err := mutate(&fresh); err != nil {
+			return mutateRejected{err}
+		}
+		return nil
+	})
+	var rejected mutateRejected
+	if errors.As(err, &rejected) {
+		return rejected.err
+	}
+	if err != nil && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %s/%s", ErrServiceNotFound, namespace, name)
+	}
+	return err
+}
+
+// ErrServiceNotFound reports that a service does not exist. Callers branch on
+// this to tell "absent" from "the update was rejected", so it must never stand
+// in for anything else.
+var ErrServiceNotFound = errors.New("service not found")
+
+// ErrServiceBeingDeleted refuses an update to a service marked for deletion.
+// Writing over it would cancel the delete, or have the dataplane serve a
+// service that is about to go.
+var ErrServiceBeingDeleted = errors.New("service is being deleted")
+
+type mutateRejected struct{ err error }
+
+func (e mutateRejected) Error() string { return e.err.Error() }
+func (e mutateRejected) Unwrap() error { return e.err }
+
+func (o *orchestrator) UpdateService(ctx context.Context, desired *types.Service, merge func(stored, next *types.Service) error) error {
 	o.logger.Info("Updating service",
-		log.Str("name", service.Name),
-		log.Str("namespace", service.Namespace))
+		log.Str("name", desired.Name),
+		log.Str("namespace", desired.Namespace))
 
 	// See CreateService: the shared choke point, not the interceptor table.
-	if err := o.admission.AdmitService(ctx, service); err != nil {
+	if err := o.admission.AdmitService(ctx, desired); err != nil {
 		return err
 	}
 
-	// Update the service in store - service controller watcher will pick this up
-	if err := o.store.Update(ctx, types.ResourceTypeService, service.Namespace, service.Name, service); err != nil {
-		return fmt.Errorf("failed to update service in store: %w", err)
+	// The service controller's watcher picks the write up.
+	if err := o.UpdateServiceFunc(ctx, desired.Namespace, desired.Name, replaceWith(desired, merge)); err != nil {
+		return err
 	}
 
 	o.logger.Info("Service updated successfully",
-		log.Str("name", service.Name),
-		log.Str("namespace", service.Namespace))
+		log.Str("name", desired.Name),
+		log.Str("namespace", desired.Namespace))
 	return nil
 }
 
+// replaceWith is UpdateService's mutation: refuse a service being deleted,
+// otherwise replace it with desired as merge completes it.
+func replaceWith(desired *types.Service, merge func(stored, next *types.Service) error) func(*types.Service) error {
+	return func(stored *types.Service) error {
+		if stored.Metadata != nil && stored.Metadata.DeletionTimestamp != nil {
+			return fmt.Errorf("%w: %s/%s", ErrServiceBeingDeleted, stored.Namespace, stored.Name)
+		}
+		next := *desired
+		if err := merge(stored, &next); err != nil {
+			return err
+		}
+		*stored = next
+		return nil
+	}
+}
+
 func (o *orchestrator) DeleteService(ctx context.Context, request *types.DeletionRequest) (*types.DeletionResponse, error) {
-	return o.serviceController.DeleteService(ctx, request)
+	// Only a missing service becomes ErrServiceNotFound: a precondition's refusal or a validation failure
+	// worded "… not found" must not read as the service being gone.
+	req := *request
+	var refused error
+	if pre := request.Precondition; pre != nil {
+		req.Precondition = func(svc *types.Service) error {
+			refused = pre(svc)
+			return refused
+		}
+	}
+	resp, err := o.serviceController.DeleteService(ctx, &req)
+	if err != nil && refused == nil && !types.IsValidationError(err) && errors.Is(err, store.ErrNotFound) {
+		return resp, fmt.Errorf("%w: %s/%s", ErrServiceNotFound, request.Namespace, request.Name)
+	}
+	return resp, err
 }
 
 func (o *orchestrator) GetService(ctx context.Context, namespace, name string) (*types.Service, error) {
@@ -694,6 +781,11 @@ func (o *orchestrator) GetActiveScalingOperation(ctx context.Context, namespace,
 // to the underlying instance controller.
 func (o *orchestrator) SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string) {
 	o.instanceController.SetEndpointPublisher(publisher, nodeID)
+}
+
+// BindsVolumes reports whether the instance controller binds volumes.
+func (o *orchestrator) BindsVolumes() bool {
+	return o.instanceController.BindsVolumes()
 }
 
 // SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)

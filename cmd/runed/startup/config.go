@@ -198,7 +198,6 @@ func resolveRuntimeConfig(f *Flags) {
 	v.SetDefault("data_dir", defaultDataDir)
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.format", "text")
-	v.SetDefault("auth.api_keys", "")
 
 	// Docker related defaults
 	v.SetDefault("docker.fallback_api_version", "1.43")
@@ -252,7 +251,6 @@ func resolveRuntimeConfig(f *Flags) {
 		"RUNE_LOG_FORMAT": "log.format",
 
 		// Auth config
-		"RUNE_AUTH_API_KEYS":           "auth.api_keys",
 		"RUNE_AUTH_ALLOW_REMOTE_ADMIN": "auth.allow_remote_admin",
 
 		// Networking layer (RUNE-040..067)
@@ -365,6 +363,9 @@ func resolveRuntimeConfig(f *Flags) {
 	}
 	if !cmdFlags["ui-require-tls"] && v.IsSet("ui.require_tls") {
 		f.UIRequireTLS = v.GetBool("ui.require_tls")
+	}
+	if !cmdFlags["grpc-require-tls"] && v.IsSet("server.require_tls") {
+		f.GRPCRequireTLS = v.GetBool("server.require_tls")
 	}
 
 	// Final validation and defaults for required parameters

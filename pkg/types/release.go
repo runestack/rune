@@ -30,6 +30,11 @@ type Release struct {
 	// Revision increments on every successful cast of this release.
 	Revision int `json:"revision" yaml:"revision"`
 
+	// Operation identifies the cast or uninstall that last took this record.
+	// Its later writes require it to be unchanged, so one that lost its lock
+	// to a newer operation fails instead of overwriting at the same revision.
+	Operation string `json:"operation,omitempty" yaml:"operation,omitempty"`
+
 	// Source records where the runeset came from (dir, tgz, github, url) plus
 	// the ref/digest, so a revision is reproducible.
 	Source ReleaseSource `json:"source" yaml:"source"`
@@ -51,6 +56,9 @@ type Release struct {
 	// RenderedDigest is a checksum of the rendered castfile set, used as the
 	// baseline for drift detection.
 	RenderedDigest string `json:"renderedDigest,omitempty" yaml:"renderedDigest,omitempty"`
+
+	// RollbackOf is the revision this one restored, or 0 if it isn't a rollback.
+	RollbackOf int `json:"rollbackOf,omitempty" yaml:"rollbackOf,omitempty"`
 
 	// Owns is the authoritative set of resources this revision owns.
 	Owns []OwnerRef `json:"owns,omitempty" yaml:"owns,omitempty"`
@@ -111,6 +119,15 @@ type OwnedBy struct {
 	Revision int `json:"revision" yaml:"revision"`
 	// Manager identifies what manages the resource; "runeset" today.
 	Manager string `json:"manager" yaml:"manager"`
+	// Namespace is the owning release's namespace, which can differ from the
+	// resource's. Empty on stamps written before it was recorded.
+	Namespace string `json:"namespace,omitempty" yaml:"namespace,omitempty"`
+}
+
+// IsRelease reports whether o stamps the release name in namespace. A stamp
+// without a namespace predates the field and matches on the name alone.
+func (o *OwnedBy) IsRelease(name, namespace string) bool {
+	return o != nil && o.Release == name && (o.Namespace == "" || o.Namespace == namespace)
 }
 
 // ManagerRuneset is the OwnedBy.Manager value for runeset-managed resources.

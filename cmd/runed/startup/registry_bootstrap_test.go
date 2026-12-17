@@ -538,3 +538,22 @@ func newRegistryTestStore(t *testing.T) *store.TestStore {
 	t.Cleanup(func() { _ = ts.Close() })
 	return ts
 }
+
+// A runeset may own the registry secret; rewriting its data on restart must
+// not orphan it from the release.
+func TestBootstrapRegistrySecret_UpdateKeepsTheOwner(t *testing.T) {
+	secRepo := repos.NewSecretRepo(newRegistryTestStore(t))
+	owner := &types.OwnedBy{Release: "infra", Namespace: "system", Manager: types.ManagerRuneset}
+	require.NoError(t, secRepo.Create(context.Background(), &types.Secret{
+		Name: "registry-auth", Namespace: "system", Type: "static",
+		Data: map[string]string{"user": "old"}, OwnedBy: owner,
+	}))
+
+	auth := config.DockerRegistryAuth{Data: map[string]string{"user": "new"}, Bootstrap: true, Manage: "update"}
+	require.NoError(t, bootstrapRegistrySecret("system", "registry-auth", auth, secRepo, log.NewLogger()))
+
+	got, err := secRepo.Get(context.Background(), "system", "registry-auth")
+	require.NoError(t, err)
+	require.Equal(t, "new", got.Data["user"])
+	require.Equal(t, owner, got.OwnedBy)
+}

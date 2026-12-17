@@ -8,21 +8,12 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// VIPResolver resolves the stable cluster VIP for a service ID.
+// VIPResolver owns the cluster's service VIPs.
 type VIPResolver interface {
-	VIPForService(ctx context.Context, serviceID string) (net.IP, error)
-}
-
-// FuncVIPResolver adapts a lookup function to VIPResolver.
-type FuncVIPResolver struct {
-	Fn func(ctx context.Context, serviceID string) (net.IP, error)
-}
-
-func (f FuncVIPResolver) VIPForService(ctx context.Context, serviceID string) (net.IP, error) {
-	if f.Fn == nil {
-		return nil, fmt.Errorf("dataplane: nil VIP resolver")
-	}
-	return f.Fn(ctx, serviceID)
+	// Allocate returns the service's VIP, giving it one if it has none.
+	Allocate(ctx context.Context, serviceID string) (net.IP, error)
+	// Release gives back the VIP of a service that is gone.
+	Release(serviceID string) error
 }
 
 // enrichServiceVIP ensures svc.Discovery.VIP is set, consulting the
@@ -37,7 +28,7 @@ func enrichServiceVIP(ctx context.Context, svc *types.Service, vip VIPResolver) 
 	if vip == nil {
 		return fmt.Errorf("dataplane: service %s/%s has no VIP and no resolver configured", svc.Namespace, svc.Name)
 	}
-	ip, err := vip.VIPForService(ctx, svc.ID)
+	ip, err := vip.Allocate(ctx, svc.ID)
 	if err != nil {
 		return fmt.Errorf("dataplane: resolve VIP for %s: %w", svc.ID, err)
 	}

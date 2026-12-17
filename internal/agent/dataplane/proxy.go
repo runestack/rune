@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net"
 	"strconv"
 	"strings"
@@ -47,6 +46,7 @@ type ProxyManager struct {
 	cfg     Config
 	cache   *Cache
 	metrics *Metrics
+	gauges  *serviceGauges
 	fresh   freshFn
 	eval    policyEvalFn
 
@@ -56,11 +56,12 @@ type ProxyManager struct {
 	services  map[string]*types.Service // serviceID -> last-known spec
 }
 
-func newProxyManager(cfg Config, cache *Cache, m *Metrics, fresh freshFn, eval policyEvalFn) *ProxyManager {
+func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges, fresh freshFn, eval policyEvalFn) *ProxyManager {
 	return &ProxyManager{
 		cfg:       cfg,
 		cache:     cache,
 		metrics:   m,
+		gauges:    gauges,
 		fresh:     fresh,
 		eval:      eval,
 		listeners: make(map[listenerKey]*listener),
@@ -111,8 +112,12 @@ func (pm *ProxyManager) Register(svc *types.Service) error {
 		}
 		proto := normalizeProtocol(p.Protocol)
 		key := listenerKey{serviceID: svc.ID, port: p.Port, protocol: proto}
+		if _, repeated := wantKeys[key]; repeated {
+			continue // the first port with this number wins
+		}
 		wantKeys[key] = struct{}{}
-		if _, exists := pm.listeners[key]; exists {
+		if ln, exists := pm.listeners[key]; exists {
+			ln.dial.Store(dialSpecOf(svc, p))
 			continue
 		}
 		ln, err := pm.openListener(svc, p, proto, bindIP)
@@ -120,7 +125,7 @@ func (pm *ProxyManager) Register(svc *types.Service) error {
 			return fmt.Errorf("dataplane: listen %s/%d (%s): %w", proto, p.Port, bindIP, err)
 		}
 		pm.listeners[key] = ln
-		pm.metrics.observeListenerOpened(svc.ID, proto)
+		pm.gauges.listenerOpened(svc.ID, proto)
 	}
 
 	// Tear down any listener for this service that no longer
@@ -134,7 +139,7 @@ func (pm *ProxyManager) Register(svc *types.Service) error {
 		}
 		ln.shutdown(pm.cfg.DrainTimeout)
 		delete(pm.listeners, key)
-		pm.metrics.observeListenerClosed(svc.ID, key.protocol)
+		pm.gauges.listenerClosed(svc.ID, key.protocol)
 	}
 	return nil
 }
@@ -149,7 +154,7 @@ func (pm *ProxyManager) Unregister(serviceID string) {
 		}
 		ln.shutdown(pm.cfg.DrainTimeout)
 		delete(pm.listeners, key)
-		pm.metrics.observeListenerClosed(serviceID, key.protocol)
+		pm.gauges.listenerClosed(serviceID, key.protocol)
 	}
 	delete(pm.services, serviceID)
 }
@@ -186,7 +191,7 @@ func (pm *ProxyManager) Snapshot() []ListenerSummary {
 		out = append(out, ListenerSummary{
 			ServiceID:  k.serviceID,
 			Port:       k.port,
-			TargetPort: ln.targetPort,
+			TargetPort: types.Endpoint{}.TargetPortFor(ln.dial.Load().port),
 			Protocol:   k.protocol,
 			Addr:       ln.addr,
 			Active:     ln.activeConns(),
@@ -226,50 +231,34 @@ func (pm *ProxyManager) bindIPFor(svc *types.Service) (net.IP, error) {
 // openListener binds the socket and starts the accept goroutine.
 func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, proto string, bindIP net.IP) (*listener, error) {
 	addr := net.JoinHostPort(bindIP.String(), strconv.Itoa(p.Port))
-	pref := ""
-	if svc.Discovery != nil {
-		pref = svc.Discovery.LocalityPreference
-	}
 	localNode := ""
 	if pm.cfg.Node != nil {
 		localNode = pm.cfg.Node.NodeID()
 	}
 
-	// An unset TargetPort means "same as the service port" (Kubernetes
-	// semantics). Without this default a multi-port service whose
-	// ports omit targetPort left every listener with targetPort 0, so
-	// endpointPort() fell through to the endpoint's single advertised
-	// port (the primary) — e.g. flo's 9001/9002 VIP listeners all
-	// dialled the container's 9000.
-	targetPort := p.TargetPort
-	if targetPort == 0 {
-		targetPort = p.Port
-	}
-
 	l := &listener{
 		key:         listenerKey{serviceID: svc.ID, port: p.Port, protocol: proto},
 		serviceID:   svc.ID,
-		namespace:   svc.Namespace,
+		service:     metaOf(svc).ident,
 		servicePort: p.Port,
-		targetPort:  targetPort,
 		addr:        addr,
 		log:         pm.cfg.Logger.WithComponent("proxy"),
 		cache:       pm.cache,
 		metrics:     pm.metrics,
 		fresh:       pm.fresh,
 		eval:        pm.eval,
-		pref:        pref,
 		localNode:   localNode,
-		rng:         rand.New(rand.NewSource(time.Now().UnixNano())), //nolint:gosec // G404: non-cryptographic RNG for endpoint load-balancing
 		drain:       pm.cfg.DrainTimeout,
 		stop:        make(chan struct{}),
 	}
+	l.dial.Store(dialSpecOf(svc, p))
 	if proto == "udp" {
 		pc, err := net.ListenPacket("udp", addr)
 		if err != nil {
 			return nil, err
 		}
 		l.udp = pc
+		l.wg.Add(1)
 		go l.serveUDP()
 	} else {
 		nl, err := net.Listen("tcp", addr)
@@ -277,6 +266,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 			return nil, err
 		}
 		l.tcp = nl
+		l.wg.Add(1)
 		go l.serveTCP()
 	}
 	pm.cfg.Logger.Info("proxy listener opened",
@@ -285,6 +275,21 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		log.Str("protocol", proto),
 	)
 	return l, nil
+}
+
+// dialSpec is what a listener needs from the spec to choose where a
+// connection goes. It can change while the listener stays open.
+type dialSpec struct {
+	port types.ServicePort
+	pref string // locality preference
+}
+
+func dialSpecOf(svc *types.Service, p types.ServicePort) *dialSpec {
+	d := &dialSpec{port: p}
+	if svc.Discovery != nil {
+		d.pref = svc.Discovery.LocalityPreference
+	}
+	return d
 }
 
 func normalizeProtocol(p string) string {
@@ -318,18 +323,16 @@ func remoteIP(a net.Addr) net.IP {
 type listener struct {
 	key         listenerKey
 	serviceID   string
-	namespace   string
+	service     types.NamespacedName // labels its metrics
 	servicePort int
-	targetPort  int
+	dial        atomic.Pointer[dialSpec]
 	addr        string
 	log         log.Logger
 	cache       *Cache
 	metrics     *Metrics
 	fresh       freshFn
 	eval        policyEvalFn
-	pref        string
 	localNode   string
-	rng         *rand.Rand
 	drain       time.Duration
 
 	tcp net.Listener
@@ -339,7 +342,9 @@ type listener struct {
 	stop     chan struct{}
 
 	active int64 // active connections (atomic)
-	wg     sync.WaitGroup
+	// wg counts the accept loop too, so shutdown can't miss a connection it
+	// accepted just before closing.
+	wg sync.WaitGroup
 }
 
 func (l *listener) activeConns() int64 { return atomic.LoadInt64(&l.active) }
@@ -373,6 +378,7 @@ func (l *listener) shutdown(drain time.Duration) {
 
 // serveTCP is the per-listener accept loop.
 func (l *listener) serveTCP() {
+	defer l.wg.Done()
 	for {
 		conn, err := l.tcp.Accept()
 		if err != nil {
@@ -389,11 +395,11 @@ func (l *listener) serveTCP() {
 		}
 		l.wg.Add(1)
 		atomic.AddInt64(&l.active, 1)
-		l.metrics.incActive(l.serviceID, "tcp")
+		l.metrics.incActive(l.service, "tcp")
 		go func(c net.Conn) {
 			defer l.wg.Done()
 			defer atomic.AddInt64(&l.active, -1)
-			defer l.metrics.decActive(l.serviceID, "tcp")
+			defer l.metrics.decActive(l.service, "tcp")
 			l.handleTCP(c)
 		}(conn)
 	}
@@ -404,7 +410,7 @@ func (l *listener) handleTCP(client net.Conn) {
 	defer client.Close()
 
 	if !l.fresh() {
-		l.metrics.incTotal(l.serviceID, "tcp", "stale_watch")
+		l.metrics.incTotal(l.service, "tcp", "stale_watch")
 		l.log.Warn("rejecting connection: watch stream stale",
 			log.Str("service_id", l.serviceID),
 		)
@@ -415,11 +421,11 @@ func (l *listener) handleTCP(client net.Conn) {
 		res := l.eval(l.serviceID, src, remoteIP(client.LocalAddr()), l.servicePort, "tcp")
 		if res.Decision == policy.DecisionDeny {
 			deniedBy := l.deniedBy(res)
-			l.metrics.incTotal(l.serviceID, "tcp", "policy_denied")
-			l.metrics.incPolicyDrop(l.serviceID, l.namespace, deniedBy, string(res.Direction), string(res.Reason))
+			l.metrics.incTotal(l.service, "tcp", "policy_denied")
+			l.metrics.incPolicyDrop(l.service, deniedBy, string(res.Direction), string(res.Reason))
 			l.log.Warn("connection dropped by network policy",
 				log.Str("service_id", l.serviceID),
-				log.Str("namespace", l.namespace),
+				log.Str("namespace", l.service.Namespace),
 				log.Str("direction", string(res.Direction)),
 				log.Str("denied_by", deniedBy),
 				log.Str("src", src.String()),
@@ -430,25 +436,26 @@ func (l *listener) handleTCP(client net.Conn) {
 			return
 		}
 		if res.Decision == policy.DecisionAllow {
-			l.metrics.incPolicyAllow(l.serviceID, l.namespace, l.deniedBy(res))
+			l.metrics.incPolicyAllow(l.service, l.deniedBy(res))
 		}
 	}
 	healthy, ok := l.cache.Healthy(l.serviceID)
 	if !ok || len(healthy) == 0 {
-		l.metrics.incTotal(l.serviceID, "tcp", "no_endpoints")
+		l.metrics.incTotal(l.service, "tcp", "no_endpoints")
 		return
 	}
-	ep, picked := selectEndpoint(healthy, l.pref, l.localNode, l.rng)
+	dial := l.dial.Load()
+	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode)
 	if !picked {
-		l.metrics.incTotal(l.serviceID, "tcp", "no_local_endpoint")
+		l.metrics.incTotal(l.service, "tcp", "no_local_endpoint")
 		return
 	}
 
-	target := net.JoinHostPort(ep.IP, strconv.Itoa(l.endpointPort(ep)))
+	target := net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port)))
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	upstream, err := dialer.Dial("tcp", target)
 	if err != nil {
-		l.metrics.incTotal(l.serviceID, "tcp", "dial_failed")
+		l.metrics.incTotal(l.service, "tcp", "dial_failed")
 		l.log.Warn("upstream dial failed",
 			log.Str("target", target),
 			log.Str("service_id", l.serviceID),
@@ -458,7 +465,7 @@ func (l *listener) handleTCP(client net.Conn) {
 	}
 	defer upstream.Close()
 
-	l.metrics.incTotal(l.serviceID, "tcp", "ok")
+	l.metrics.incTotal(l.service, "tcp", "ok")
 	pipe(client, upstream)
 }
 
@@ -471,19 +478,7 @@ func (l *listener) deniedBy(res policy.Result) string {
 	if res.PolicyOwner.Name != "" {
 		return res.PolicyOwner.Name
 	}
-	return l.serviceID
-}
-
-// endpointPort returns the port to dial on the upstream. We prefer
-// the listener's configured TargetPort (Service spec) when present
-// because the endpoint set may carry the service-port not the
-// container-port for legacy callers; otherwise fall back to the
-// endpoint's own Port.
-func (l *listener) endpointPort(ep types.Endpoint) int {
-	if l.targetPort > 0 {
-		return l.targetPort
-	}
-	return ep.Port
+	return l.service.Name
 }
 
 // pipe shuttles bytes both directions until either side closes. Each
@@ -519,6 +514,7 @@ func closeWrite(c net.Conn) error {
 // state (no source-IP affinity) — the spec deliberately starts
 // stateless.
 func (l *listener) serveUDP() {
+	defer l.wg.Done()
 	buf := make([]byte, 64*1024)
 	for {
 		n, src, err := l.udp.ReadFrom(buf)
@@ -533,7 +529,7 @@ func (l *listener) serveUDP() {
 			}
 			return
 		}
-		l.metrics.incActive(l.serviceID, "udp")
+		l.metrics.incActive(l.service, "udp")
 		atomic.AddInt64(&l.active, 1)
 		l.wg.Add(1)
 		// Copy buffer because we'll dispatch and reuse buf.
@@ -541,7 +537,7 @@ func (l *listener) serveUDP() {
 		go func(payload []byte, from net.Addr) {
 			defer l.wg.Done()
 			defer atomic.AddInt64(&l.active, -1)
-			defer l.metrics.decActive(l.serviceID, "udp")
+			defer l.metrics.decActive(l.service, "udp")
 			l.handleUDP(payload, from)
 		}(pkt, src)
 	}
@@ -549,7 +545,7 @@ func (l *listener) serveUDP() {
 
 func (l *listener) handleUDP(payload []byte, from net.Addr) {
 	if !l.fresh() {
-		l.metrics.incTotal(l.serviceID, "udp", "stale_watch")
+		l.metrics.incTotal(l.service, "udp", "stale_watch")
 		return
 	}
 	if l.eval != nil {
@@ -561,14 +557,14 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 		res := l.eval(l.serviceID, src, dst, l.servicePort, "udp")
 		if res.Decision == policy.DecisionDeny {
 			deniedBy := l.deniedBy(res)
-			l.metrics.incTotal(l.serviceID, "udp", "policy_denied")
-			l.metrics.incPolicyDrop(l.serviceID, l.namespace, deniedBy, string(res.Direction), string(res.Reason))
+			l.metrics.incTotal(l.service, "udp", "policy_denied")
+			l.metrics.incPolicyDrop(l.service, deniedBy, string(res.Direction), string(res.Reason))
 			// Debug, not Warn: a denied UDP flow re-sends, and one
 			// warn per datagram lets a workload fill the disk.
 			// rune_policy_drops_total is the durable signal.
 			l.log.Debug("datagram dropped by network policy",
 				log.Str("service_id", l.serviceID),
-				log.Str("namespace", l.namespace),
+				log.Str("namespace", l.service.Namespace),
 				log.Str("direction", string(res.Direction)),
 				log.Str("denied_by", deniedBy),
 				log.Str("src", src.String()),
@@ -579,28 +575,29 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 			return
 		}
 		if res.Decision == policy.DecisionAllow {
-			l.metrics.incPolicyAllow(l.serviceID, l.namespace, l.deniedBy(res))
+			l.metrics.incPolicyAllow(l.service, l.deniedBy(res))
 		}
 	}
 	healthy, ok := l.cache.Healthy(l.serviceID)
 	if !ok || len(healthy) == 0 {
-		l.metrics.incTotal(l.serviceID, "udp", "no_endpoints")
+		l.metrics.incTotal(l.service, "udp", "no_endpoints")
 		return
 	}
-	ep, picked := selectEndpoint(healthy, l.pref, l.localNode, l.rng)
+	dial := l.dial.Load()
+	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode)
 	if !picked {
-		l.metrics.incTotal(l.serviceID, "udp", "no_local_endpoint")
+		l.metrics.incTotal(l.service, "udp", "no_local_endpoint")
 		return
 	}
-	target := net.JoinHostPort(ep.IP, strconv.Itoa(l.endpointPort(ep)))
+	target := net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port)))
 	upstream, err := net.Dial("udp", target)
 	if err != nil {
-		l.metrics.incTotal(l.serviceID, "udp", "dial_failed")
+		l.metrics.incTotal(l.service, "udp", "dial_failed")
 		return
 	}
 	defer upstream.Close()
 	if _, err := upstream.Write(payload); err != nil {
-		l.metrics.incTotal(l.serviceID, "udp", "write_failed")
+		l.metrics.incTotal(l.service, "udp", "write_failed")
 		return
 	}
 	// Best-effort response read with a short deadline.
@@ -608,12 +605,12 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 	respBuf := make([]byte, 64*1024)
 	n, err := upstream.Read(respBuf)
 	if err != nil {
-		l.metrics.incTotal(l.serviceID, "udp", "ok_no_reply")
+		l.metrics.incTotal(l.service, "udp", "ok_no_reply")
 		return
 	}
 	if _, werr := l.udp.WriteTo(respBuf[:n], from); werr != nil {
-		l.metrics.incTotal(l.serviceID, "udp", "reply_failed")
+		l.metrics.incTotal(l.service, "udp", "reply_failed")
 		return
 	}
-	l.metrics.incTotal(l.serviceID, "udp", "ok")
+	l.metrics.incTotal(l.service, "udp", "ok")
 }

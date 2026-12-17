@@ -4,6 +4,7 @@
 package types
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -171,6 +172,48 @@ func (v *Volume) GetResourceType() ResourceType { return ResourceTypeVolume }
 // String returns the namespaced identifier "<namespace>/<name>".
 func (v *Volume) String() string { return v.Namespace + "/" + v.Name }
 
+// ValidateVolumeID checks that id is safe to use as a host path segment:
+// 1-253 lowercase letters, digits and hyphens, starting and ending with a
+// letter or digit. A UUID passes, as does a claim-template volume name.
+func ValidateVolumeID(id string) error {
+	if len(id) == 0 || len(id) > 253 {
+		return NewValidationError(fmt.Sprintf("volume id %q: must be 1-253 characters", id))
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		alnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !alnum && (c != '-' || i == 0 || i == len(id)-1) {
+			return NewValidationError(fmt.Sprintf("volume id %q: only lowercase letters, digits and inner hyphens are allowed", id))
+		}
+	}
+	return nil
+}
+
+// ValidateVolumePathSegment checks only that id cannot walk out of a
+// directory when used as one path segment. It is the floor for volume
+// IDs that already exist or are re-created under legacy names;
+// ValidateVolumeID is the rule for new client-supplied IDs.
+func ValidateVolumePathSegment(id string) error {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\\x00") {
+		return NewValidationError(fmt.Sprintf("volume id %q: not usable as a path segment", id))
+	}
+	return nil
+}
+
+// MountKey identifies the volume on a node: "<namespace>/<id>", falling
+// back to the name when no ID is stamped. The agent keys its mount table
+// and mount paths by it, and the orchestrator looks mounts up by it. The
+// ID alone is not enough: a claim-template volume's ID is its name, so
+// the same service cast into two namespaces yields two volumes with one
+// ID.
+func (v *Volume) MountKey() string {
+	id := v.ID
+	if id == "" {
+		id = v.Name
+	}
+	return NS(v.Namespace) + "/" + id
+}
+
 // Equals reports whether two Volume resources are functionally equivalent
 // for watch purposes.
 func (v *Volume) Equals(other Resource) bool {
@@ -297,6 +340,12 @@ func ValidateVolumeMounts(mounts []VolumeMount) error {
 		if seenNames[m.Name] {
 			return NewValidationError(fmt.Sprintf("volume mount %q: duplicate name", m.Name))
 		}
+		// A claim template's name becomes part of a volume ID, and so of a
+		// host mount path. Cast enforces a DNS-1123 label; this looser check
+		// also runs on stored services, which predate that rule.
+		if m.Name == "." || m.Name == ".." || strings.ContainsAny(m.Name, "/\\\x00") {
+			return NewValidationError(fmt.Sprintf("volume mount %q: name must not contain path separators", m.Name))
+		}
 		seenNames[m.Name] = true
 
 		if m.MountPath == "" {
@@ -420,14 +469,19 @@ func ValidateMountPathConflicts(owner string, scale int, vols []VolumeMount, sec
 			return err
 		}
 	}
-	// RWO + scale>1 invariant: a `claim:` reference (existing volume) at
-	// scale>1 cannot bind, because RWO is single-attach. claimTemplate is
-	// fine — each replica gets its own volume.
-	if scale > 1 {
-		for _, m := range vols {
-			if m.Claim != nil {
-				return NewValidationError(fmt.Sprintf("%s: volume mount %q: claim references a single volume but scale=%d (use claimTemplate for per-replica volumes)", owner, m.Name, scale))
-			}
+	return ValidateClaimScale(owner, scale, vols)
+}
+
+// ValidateClaimScale refuses a `claim:` mount (one existing volume) at
+// scale > 1: replicas past the first could never bind it. claimTemplate is
+// fine, since each replica gets its own volume.
+func ValidateClaimScale(owner string, scale int, vols []VolumeMount) error {
+	if scale <= 1 {
+		return nil
+	}
+	for _, m := range vols {
+		if m.Claim != nil {
+			return NewValidationError(fmt.Sprintf("%s: volume mount %q: claim references a single volume but scale=%d (use claimTemplate for per-replica volumes)", owner, m.Name, scale))
 		}
 	}
 	return nil
@@ -469,4 +523,118 @@ func ValidateProcessRuntimeVolumes(owner string, runtime RuntimeType, vols []Vol
 			owner, m.Name, sc))
 	}
 	return nil
+}
+
+// The Volume fields below are the control plane's and the storage driver's;
+// a client that sets them on a write is ignored. Why each is server-owned:
+//
+//   - Handle + Status are the load-bearing pair: a client-chosen Handle on a
+//     volume written already Available skips provisioning and is bind-mounted
+//     verbatim.
+//   - ID is adopted by id-tagging drivers — awsebs Provision reuses any EBS
+//     volume tagged rune.io/volume-id == Volume.ID (pkg/storage/driver/awsebs),
+//     so a client-chosen ID could take over another tenant's disk. (The mount
+//     key is namespace-prefixed, ns/id, so the mount path itself does not
+//     collide cross-namespace.) Zeroing ID lets the repo mint a uuid.
+//   - OwnedBy is the release-ownership stamp; a direct client write must not
+//     claim release ownership. The release applier re-stamps it after these
+//     helpers run.
+//   - The binding and driver-output fields travel with them.
+//
+// Timestamps are handled by the repo (CreatedAt stamped unconditionally on
+// create), not here.
+
+// ZeroServerOwnedVolumeFields clears the control-plane fields on a volume a
+// client is creating, so provisioning assigns them. A zero Status reconciles
+// as Pending.
+func ZeroServerOwnedVolumeFields(v *Volume) {
+	if v == nil {
+		return
+	}
+	v.ID = ""
+	v.Handle = ""
+	v.DriverParameters = nil
+	v.OwnerService = ""
+	v.BoundNode = ""
+	v.BoundClaim = ""
+	v.Status = ""
+	v.StatusReason = ""
+	v.Message = ""
+	v.InitializedFor = nil
+	v.OwnedBy = nil
+}
+
+// CarryServerOwnedVolumeFields copies the control-plane fields from the
+// stored volume onto an incoming update, so a client update cannot rewrite
+// them (e.g. flip a provisioning volume to Available with a chosen Handle).
+// The release applier overwrites OwnedBy with the current stamp after calling
+// this.
+func CarryServerOwnedVolumeFields(stored, v *Volume) {
+	if stored == nil || v == nil {
+		return
+	}
+	v.ID = stored.ID
+	v.Handle = stored.Handle
+	v.DriverParameters = stored.DriverParameters
+	v.OwnerService = stored.OwnerService
+	v.BoundNode = stored.BoundNode
+	v.BoundClaim = stored.BoundClaim
+	v.Status = stored.Status
+	v.StatusReason = stored.StatusReason
+	v.Message = stored.Message
+	v.InitializedFor = stored.InitializedFor
+	v.OwnedBy = stored.OwnedBy
+}
+
+// ErrStorageClassImmutable is what a write gets for changing the storage class
+// of a volume whose provisioning has started. Its storage belongs to that
+// class's driver, so delete, reclaim and mount must keep reaching it.
+// VolumeReasonStorageClassChanged marks a volume whose class changed while it
+// provisioned; it is recorded under the class whose driver made its storage.
+const VolumeReasonStorageClassChanged = "StorageClassChanged"
+
+// VolumeReasonProvisionFailedWillRetry marks a volume whose provision failed
+// with a retry scheduled: its class is about to be provisioned again.
+const VolumeReasonProvisionFailedWillRetry = "ProvisionFailedWillRetry"
+
+var ErrStorageClassImmutable = errors.New("storage class cannot change once a volume is provisioned")
+
+// StorageClassChangeError names the volume and both classes. It matches
+// ErrStorageClassImmutable with errors.Is.
+type StorageClassChangeError struct {
+	Namespace, Name   string
+	Stored, Requested string
+}
+
+func (e *StorageClassChangeError) Error() string {
+	return fmt.Sprintf("volume %s/%s has storage class %q; requested %q: a volume's class cannot change once it is provisioned; create a new volume",
+		e.Namespace, e.Name, e.Stored, e.Requested)
+}
+
+func (e *StorageClassChangeError) Is(target error) bool { return target == ErrStorageClassImmutable }
+
+// CheckStorageClassChange refuses a write that would change a volume's class
+// once provisioning has started: once it is Provisioning, has storage, or has
+// a provision retry scheduled (the retry, run on the volume controller's
+// watch loop, provisions the stored class without writing Provisioning
+// first). An unchanged or empty incoming class is not a change, so
+// re-applying the same spec, or a write that leaves the class out, always
+// passes. A volume that failed for good before any storage was made stays
+// editable, so a wrong class can still be fixed. defaultClass names the
+// cluster default: a volume provisioned before its class was recorded has an
+// empty one, and setting it to the default only records what made it.
+func CheckStorageClassChange(stored, incoming *Volume, defaultClass string) error {
+	if stored == nil || incoming == nil || incoming.StorageClassName == "" ||
+		incoming.StorageClassName == stored.StorageClassName {
+		return nil
+	}
+	if stored.StorageClassName == "" && defaultClass != "" && incoming.StorageClassName == defaultClass {
+		return nil
+	}
+	retrying := stored.Status == VolumeStatusFailed && stored.StatusReason == VolumeReasonProvisionFailedWillRetry
+	if stored.Handle == "" && stored.Status != VolumeStatusProvisioning && !retrying {
+		return nil
+	}
+	return &StorageClassChangeError{Namespace: stored.Namespace, Name: stored.Name,
+		Stored: stored.StorageClassName, Requested: incoming.StorageClassName}
 }

@@ -11,9 +11,11 @@ package ingressctl
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,16 +82,15 @@ type Controller struct {
 	// hitting the store per request. Rebuilt every ReconcilePeriod.
 	svcSnapshot map[string]*types.Service
 
-	// manualPushed tracks the (host, secret-version) pair last pushed
-	// to the cert store via manual-mode handling. Lets the per-tick
-	// reconcile re-push when the underlying secret changes (so secret
-	// rotation flows through automatically) but skip the work when
-	// nothing changed (so we're not re-parsing a PEM every 2s).
-	manualPushed map[string]int
+	// manualPairs holds, per host and source secret, the secret last
+	// handled, so a pass does PEM work and writes only when it changes.
+	// Keying by source keeps services that share a host from overwriting
+	// each other's cert every pass.
+	manualPairs map[string]map[string]manualPair
 
-	// clientCAPushed mirrors manualPushed for client-CA pools: the
-	// (host, caSecret-version) last pushed to the ClientCAs registry,
-	// so a CA rotation re-pushes but steady state skips the PEM parse.
+	// clientCAPushed is the (host, caSecret-version) last pushed to the
+	// ClientCAs registry, so a CA rotation re-pushes but steady state
+	// skips the PEM parse.
 	clientCAPushed map[string]int
 
 	// clientCAHosts is the set of hosts that had a clientCert in the
@@ -103,6 +104,15 @@ type Controller struct {
 	// suppressed until ManualLogRepeat has elapsed (or the next
 	// successful push clears the entry).
 	manualLogged map[string]time.Time
+}
+
+// manualPair identifies a source secret's contents. createdAt tells a
+// secret deleted and created again from the one before it, since its version
+// starts over. err is why its cert and key were refused, or nil.
+type manualPair struct {
+	version   int
+	createdAt int64
+	err       error
 }
 
 // ManualLogRepeat is how often we re-emit "still failing" warnings
@@ -123,7 +133,7 @@ func New(cfg Config) *Controller {
 	return &Controller{
 		cfg:            cfg,
 		lastHosts:      map[string]struct{}{},
-		manualPushed:   map[string]int{},
+		manualPairs:    map[string]map[string]manualPair{},
 		manualLogged:   map[string]time.Time{},
 		svcSnapshot:    map[string]*types.Service{},
 		clientCAPushed: map[string]int{},
@@ -136,6 +146,12 @@ func New(cfg Config) *Controller {
 // container IPs after restarts. The dataplane cache is keyed by
 // service ID; when no VIP is assigned yet, it falls back to the first
 // healthy cached endpoint for that ID.
+//
+// port is the service's port. The VIP listens on it; a container listens on
+// its targetPort. If the ingress owns either, the container is dialled: a
+// reserved port has no VIP listener, and a network policy can't name the
+// ingress, so sending a reserved targetPort through the VIP could cut off a
+// service that works.
 func (c *Controller) Resolve(namespace, service string, port int) (string, bool) {
 	if service == "" || port == 0 {
 		return "", false
@@ -150,7 +166,13 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	// already open — at worst there's a brief connection-refused
 	// window right after startup until the dataplane binds it, which
 	// is self-correcting on the client retry.
-	if vip := serviceVIP(svc); vip != "" && !dataplane.PortReserved(c.cfg.ReservedHostPorts, port) {
+	p := types.ServicePort{Port: port}
+	if declared := tcpPort(svc, port); declared != nil {
+		p = *declared
+	}
+	direct := dataplane.PortReserved(c.cfg.ReservedHostPorts, port) ||
+		dataplane.PortReserved(c.cfg.ReservedHostPorts, p.TargetPort)
+	if vip := serviceVIP(svc); vip != "" && !direct {
 		return net.JoinHostPort(vip, strconv.Itoa(port)), true
 	}
 	if c.cfg.Cache == nil || svc.ID == "" {
@@ -161,14 +183,10 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 		return "", false
 	}
 	ep := eps[0]
-	dialPort := ep.Port
-	if dialPort == 0 {
-		dialPort = port
-	}
-	if ep.IP == "" || dialPort == 0 {
+	if ep.IP == "" {
 		return "", false
 	}
-	return net.JoinHostPort(ep.IP, strconv.Itoa(dialPort)), true
+	return net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(p))), true
 }
 
 // lookupService resolves a service by namespace+name. It serves the
@@ -240,12 +258,13 @@ func (c *Controller) reconcile(ctx context.Context) {
 	routes := make([]ingress.Route, 0)
 	hosts := make(map[string]struct{})
 	clientCAHosts := make(map[string]struct{})
+	c.pruneManualPairs(svcs)
 	for i := range svcs {
 		s := &svcs[i]
 		if s.Expose == nil || s.Expose.Host == "" {
 			continue
 		}
-		port := primaryServicePort(s)
+		port := exposedPort(s)
 		if port == 0 {
 			continue
 		}
@@ -265,7 +284,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 				Name:      s.Name,
 				Host:      s.Expose.Host,
 			})
-		} else if s.Expose.TLS != nil && s.Expose.TLS.Mode == types.ExposeTLSModeManual && s.Expose.TLS.Secret != "" {
+		} else if usesManualTLS(s) {
 			c.applyManualTLS(ctx, s)
 		}
 		if s.Expose.ClientCert != nil && s.Expose.ClientCert.CASecret != "" {
@@ -290,10 +309,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 }
 
 // applyManualTLS loads the Secret referenced by Expose.TLS.Secret and
-// pushes its tls.crt / tls.key into the cert store. Idempotent per
-// (host, secret-version): subsequent reconcile ticks where the
-// underlying Secret hasn't changed skip the parse + push so we're
-// not re-doing PEM work every 2 s in the steady state.
+// pushes its tls.crt / tls.key into the cert store. A secret already handled
+// for the host is skipped until it changes, so the steady state does no PEM
+// work or writes every 2 s.
 //
 // Expose.TLS.Secret accepts the three canonical resource-ref shapes
 // (see types.ParseResourceRefWithDefaults): bare name, ns/name
@@ -327,6 +345,7 @@ func (c *Controller) applyManualTLS(ctx context.Context, s *types.Service) {
 			log.Str("refType", string(ref.Type)))
 		return
 	}
+	source := ref.Namespace + "/" + ref.Name
 	secret, err := c.cfg.Secrets.Get(ctx, ref.Namespace, ref.Name)
 	if err != nil {
 		c.warnManualOnce(host, "secret-lookup", "manual TLS: secret lookup failed",
@@ -346,16 +365,38 @@ func (c *Controller) applyManualTLS(ctx context.Context, s *types.Service) {
 		return
 	}
 
-	// Skip the push when this (host, secret-version) pair already
-	// landed in the cert store. Secret.Version monotonically
-	// increases on every Update so a rotation forces a re-push.
-	c.mu.Lock()
-	if prev, ok := c.manualPushed[host]; ok && prev == secret.Version {
-		c.mu.Unlock()
+	pair := manualPair{version: secret.Version, createdAt: secret.CreatedAt.UnixNano()}
+	c.mu.RLock()
+	prev, known := c.manualPairs[host][source]
+	c.mu.RUnlock()
+	known = known && prev.version == pair.version && prev.createdAt == pair.createdAt
+	if known && prev.err == nil {
 		return
 	}
-	c.manualPushed[host] = secret.Version
-	c.mu.Unlock()
+	if known {
+		pair = prev
+	} else {
+		// Set stores before it loads, so a pair that does not load must not
+		// reach it: it would replace the cert being served.
+		_, pair.err = tls.X509KeyPair([]byte(cert), []byte(key))
+		c.mu.Lock()
+		if c.manualPairs[host] == nil {
+			c.manualPairs[host] = map[string]manualPair{}
+		}
+		c.manualPairs[host][source] = pair
+		delete(c.manualLogged, host+"::bad-pair:"+source) // report each bad version at once
+		c.mu.Unlock()
+	}
+	if pair.err != nil {
+		c.warnManualOnce(host, "bad-pair:"+source,
+			"manual TLS: secret's tls.crt and tls.key do not load as a pair; not stored, the host keeps any cert it had",
+			log.Str("host", host),
+			log.Str("namespace", s.Namespace),
+			log.Str("secret", source),
+			log.Int("secretVersion", secret.Version),
+			log.Err(pair.err))
+		return
+	}
 
 	if err := c.cfg.Certs.Set(ctx, host, []byte(cert), []byte(key)); err != nil {
 		c.warnManualOnce(host, "cert-set", "manual TLS: cert store Set failed",
@@ -363,9 +404,11 @@ func (c *Controller) applyManualTLS(ctx context.Context, s *types.Service) {
 			log.Str("namespace", s.Namespace),
 			log.Str("secret", ref.Namespace+"/"+ref.Name),
 			log.Err(err))
-		// Clear our cached version so the next tick retries.
+		// Forget the version so the next tick retries, but not that the host
+		// uses this secret: its earlier cert may be the one stored, which
+		// pruneManualPairs must know if the service goes away.
 		c.mu.Lock()
-		delete(c.manualPushed, host)
+		c.manualPairs[host][source] = manualPair{}
 		c.mu.Unlock()
 		return
 	}
@@ -378,6 +421,40 @@ func (c *Controller) applyManualTLS(ctx context.Context, s *types.Service) {
 		log.Str("namespace", s.Namespace),
 		log.Str("secret", ref.Namespace+"/"+ref.Name),
 		log.Int("secretVersion", secret.Version))
+}
+
+// usesManualTLS reports whether s serves a cert from a secret it names.
+func usesManualTLS(s *types.Service) bool {
+	return s.Expose != nil && s.Expose.TLS != nil &&
+		s.Expose.TLS.Mode == types.ExposeTLSModeManual && s.Expose.TLS.Secret != ""
+}
+
+// pruneManualPairs forgets every secret of a host that stopped using one of
+// them. A secret the host returns to is then stored again, as is one whose
+// cert the dropped secret had replaced.
+func (c *Controller) pruneManualPairs(svcs []types.Service) {
+	type use struct{ host, source string }
+	used := make(map[use]struct{})
+	for i := range svcs {
+		s := &svcs[i]
+		if !usesManualTLS(s) {
+			continue
+		}
+		// applyManualTLS warns about a ref that does not parse.
+		if ref, err := types.ParseResourceRefWithDefaults(s.Expose.TLS.Secret, types.ResourceTypeSecret, s.Namespace); err == nil {
+			used[use{s.Expose.Host, ref.Namespace + "/" + ref.Name}] = struct{}{}
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for host, pairs := range c.manualPairs {
+		for source := range pairs {
+			if _, ok := used[use{host, source}]; !ok {
+				delete(c.manualPairs, host)
+				break
+			}
+		}
+	}
 }
 
 // applyClientCert resolves Expose.ClientCert.CASecret into an x509 pool
@@ -522,15 +599,29 @@ func parseAllowCIDRs(cidrs []string, host string, logger log.Logger) []*net.IPNe
 	return out
 }
 
-func primaryServicePort(s *types.Service) int {
+// exposedPort returns the service port that expose.port names, by name or
+// number. Only a castfile is checked for naming one it declares, so otherwise
+// it returns the first.
+func exposedPort(s *types.Service) int {
 	if len(s.Ports) == 0 {
 		return 0
 	}
-	p := s.Ports[0]
-	if p.TargetPort != 0 {
-		return p.TargetPort
+	for _, p := range s.Ports {
+		if p.Name == s.Expose.Port || strconv.Itoa(p.Port) == s.Expose.Port {
+			return p.Port
+		}
 	}
-	return p.Port
+	return s.Ports[0].Port
+}
+
+// tcpPort returns the declared TCP port with this number, or nil.
+func tcpPort(s *types.Service, port int) *types.ServicePort {
+	for i := range s.Ports {
+		if p := &s.Ports[i]; p.Port == port && !strings.EqualFold(p.Protocol, "udp") {
+			return p
+		}
+	}
+	return nil
 }
 
 func sameSet(a, b map[string]struct{}) bool {

@@ -1,9 +1,13 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"time"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -23,12 +27,18 @@ type TLS struct {
 	Enabled  bool   `yaml:"enabled"`
 	CertFile string `yaml:"cert_file"`
 	KeyFile  string `yaml:"key_file"`
+	// Hosts are extra names and addresses for the self-signed certificate
+	// runed generates when Enabled is set without CertFile/KeyFile.
+	Hosts []string `yaml:"hosts"`
 }
 
 type Server struct {
 	GRPCAddr string `yaml:"grpc_address"`
 	HTTPAddr string `yaml:"http_address"`
 	TLS      TLS    `yaml:"tls"`
+	// RequireTLS binds gRPC to 127.0.0.1 when TLS is off, so bearer tokens
+	// never cross the network in clear. Defaults to false.
+	RequireTLS bool `yaml:"require_tls"`
 }
 
 // UI configures the embedded web dashboard (RUNE-200). The dashboard is
@@ -50,11 +60,6 @@ type UI struct {
 	// address: when true and TLS is off, the HTTP server binds 127.0.0.1
 	// only and logs a warning. Defaults to true.
 	RequireTLS bool `yaml:"require_tls"`
-}
-
-type Client struct {
-	Timeout time.Duration `yaml:"timeout"`
-	Retries int           `yaml:"retries"`
 }
 
 type Docker struct {
@@ -87,27 +92,13 @@ type DockerRegistryAuth struct {
 	Data       map[string]string `yaml:"data"` // inline source (env-expanded)
 }
 
-type Resources struct {
-	CPU struct {
-		DefaultRequest string `yaml:"default_request"`
-		DefaultLimit   string `yaml:"default_limit"`
-	} `yaml:"cpu"`
-	Memory struct {
-		DefaultRequest string `yaml:"default_request"`
-		DefaultLimit   string `yaml:"default_limit"`
-	} `yaml:"memory"`
-}
-
 type Log struct {
 	Level  string `yaml:"level"`
 	Format string `yaml:"format"`
 }
 
 type Auth struct {
-	APIKeys          string `yaml:"api_keys"`
-	Provider         string `yaml:"provider"`
-	Token            string `yaml:"token"`
-	AllowRemoteAdmin bool   `yaml:"allow_remote_admin"`
+	AllowRemoteAdmin bool `yaml:"allow_remote_admin"`
 
 	// RUNE-201 session tuning. Zero values fall back to the built-in defaults
 	// (15m access, 30d sliding refresh, 30s rotation grace).
@@ -128,11 +119,6 @@ type KEKConfig struct {
 		Enabled bool   `yaml:"enabled"`
 		Env     string `yaml:"env"`
 	} `yaml:"passphrase"`
-}
-
-type Plugins struct {
-	Dir     string   `yaml:"dir"`
-	Enabled []string `yaml:"enabled"`
 }
 
 // Networking holds the networking-layer settings (RUNE-040..067).
@@ -213,6 +199,12 @@ type Storage struct {
 	// driver layer; per-driver enforcement is a separate slice.
 	AllowCreateMissing bool `yaml:"allowCreateMissing,omitempty"`
 
+	// ReleaseVolumesOnStop, when true, makes runed unmount and detach
+	// every volume when it stops, for a node being decommissioned. By
+	// default volumes stay mounted for the containers that outlive runed,
+	// and the next start adopts them.
+	ReleaseVolumesOnStop bool `yaml:"releaseVolumesOnStop,omitempty"`
+
 	Drivers map[string]map[string]any `yaml:"drivers,omitempty"`
 }
 
@@ -290,23 +282,19 @@ type ClickHouseConfig struct {
 }
 
 type Config struct {
-	Server    Server    `yaml:"server"`
-	UI        UI        `yaml:"ui"`
-	DataDir   string    `yaml:"data_dir"`
-	Client    Client    `yaml:"client"`
-	Docker    Docker    `yaml:"docker"`
-	Namespace string    `yaml:"namespace"`
-	Auth      Auth      `yaml:"auth"`
-	Resources Resources `yaml:"resources"`
-	Log       Log       `yaml:"log"`
-	Secret    struct {
+	Server  Server `yaml:"server"`
+	UI      UI     `yaml:"ui"`
+	DataDir string `yaml:"data_dir"`
+	Docker  Docker `yaml:"docker"`
+	Auth    Auth   `yaml:"auth"`
+	Log     Log    `yaml:"log"`
+	Secret  struct {
 		Encryption SecretEncryption `yaml:"encryption"`
 		Limits     store.Limits     `yaml:"limits"`
 	} `yaml:"secret"`
 	ConfigResource struct {
 		Limits store.Limits `yaml:"limits"`
 	} `yaml:"config"`
-	Plugins    Plugins    `yaml:"plugins"`
 	Networking Networking `yaml:"networking"`
 	Telemetry  Telemetry  `yaml:"telemetry"`
 	Node       Node       `yaml:"node"`
@@ -348,13 +336,11 @@ type FailedInstanceRetention struct {
 
 func Default() *Config {
 	return &Config{
-		Server:    Server{GRPCAddr: fmt.Sprintf(":%d", DefaultGRPCPort), HTTPAddr: fmt.Sprintf(":%d", DefaultHTTPPort)},
-		UI:        UI{Enabled: true, Path: "/ui", HandoffEnabled: true, HandoffTTL: 60 * time.Second, RequireTLS: true},
-		DataDir:   defaultDataDir(),
-		Client:    Client{Timeout: 30 * time.Second, Retries: 3},
-		Docker:    Docker{FallbackAPIVersion: "1.43", NegotiationTimeoutSeconds: 3},
-		Namespace: "default",
-		Log:       Log{Level: "info", Format: "text"},
+		Server:  Server{GRPCAddr: fmt.Sprintf(":%d", DefaultGRPCPort), HTTPAddr: fmt.Sprintf(":%d", DefaultHTTPPort)},
+		UI:      UI{Enabled: true, Path: "/ui", HandoffEnabled: true, HandoffTTL: 60 * time.Second, RequireTLS: true},
+		DataDir: defaultDataDir(),
+		Docker:  Docker{FallbackAPIVersion: "1.43", NegotiationTimeoutSeconds: 3},
+		Log:     Log{Level: "info", Format: "text"},
 		Secret: struct {
 			Encryption SecretEncryption `yaml:"encryption"`
 			Limits     store.Limits     `yaml:"limits"`
@@ -391,6 +377,18 @@ func defaultDataDir() string {
 	return filepath.Join(home, ".rune")
 }
 
+// ValidateKEK rejects KEK settings that are declared but not implemented, so
+// an operator who believes a protection is on is told it is not rather than
+// silently getting none. Passphrase-derived KEKs are not implemented (no KDF
+// in the tree); see runestack/rune#324.
+func (c *Config) ValidateKEK() error {
+	if c.Secret.Encryption.KEK.Passphrase.Enabled {
+		return fmt.Errorf("secret.encryption.kek.passphrase.enabled is not implemented " +
+			"(no passphrase-derived KEK exists); remove it or use secret.encryption.kek.source file/env/generated — see rune#324")
+	}
+	return nil
+}
+
 func (c *Config) KEKOptions() *crypto.KEKOptions {
 	return &crypto.KEKOptions{
 		Source:   crypto.KEKSource(c.Secret.Encryption.KEK.Source),
@@ -403,7 +401,38 @@ func (c *Config) KEKOptions() *crypto.KEKOptions {
 	}
 }
 
+// Load reads the runefile at path into Default(). A missing file is not an
+// error; a file that does not parse, or does not decode into Config, is.
 func Load(path string) (*Config, error) {
+	cfg, _, err := LoadWithUnknownKeys(path)
+	return cfg, err
+}
+
+// readElsewhere are runefile keys with no Config field, read through viper
+// elsewhere: the docker modes by pkg/runner/manager, debug and pretty by
+// runed's flag resolution, from_secret (an alias of fromSecret) by the
+// registry bootstrap in pkg/api/service, and an inline dockerconfigjson by
+// pkg/runner/docker/registryauth. They are valid, so they must not be
+// reported as unknown. Slice indexes are dropped before the lookup.
+var readElsewhere = map[string]bool{
+	"debug":                              true,
+	"pretty":                             true,
+	"docker.registries.auth.from_secret": true,
+	"docker.registries.auth.dockerconfigjson": true,
+	"docker.secret_dir_mode":                  true,
+	"docker.secret_file_mode":                 true,
+	"docker.config_dir_mode":                  true,
+	"docker.config_file_mode":                 true,
+	"docker.disable_ambient_registry_auth":    true,
+}
+
+var sliceIndex = regexp.MustCompile(`\[\d+\]`)
+
+// LoadWithUnknownKeys is Load, plus the keys in the file that nothing reads,
+// sorted. A misspelled key otherwise falls back to its default with no sign
+// anything is wrong. Unknown keys are not an error: a rolled-back runed must
+// still start on a runefile written for a newer one.
+func LoadWithUnknownKeys(path string) (*Config, []string, error) {
 	v := viper.New()
 	v.SetConfigFile(path)
 	if path == "" {
@@ -413,19 +442,35 @@ func Load(path string) (*Config, error) {
 		v.AddConfigPath("/etc/rune/") // System-wide production config
 	}
 	cfg := Default()
-	if err := v.ReadInConfig(); err == nil {
-		// Decode against the `yaml` struct tags — they are the runefile
-		// schema-of-record. Viper's default decoder matches `mapstructure`
-		// tags (which these structs don't declare) and falls back to
-		// case-insensitive field-name matching, which silently drops every
-		// multi-word snake_case key (handoff_ttl, retention_days, data_dir,
-		// ...). Viper's default decode hooks (string→duration, string→slice)
-		// are preserved; only the tag name changes.
-		if err := v.Unmarshal(cfg, func(dc *mapstructure.DecoderConfig) {
-			dc.TagName = "yaml"
-		}); err != nil {
-			return nil, err
+	if err := v.ReadInConfig(); err != nil {
+		// Only absence means "use the defaults". A file that is there but
+		// does not parse must not quietly become a default config, TLS off.
+		var notFound viper.ConfigFileNotFoundError
+		if errors.As(err, &notFound) || errors.Is(err, fs.ErrNotExist) {
+			return cfg, nil, nil
+		}
+		return nil, nil, fmt.Errorf("runefile %s: %w", path, err)
+	}
+	// Decode against the `yaml` struct tags — they are the runefile
+	// schema-of-record. Viper's default decoder matches `mapstructure`
+	// tags (which these structs don't declare) and falls back to
+	// case-insensitive field-name matching, which silently drops every
+	// multi-word snake_case key (handoff_ttl, retention_days, data_dir,
+	// ...). Viper's default decode hooks (string→duration, string→slice)
+	// are preserved; only the tag name changes.
+	var md mapstructure.Metadata
+	if err := v.Unmarshal(cfg, func(dc *mapstructure.DecoderConfig) {
+		dc.TagName = "yaml"
+		dc.Metadata = &md
+	}); err != nil {
+		return nil, nil, fmt.Errorf("runefile %s: %w", v.ConfigFileUsed(), err)
+	}
+	var unknown []string
+	for _, k := range md.Unused {
+		if !readElsewhere[sliceIndex.ReplaceAllString(k, "")] {
+			unknown = append(unknown, k)
 		}
 	}
-	return cfg, nil
+	sort.Strings(unknown)
+	return cfg, unknown, nil
 }

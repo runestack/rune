@@ -19,11 +19,30 @@ type acmeCertStoreWithReload struct {
 	loader *ingress.CertLoader
 }
 
+// acmeConfig returns an orchestrator config whose certs are stored and
+// served through w. The caller sets the rest.
+func acmeConfig(w acmeCertStoreWithReload) acmesvc.Config {
+	return acmesvc.Config{
+		Certs:  w,
+		Reused: func(ctx context.Context, host string) { _ = w.reload(ctx, host) },
+	}
+}
+
+// reload makes the ingress serve the stored cert for host. If that fails it
+// drops the cached one, so the next handshake loads from the store.
+func (w acmeCertStoreWithReload) reload(ctx context.Context, host string) error {
+	err := w.loader.Reload(ctx, host)
+	if err != nil {
+		w.loader.Forget(host)
+	}
+	return err
+}
+
 func (w acmeCertStoreWithReload) Set(ctx context.Context, host string, cert, key []byte) error {
 	if err := w.store.Set(ctx, host, cert, key); err != nil {
 		return err
 	}
-	return w.loader.Reload(ctx, host)
+	return w.reload(ctx, host)
 }
 
 func (w acmeCertStoreWithReload) Get(ctx context.Context, host string) ([]byte, []byte, error) {
@@ -33,6 +52,14 @@ func (w acmeCertStoreWithReload) Get(ctx context.Context, host string) ([]byte, 
 func (w acmeCertStoreWithReload) Delete(ctx context.Context, host string) error {
 	w.loader.Forget(host)
 	return w.store.Delete(ctx, host)
+}
+
+func (w acmeCertStoreWithReload) Reject(ctx context.Context, host, reason string) error {
+	return w.store.Reject(ctx, host, reason)
+}
+
+func (w acmeCertStoreWithReload) Rejection(ctx context.Context, host string) (string, error) {
+	return w.store.Rejection(ctx, host)
 }
 
 // notReadyMountResolver is the pre-agent MountResolver the orchestrator

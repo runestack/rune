@@ -2,6 +2,7 @@ package repos
 
 import (
 	"context"
+	"errors"
 
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
@@ -9,6 +10,11 @@ import (
 
 // BaseRepo provides common CRUD over the core store for a specific resource type.
 // T is the typed payload struct (e.g., *types.Service, *types.Secret).
+// ErrNotFound is what UpdateIf returns when the record does not exist, so a
+// caller can tell that apart from a failed precondition without matching
+// error text.
+var ErrNotFound = errors.New("not found")
+
 type BaseRepo[T any] struct {
 	core         store.Store
 	resourceType types.ResourceType

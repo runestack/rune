@@ -3,11 +3,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
+	"github.com/runestack/rune/pkg/authz"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/storage/driver"
 	"github.com/runestack/rune/pkg/store"
@@ -20,6 +22,7 @@ import (
 // VolumeService implements generated.VolumeServiceServer.
 type VolumeService struct {
 	generated.UnimplementedVolumeServiceServer
+	store         store.Store
 	repo          *repos.VolumeRepo
 	nsRepo        *repos.NamespaceRepo
 	scRepo        *repos.StorageClassRepo
@@ -30,6 +33,25 @@ type VolumeService struct {
 	// enrichment (see volume_usage.go). Guarded by driverMu.
 	driverMu sync.Mutex
 	drivers  map[string]driver.Driver
+
+	// admission checks the references a Volume's parameters make into other
+	// namespaces. Nil (auth off) admits everything.
+	admission *authz.Gate
+}
+
+// SetAdmission installs the reference admission gate. Wired by the API
+// server when authentication is on.
+func (s *VolumeService) SetAdmission(g *authz.Gate) { s.admission = g }
+
+// admitVolume maps an admission denial onto PermissionDenied.
+func admitVolume(ctx context.Context, g *authz.Gate, v *types.Volume) error {
+	if err := g.AdmitVolume(ctx, v); err != nil {
+		if authz.IsDenied(err) {
+			return status.Error(codes.PermissionDenied, err.Error())
+		}
+		return status.Errorf(codes.Internal, "admission: %v", err)
+	}
+	return nil
 }
 
 // VolumeServiceOption configures optional VolumeService behaviour.
@@ -46,9 +68,16 @@ func WithDriverConfigs(cfg map[string]map[string]any) VolumeServiceOption {
 	return func(s *VolumeService) { s.driverConfigs = cfg }
 }
 
+// ValidateVolume applies the checks CreateVolume does to v, for another
+// writer of volumes such as a cast.
+func (s *VolumeService) ValidateVolume(ctx context.Context, v *types.Volume) error {
+	return s.validateAgainstStorageClass(ctx, v)
+}
+
 // NewVolumeService constructs a VolumeService.
 func NewVolumeService(st store.Store, logger log.Logger, opts ...VolumeServiceOption) *VolumeService {
 	s := &VolumeService{
+		store:  st,
 		repo:   repos.NewVolumeRepo(st),
 		nsRepo: repos.NewNamespaceRepo(st),
 		scRepo: repos.NewStorageClassRepo(st),
@@ -69,12 +98,20 @@ func (s *VolumeService) CreateVolume(ctx context.Context, req *generated.CreateV
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume: %v", err)
 	}
 	v.Namespace = types.NS(v.Namespace)
+	// Before ensureNamespaceExists, so a denied request creates nothing.
+	if err := admitVolume(ctx, s.admission, v); err != nil {
+		return nil, err
+	}
 	if err := ensureNamespaceExists(ctx, s.nsRepo, v.Namespace, req.EnsureNamespace); err != nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "ensure namespace: %v", err)
 	}
 	if err := s.validateAgainstStorageClass(ctx, v); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
+	// Handle, Status and the binding fields are the control plane's to set:
+	// a client-chosen Handle on an Available volume skips provisioning and
+	// is bind-mounted verbatim. Clear them so the controller provisions.
+	types.ZeroServerOwnedVolumeFields(v)
 	if err := s.repo.Create(ctx, v); err != nil {
 		if store.IsAlreadyExistsError(err) {
 			return nil, status.Errorf(codes.AlreadyExists, "volume already exists: %s/%s", v.Namespace, v.Name)
@@ -118,7 +155,24 @@ func (s *VolumeService) UpdateVolume(ctx context.Context, req *generated.UpdateV
 	if err := s.validateAgainstStorageClass(ctx, v); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
+	if err := admitVolume(ctx, s.admission, v); err != nil {
+		return nil, err
+	}
+	// The control-plane fields are the server's: take them from the stored
+	// volume, never the request, so an update cannot rewrite the Handle or
+	// flip Status to Available.
+	stored, err := s.repo.Get(ctx, v.Namespace, v.Name)
+	if err != nil {
+		if store.IsNotFoundError(err) {
+			return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", v.Namespace, v.Name)
+		}
+		return nil, status.Errorf(codes.Internal, "get: %v", err)
+	}
+	types.CarryServerOwnedVolumeFields(stored, v)
 	if err := s.repo.Update(ctx, v, store.WithSource(store.EventSourceAPI)); err != nil {
+		if errors.Is(err, types.ErrStorageClassImmutable) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		if store.IsNotFoundError(err) {
 			return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", v.Namespace, v.Name)
 		}
@@ -131,17 +185,51 @@ func (s *VolumeService) UpdateVolume(ctx context.Context, req *generated.UpdateV
 	}, nil
 }
 
+// errDeleteRaced aborts a plain delete whose volume's binding changed after
+// its users were checked.
+var errDeleteRaced = errors.New("volume binding changed during delete")
+
+// DeleteVolume deletes a volume row; the agent then unmounts it and the
+// reclaim policy runs. Without force it refuses while an instance that may
+// be running uses the volume, since the unmount would happen under it.
 func (s *VolumeService) DeleteVolume(ctx context.Context, req *generated.DeleteVolumeRequest) (*generated.Status, error) {
 	if req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
-	if err := s.repo.Delete(ctx, types.NS(req.Namespace), req.Name); err != nil {
-		if store.IsNotFoundError(err) {
-			return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
+	if req.Force {
+		if err := s.repo.Delete(ctx, types.NS(req.Namespace), req.Name); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
+			}
+			return nil, status.Errorf(codes.Internal, "delete: %v", err)
 		}
-		return nil, status.Errorf(codes.Internal, "delete: %v", err)
+		return &generated.Status{Code: int32(codes.OK)}, nil
 	}
-	return &generated.Status{Code: int32(codes.OK)}, nil
+	fencedAt, err := s.fenceUnusedVolume(ctx, types.NS(req.Namespace), req.Name)
+	if err != nil {
+		return nil, err
+	}
+	// Delete only the record as fenced: a write since then, which no bind
+	// makes to a Released volume, is something this delete has not checked.
+	var stored types.Volume
+	err = s.store.DeleteFunc(ctx, types.ResourceTypeVolume, types.NS(req.Namespace), req.Name, &stored, func() error {
+		if stored.Status != types.VolumeStatusReleased || !stored.UpdatedAt.Equal(fencedAt) {
+			return errDeleteRaced
+		}
+		return nil
+	}, store.WithSource(store.EventSourceAPI))
+	switch {
+	case err == nil:
+		return &generated.Status{Code: int32(codes.OK)}, nil
+	case errors.Is(err, store.ErrNotFound):
+		return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
+	case errors.Is(err, errDeleteRaced):
+		return nil, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; it is marked Released, run the delete again",
+			req.Namespace, req.Name)
+	default:
+		return nil, status.Errorf(codes.Internal, "delete: volume %s/%s is marked Released and unmounted but its row remains; run the delete again: %v",
+			req.Namespace, req.Name, err)
+	}
 }
 
 func (s *VolumeService) ListVolumes(ctx context.Context, req *generated.ListVolumesRequest) (*generated.ListVolumesResponse, error) {
@@ -293,7 +381,21 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 			"retry-provision: volume %s/%s is in %q (only Failed or Stalled may be retried)",
 			v.Namespace, v.Name, v.Status)
 	}
-	v.Status = types.VolumeStatusPending
+	// A volume that already has storage is never provisioned again: that
+	// would replace its handle and leak the storage. The one Failed-with-storage
+	// case that retry can settle is StorageClassChanged, where the record names
+	// the class that made the storage; it goes back to Available, as detach
+	// does. Any other cause is refused until someone looks at it.
+	switch {
+	case v.Handle == "":
+		v.Status = types.VolumeStatusPending
+	case v.StatusReason == types.VolumeReasonStorageClassChanged:
+		v.Status = types.VolumeStatusAvailable
+	default:
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"retry-provision: volume %s/%s already has storage (handle %q) and failed with %s; it cannot be provisioned again; create a new volume",
+			v.Namespace, v.Name, v.Handle, v.StatusReason)
+	}
 	v.StatusReason = ""
 	v.Message = ""
 	if err := s.repo.Update(ctx, v, store.WithSource(store.EventSourceAPI)); err != nil {
@@ -306,12 +408,64 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 	}, nil
 }
 
+// fenceUnusedVolume refuses while the volume has users, then marks it
+// Released, provided the row is unchanged since it was read, and returns
+// the UpdatedAt it stamped. Every bind
+// writes the row, and only to an Available or Bound volume, so a bind that
+// lands after the check either changes the row first (this returns
+// Aborted) or is refused.
+func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name string) (time.Time, error) {
+	v, err := s.repo.Get(ctx, namespace, name)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return time.Time{}, status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
+		}
+		return time.Time{}, status.Errorf(codes.Internal, "get: %v", err)
+	}
+	var instances []types.Instance
+	if err := s.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
+		return time.Time{}, status.Errorf(codes.Internal, "delete: check which instances use the volume: %v", err)
+	}
+	if users := types.VolumeUsers(*v, instances, ""); len(users) > 0 {
+		u := users[0]
+		return time.Time{}, status.Errorf(codes.FailedPrecondition,
+			"delete: volume %s/%s is in use by instance %s/%s (%s) on node %s; `rune volume delete --force` deletes it anyway (data-loss risk)",
+			v.Namespace, v.Name, u.Namespace, u.Name, u.Status, v.BoundNode)
+	}
+	var stored types.Volume
+	err = s.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+		// Every bind writes the row, even one that keeps the binding, so
+		// any write since the read may be a bind this check did not see.
+		if stored.BoundNode != v.BoundNode || stored.BoundClaim != v.BoundClaim || !stored.UpdatedAt.Equal(v.UpdatedAt) {
+			return errDeleteRaced
+		}
+		stored.Status = types.VolumeStatusReleased
+		stored.StatusReason = "Deleting"
+		stored.Message = "being deleted"
+		stored.UpdatedAt = time.Now()
+		return nil
+	}, store.WithSource(store.EventSourceAPI))
+	switch {
+	case errors.Is(err, errDeleteRaced):
+		return time.Time{}, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; retry", v.Namespace, v.Name)
+	case errors.Is(err, store.ErrNotFound):
+		return time.Time{}, status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
+	case err != nil:
+		return time.Time{}, status.Errorf(codes.Internal, "delete: %v", err)
+	}
+	return stored.UpdatedAt, nil
+}
+
+// errDetachRaced aborts a plain detach whose volume's binding changed after
+// its users were checked.
+var errDetachRaced = errors.New("volume binding changed during detach")
+
 // DetachVolume clears bind state on a volume so a replacement instance can
-// attach it. Without force=true the volume must already be Released or
-// have no BoundClaim (i.e. it's safe to clear). With force=true the
-// caller assumes responsibility for any data-loss risk if the previous
-// holder is still alive; bind state is cleared regardless of status and
-// the volume is moved to Available.
+// attach it. Without force=true it refuses while an instance that may be
+// running uses the volume: clearing the binding unmounts it under that
+// instance, and lets another node bind it. With force=true the caller
+// assumes that risk (the usual reason is a holder stuck on a lost node);
+// bind state is cleared regardless and the volume is moved to Available.
 func (s *VolumeService) DetachVolume(ctx context.Context, req *generated.DetachVolumeRequest) (*generated.VolumeResponse, error) {
 	if req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
@@ -324,30 +478,49 @@ func (s *VolumeService) DetachVolume(ctx context.Context, req *generated.DetachV
 		return nil, status.Errorf(codes.Internal, "get: %v", err)
 	}
 	if !req.Force {
-		// Soft path: refuse to disturb a live binding.
-		if v.BoundClaim != "" && v.Status == types.VolumeStatusBound {
+		var instances []types.Instance
+		if err := s.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
+			return nil, status.Errorf(codes.Internal, "detach: check which instances use the volume: %v", err)
+		}
+		if users := types.VolumeUsers(*v, instances, ""); len(users) > 0 {
+			u := users[0]
 			return nil, status.Errorf(codes.FailedPrecondition,
-				"detach: volume %s/%s is Bound to %q; pass --force to override (data-loss risk)",
-				v.Namespace, v.Name, v.BoundClaim)
+				"detach: volume %s/%s is in use by instance %s/%s (%s); pass --force to override (data-loss risk)",
+				v.Namespace, v.Name, u.Namespace, u.Name, u.Status)
 		}
 	}
-	v.BoundClaim = ""
-	v.BoundNode = ""
-	// Drop OwnerService too so reclaim no longer fires when its parent
-	// service is later deleted; an operator who force-detaches has
-	// taken explicit ownership.
-	v.OwnerService = ""
-	if v.Handle != "" {
-		v.Status = types.VolumeStatusAvailable
-	} else {
-		v.Status = types.VolumeStatusPending
+	// Only the detach fields, on the record as stored. A plain detach also
+	// requires the row it checked: every bind writes it, even one that
+	// shares the binding, and may bring a user it has not seen.
+	var stored types.Volume
+	err = s.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
+		if !req.Force && (stored.BoundNode != v.BoundNode || stored.BoundClaim != v.BoundClaim || !stored.UpdatedAt.Equal(v.UpdatedAt)) {
+			return errDetachRaced
+		}
+		stored.BoundClaim = ""
+		stored.BoundNode = ""
+		// Drop OwnerService too so reclaim no longer fires when its parent
+		// service is later deleted; an operator who detaches has taken
+		// explicit ownership.
+		stored.OwnerService = ""
+		if stored.Handle != "" {
+			stored.Status = types.VolumeStatusAvailable
+		} else {
+			stored.Status = types.VolumeStatusPending
+		}
+		stored.StatusReason = ""
+		stored.Message = ""
+		stored.UpdatedAt = time.Now()
+		return nil
+	}, store.WithSource(store.EventSourceAPI))
+	if errors.Is(err, errDetachRaced) {
+		return nil, status.Errorf(codes.Aborted, "detach: volume %s/%s changed while detaching; retry", v.Namespace, v.Name)
 	}
-	v.StatusReason = ""
-	v.Message = ""
-	if err := s.repo.Update(ctx, v, store.WithSource(store.EventSourceAPI)); err != nil {
+	if err != nil {
 		s.logger.Error("detach update failed", log.Err(err), log.Str("ns", v.Namespace), log.Str("name", v.Name))
 		return nil, status.Errorf(codes.Internal, "update: %v", err)
 	}
+	v = &stored
 	return &generated.VolumeResponse{
 		Volume: volumeToProto(v),
 		Status: &generated.Status{Code: int32(codes.OK)},

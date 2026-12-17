@@ -127,11 +127,9 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 			reservedPorts = ingressReservedPorts(b.flags.IngressHTTP, b.flags.IngressHTTPS, b.flags.DevMode)
 		}
 		dp, derr := dataplane.New(dataplane.Config{
-			OrderedLog: olog,
-			Store:      stateStore,
-			VIPResolver: dataplane.FuncVIPResolver{Fn: func(ctx context.Context, serviceID string) (net.IP, error) {
-				return vipAllocator.Allocate(ctx, serviceID)
-			}},
+			OrderedLog:        olog,
+			Store:             stateStore,
+			VIPResolver:       vipAllocator,
 			Node:              dataplane.StaticNodeID(a.Identity().NodeID),
 			Mode:              dpMode,
 			ReservedHostPorts: reservedPorts,
@@ -151,8 +149,9 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		// Per-node storage subsystem (RUNE-069). Watches Volume rows
 		// and, for each volume the orchestrator has bound to this
 		// node, calls the registered driver's Attach + Mount under
-		// /var/lib/rune/mounts/<volume.ID>/. Symmetrically Unmount +
-		// Detach on unbind/delete and on agent Stop. The instance
+		// /var/lib/rune/mounts/<namespace>/<volume.ID>/. Symmetrically Unmount +
+		// Detach on unbind/delete; agent Stop leaves volumes mounted for
+		// the next start to adopt. The instance
 		// controller's resolveVolumeMount consults the subsystem's
 		// MountTargetFor() and falls back to Volume.Handle when no
 		// mount is recorded yet (correct for the in-tree local /
@@ -160,17 +159,20 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 		// path verbatim). The resolver-first path is what makes
 		// future block-device drivers (do-volume, ...) usable.
 		var driverConfigs map[string]map[string]any
+		releaseOnStop := false
 		if appCfg != nil {
 			driverConfigs = appCfg.Storage.Drivers
+			releaseOnStop = appCfg.Storage.ReleaseVolumesOnStop
 		}
 		nodeHostname, _ := os.Hostname()
 		volSub, vsErr := volsub.New(volsub.Config{
-			Store:        stateStore,
-			NodeID:       a.Identity().NodeID,
-			NodeHostname: nodeHostname,
-			Lookup:       makeAgentDriverLookup(stateStore, driverConfigs),
-			SecretLookup: newStoreSecretLookup(stateStore),
-			Logger:       logger.WithComponent("agent.volumes"),
+			Store:         stateStore,
+			NodeID:        a.Identity().NodeID,
+			NodeHostname:  nodeHostname,
+			Lookup:        makeAgentDriverLookup(stateStore, driverConfigs),
+			SecretLookup:  newStoreSecretLookup(stateStore),
+			ReleaseOnStop: releaseOnStop,
+			Logger:        logger.WithComponent("agent.volumes"),
 		})
 		if vsErr != nil {
 			return fmt.Errorf("agent volumes: %w", vsErr)
@@ -299,12 +301,11 @@ func mustStartNode(b *boot, cp *controlPlane) *node {
 				Email:      b.flags.ACMEEmail,
 				Challenges: challenges,
 			}
-			orch := acmesvc.New(acmesvc.Config{
-				Issuer: issuer,
-				Certs:  acmeCertStoreWithReload{store: certStore, loader: loader},
-				Status: acmeNoopStatus{logger: logger.WithComponent("acme")},
-				Logger: logger.WithComponent("acme"),
-			})
+			acmeCfg := acmeConfig(acmeCertStoreWithReload{store: certStore, loader: loader})
+			acmeCfg.Issuer = issuer
+			acmeCfg.Status = acmeNoopStatus{logger: logger.WithComponent("acme")}
+			acmeCfg.Logger = logger.WithComponent("acme")
+			orch := acmesvc.New(acmeCfg)
 
 			// Ingress route reconciler + upstream resolver. Watches
 			// the service store, builds a Route per service with

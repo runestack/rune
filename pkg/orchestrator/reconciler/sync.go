@@ -126,18 +126,7 @@ func (r *Reconciler) getServiceInstances(ctx context.Context, service *types.Ser
 		if instance.ServiceName != service.Name {
 			continue
 		}
-		// Skip Deleted instances and Failed *tombstones*. Tombstones
-		// are preserved containers from a previous restart cycle kept
-		// around for postmortem; the retention GC reclaims them
-		// separately and they don't count against the desired scale.
-		// Failed instances without a FailedAt timestamp are *not*
-		// tombstones — they're transient Failed states from create/start
-		// errors that the reconciler still needs to act on (replace,
-		// surface in service status, etc.).
-		if instance.Status == types.InstanceStatusDeleted {
-			continue
-		}
-		if instance.Status == types.InstanceStatusFailed && instance.FailedAt != nil {
+		if !instance.CountsTowardScale() {
 			continue
 		}
 		serviceInstances = append(serviceInstances, instance)
@@ -237,10 +226,11 @@ func (r *Reconciler) reconcileExistingInstance(ctx context.Context, service *typ
 	// IsInstanceCompatibleWithService gate already routed it here
 	// (the slot is held). Two branches:
 	//
-	//   * Status=Stalled       — retries exhausted; operator must
-	//                            run `rune restart instance` or
-	//                            `rune cast` (new generation) to
-	//                            re-arm. Do nothing this tick.
+	//   * Status=Stalled       — retries exhausted. `rune restart <service>`
+	//                            re-arms the slot; a cast will not, because
+	//                            the stuck-in-create gate reports compatible
+	//                            before any generation comparison. Do nothing
+	//                            this tick.
 	//   * Status=Failed        — backoff schedule controls the next
 	//                            attempt. If NextCreateAttemptAt
 	//                            has not yet passed, leave alone.

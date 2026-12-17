@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -85,7 +86,9 @@ func (s *ConfigmapService) UpdateConfigmap(ctx context.Context, req *generated.U
 		return nil, status.Errorf(codes.NotFound, "config not found: %s/%s", namespace, req.Configmap.Name)
 	}
 
-	desired := &types.Configmap{Name: req.Configmap.Name, Namespace: namespace, Data: req.Configmap.Data}
+	// Keep the release ownership stamp: an update that dropped it would make
+	// the owning release see the configmap as replaced.
+	desired := &types.Configmap{Name: req.Configmap.Name, Namespace: namespace, Data: req.Configmap.Data, OwnedBy: current.OwnedBy}
 
 	// If unchanged, no-op
 	if reflect.DeepEqual(current.Data, desired.Data) {
@@ -138,7 +141,7 @@ func (s *ConfigmapService) PatchConfigmap(ctx context.Context, req *generated.Pa
 	for _, k := range req.Unset {
 		delete(merged, k)
 	}
-	desired := &types.Configmap{Name: req.Name, Namespace: namespace, Data: merged}
+	desired := &types.Configmap{Name: req.Name, Namespace: namespace, Data: merged, OwnedBy: current.OwnedBy}
 
 	if reflect.DeepEqual(current.Data, desired.Data) {
 		s.logger.Info("Configmap patch is a no-op; no update", log.Str("name", desired.Name), log.Str("namespace", desired.Namespace))
@@ -214,6 +217,9 @@ func (s *ConfigmapService) acquirePatchLock(namespace, name string) *sync.Mutex 
 
 func (s *ConfigmapService) DeleteConfigmap(ctx context.Context, req *generated.DeleteConfigmapRequest) (*generated.Status, error) {
 	if err := s.repo.Delete(ctx, req.Namespace, req.Name); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "configmap not found: %s/%s", req.Namespace, req.Name)
+		}
 		return nil, status.Errorf(codes.Internal, "delete: %v", err)
 	}
 	return &generated.Status{Code: int32(codes.OK)}, nil

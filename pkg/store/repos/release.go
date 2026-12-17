@@ -2,6 +2,7 @@ package repos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -70,20 +71,54 @@ func (r *ReleaseRepo) Update(ctx context.Context, rel *types.Release, opts ...st
 	return r.base.Update(ctx, rel.Namespace, rel.Name, rel, opts...)
 }
 
+// UpdateFunc reads the stored release, runs mutate on it and writes it back
+// in one transaction, retrying on a conflicting write, so mutate always sees
+// the current record, with UpdatedAt already stamped. mutate may run more
+// than once. An error from mutate aborts the write and is returned. Returns
+// ErrNotFound if the release is absent.
+func (r *ReleaseRepo) UpdateFunc(ctx context.Context, namespace, name string, mutate func(cur *types.Release) error) error {
+	var stored types.Release
+	var mutateErr error
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeRelease, namespace, name, &stored, func() error {
+		stored.UpdatedAt = time.Now()
+		mutateErr = mutate(&stored)
+		return mutateErr
+	})
+	if err != nil && mutateErr == nil && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return err
+}
+
 // SetStatus updates only the status of a release.
 func (r *ReleaseRepo) SetStatus(ctx context.Context, namespace, name string, status types.ReleaseStatus) error {
-	rel, err := r.GetByName(ctx, namespace, name)
-	if err != nil {
-		return err
-	}
-	rel.Status = status
-	return r.Update(ctx, rel)
+	return r.UpdateFunc(ctx, namespace, name, func(cur *types.Release) error {
+		cur.Status = status
+		return nil
+	})
 }
 
 // Delete hard-removes the release record (used by `--purge`; soft uninstall
 // instead sets Status=uninstalled via SetStatus — Decision D4).
 func (r *ReleaseRepo) Delete(ctx context.Context, namespace, name string) error {
 	return r.base.Delete(ctx, namespace, name)
+}
+
+// DeleteIf hard-removes the release record only if check accepts it as
+// stored, checked inside the delete's transaction; a check error aborts the
+// delete.
+func (r *ReleaseRepo) DeleteIf(ctx context.Context, namespace, name string, check func(cur *types.Release) error) error {
+	var stored types.Release
+	var checkErr error
+	err := r.base.core.DeleteFunc(ctx, types.ResourceTypeRelease, namespace, name, &stored, func() error {
+		cur := stored
+		checkErr = check(&cur)
+		return checkErr
+	})
+	if err != nil && checkErr == nil && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return err
 }
 
 // List returns releases within a namespace.

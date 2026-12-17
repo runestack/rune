@@ -89,6 +89,14 @@ type Instance struct {
 	// nil until the first reconciler-observed transition.
 	LastTransitionAt *time.Time `json:"lastTransitionAt,omitempty" yaml:"lastTransitionAt,omitempty"`
 
+	// Ready is the readiness probe's verdict once the instance is Running,
+	// after failureThreshold / successThreshold. It is separate from Status:
+	// an unready instance stays Running and is withdrawn from traffic.
+	// ReadyChangedAt is nil until the health controller first records a
+	// verdict; see IsReady.
+	Ready          bool       `json:"ready,omitempty" yaml:"ready,omitempty"`
+	ReadyChangedAt *time.Time `json:"readyChangedAt,omitempty" yaml:"readyChangedAt,omitempty"`
+
 	// Process-specific configuration for process runner
 	Process *ProcessSpec `json:"process,omitempty" yaml:"process,omitempty"`
 
@@ -173,6 +181,25 @@ type Instance struct {
 	// time leave the record alone. nil means "ready now" or "not in
 	// retry mode". Cleared on first success and on operator restart.
 	NextCreateAttemptAt *time.Time `json:"nextCreateAttemptAt,omitempty" yaml:"nextCreateAttemptAt,omitempty"`
+}
+
+// IsReady reports whether the instance may receive traffic as far as
+// readiness goes. An instance with no recorded verdict counts as ready: that
+// covers services without a readiness probe and records written before the
+// field existed.
+func (i *Instance) IsReady() bool {
+	return i.ReadyChangedAt == nil || i.Ready
+}
+
+// CountsTowardScale reports whether the instance fills one of its service's
+// slots. Deleted instances don't, nor do failed ones kept for postmortem,
+// which FailedAt marks. A failed instance without it is one the reconciler
+// still has to replace.
+func (i *Instance) CountsTowardScale() bool {
+	if i.Status == InstanceStatusDeleted {
+		return false
+	}
+	return i.Status != InstanceStatusFailed || i.FailedAt == nil
 }
 
 func (i *Instance) GetResourceType() ResourceType {
@@ -281,7 +308,7 @@ type ResolvedConfigmapMount struct {
 // in-tree "local" driver that's the managed directory under
 // localVolumeRoot; for "local-host" it's the operator-declared host path;
 // for cloud block-device drivers it would be the agent's per-volume mount
-// target under /var/lib/rune/mounts/<volume-id>/.
+// target under /var/lib/rune/mounts/<namespace>/<volume-id>/.
 type ResolvedVolumeMount struct {
 	// Name is the mount's service-local identifier (matches
 	// Service.VolumeMount.Name).
@@ -350,7 +377,8 @@ const (
 	// missing, image-pull error) and the reconciler has stopped
 	// auto-retrying until an operator intervenes. The slot is still
 	// held by this record; operators unstick it with
-	// `rune restart instance` or `rune cast` (new service generation).
+	// `rune restart <service>`; a cast will not, because the compatibility
+	// gate reports these records compatible before comparing generations.
 	// Mirrors the volume controller's ProvisionRetriesExhausted shape.
 	InstanceStatusStalled InstanceStatus = "Stalled"
 
@@ -414,7 +442,8 @@ func (i *Instance) Equals(other Resource) bool {
 		i.Namespace == otherInstance.Namespace &&
 		i.ServiceID == otherInstance.ServiceID &&
 		i.NodeID == otherInstance.NodeID &&
-		i.Status == otherInstance.Status
+		i.Status == otherInstance.Status &&
+		i.IsReady() == otherInstance.IsReady()
 }
 
 // InstanceUsage is a point-in-time resource-usage sample for one instance,

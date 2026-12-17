@@ -35,8 +35,8 @@ TMP_DIR=""
 BACKUP_RUNE=""
 BACKUP_RUNED=""
 BACKUP_UNIT=""
-HAD_CAPS=false
 UNIT_REFRESHED=false
+RUNEFILE=""
 
 log() { echo "[upgrade-server] $*"; }
 die() { echo "[upgrade-server] ERROR: $*" >&2; exit 1; }
@@ -53,9 +53,9 @@ Options:
   --bin-dir DIR         Where rune/runed are installed (default: /usr/local/bin)
   --skip-restart        Replace the binaries but don't restart $SERVICE_NAME
                         (useful if you're scripting a maintenance window)
-  --skip-caps           Don't re-apply cap_net_bind_service even if the
-                        current runed has it. Use if you've moved low-port
-                        binding to systemd AmbientCapabilities exclusively.
+  --skip-caps           Don't set or remove cap_net_bind_service on runed.
+                        By default it is set only if the unit has no
+                        AmbientCapabilities.
   --no-keep-backup      Remove the backup binaries after a successful
                         upgrade. Default keeps them at \$BIN_DIR/.{rune,runed}.bak
                         so you can rollback by hand.
@@ -72,15 +72,16 @@ Options:
   -h, --help            Show help
 
 Behaviour:
-  1. Downloads rune_linux_<arch>.tar.gz from the GitHub release.
-  2. Notes whether the current runed has cap_net_bind_service set
-     (so we know to re-apply it after replacement; setcap doesn't
-     survive 'cp' / 'mv' on the binary).
-  3. Stops $SERVICE_NAME, swaps the binaries, re-applies caps if needed.
-  4. With --refresh-unit: writes \`runed print-unit\` from the NEW
+  1. Downloads rune_linux_<arch>.tar.gz from the GitHub release and checks
+     it against the release's checksums.txt. If it can't be verified, the
+     upgrade stops there, with the server still running as it was.
+  2. Stops $SERVICE_NAME and swaps the binaries.
+  3. With --refresh-unit: writes \`runed print-unit\` from the NEW
      binary to $UNIT_PATH (backing up the previous unit) and runs
      \`systemctl daemon-reload\` before restart.
-  5. Starts $SERVICE_NAME and waits up to 15s for it to report active.
+  4. Gives runed cap_net_bind_service if its unit doesn't grant it.
+  5. Starts $SERVICE_NAME and waits up to 60s for it to stay up with its
+     gRPC port listening.
   6. On verification failure: restores the backup binaries and (if
      refreshed) the previous unit, then restarts.
 
@@ -115,11 +116,8 @@ cleanup() {
 
   if [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -f "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
-    [ -f "$BACKUP_RUNE" ] && cp -p "$BACKUP_RUNE" "$BIN_DIR/rune" || true
-    cp -p "$BACKUP_RUNED" "$BIN_DIR/runed" || true
-    if [ "$HAD_CAPS" = true ] && command -v setcap >/dev/null 2>&1; then
-      setcap 'cap_net_bind_service=+ep' "$BIN_DIR/runed" || true
-    fi
+    [ -f "$BACKUP_RUNE" ] && install -p -o 0 -g 0 -m 0755 "$BACKUP_RUNE" "$BIN_DIR/rune" || true
+    install -p -o 0 -g 0 -m 0755 "$BACKUP_RUNED" "$BIN_DIR/runed" || true
     # Restore the previous unit if --refresh-unit had already swapped
     # it. Skip if we never got that far. daemon-reload is cheap to call
     # again even when the unit didn't actually change.
@@ -128,6 +126,7 @@ cleanup() {
       systemctl daemon-reload || true
       log "Restored previous systemd unit from $BACKUP_UNIT"
     fi
+    if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
     if [ "$SKIP_RESTART" != true ]; then
       systemctl restart "$SERVICE_NAME" || true
     fi
@@ -137,33 +136,175 @@ cleanup() {
 }
 trap cleanup EXIT
 
-download_release() {
-  local arch url
-  arch=$(arch_normalize)
-  TMP_DIR=$(mktemp -d)
-  url="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}/rune_linux_${arch}.tar.gz"
-  log "Downloading $url"
+# >>> runed checks: identical in install-server.sh and
+# upgrade-server.sh, which are each fetched on their own.
+# scripts/test_install.sh fails if they differ.
 
-  if ! curl -fsSL -o "$TMP_DIR/rune.tgz" "$url"; then
-    die "Failed to download release from $url"
+# set_file_caps gives the runed binary $1 a file capability for ports below 1024
+# (its DNS, and the ingress) only under a unit without AmbientCapabilities. Under
+# any other unit a file capability makes the kernel drop the ambient ones, and
+# runed can no longer create service VIPs.
+set_file_caps() {
+  case "$(systemctl show -p User runed | cut -d= -f2)" in ''|root) return 0 ;; esac # root has them all
+  # The kernel won't start a binary with a capability that the unit rules out.
+  systemctl show -p CapabilityBoundingSet runed | grep cap_net_bind_service >/dev/null || return 0
+  if systemctl cat runed | grep '^AmbientCapabilities=' >/dev/null; then
+    setcap -r "$1" 2>/dev/null || true
+  else
+    setcap 'cap_net_bind_service=+ep' "$1" ||
+      log "⚠️  runed can't use ports below 1024. Install setcap (libcap2-bin, or libcap on RHEL) and run this again."
   fi
-
-  # Verify against the release checksums.txt. Deliberately a hard failure
-  # when the digest can't be fetched or found — the fail-open verification
-  # in install.sh let a missing checksums line pass silently.
-  local sums want have
-  sums="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}/checksums.txt"
-  curl -fsSL -o "$TMP_DIR/checksums.txt" "$sums" || die "Failed to download $sums"
-  want=$(grep "rune_linux_${arch}.tar.gz" "$TMP_DIR/checksums.txt" | awk '{print $1}' | head -1 || true)
-  [ -n "$want" ] || die "checksums.txt has no entry for rune_linux_${arch}.tar.gz"
-  have=$(sha256sum "$TMP_DIR/rune.tgz" | awk '{print $1}')
-  [ "$have" = "$want" ] || die "checksum mismatch for rune_linux_${arch}.tar.gz (expected $want, got $have)"
-  log "sha256 verified against checksums.txt"
-
-  tar -C "$TMP_DIR" -xzf "$TMP_DIR/rune.tgz" rune runed
-  chmod 0755 "$TMP_DIR/rune" "$TMP_DIR/runed"
-  log "Fetched ${RUNE_VERSION} for linux/${arch}"
 }
+
+# fetch_release downloads this host's release tarball to $1/rune.tgz, and dies
+# unless it matches the release's checksums.txt. That catches a damaged or
+# incomplete download, not a malicious release: both files come from one place.
+fetch_release() {
+  local asset base want have
+  asset="rune_linux_$(arch_normalize).tar.gz"
+  base="https://github.com/runestack/rune/releases/download/${RUNE_VERSION}"
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is needed to verify the download"
+  log "Downloading $base/$asset"
+  curl -fsSL -o "$1/rune.tgz" "$base/$asset" || die "Failed to download $base/$asset"
+  curl -fsSL -o "$1/checksums.txt" "$base/checksums.txt" || die "Failed to download $base/checksums.txt, so $asset can't be verified"
+  want=$(awk -v asset="$asset" '$2 ~ ("(^|/|[*])" asset "$") { print $1; exit }' "$1/checksums.txt")
+  have=$(sha256sum "$1/rune.tgz" | awk '{ print $1 }')
+  [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
+  [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
+}
+
+# runed_pid prints the PID of the runed the unit is running, which is not the
+# unit's main process if a wrapper started it.
+runed_pid() {
+  local group pid
+  group=$(systemctl show -p ControlGroup runed | cut -d= -f2)
+  [ -n "$group" ] || return 0
+  for pid in $(cat "/sys/fs/cgroup$group/cgroup.procs" "/sys/fs/cgroup/systemd$group/cgroup.procs" 2>/dev/null); do
+    case "$(readlink "/proc/$pid/exe")" in
+      */runed|*/runed\ \(deleted\)) echo "$pid"; return 0 ;;
+    esac
+  done
+}
+
+# flag_of prints the value of flag $1 in the command line on stdin.
+flag_of() { sed -n "s/.* --\{0,1\}$1[= ]\([^ ;]*\).*/\1/p" | head -n 1; }
+
+# find_runefile sets RUNEFILE to the runefile runed loads: its --config path,
+# else the first one in its working directory or /etc/rune. Empty means there
+# is none. It dies if there is one, but where runed won't look: that is the
+# operator's config, and carrying on would drop it or crash-loop.
+find_runefile() {
+  local pid expected="" cwd="" dir ext found="" unit
+  systemctl daemon-reload
+  expected=$(systemctl show -p ExecStart runed 2>/dev/null | flag_of config) || true
+  pid=$(runed_pid)
+  if [ -n "$pid" ]; then
+    cwd=$(readlink "/proc/$pid/cwd") || true
+    # Only to resolve a variable: the unit is what the next start uses.
+    case "$expected" in *\$*) expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true ;; esac
+    # Or if the unit starts a script, which may pass its own.
+    if [ -z "$expected" ] && ! systemctl show -p ExecStart runed | grep 'path=[^ ]*/runed ' >/dev/null; then
+      expected=$(tr '\0' ' ' < "/proc/$pid/cmdline" | flag_of config) || true
+      (cd "$cwd" && [ -f "$expected" ]) || expected=""
+    fi
+  fi
+  case "$expected" in ''|/*|*\$*) ;; *)
+    [ -n "$cwd" ] || cwd=$(systemctl show -p WorkingDirectory runed | sed 's/^[^=]*=!*//')
+    expected=${cwd%/}/$expected ;;
+  esac
+  if [ -n "$expected" ] && [ -f "$expected" ]; then
+    RUNEFILE=$expected
+    return
+  fi
+  for dir in ${cwd:+"$cwd"} /etc/rune /var/lib/rune; do
+    for ext in toml yaml yml; do
+      if [ -z "$found" ] && [ -f "$dir/runefile.$ext" ]; then found=$dir/runefile.$ext; fi
+    done
+  done
+  if [ -z "$expected" ] && { [ "${found%/*}" = /etc/rune ] || [ "${found%/*}" = "$cwd" ]; }; then
+    RUNEFILE=$found
+    return
+  fi
+  if [ -n "$found" ]; then
+    echo "$found exists, but runed will not read it. To use it, run:" >&2
+    if [ "${found%/*}" != /etc/rune ]; then echo "    install -d -m 0755 /etc/rune && mv $found /etc/rune/" >&2; fi
+    if [ -n "$expected" ] && [ "$expected" != "/etc/rune/${found##*/}" ]; then
+      unit=$(systemctl show -p FragmentPath -p DropInPaths runed | cut -d= -f2 | tr '\n' ' ')
+      echo "    sed -i 's#$expected#/etc/rune/${found##*/}#' $unit" >&2
+    fi
+    die "nothing was changed. Run the above, then run this again."
+  fi
+  if [ -n "$expected" ] && [ "$expected" != /etc/rune/runefile.toml ]; then
+    die "the runed unit passes --config $expected, which does not exist. Nothing was changed. Restore that file or fix the unit, then run this again."
+  fi
+  RUNEFILE=""
+}
+
+# grpc_port prints the port process $1 was told to serve gRPC on, in runed's
+# order: flag, environment, runefile ($RUNEFILE). It prints nothing if it can't
+# tell, say from an inline table.
+grpc_port() {
+  local addr
+  addr=$(tr '\0' ' ' < "/proc/$1/cmdline" | flag_of grpc-addr)
+  [ -n "$addr" ] || addr=$(tr '\0' '\n' < "/proc/$1/environ" | sed -n 's/^RUNE_SERVER_GRPC_ADDRESS=//p' | head -n 1)
+  [ -n "$addr" ] || addr=$(sed -n "s/^[[:space:]]*\(server\.\)\{0,1\}grpc_address[[:space:]]*[:=][[:space:]]*[\"']\{0,1\}\([^\"'#[:space:]]*\).*/\2/p" "$RUNEFILE" | head -n 1)
+  addr=${addr##*:}
+  case "$addr" in
+    *[!0-9]*) ;;
+    *) echo "$addr" ;;
+  esac
+}
+
+# listens: process $1 is listening on TCP port $2, or on any if $2 is empty. It
+# reads /proc because minimal images ship neither netstat nor ss.
+listens() {
+  local port=""
+  if [ -n "$2" ]; then port=$(printf ':%04X' "$2"); fi
+  {
+    ls -l "/proc/$1/fd" | sed -n 's/.*socket:\[\([0-9]*\)\].*/own \1/p'
+    cat "/proc/$1/net/tcp" "/proc/$1/net/tcp6" || true
+  } 2>/dev/null | awk -v port="$port" '
+    $1 == "own" { own[$2] = 1; next }
+    $4 == "0A" && ($10 in own) && (port == "" || substr($2, length($2) - 4) == port) { found = 1 }
+    END { exit !found }'
+}
+
+# wait_for_runed succeeds once one runed process has listened for 10 seconds,
+# and gives up after 60. "active" alone proves nothing: a crash-looping unit
+# reports it between restarts.
+wait_for_runed() {
+  local now start since=0 pid="" current
+  start=$(cut -d. -f1 /proc/uptime) # not date: first boot may step the clock
+  while now=$(cut -d. -f1 /proc/uptime) && [ $((now - start)) -lt 60 ]; do
+    current=$(runed_pid)
+    if [ -n "$current" ] && PORT=$(grpc_port "$current" 2>/dev/null) && listens "$current" "$PORT"; then
+      if [ "$current" != "$pid" ]; then pid=$current since=$now; fi
+      if [ $((now - since)) -ge 10 ]; then return 0; fi
+    else
+      pid=""
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# require_runed_up dies, showing why, unless runed comes up and stays up.
+require_runed_up() {
+  PORT=""
+  log "Waiting for runed to come up and stay up"
+  if wait_for_runed; then
+    log "✅ runed is running${PORT:+ and listening on gRPC port $PORT}"
+    return 0
+  fi
+  # The errors first: runed logs dozens of shutdown lines after the one that
+  # says why it is stopping.
+  echo "--- runed's last errors" >&2
+  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 >&2 || true
+  echo "--- last journal lines (journalctl -u runed for more)" >&2
+  journalctl -u runed --no-pager -n 15 >&2 || true
+  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
+}
+# <<< runed checks
 
 # RUNE-321: install/refresh the in-band upgrade units and seed the version
 # floor, so the next upgrade can be `rune upgrade` instead of this script.
@@ -200,33 +341,34 @@ install_upgrade_units() {
   fi
 }
 
-detect_caps() {
-  if [ "$SKIP_CAPS" = true ]; then
-    HAD_CAPS=false
-    return
+# check_runefile refuses before anything changes: runed exits without a
+# runefile, so the new binary would only crash-loop.
+check_runefile() {
+  find_runefile
+  if [ -z "$RUNEFILE" ]; then
+    die "this host has no runefile, and runed will not start without one. Nothing was changed. Run install-server.sh instead, which writes a default one."
   fi
-  if ! command -v getcap >/dev/null 2>&1; then
-    log "getcap not found; assuming no file capabilities on current runed"
-    HAD_CAPS=false
-    return
-  fi
-  if getcap "$BIN_DIR/runed" 2>/dev/null | grep -q 'cap_net_bind_service'; then
-    HAD_CAPS=true
-    log "Detected cap_net_bind_service on current runed; will re-apply after replacement"
-  else
-    HAD_CAPS=false
-    log "No file capabilities on current runed; nothing to re-apply"
-  fi
+}
+
+download_release() {
+  TMP_DIR=$(mktemp -d)
+  fetch_release "$TMP_DIR"
+  tar -C "$TMP_DIR" -xzf "$TMP_DIR/rune.tgz" rune runed
+  chmod 0755 "$TMP_DIR/rune" "$TMP_DIR/runed"
+  log "Fetched and verified ${RUNE_VERSION}"
 }
 
 backup_binaries() {
   BACKUP_RUNE="$BIN_DIR/.rune.bak"
   BACKUP_RUNED="$BIN_DIR/.runed.bak"
+  # root owns the backups.
   if [ -f "$BIN_DIR/rune" ]; then
-    cp -p "$BIN_DIR/rune" "$BACKUP_RUNE"
+    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/rune" "$BACKUP_RUNE"
+  elif [ -f "$BACKUP_RUNE" ]; then
+    chown 0:0 "$BACKUP_RUNE"; chmod 0755 "$BACKUP_RUNE"
   fi
   if [ -f "$BIN_DIR/runed" ]; then
-    cp -p "$BIN_DIR/runed" "$BACKUP_RUNED"
+    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/runed" "$BACKUP_RUNED"
   else
     die "$BIN_DIR/runed not found — is rune installed on this host?"
   fi
@@ -255,33 +397,6 @@ swap_binaries() {
   log "Installed new binaries to $BIN_DIR"
 }
 
-reapply_caps() {
-  if [ "$HAD_CAPS" != true ]; then
-    return
-  fi
-  # If the on-disk unit already declares AmbientCapabilities=, those
-  # are the source of truth — file caps on the binary actively HURT in
-  # that case because the kernel's file-caps-precedence path on exec
-  # zeros CapAmb, suppressing the ambient caps the unit asked for.
-  # Strip the file caps instead of re-applying them.
-  local unit
-  for unit in /etc/systemd/system/runed.service /lib/systemd/system/runed.service; do
-    if [ -f "$unit" ] && grep -q '^AmbientCapabilities=' "$unit"; then
-      if command -v setcap >/dev/null 2>&1; then
-        setcap -r "$BIN_DIR/runed" 2>/dev/null || true
-        log "Removed file caps from $BIN_DIR/runed (unit declares AmbientCapabilities — file caps would suppress them)"
-      fi
-      return
-    fi
-  done
-  if ! command -v setcap >/dev/null 2>&1; then
-    log "⚠️  setcap not found; cannot re-apply cap_net_bind_service. Install libcap2-bin (Debian/Ubuntu) or libcap (RHEL)."
-    return
-  fi
-  setcap 'cap_net_bind_service=+ep' "$BIN_DIR/runed"
-  log "Re-applied cap_net_bind_service to $BIN_DIR/runed"
-}
-
 warn_if_unit_missing_ambient() {
   if [ "$REFRESH_UNIT" = true ]; then
     # Caller is opting into the unit refresh already; no need to nag.
@@ -295,6 +410,10 @@ warn_if_unit_missing_ambient() {
         log "    File caps cover this install today. To pick up newer unit"
         log "    directives, re-run with --refresh-unit (writes a fresh unit"
         log "    via 'runed print-systemd' from the upgraded binary)."
+      elif ! grep -q '^AmbientCapabilities=.*CAP_NET_ADMIN' "$unit"; then
+        log "⚠️  $unit is missing 'CAP_NET_ADMIN' on AmbientCapabilities."
+        log "    Service VIPs won't work, so services can't reach each other by"
+        log "    name. Re-run with --refresh-unit to pick up the newer unit."
       elif ! grep -q '^AmbientCapabilities=.*CAP_SYS_ADMIN' "$unit"; then
         log "⚠️  $unit is missing 'CAP_SYS_ADMIN' on AmbientCapabilities."
         log "    Cloud block-device volumes (do-volume + future) will fail"
@@ -339,7 +458,7 @@ refresh_unit() {
   new_unit="$TMP_DIR/runed.service.new"
   # Render with the NEW binary so the unit matches what the new runed
   # expects (ExecStart points at it, any new directives ship cleanly).
-  if ! "$BIN_DIR/runed" print-systemd > "$new_unit"; then
+  if ! "$BIN_DIR/runed" print-systemd --config "$RUNEFILE" > "$new_unit"; then
     die "--refresh-unit: 'runed print-systemd' failed"
   fi
 
@@ -362,7 +481,7 @@ start_service() {
     return
   fi
   log "Starting $SERVICE_NAME"
-  systemctl start "$SERVICE_NAME"
+  systemctl start "$SERVICE_NAME" || true # verify reports a failed start
 }
 
 verify() {
@@ -370,21 +489,7 @@ verify() {
     return
   fi
 
-  local deadline=$(( $(date +%s) + 15 ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
-      log "✅ $SERVICE_NAME is active"
-      break
-    fi
-    sleep 1
-  done
-
-  if ! systemctl is-active --quiet "$SERVICE_NAME"; then
-    log "❌ $SERVICE_NAME did not become active within 15s"
-    log "Recent logs:"
-    journalctl -u "$SERVICE_NAME" --no-pager -n 30 || true
-    die "Service did not come up after upgrade"
-  fi
+  require_runed_up
 
   # Spot-check the new binary actually got swapped in.
   local installed
@@ -429,15 +534,16 @@ main() {
   [ -n "$RUNE_VERSION" ] || die "--version is required (e.g. --version v0.0.1-dev.43)"
 
   ensure_root
+  check_runefile
 
   log "Upgrading Rune server to $RUNE_VERSION"
   download_release
-  detect_caps
   backup_binaries
   stop_service
   swap_binaries
-  reapply_caps
+  # The unit first: whether runed needs a file capability depends on it.
   refresh_unit
+  if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed"; fi
   warn_if_unit_missing_ambient
   start_service
   verify

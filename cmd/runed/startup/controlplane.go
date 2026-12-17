@@ -124,7 +124,16 @@ func mustStartControlPlane(b *boot, cp *controlPlane) *controlPlane {
 		serverOpts = append(serverOpts, server.WithUpgradeStager(stager))
 		go watchUpgradeResult(b.ctx, eventLog, b.identity.NodeID, logger)
 	}
-	apiServer, err := server.New(serverOpts...)
+	var tlsCfg config.TLS
+	if appCfg != nil {
+		tlsCfg = appCfg.Server.TLS
+	}
+	tlsOpts, err := serverTLSOptions(tlsCfg, b.flags.GRPCRequireTLS, b.flags.DataDir, logger)
+	if err != nil {
+		logger.Error("Failed to configure server TLS", log.Err(err))
+		os.Exit(1)
+	}
+	apiServer, err := server.New(append(serverOpts, tlsOpts...)...)
 	if err != nil {
 		logger.Error("Failed to create API server", log.Err(err))
 		os.Exit(1)

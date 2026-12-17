@@ -64,6 +64,9 @@ type APIServer struct {
 
 	// gRPC server
 	grpcServer *grpc.Server
+	// grpcListenAddr is where gRPC actually bound, which grpcBindAddr may
+	// have narrowed to loopback; the exec bridge dials it.
+	grpcListenAddr string
 
 	// HTTP server for the embedded dashboard + gRPC-Web transcoder (RUNE-200)
 	httpServer *http.Server
@@ -214,6 +217,7 @@ func (s *APIServer) Start() error {
 	s.namespaceService = service.NewNamespaceService(s.store, s.logger)
 	s.serviceService = service.NewServiceService(s.store, s.orchestrator, s.runnerManager, s.logger)
 	s.instanceService = service.NewInstanceService(s.store, s.runnerManager, s.logger)
+	s.instanceService.SetBindsVolumes(s.orchestrator.BindsVolumes)
 	s.logService = service.NewLogService(s.store, s.logger, s.orchestrator)
 	s.execService = service.NewExecService(s.logger, s.orchestrator)
 	// control_plane port-forwarding (for `rune ui`) dials runed's own HTTP
@@ -238,17 +242,17 @@ func (s *APIServer) Start() error {
 		service.WithDriverConfigs(s.options.StorageDriverConfigs))
 	s.snapshotService = service.NewSnapshotService(s.store, s.logger,
 		service.WithSnapshotDriverConfigs(s.options.StorageDriverConfigs))
+	// Volume parameters can reference another namespace's snapshot or
+	// secret; the RBAC interceptor sees only the volume's own namespace.
+	s.volumeService.SetAdmission(admissionGate)
+	s.snapshotService.SetAdmission(admissionGate)
 	s.describeService = service.NewDescribeService(s.store, s.options.EventLog, s.logger)
 	s.eventService = service.NewEventService(s.options.EventLog, s.logger)
 	// Stateful runeset releases (RUNESET_STATEFUL_RELEASES.md). The controller
 	// needs the live orchestrator (constructed just above) + store + logger, so
 	// it's wired here alongside the other services rather than in main.go.
-	releaseController := releasectl.NewController(s.orchestrator, s.store, s.logger)
-	// Admit the whole release up front (see Controller.SetAdmission): the
-	// orchestrator gate alone would deny mid-apply, and on --detach it
-	// would deny inside a background goroutine.
-	releaseController.SetAdmission(admissionGate)
-	s.releaseService = service.NewReleaseService(releaseController, s.store, s.logger)
+	s.releaseService = newReleaseService(s.orchestrator, s.store, s.volumeService, admissionGate, s.logger)
+
 	// Native observability (RuneSight). A nil ObserveStore means the
 	// runefile [observability] block was absent or disabled; the service
 	// still registers but reports enabled=false so clients fall back to the
@@ -309,13 +313,28 @@ func (s *APIServer) Start() error {
 	return nil
 }
 
+// newReleaseService wires the release controller's hooks. A dropped hook
+// fails no cast, it just stops checking, so the wiring lives here, where a
+// test reaches it.
+func newReleaseService(orch orchestrator.Orchestrator, st store.Store, volumes *service.VolumeService, gate *authz.Gate, logger log.Logger) *service.ReleaseService {
+	c := releasectl.NewController(orch, st, logger)
+	// Admit the whole release up front (see Controller.SetAdmission): the
+	// orchestrator gate alone would deny mid-apply, and on --detach it
+	// would deny inside a background goroutine.
+	c.SetAdmission(gate)
+	c.SetVolumeValidator(volumes.ValidateVolume)
+	return service.NewReleaseService(c, st, logger)
+}
+
 // startGRPCServer starts the gRPC server.
 func (s *APIServer) startGRPCServer() error {
 	// Create listener
-	lis, err := net.Listen("tcp", s.options.GRPCAddr)
+	addr := s.grpcBindAddr()
+	lis, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("failed to listen on %s: %w", s.options.GRPCAddr, err)
+		return fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
+	s.grpcListenAddr = addr
 
 	// Set up server options
 	var opts []grpc.ServerOption
@@ -383,7 +402,7 @@ func (s *APIServer) startGRPCServer() error {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.logger.Info("Starting gRPC server", log.Str("address", s.options.GRPCAddr))
+		s.logger.Info("Starting gRPC server", log.Str("address", addr), log.Bool("tls", s.options.EnableTLS))
 		if err := s.grpcServer.Serve(lis); err != nil {
 			s.logger.Error("gRPC server error", log.Err(err))
 		}

@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -140,8 +141,69 @@ func (r *SecretRepo) Update(ctx context.Context, namespace, name string, s *type
 	return r.base.core.Update(ctx, types.ResourceTypeSecret, namespace, name, rec, opts...)
 }
 
+// UpdateIf is Update with a precondition on the current secret, checked
+// inside the write's transaction: if the secret changes between the check and
+// the write, the transaction retries on the fresh record. check sees it
+// decrypted, and a check error aborts the write.
+func (r *SecretRepo) UpdateIf(ctx context.Context, namespace, name string, s *types.Secret, check func(current *types.Secret) error, opts ...store.UpdateOption) error {
+	if err := utils.ValidateDNS1123Name(s.Name); err != nil {
+		return fmt.Errorf("secret name validation failed: %w", err)
+	}
+	if s.ID == "" {
+		s.ID = uuid.NewString()
+	}
+	if err := r.validateSecretData(s.Data); err != nil {
+		return err
+	}
+	var stored types.StoredSecret
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeSecret, namespace, name, &stored, func() error {
+		entered = true
+		cur, err := r.decryptSecret(stored)
+		if err != nil {
+			return err
+		}
+		if err := check(cur); err != nil {
+			return err
+		}
+		next := *s
+		next.CreatedAt = stored.CreatedAt
+		next.UpdatedAt = time.Now()
+		rec, err := r.encryptSecret(next, stored.Version+1)
+		if err != nil {
+			return err
+		}
+		stored = rec
+		return nil
+	}, opts...)
+	if err != nil && !entered && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return err
+}
+
 func (r *SecretRepo) Delete(ctx context.Context, namespace, name string) error {
 	return r.base.core.Delete(ctx, types.ResourceTypeSecret, namespace, name)
+}
+
+// DeleteIf deletes the secret only if check accepts it as stored, checked
+// inside the delete's transaction; a check error aborts the delete.
+func (r *SecretRepo) DeleteIf(ctx context.Context, namespace, name string, check func(current *types.Secret) error) error {
+	var stored types.StoredSecret
+	var checkErr error
+	err := r.base.core.DeleteFunc(ctx, types.ResourceTypeSecret, namespace, name, &stored, func() error {
+		cur, err := r.decryptSecret(stored)
+		if err != nil {
+			checkErr = err
+			return err
+		}
+		checkErr = check(cur)
+		return checkErr
+	})
+	if err != nil && checkErr == nil && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return err
 }
 
 // ListVersions returns every historical version of a secret, decrypted, in
@@ -192,7 +254,7 @@ func (r *SecretRepo) GetVersionN(ctx context.Context, namespace, name string, ve
 			return s, nil
 		}
 	}
-	return nil, fmt.Errorf("version %d of secret %s/%s not found", version, namespace, name)
+	return nil, fmt.Errorf("version %d of secret %s/%s %w", version, namespace, name, store.ErrNotFound)
 }
 
 // Rollback rewrites the secret to the contents of a prior version, producing
@@ -203,11 +265,18 @@ func (r *SecretRepo) Rollback(ctx context.Context, namespace, name string, toVer
 	if err != nil {
 		return nil, err
 	}
+	cur, err := r.Get(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	// A rollback restores data, not ownership: the release that owns the
+	// secret still owns it.
 	desired := &types.Secret{
 		Name:      name,
 		Namespace: namespace,
 		Type:      prior.Type,
 		Data:      prior.Data,
+		OwnedBy:   cur.OwnedBy,
 	}
 	if err := r.Update(ctx, namespace, name, desired, opts...); err != nil {
 		return nil, err

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -17,20 +19,30 @@ var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --ado
 // would delete resources (Decision C3: detach is create/update-only).
 var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that prunes resources")
 
+// ErrReleaseConflict is returned when the stored release record is not at the
+// revision a write expected: another writer changed it since it was read.
+var ErrReleaseConflict = errors.New("release record changed concurrently")
+
 // ReleaseSpec is the rendered, ready-to-apply description of a release. It is
 // produced client-side (resolve → render → lint) and executed by the
 // server-side reconciler. Resource payloads are carried by the Applier
 // implementation, keyed by ref; this spec holds identity, provenance, and the
 // desired ref set.
 type ReleaseSpec struct {
-	Name           string
-	Namespace      string
+	Name      string
+	Namespace string
+	// Operation identifies this cast on the release record. Prepare mints one
+	// when it is empty; a caller sets it to check later that it still holds
+	// the record.
+	Operation      string
 	Source         types.ReleaseSource
 	Manifest       types.RunesetManifest
 	Values         map[string]interface{}
 	RenderedDigest string
-	Resources      []DesiredResource
-	Options        Options
+	// RollbackOf is the revision this cast restores, or 0.
+	RollbackOf int
+	Resources  []DesiredResource
+	Options    Options
 
 	// Detach requests create/update-only async completion (Decision C3). A
 	// detach spec whose plan prunes is rejected with ErrDetachWouldPrune.
@@ -66,7 +78,12 @@ type Applier interface {
 // ReleaseRepo). Get returns found=false when no record exists yet.
 type ReleaseRecords interface {
 	Get(ctx context.Context, namespace, name string) (rel *types.Release, found bool, err error)
-	Save(ctx context.Context, rel *types.Release) error
+	// Save writes rel only if the stored record is at revision expect, and
+	// expect 0 means no record may exist. When expect is rel.Revision the
+	// write continues rel's own operation, so the stored Operation must
+	// match rel.Operation too. Otherwise it returns ErrReleaseConflict and
+	// writes nothing.
+	Save(ctx context.Context, rel *types.Release, expect int) error
 }
 
 // PreparedCast is the outcome of planning a cast and recording its pending
@@ -85,12 +102,17 @@ type PreparedCast struct {
 	Execute func(ctx context.Context, applier Applier) (*types.Release, error)
 }
 
-// Prepare runs the 3-way plan, validates it (conflicts, detach-prune), and
-// writes the pending release intent. It does NOT mutate the cluster — that is
+// Admit authorizes a plan before any of it is recorded or applied. It runs
+// inside Prepare, ahead of the pending record, so a denied cast leaves no
+// Pending release and no bumped revision behind.
+type Admit func(ctx context.Context, plan *Plan) error
+
+// Prepare runs the 3-way plan, validates it (admit when non-nil, conflicts,
+// detach-prune), and writes the pending release intent. It does NOT mutate the cluster — that is
 // the returned PreparedCast.Execute closure's job. On a validation error it
 // still returns a PreparedCast carrying the Plan (Release nil) so callers can
 // surface it.
-func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live LiveLookup) (*PreparedCast, error) {
+func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live LiveLookup, admit Admit) (*PreparedCast, error) {
 	current, found, err := recs.Get(ctx, spec.Namespace, spec.Name)
 	if err != nil {
 		return nil, err
@@ -104,6 +126,13 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	if err != nil {
 		return nil, err
 	}
+	// Admit first: a conflict reason names the release that owns a
+	// resource, and a denied caller must learn nothing about the plan.
+	if admit != nil {
+		if err := admit(ctx, plan); err != nil {
+			return nil, err
+		}
+	}
 	if !plan.Applyable() {
 		return &PreparedCast{Plan: plan}, ErrConflicts
 	}
@@ -111,11 +140,15 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		return &PreparedCast{Plan: plan}, ErrDetachWouldPrune
 	}
 
-	revision := 1
+	revision, expect := 1, 0
 	if prev != nil {
-		revision = prev.Revision + 1
+		revision, expect = prev.Revision+1, prev.Revision
 	}
 	owns, refs := partitionOwnership(plan)
+	operation := spec.Operation
+	if operation == "" {
+		operation = uuid.New().String()
+	}
 
 	// Record intent up front so a crash — or the async detach handoff — is
 	// recoverable.
@@ -124,73 +157,103 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		Namespace:      spec.Namespace,
 		Status:         types.ReleaseStatusPending,
 		Revision:       revision,
+		Operation:      operation,
 		Source:         spec.Source,
 		Manifest:       spec.Manifest,
 		Values:         spec.Values,
 		RenderedDigest: spec.RenderedDigest,
+		RollbackOf:     spec.RollbackOf,
 		Owns:           owns,
 		References:     refs,
 	}
 	if found && current.ID != "" {
 		rel.ID = current.ID
 	}
-	if err := recs.Save(ctx, rel); err != nil {
+	if err := recs.Save(ctx, rel, expect); err != nil {
 		return &PreparedCast{Plan: plan}, err
 	}
 
 	applies, prunes := splitForExecution(plan)
 
-	exec := func(ctx context.Context, applier Applier) (*types.Release, error) {
-		// done logs every change in execution order so atomic rollback can
-		// revert in reverse. The failing change is included: it may have
-		// half-applied, and Revert tolerates a change that never landed.
-		var done []PlannedChange
-
-		fail := func(cause error) (*types.Release, error) {
-			if spec.Atomic {
-				if rerr := revertChanges(ctx, applier, done); rerr != nil {
-					cause = errors.Join(cause,
-						fmt.Errorf("atomic rollback incomplete: %w", rerr))
-				} else {
-					// Live state is back to the previous revision's; make the
-					// failed record's owned set reflect that reality.
-					if prev != nil {
-						rel.Owns, rel.References = prev.Owns, prev.References
-					} else {
-						rel.Owns, rel.References = nil, nil
-					}
-					cause = fmt.Errorf("%w (atomic: this revision's changes were rolled back)", cause)
-				}
-			}
-			return failRelease(ctx, recs, rel, cause)
-		}
-
-		// Apply create/update/adopt/reference in dependency order.
-		for _, change := range applies {
-			done = append(done, change)
-			if err := applier.Apply(ctx, change); err != nil {
-				return fail(err)
-			}
-		}
-		// Verify owned resources are healthy before any destructive step.
-		if err := applier.Verify(ctx, owns); err != nil {
-			return fail(err)
-		}
-		// Prune last (never reached on a failed apply/verify).
-		for _, change := range prunes {
-			done = append(done, change)
-			if err := applier.Prune(ctx, change.Ref); err != nil {
-				return fail(err)
-			}
-		}
-		rel.Status = types.ReleaseStatusDeployed
-		if err := recs.Save(ctx, rel); err != nil {
-			return rel, err
-		}
-		return rel, nil
+	exec := &execution{
+		spec: spec, recs: recs, rel: rel, prev: prev, owns: owns,
+		applies: applies, prunes: prunes,
 	}
 
-	return &PreparedCast{Release: rel, Plan: plan, Execute: exec}, nil
+	return &PreparedCast{Release: rel, Plan: plan, Execute: exec.run}, nil
+}
+
+// execution is a prepared cast's apply → verify → prune-last run.
+type execution struct {
+	spec    ReleaseSpec
+	recs    ReleaseRecords
+	rel     *types.Release
+	prev    *types.Release
+	owns    []types.OwnerRef
+	applies []PlannedChange
+	prunes  []PlannedChange
+}
+
+func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, error) {
+	// done logs every change in execution order so atomic rollback can
+	// revert in reverse. The failing change is included: it may have
+	// half-applied, and Revert tolerates a change that never landed.
+	var done []PlannedChange
+
+	// Apply create/update/adopt/reference in dependency order.
+	for _, change := range e.applies {
+		done = append(done, change)
+		if err := applier.Apply(ctx, change); err != nil {
+			return e.fail(ctx, applier, done, err)
+		}
+	}
+	// Verify owned resources are healthy before any destructive step.
+	if err := applier.Verify(ctx, e.owns); err != nil {
+		return e.fail(ctx, applier, done, err)
+	}
+	// Prune last (never reached on a failed apply/verify).
+	for _, change := range e.prunes {
+		done = append(done, change)
+		if err := applier.Prune(ctx, change.Ref); err != nil {
+			return e.fail(ctx, applier, done, err)
+		}
+	}
+	e.rel.Status = types.ReleaseStatusDeployed
+	if err := e.recs.Save(ctx, e.rel, e.rel.Revision); err != nil {
+		return e.rel, err
+	}
+	return e.rel, nil
+}
+
+// CleanupTimeout bounds a failed cast's cleanup: the rollback and the failed
+// record. It runs past the cast's own deadline, since a cast that timed out
+// is exactly the one that needs it, but no further: a holder whose release
+// lock has since been taken over must not roll back over the newer cast.
+const CleanupTimeout = 2 * time.Minute
+
+func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedChange, cause error) (*types.Release, error) {
+	end := time.Now().Add(CleanupTimeout)
+	if d, ok := ctx.Deadline(); ok {
+		end = d.Add(CleanupTimeout)
+	}
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
+	defer cancel()
+	if e.spec.Atomic {
+		if rerr := revertChanges(ctx, applier, done); rerr != nil {
+			cause = errors.Join(cause,
+				fmt.Errorf("atomic rollback incomplete: %w", rerr))
+		} else {
+			// Live state is back to the previous revision's; make the
+			// failed record's owned set reflect that reality.
+			if e.prev != nil {
+				e.rel.Owns, e.rel.References = e.prev.Owns, e.prev.References
+			} else {
+				e.rel.Owns, e.rel.References = nil, nil
+			}
+			cause = fmt.Errorf("%w (atomic: this revision's changes were rolled back)", cause)
+		}
+	}
+	return failRelease(ctx, e.recs, e.rel, cause)
 }
 
 // Reconcile executes a release spec end to end (synchronous):
@@ -202,8 +265,8 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 // spec.Atomic, the failure path additionally reverts every change this revision
 // made before recording `failed`. Detach callers use Prepare + a background
 // Execute instead (see releasectl.Controller.Cast).
-func Reconcile(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live LiveLookup, applier Applier) (*types.Release, *Plan, error) {
-	prep, err := Prepare(ctx, spec, recs, live)
+func Reconcile(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live LiveLookup, applier Applier, admit Admit) (*types.Release, *Plan, error) {
+	prep, err := Prepare(ctx, spec, recs, live, admit)
 	if err != nil {
 		if prep != nil {
 			return nil, prep.Plan, err
@@ -221,7 +284,7 @@ func Reconcile(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live 
 // record plus the original cause.
 func failRelease(ctx context.Context, recs ReleaseRecords, rel *types.Release, cause error) (*types.Release, error) {
 	rel.Status = types.ReleaseStatusFailed
-	_ = recs.Save(ctx, rel)
+	_ = recs.Save(ctx, rel, rel.Revision)
 	return rel, cause
 }
 
@@ -233,6 +296,12 @@ func revertChanges(ctx context.Context, applier Applier, done []PlannedChange) e
 	var errs []error
 	for i := len(done) - 1; i >= 0; i-- {
 		if done[i].Action == ActionReference {
+			continue
+		}
+		// Past the cleanup window the release may belong to whoever took the
+		// lock over; leave the rest for them.
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("revert %s: %w", done[i].Ref.Key(), err))
 			continue
 		}
 		if err := applier.Revert(ctx, done[i].Ref); err != nil {

@@ -216,6 +216,9 @@ func surgeBlocker(svc *Service) string {
 	if svc.HasClaimTemplateVolume() {
 		return "a per-replica claimTemplate volume"
 	}
+	if svc.HasWritableClaimVolume() {
+		return "a writable claim volume"
+	}
 	if svc.Runtime == RuntimeTypeProcess {
 		return "the process runtime"
 	}
@@ -289,7 +292,9 @@ func (svc *Service) UpdateWarnings() []string {
 
 	// update-needs-readiness: without a probe, an update advances on
 	// "the runner accepted the container", not "the app is serving".
-	if len(svc.Ports) > 0 && !svc.HasReadinessProbe() {
+	// Stateful services are excluded: their recreate path has no readiness
+	// gate and no per-replacement wait, so the advice would be false.
+	if !stateful && len(svc.Ports) > 0 && !svc.HasReadinessProbe() {
 		warns = append(warns, "update-needs-readiness: updates advance on \"container started\", not "+
 			"\"app serving\" — add health.readiness so replacements are gated on a real signal "+
 			fmt.Sprintf("(until then Rune waits a flat %ds per replacement, which is slower and weaker)",
@@ -336,6 +341,20 @@ func (s *Service) HasClaimTemplateVolume() bool {
 	return false
 }
 
+// HasWritableClaimVolume reports whether the service mounts a shared claim
+// volume without readOnly.
+func (s *Service) HasWritableClaimVolume() bool {
+	if s == nil {
+		return false
+	}
+	for i := range s.Volumes {
+		if s.Volumes[i].Claim != nil && !s.Volumes[i].ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
 // IsSurgeCapable reports whether a second copy of a replica can run
 // concurrently with the one it replaces. False means the update must retire
 // before it creates, one replica at a time.
@@ -346,6 +365,13 @@ func (s *Service) IsSurgeCapable() bool {
 	// Per-replica claimTemplate volumes: the replacement would have to mount
 	// the volume the outgoing instance still holds.
 	if s.HasClaimTemplateVolume() {
+		return false
+	}
+	// A writable shared claim: the replacement would write to the volume the
+	// outgoing instance is still writing. The access mode lives on the Volume
+	// row, which this check cannot see, so every writable claim is treated as
+	// single-writer — RWX claims update one replica at a time too.
+	if s.HasWritableClaimVolume() {
 		return false
 	}
 	// Process-runner instances are dialed at 127.0.0.1:<port> on the host and

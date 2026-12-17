@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -97,8 +98,25 @@ func performHandoff(ctx context.Context, base, token string) (string, error) {
 	return base + "/ui/login?handoff=" + code, nil
 }
 
+// warnIfPlaintextHandoff warns before a --url handoff POSTs the bearer over a
+// non-TLS, non-loopback URL. The tunnel path (runUITunnel) always targets
+// loopback, so only the operator-supplied --url needs this. Warn-only, matching
+// the gRPC posture; a later release may refuse.
+func warnIfPlaintextHandoff(base string) {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme == "https" {
+		return
+	}
+	if isLoopbackAddress(u.Host) {
+		return
+	}
+	fmt.Fprintf(os.Stderr,
+		"warning: sending the dashboard bearer token over plaintext to %s; use an https:// --url.\n", base)
+}
+
 // runUIDirect signs in against an already-reachable dashboard URL and exits.
 func runUIDirect(ctx context.Context, base, token string, noOpen bool) error {
+	warnIfPlaintextHandoff(base)
 	loginURL, err := performHandoff(ctx, base, token)
 	if err != nil {
 		return err

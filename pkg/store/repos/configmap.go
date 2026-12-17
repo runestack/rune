@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -97,6 +98,22 @@ func (r *ConfigmapRepo) Delete(ctx context.Context, namespace, name string) erro
 	return r.base.Delete(ctx, namespace, name)
 }
 
+// DeleteIf deletes the configmap only if check accepts it as stored, checked
+// inside the delete's transaction; a check error aborts the delete.
+func (r *ConfigmapRepo) DeleteIf(ctx context.Context, namespace, name string, check func(current *types.Configmap) error) error {
+	var stored types.Configmap
+	var checkErr error
+	err := r.base.core.DeleteFunc(ctx, types.ResourceTypeConfigmap, namespace, name, &stored, func() error {
+		cur := stored
+		checkErr = check(&cur)
+		return checkErr
+	})
+	if err != nil && checkErr == nil && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return err
+}
+
 // ListVersions returns every historical version of a configmap, newest first.
 // The core store keeps each Update as a distinct version row (the same
 // machinery that backs `rune secret versions`), so this just reads that history
@@ -132,7 +149,34 @@ func (r *ConfigmapRepo) GetVersionN(ctx context.Context, namespace, name string,
 			return c, nil
 		}
 	}
-	return nil, fmt.Errorf("version %d of configmap %s/%s not found", version, namespace, name)
+	return nil, fmt.Errorf("version %d of configmap %s/%s %w", version, namespace, name, store.ErrNotFound)
+}
+
+// UpdateIf is Update with a precondition on the current configmap, checked
+// inside the write's transaction; a check error aborts the write.
+func (r *ConfigmapRepo) UpdateIf(ctx context.Context, namespace, name string, c *types.Configmap, check func(current *types.Configmap) error, opts ...store.UpdateOption) error {
+	if err := r.validateConfigData(c.Data); err != nil {
+		return err
+	}
+	var stored types.Configmap
+	entered := false
+	err := r.base.core.UpdateFunc(ctx, types.ResourceTypeConfigmap, namespace, name, &stored, func() error {
+		entered = true
+		cur := stored
+		if err := check(&cur); err != nil {
+			return err
+		}
+		next := *c
+		next.CreatedAt = stored.CreatedAt
+		next.UpdatedAt = time.Now()
+		next.Version = stored.Version + 1
+		stored = next
+		return nil
+	}, opts...)
+	if err != nil && !entered && errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return err
 }
 
 // Rollback rewrites the configmap to the data of a prior version, producing a
@@ -142,7 +186,12 @@ func (r *ConfigmapRepo) Rollback(ctx context.Context, namespace, name string, to
 	if err != nil {
 		return nil, err
 	}
-	desired := &types.Configmap{Name: name, Namespace: namespace, Data: prior.Data}
+	cur, err := r.base.Get(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	// A rollback restores data, not ownership.
+	desired := &types.Configmap{Name: name, Namespace: namespace, Data: prior.Data, OwnedBy: cur.OwnedBy}
 	if err := r.Update(ctx, namespace, name, desired, opts...); err != nil {
 		return nil, err
 	}

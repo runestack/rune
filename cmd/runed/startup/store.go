@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/log"
@@ -22,8 +23,19 @@ func mustOpenStore(b *boot) *controlPlane {
 	resolvedRunefile := b.runefile
 	closers := b.closers
 
-	// Open state store via helper
-	stateStore, appCfg, _, err := openStateStore(logger, resolvedRunefile, b.flags.DataDir)
+	appCfg, err := loadRunefile(logger, resolvedRunefile)
+	if err != nil {
+		logger.Error("Runefile does not decode", log.Str("path", resolvedRunefile), log.Err(err))
+		os.Exit(1)
+	}
+	// Fail closed on KEK settings that are declared but do nothing, rather
+	// than letting an operator believe a key protection is active (rune#324).
+	if err := appCfg.ValidateKEK(); err != nil {
+		logger.Error("Invalid secret-encryption configuration", log.Err(err))
+		os.Exit(1)
+	}
+
+	stateStore, _, err := openStateStore(logger, appCfg, b.flags.DataDir)
 	if err != nil {
 		logger.Error("Failed to open state store", log.Err(err))
 		os.Exit(1)
@@ -49,12 +61,25 @@ func mustOpenStore(b *boot) *controlPlane {
 	return &controlPlane{store: stateStore, cfg: appCfg}
 }
 
-func openStateStore(logger log.Logger, cfgFile, dataDirPath string) (store.Store, *config.Config, string, error) {
+// loadRunefile decodes the runefile. A key nothing reads is logged, not
+// fatal: it is usually a typo, and the setting it meant is at its default.
+func loadRunefile(logger log.Logger, path string) (*config.Config, error) {
+	appCfg, unknown, err := config.LoadWithUnknownKeys(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(unknown) > 0 {
+		logger.Error("Runefile keys are not recognised and have no effect",
+			log.Str("path", path), log.Str("keys", strings.Join(unknown, ", ")))
+	}
+	return appCfg, nil
+}
+
+func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string) (store.Store, string, error) {
 	storeDir := filepath.Join(dataDirPath, "store")
 	if err := os.MkdirAll(storeDir, 0755); err != nil {
-		return nil, nil, storeDir, fmt.Errorf("create data dir: %w", err)
+		return nil, storeDir, fmt.Errorf("create data dir: %w", err)
 	}
-	appCfg, _ := config.Load(cfgFile)
 	if appCfg.Secret.Encryption.KEK.Source == "file" && appCfg.Secret.Encryption.KEK.File == "" {
 		appCfg.Secret.Encryption.KEK.File = filepath.Join(dataDirPath, "kek.b64")
 	}
@@ -66,16 +91,16 @@ func openStateStore(logger log.Logger, cfgFile, dataDirPath string) (store.Store
 		ConfigLimits:            appCfg.ConfigResource.Limits,
 	})
 	if err := st.Open(storeDir); err != nil {
-		return nil, nil, storeDir, err
+		return nil, storeDir, err
 	}
-	return st, appCfg, storeDir, nil
+	return st, storeDir, nil
 }
 
 // applyDevModeStorageOverlay mutates the operator-provided Storage
 // config so the local storage drivers run cleanly on a developer
 // laptop under --dev-mode:
 //
-//   - allowCreateMissing is forced to true on the local-host driver
+//   - allowCreateMissing defaults to true on the local-host driver when unset
 //     (so MyService.volumes hostPath: ~/proj/data auto-mkdirs instead
 //     of failing with ErrInvalidConfig).
 //   - ~/.rune/volumes is appended to local-host.hostPathAllowlist if
@@ -106,11 +131,11 @@ func applyDevModeStorageOverlay(s *config.Storage, logger log.Logger) {
 	if hostCfg == nil {
 		hostCfg = make(map[string]any, 2)
 	}
-	if _, set := hostCfg["allowCreateMissing"]; !set {
+	if _, _, set := lookupFold(hostCfg, "allowCreateMissing"); !set {
 		hostCfg["allowCreateMissing"] = true
 	}
 	if devVolRoot != "" {
-		raw, ok := hostCfg["hostPathAllowlist"]
+		allowKey, raw, ok := lookupFold(hostCfg, "hostPathAllowlist")
 		var allow []any
 		if ok {
 			if existing, ok2 := raw.([]any); ok2 {
@@ -132,7 +157,7 @@ func applyDevModeStorageOverlay(s *config.Storage, logger log.Logger) {
 		if !present {
 			allow = append(allow, devVolRoot)
 		}
-		hostCfg["hostPathAllowlist"] = allow
+		hostCfg[allowKey] = allow
 	}
 	s.Drivers["local-host"] = hostCfg
 
@@ -142,13 +167,29 @@ func applyDevModeStorageOverlay(s *config.Storage, logger log.Logger) {
 		if mgr == nil {
 			mgr = make(map[string]any, 1)
 		}
-		if _, set := mgr["localVolumeRoot"]; !set {
+		if _, _, set := lookupFold(mgr, "localVolumeRoot"); !set {
 			mgr["localVolumeRoot"] = devVolRoot
 		}
 		s.Drivers["local"] = mgr
 	}
 
+	_, root, _ := lookupFold(s.Drivers["local"], "localVolumeRoot")
+	_, allowCreate, _ := lookupFold(hostCfg, "allowCreateMissing")
 	logger.Info("Dev-mode storage overlay applied",
-		log.Str("dev_volume_root", devVolRoot),
-		log.Bool("allow_create_missing", true))
+		log.Any("local_volume_root", root),
+		log.Any("allow_create_missing", allowCreate))
+}
+
+// lookupFold finds name in a driver config map ignoring case, because viper
+// lowercases runefile keys while the overlay and drivers spell them in
+// camelCase. It returns the key as stored, so a write replaces the
+// operator's entry instead of adding a second one beside it. With no match
+// the returned key is name itself.
+func lookupFold(m map[string]any, name string) (string, any, bool) {
+	for k, v := range m {
+		if strings.EqualFold(k, name) {
+			return k, v, true
+		}
+	}
+	return name, nil, false
 }

@@ -7,10 +7,19 @@ import (
 	"fmt"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/runestack/rune/pkg/storage/driver/mountsync"
+	"github.com/runestack/rune/pkg/storage/mountinfo"
 )
 
-func (execMounter) Mount(ctx context.Context, dev, target, fsType string, readOnly bool) error {
-	if alreadyMounted(ctx, target) {
+func (execMounter) Mount(_ context.Context, dev, target, fsType string, readOnly bool) error {
+	// By device, not by "anything is mounted there": another disk at the
+	// target is an error, and so is a mount table that cannot be read.
+	mounted, err := mountinfo.MountedAt(target, dev)
+	if err != nil {
+		return fmt.Errorf("hcloudvolume: check %s before mounting %s: %w", target, dev, err)
+	}
+	if mounted {
 		return nil
 	}
 	var flags uintptr
@@ -23,12 +32,7 @@ func (execMounter) Mount(ctx context.Context, dev, target, fsType string, readOn
 	return nil
 }
 
-func (execMounter) Unmount(ctx context.Context, target string) error {
-	if !alreadyMounted(ctx, target) {
-		return nil
-	}
-	if err := unix.Unmount(target, 0); err != nil {
-		return fmt.Errorf("hcloudvolume: umount(2) %s: %w", target, err)
-	}
-	return nil
+// Unmount on Linux flushes the filesystem, then calls umount2(2).
+func (execMounter) Unmount(_ context.Context, target string) error {
+	return mountsync.Unmount("hcloudvolume", target)
 }

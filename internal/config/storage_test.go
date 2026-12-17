@@ -74,6 +74,7 @@ storage:
   defaultStorageClass: do-block-ssd
   preserveOnDelete: true
   allowCreateMissing: true
+  releaseVolumesOnStop: true
 `), 0o600))
 
 	cfg, err := Load(path)
@@ -82,6 +83,7 @@ storage:
 	assert.Equal(t, "do-block-ssd", *cfg.Storage.DefaultStorageClass)
 	assert.True(t, cfg.Storage.PreserveOnDelete)
 	assert.True(t, cfg.Storage.AllowCreateMissing)
+	assert.True(t, cfg.Storage.ReleaseVolumesOnStop)
 }
 
 // TestLoad_StorageDefaultStorageClassEmpty verifies the explicit
@@ -98,4 +100,15 @@ storage:
 	require.NoError(t, err)
 	require.NotNil(t, cfg.Storage.DefaultStorageClass, "empty string should be preserved as *string, not nil")
 	assert.Equal(t, "", *cfg.Storage.DefaultStorageClass)
+}
+
+// releaseVolumesOnStop is read through its struct tag, so the unknown-key
+// check must not flag it.
+func TestLoadWithUnknownKeys_ReleaseVolumesOnStop(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runefile.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("storage:\n  releaseVolumesOnStop: true\n"), 0o600))
+	cfg, unknown, err := LoadWithUnknownKeys(path)
+	require.NoError(t, err)
+	assert.Empty(t, unknown)
+	assert.True(t, cfg.Storage.ReleaseVolumesOnStop)
 }

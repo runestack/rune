@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/types"
 )
@@ -26,7 +27,14 @@ func (f *fakeRecords) Get(_ context.Context, ns, name string) (*types.Release, b
 	return r, true, nil
 }
 
-func (f *fakeRecords) Save(_ context.Context, rel *types.Release) error {
+func (f *fakeRecords) Save(_ context.Context, rel *types.Release, expect int) error {
+	cur, ok := f.rels[rel.Namespace+"/"+rel.Name]
+	if (ok && cur.Revision != expect) || (!ok && expect != 0) {
+		return ErrReleaseConflict
+	}
+	if ok && expect == rel.Revision && cur.Operation != rel.Operation {
+		return ErrReleaseConflict
+	}
 	cp := *rel
 	f.rels[rel.Namespace+"/"+rel.Name] = &cp
 	return nil
@@ -89,7 +97,7 @@ func TestReconcile_FirstInstall_OrdersAndDeploys(t *testing.T) {
 	recs := newFakeRecords()
 	applier := &fakeApplier{}
 
-	rel, _, err := Reconcile(context.Background(), spec, recs, fakeLive{}, applier)
+	rel, _, err := Reconcile(context.Background(), spec, recs, fakeLive{}, applier, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -120,7 +128,7 @@ func TestReconcile_Upgrade_PrunesAfterVerify(t *testing.T) {
 
 	rel, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Resources: desired(a), // b dropped
-	}, recs, fakeLive{}, applier)
+	}, recs, fakeLive{}, applier, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -145,7 +153,7 @@ func TestReconcile_ApplyFailure_DoesNotPrune(t *testing.T) {
 
 	rel, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Resources: desired(a),
-	}, recs, fakeLive{}, applier)
+	}, recs, fakeLive{}, applier, nil)
 	if err == nil {
 		t.Fatal("expected apply error")
 	}
@@ -165,7 +173,7 @@ func TestReconcile_DetachRefusesPrune(t *testing.T) {
 	}
 	_, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Resources: desired(a), Detach: true,
-	}, recs, fakeLive{}, &fakeApplier{})
+	}, recs, fakeLive{}, &fakeApplier{}, nil)
 	if !errors.Is(err, ErrDetachWouldPrune) {
 		t.Errorf("want ErrDetachWouldPrune, got %v", err)
 	}
@@ -176,7 +184,7 @@ func TestReconcile_ConflictIsNotApplied(t *testing.T) {
 	live := fakeLive{a.Key(): {Exists: true, OwnedBy: nil}} // unmanaged collision
 	_, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Resources: desired(a),
-	}, newFakeRecords(), live, &fakeApplier{})
+	}, newFakeRecords(), live, &fakeApplier{}, nil)
 	if !errors.Is(err, ErrConflicts) {
 		t.Errorf("want ErrConflicts, got %v", err)
 	}
@@ -190,7 +198,7 @@ func TestPrepare_RecordsPendingThenExecuteDeploys(t *testing.T) {
 	recs := newFakeRecords()
 	prep, err := Prepare(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Resources: desired(a),
-	}, recs, fakeLive{})
+	}, recs, fakeLive{}, nil)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -225,9 +233,56 @@ func TestPrepare_DetachWithPruneRefused(t *testing.T) {
 	}
 	_, err := Prepare(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Resources: desired(a), Detach: true,
-	}, recs, fakeLive{})
+	}, recs, fakeLive{}, nil)
 	if !errors.Is(err, ErrDetachWouldPrune) {
 		t.Errorf("want ErrDetachWouldPrune, got %v", err)
+	}
+}
+
+// A denied admit must leave nothing behind: no pending record, no bumped
+// revision, and nothing applied.
+func TestReconcile_AdmitDenialRecordsNothing(t *testing.T) {
+	a, b := svcRef("default", "a"), svcRef("default", "b")
+	recs := newFakeRecords()
+	prev := &types.Release{Name: "rel", Namespace: "default", Revision: 3, Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b}}
+	recs.rels["default/rel"] = prev
+	denied := errors.New("denied")
+	var seen *Plan
+	applier := &fakeApplier{}
+	_, plan, err := Reconcile(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a),
+	}, recs, fakeLive{}, applier, func(_ context.Context, p *Plan) error {
+		seen = p
+		return denied
+	})
+	if !errors.Is(err, denied) {
+		t.Fatalf("want admit error, got %v", err)
+	}
+	if seen == nil || !seen.HasPrune() {
+		t.Fatalf("admit must see the full plan, prune included; got %+v", seen)
+	}
+	if plan != nil {
+		t.Errorf("a denied caller must not get the plan back: %+v", plan)
+	}
+	if got := recs.rels["default/rel"]; got != prev || got.Revision != 3 || got.Status != types.ReleaseStatusDeployed {
+		t.Errorf("record changed after denial: %+v", got)
+	}
+	if len(applier.events) != 0 {
+		t.Errorf("nothing may be applied after denial: %v", applier.events)
+	}
+}
+
+// Admission runs before the conflict check: a conflict reason names the
+// release that owns a resource, which a denied caller must not learn.
+func TestPrepare_AdmitRunsBeforeConflicts(t *testing.T) {
+	a := svcRef("default", "taken")
+	live := fakeLive{a.Key(): {Exists: true, OwnedBy: &types.OwnedBy{Release: "other"}}}
+	denied := errors.New("denied")
+	prep, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a),
+	}, newFakeRecords(), live, func(context.Context, *Plan) error { return denied })
+	if !errors.Is(err, denied) || prep != nil {
+		t.Fatalf("want the admit denial and no plan, got %v (prep %+v)", err, prep)
 	}
 }
 
@@ -243,7 +298,7 @@ func TestReconcile_Atomic_ApplyFailureReverts(t *testing.T) {
 	rel, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Atomic: true,
 		Resources: desired(web, creds),
-	}, recs, fakeLive{}, applier)
+	}, recs, fakeLive{}, applier, nil)
 	if err == nil {
 		t.Fatal("expected apply error")
 	}
@@ -272,7 +327,7 @@ func TestReconcile_Atomic_VerifyFailureReverts(t *testing.T) {
 	rel, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Atomic: true,
 		Resources: desired(web, creds),
-	}, newFakeRecords(), fakeLive{}, applier)
+	}, newFakeRecords(), fakeLive{}, applier, nil)
 	if err == nil {
 		t.Fatal("expected verify error")
 	}
@@ -303,7 +358,7 @@ func TestReconcile_Atomic_PruneFailureRevertsAll(t *testing.T) {
 
 	rel, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Atomic: true, Resources: desired(a),
-	}, recs, fakeLive{}, applier)
+	}, recs, fakeLive{}, applier, nil)
 	if err == nil {
 		t.Fatal("expected prune error")
 	}
@@ -334,7 +389,7 @@ func TestReconcile_Atomic_RevertFailureAggregates(t *testing.T) {
 	rel, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Atomic: true,
 		Resources: desired(web, creds),
-	}, newFakeRecords(), fakeLive{}, applier)
+	}, newFakeRecords(), fakeLive{}, applier, nil)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -359,7 +414,7 @@ func TestReconcile_NonAtomic_DoesNotRevert(t *testing.T) {
 
 	rel, _, err := Reconcile(context.Background(), ReleaseSpec{
 		Name: "rel", Namespace: "default", Resources: desired(web),
-	}, newFakeRecords(), fakeLive{}, applier)
+	}, newFakeRecords(), fakeLive{}, applier, nil)
 	if err == nil {
 		t.Fatal("expected verify error")
 	}
@@ -368,5 +423,139 @@ func TestReconcile_NonAtomic_DoesNotRevert(t *testing.T) {
 	}
 	if len(applier.reverted) != 0 {
 		t.Errorf("non-atomic failure must not revert, got %v", applier.reverted)
+	}
+}
+
+// movingRecords is a store where another writer lands between each read and
+// the next write.
+type movingRecords struct{ *fakeRecords }
+
+func (m movingRecords) Get(ctx context.Context, ns, name string) (*types.Release, bool, error) {
+	rel, found, err := m.fakeRecords.Get(ctx, ns, name)
+	if found {
+		cp := *rel
+		rel = &cp
+		m.rels[ns+"/"+name].Revision++
+	}
+	return rel, found, err
+}
+
+func TestPrepare_RefusesARecordThatMovedSincePlanning(t *testing.T) {
+	a := svcRef("default", "web")
+	recs := newFakeRecords()
+	recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 3}
+
+	_, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a),
+	}, movingRecords{recs}, fakeLive{}, nil)
+	if !errors.Is(err, ErrReleaseConflict) {
+		t.Fatalf("want ErrReleaseConflict, got %v", err)
+	}
+	if got := recs.rels["default/rel"].Revision; got != 4 {
+		t.Errorf("the other writer's revision 4 stands, got %d", got)
+	}
+}
+
+func TestExecute_RefusesToOverwriteANewerRevision(t *testing.T) {
+	a := svcRef("default", "web")
+	recs := newFakeRecords()
+	prep, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a),
+	}, recs, fakeLive{}, nil)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 2, Status: types.ReleaseStatusPending}
+
+	if _, err := prep.Execute(context.Background(), &fakeApplier{}); !errors.Is(err, ErrReleaseConflict) {
+		t.Fatalf("want ErrReleaseConflict, got %v", err)
+	}
+	if got := recs.rels["default/rel"]; got.Revision != 2 || got.Status != types.ReleaseStatusPending {
+		t.Errorf("revision 2's record must stand, got %+v", got)
+	}
+}
+
+// ctxApplier fails Apply, Prune and Verify once its context has ended, as a
+// real orchestrator call may. Revert ignores it, as the real one's store
+// writes do, so a test sees whether revertChanges itself stops.
+type ctxApplier struct{ reverted []types.OwnerRef }
+
+func (a *ctxApplier) Apply(ctx context.Context, _ PlannedChange) error  { return ctx.Err() }
+func (a *ctxApplier) Prune(ctx context.Context, _ types.OwnerRef) error { return ctx.Err() }
+func (a *ctxApplier) Verify(ctx context.Context, _ []types.OwnerRef) error {
+	return ctx.Err()
+}
+func (a *ctxApplier) Revert(_ context.Context, ref types.OwnerRef) error {
+	a.reverted = append(a.reverted, ref)
+	return nil
+}
+
+// A cast that fails because its deadline passed is the one that most needs
+// its rollback, so the rollback must not run on that dead context.
+func TestExecute_AtomicRollbackOutlivesTheCastDeadline(t *testing.T) {
+	a := svcRef("default", "web")
+	recs := newFakeRecords()
+	prep, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a), Atomic: true,
+	}, recs, fakeLive{}, nil)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	applier := &ctxApplier{}
+	if _, err := prep.Execute(ctx, applier); err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("want a rolled-back failure, got %v", err)
+	}
+	if len(applier.reverted) != 1 {
+		t.Errorf("want the change reverted, got %v", applier.reverted)
+	}
+	if got := recs.rels["default/rel"]; got.Status != types.ReleaseStatusFailed {
+		t.Errorf("want the record failed, got %q", got.Status)
+	}
+}
+
+// Cleanup ends a fixed time after the cast's deadline, not after the cast
+// noticed it. A cast stuck past that has lost its release lock, and its
+// rollback would undo whatever took the lock over.
+func TestExecute_CleanupEndsAfterTheCastsDeadline(t *testing.T) {
+	a := svcRef("default", "web")
+	recs := newFakeRecords()
+	prep, err := Prepare(context.Background(), ReleaseSpec{
+		Name: "rel", Namespace: "default", Resources: desired(a), Atomic: true,
+	}, recs, fakeLive{}, nil)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-CleanupTimeout-time.Second))
+	defer cancel()
+	applier := &ctxApplier{}
+	if _, err := prep.Execute(ctx, applier); err == nil || !strings.Contains(err.Error(), "rollback incomplete") {
+		t.Fatalf("want an incomplete rollback, got %v", err)
+	}
+	if len(applier.reverted) != 0 {
+		t.Errorf("nothing may be reverted past the cleanup window, got %v", applier.reverted)
+	}
+}
+
+// A rollback compares what it renders with the record saved when the cast
+// started, so a resource that the cast drops must not be in Owns there.
+func TestPrepare_RecordsOnlyWhatTheRevisionDeploys(t *testing.T) {
+	a, b := svcRef("default", "a"), svcRef("default", "b")
+	recs := newFakeRecords()
+	recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 1,
+		Status: types.ReleaseStatusDeployed, Owns: []types.OwnerRef{a, b}}
+	ours := LiveState{Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default"}}
+	spec := ReleaseSpec{Name: "rel", Namespace: "default", Resources: desired(a)}
+
+	prep, err := Prepare(context.Background(), spec, recs, fakeLive{a.Key(): ours, b.Key(): ours}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := prep.Plan.Counts()[ActionPrune]; n != 1 {
+		t.Fatalf("plan prunes %d resources, want b pruned", n)
+	}
+	if got := recs.rels["default/rel"]; got.Revision != 2 || len(got.Owns) != 1 || got.Owns[0] != a {
+		t.Errorf("revision %d records %v, want revision 2 with only %v", got.Revision, got.Owns, a)
 	}
 }

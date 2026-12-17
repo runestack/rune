@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -144,6 +145,7 @@ type Subsystem struct {
 	proxy   *ProxyManager
 	nfm     nftablesManager
 	metrics *Metrics
+	gauges  *serviceGauges
 
 	// Network policy state (RUNE-064).
 	policyMu sync.RWMutex
@@ -171,7 +173,7 @@ type Subsystem struct {
 	lastEvent   time.Time
 
 	// Service VIP listener bookkeeping (production mode).
-	vipHost       *localVIPHost
+	vipHost       vipHost
 	svcRegMu      sync.Mutex
 	svcRegistered map[string]string // serviceID -> VIP
 	svcWg         sync.WaitGroup
@@ -207,11 +209,13 @@ func New(cfg Config) (*Subsystem, error) {
 	}
 	m := newMetrics()
 	cache := newCache()
+	gauges := newServiceGauges(m, cache)
 	s := &Subsystem{
 		cfg:            cfg,
 		log:            cfg.Logger,
 		cache:          cache,
 		metrics:        m,
+		gauges:         gauges,
 		nfm:            newNFTables(cfg.Mode, cfg.Logger),
 		readyCh:        make(chan struct{}),
 		policies:       make(map[string]*policy.Compiled),
@@ -221,7 +225,7 @@ func New(cfg Config) (*Subsystem, error) {
 		vipHost:        newLocalVIPHost(),
 		svcRegistered:  make(map[string]string),
 	}
-	s.proxy = newProxyManager(cfg, cache, m, s.fresh, s.evaluatePolicy)
+	s.proxy = newProxyManager(cfg, cache, m, gauges, s.fresh, s.evaluatePolicy)
 	return s, nil
 }
 
@@ -286,8 +290,7 @@ func (s *Subsystem) syncPolicy(svc *types.Service) {
 	if compiled != nil {
 		rules = compiled.IngressRuleCount() + compiled.EgressRuleCount()
 	}
-	s.metrics.setPolicyRules(svc.ID, svc.Namespace, rules)
-	s.metrics.setPolicyLastSeq(svc.ID, svc.Namespace, time.Now().Unix())
+	s.gauges.register(svc.ID, meta.ident, rules)
 }
 
 // UnregisterService closes listeners for serviceID. Connections drain
@@ -303,8 +306,9 @@ func (s *Subsystem) UnregisterService(serviceID string) {
 	s.proxy.Unregister(serviceID)
 }
 
-// dropPolicy removes all policy state for serviceID. Called when the
-// service is deleted, not when its listeners are merely rebuilt.
+// dropPolicy removes all policy state for serviceID, and its gauges.
+// Called when the service is deleted, not when its listeners are merely
+// rebuilt.
 func (s *Subsystem) dropPolicy(serviceID string) {
 	s.policyMu.Lock()
 	if meta, ok := s.svcMeta[serviceID]; ok {
@@ -313,6 +317,7 @@ func (s *Subsystem) dropPolicy(serviceID string) {
 	}
 	delete(s.policies, serviceID)
 	s.policyMu.Unlock()
+	s.gauges.release(serviceID)
 }
 
 // LocalInstances returns the agent's IP -> identity table for
@@ -383,7 +388,7 @@ func (s *Subsystem) evaluatePolicy(serviceID string, srcIP, dstIP net.IP, port i
 		// identity). Count it, so "identity resolution broke and
 		// egress silently stopped enforcing" is a visible rise rather
 		// than an absence of denials. See #197.
-		s.metrics.incPolicySrcUnknown(dst.ident.Name, dst.ident.Namespace)
+		s.metrics.incPolicySrcUnknown(dst.ident)
 	}
 
 	if srcPolicy.HasEgressRules() {
@@ -476,7 +481,6 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	s.teardownServiceVIPs()
 	s.proxy.Shutdown(ctx)
 	s.nfm.Close()
 
@@ -490,6 +494,9 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	case <-done:
 	case <-ctx.Done():
 	}
+	// Last, because the connections being drained need their VIP to finish,
+	// and a service event still being handled can add one.
+	s.teardownServiceVIPs()
 	s.log.Info("dataplane stopped")
 	return nil
 }
@@ -502,17 +509,27 @@ func (s *Subsystem) hydrate(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	defer snap.Close()
-	if err := snap.Range([]byte("endpoints/"), func(_, value []byte) error {
+	const endpointsPrefix = "endpoints/"
+	recorded := map[string]bool{}
+	if err := snap.Range([]byte(endpointsPrefix), func(key, value []byte) error {
+		recorded[strings.TrimPrefix(string(key), endpointsPrefix)] = true
 		var se types.ServiceEndpoints
 		if err := decodePayload(value, &se); err != nil {
 			s.log.Warn("hydrate: skip malformed endpoints record", log.Err(err))
 			return nil
 		}
 		s.cache.Set(se.ServiceID, se.Endpoints)
-		s.metrics.observeEndpointSet(se.ServiceID, len(se.Endpoints))
+		s.gauges.endpointsChanged(se.ServiceID)
 		return nil
 	}); err != nil {
 		return 0, err
+	}
+	// Their delete events may be among those pruned from the log.
+	for _, cached := range s.cache.Snapshot() {
+		if !recorded[cached.ServiceID] {
+			s.cache.Delete(cached.ServiceID)
+			s.gauges.endpointsChanged(cached.ServiceID)
+		}
 	}
 	if err := snap.Range([]byte("local_instances/"), func(_, value []byte) error {
 		var li types.LocalInstances
@@ -626,7 +643,7 @@ func (s *Subsystem) applyEndpointsMutation(m orderedlog.Mutation) {
 	switch m.Kind {
 	case orderedlog.MutationDelete:
 		s.cache.Delete(m.Name)
-		s.metrics.observeEndpointSet(m.Name, 0)
+		s.gauges.endpointsChanged(m.Name)
 		s.log.Debug("endpoints deleted", log.Str("service_id", m.Name))
 	case orderedlog.MutationPut:
 		se, err := endpoints.DecodePayload(m)
@@ -635,7 +652,7 @@ func (s *Subsystem) applyEndpointsMutation(m orderedlog.Mutation) {
 			return
 		}
 		s.cache.Set(se.ServiceID, se.Endpoints)
-		s.metrics.observeEndpointSet(se.ServiceID, len(se.Endpoints))
+		s.gauges.endpointsChanged(se.ServiceID)
 		s.log.Debug("endpoints updated",
 			log.Str("service_id", se.ServiceID),
 			log.Int("count", len(se.Endpoints)),

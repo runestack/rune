@@ -205,6 +205,13 @@ func (c *Controller) SetEndpointPublisher(publisher EndpointPublisher, nodeID st
 	c.epBinding.Store(&endpointBinding{publisher: publisher, nodeID: nodeID})
 }
 
+// BindsVolumes reports whether this controller binds the volumes its
+// instances mount; without a node identity it leaves them unbound.
+func (c *Controller) BindsVolumes() bool {
+	_, nodeID := c.endpointBinding()
+	return nodeID != ""
+}
+
 // SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)
 // into the controller. LATE-BOUND: runed seeds a not-ready stub at
 // construction and swaps the real subsystem in on a live controller
@@ -213,6 +220,12 @@ func (c *Controller) SetEndpointPublisher(publisher EndpointPublisher, nodeID st
 // behaviour, correct only for in-tree local / local-host drivers).
 func (c *Controller) SetMountResolver(resolver MountResolver) {
 	c.mountRes.Store(&mountResolverBox{r: resolver})
+}
+
+// EmitInstanceEvent records an instance-scoped event on behalf of another
+// controller. Best-effort and nil-safe.
+func (c *Controller) EmitInstanceEvent(level types.EventLevel, instance *types.Instance, reason, message string) {
+	c.emit(level, instance, reason, message)
 }
 
 // emit records one event for the instance. Fire-and-forget — emission

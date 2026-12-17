@@ -10,7 +10,7 @@ set -eu
 REPO="runestack/rune"
 RUNE_VERSION=""
 FROM_SOURCE=false
-BRANCH="master"
+BRANCH="dev"
 INSTALL_DIR="/usr/local/bin"
 FORCE=true
 
@@ -43,7 +43,7 @@ Usage: $0 [--version vX.Y.Z | --from-source] [--branch NAME] [--install-dir PATH
 Options:
   --version vX.Y.Z   Install from GitHub release tag (preferred)
   --from-source      Build from source if no release is specified
-  --branch NAME      Git branch to clone when building from source (default: master)
+  --branch NAME      Git branch to clone when building from source (default: dev)
   --install-dir PATH Install directory (default: /usr/local/bin)
   --force            Force overwrite if binary exists
   -h, --help         Show help
@@ -98,16 +98,14 @@ install_from_release() {
   log "Downloading $asset (${RUNE_VERSION})"
   curl -fsSL -o "$tmp/$asset" "$url" || { rm -rf "$tmp"; die "download failed: $url"; }
 
-  # Verify against the release checksums.txt. Best-effort: skipped only when no
-  # sha256 tool is present or the asset's line is absent; a real mismatch aborts.
-  if curl -fsSL -o "$tmp/checksums.txt" "https://github.com/${REPO}/releases/download/${RUNE_VERSION}/checksums.txt" 2>/dev/null; then
-    have=$(sha256 "$tmp/$asset")
-    want=$(grep "$asset" "$tmp/checksums.txt" | awk '{print $1}' | head -1)
-    if [ -n "$have" ] && [ -n "$want" ]; then
-      [ "$have" = "$want" ] || { rm -rf "$tmp"; die "checksum mismatch for $asset (expected $want, got $have)"; }
-      log "checksum verified"
-    fi
-  fi
+  curl -fsSL -o "$tmp/checksums.txt" "https://github.com/${REPO}/releases/download/${RUNE_VERSION}/checksums.txt" ||
+    { rm -rf "$tmp"; die "could not download checksums.txt for ${RUNE_VERSION}, so $asset can't be verified"; }
+  have=$(sha256 "$tmp/$asset")
+  want=$(grep "$asset" "$tmp/checksums.txt" | awk '{print $1}' | head -1)
+  [ -n "$have" ] || { rm -rf "$tmp"; die "sha256sum or shasum is needed to verify the download"; }
+  [ -n "$want" ] || { rm -rf "$tmp"; die "checksums.txt for ${RUNE_VERSION} does not list $asset"; }
+  [ "$have" = "$want" ] || { rm -rf "$tmp"; die "checksum mismatch for $asset (expected $want, got $have)"; }
+  log "checksum verified"
 
   tar -C "$tmp" -xzf "$tmp/$asset" rune
   install -m 0755 "$tmp/rune" "$INSTALL_DIR/rune" 2>/dev/null || { cp "$tmp/rune" "$INSTALL_DIR/rune"; chmod 0755 "$INSTALL_DIR/rune"; }
@@ -120,6 +118,10 @@ install_from_source() {
     install_dev_tools
   fi
 
+  # sudo's PATH usually leaves out /usr/local/go, so look before installing.
+  if ! command -v go >/dev/null 2>&1 && [ -x /usr/local/go/bin/go ]; then
+    export PATH="/usr/local/go/bin:$PATH"
+  fi
   if ! command -v go >/dev/null 2>&1; then
     install_go
   fi
@@ -181,7 +183,7 @@ install_go() {
   
   # Extract to /usr/local
   if [ "$(id -u)" -eq 0 ]; then
-    rm -rf /usr/local/go && tar -C /usr/local -xzf "$tmp/go.tgz"
+    tar -C /usr/local -xzf "$tmp/go.tgz"
   else
     die "Go installation requires root privileges. Please install Go ${version}+ manually or run with sudo"
   fi

@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -182,7 +183,7 @@ func (s *StorageClassService) DeleteStorageClass(ctx context.Context, req *gener
 		}
 	}
 	if err := s.repo.Delete(ctx, req.Name); err != nil {
-		if store.IsNotFoundError(err) {
+		if errors.Is(err, store.ErrNotFound) {
 			return nil, status.Errorf(codes.NotFound, "storage class not found: %s", req.Name)
 		}
 		return nil, status.Errorf(codes.Internal, "delete: %v", err)
