@@ -50,7 +50,10 @@ func upgradeEvent(res *upgrade.Result) (types.EventLevel, string, string) {
 	case "noop":
 		reason = "UpgradeSkipped"
 	}
-	msg := "Server upgrade " + res.Outcome + ": " + res.FromVersion + " -> " + res.ToVersion
+	msg := "Server upgrade " + res.Outcome
+	if res.ToVersion != "" {
+		msg += ": " + res.FromVersion + " -> " + res.ToVersion
+	}
 	if res.Reason != "" {
 		msg += " (" + res.Reason + ")"
 	}

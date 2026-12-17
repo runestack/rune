@@ -41,6 +41,8 @@ type Applier struct {
 	readUnit   func() (LiveUnit, error)
 	serviceUID func() (uint32, error)
 	healthy    func(ctx context.Context, address func() (string, error), version string, requireReady bool, budget time.Duration) error
+
+	cutShort bool // the run before this one was killed
 }
 
 // NewApplier returns the applier for a staging directory.
@@ -124,6 +126,15 @@ func (a *Applier) Resume(ctx context.Context) error {
 		return record("failed", "", "", err)
 	}
 	defer os.RemoveAll(workDir())
+	if p == nil && a.cutShort {
+		if _, err := os.Lstat(filepath.Join(a.StagingDir, readyName)); err == nil {
+			return nil // systemd starts it again
+		}
+		if _, _, err := ReadResult(); err == nil {
+			return nil // it was killed when all was done
+		}
+		return record("failed", "", "", errors.New("the upgrade was cut short before anything was replaced; nothing changed"))
+	}
 	if p == nil {
 		return nil
 	}
@@ -142,12 +153,18 @@ func (a *Applier) begin() (*pending, error) {
 	if err := lockState(); err != nil {
 		return nil, err
 	}
+	// Only now: until it has the lock, another run may be using the directory.
+	// Each removes it at its end, unless it is killed.
+	_, err := os.Lstat(workDir())
+	a.cutShort = err == nil
 	if err := os.RemoveAll(workDir()); err != nil {
 		return nil, err
 	}
 	if err := os.Mkdir(workDir(), 0o700); err != nil {
 		return nil, err
 	}
+	// Space for a rollback to write its record in, if the disk is full by then.
+	_ = os.WriteFile(filepath.Join(workDir(), reserveName), make([]byte, 1<<20), 0o600)
 	return readPending()
 }
 
@@ -261,6 +278,7 @@ func (a *Applier) replace(p *pending) error {
 	if err := copySynced(p.newRuned, p.Runed, 0o755); err != nil {
 		return err
 	}
+	emptyWorkDir() // the new server may need the space
 	logf("installed the %s binaries in %s", p.To, filepath.Dir(p.Runed))
 	if p.HasApplier {
 		newTemplate, err := printUnit(p.unit)
@@ -314,6 +332,7 @@ func (a *Applier) updateApplier(p *pending) error {
 func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
 	logf("❌ %v", cause)
 	logf("rolling back to %s", p.from())
+	_ = os.RemoveAll(workDir()) // the space is needed now
 	// So that a resume goes on with this, and doesn't take files that are partly
 	// old again for the new release.
 	p.Cause = cause.Error()
@@ -428,7 +447,8 @@ func (a *Applier) consume() (*Manifest, string, error) {
 
 func unlinkStaged(dirfd int) {
 	// By the open descriptor, not by path, and whatever rune made of them: a
-	// directory called `ready` would start the applier for ever.
+	// directory called `ready` would start the applier for ever. What is in a
+	// directory is none of the applier's business, so that is only renamed.
 	root, err := os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", dirfd))
 	if err != nil {
 		logf("⚠️  %v", err)
@@ -436,7 +456,11 @@ func unlinkStaged(dirfd int) {
 	}
 	defer root.Close()
 	for _, name := range []string{readyName, manifestName, tarballName} {
-		if err := root.RemoveAll(name); err != nil {
+		err := root.Remove(name)
+		if err == nil || os.IsNotExist(err) {
+			continue
+		}
+		if err := root.Rename(name, fmt.Sprintf("%s.%d", name, time.Now().UnixNano())); err != nil {
 			logf("⚠️  %v", err)
 		}
 	}

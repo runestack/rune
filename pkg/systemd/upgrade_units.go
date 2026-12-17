@@ -16,6 +16,8 @@ type UpgradeUnitOptions struct {
 	ApplierPath string
 	// PendingPath is the applier's record of an upgrade it hasn't finished.
 	PendingPath string
+	// WorkDir exists only while the applier runs, or if it was killed.
+	WorkDir string
 }
 
 // unitSafePath is what fits in a unit file without quoting or escaping.
@@ -28,12 +30,12 @@ var unitSafePath = regexp.MustCompile(`^/[A-Za-z0-9._/@:+-]*$`)
 //   - runed-upgrade-resume.service finishes or undoes one that was cut short,
 //     at boot or right after the applier died
 func RenderUpgradeUnits(o UpgradeUnitOptions) (map[string]string, error) {
-	for _, p := range []string{o.StagingDir, o.ApplierPath, o.PendingPath} {
+	for _, p := range []string{o.StagingDir, o.ApplierPath, o.PendingPath, o.WorkDir} {
 		if !unitSafePath.MatchString(p) {
 			return nil, fmt.Errorf("systemd: %q can't be used in an upgrade unit", p)
 		}
 	}
-	r := strings.NewReplacer("{{staging}}", o.StagingDir, "{{applier}}", o.ApplierPath, "{{pending}}", o.PendingPath)
+	r := strings.NewReplacer("{{staging}}", o.StagingDir, "{{applier}}", o.ApplierPath, "{{pending}}", o.PendingPath, "{{work}}", o.WorkDir)
 	return map[string]string{
 		"runed-upgrade.path":           r.Replace(upgradePathTemplate),
 		"runed-upgrade.service":        r.Replace(upgradeServiceTemplate),
@@ -74,7 +76,9 @@ ExecStart={{applier}} --staging {{staging}}
 const upgradeResumeTemplate = `[Unit]
 Description=Finish or undo an interrupted Rune server upgrade
 After=runed.service
-ConditionPathExists={{pending}}
+# Either of the two.
+ConditionPathExists=|{{pending}}
+ConditionPathExists=|{{work}}
 
 [Service]
 Type=oneshot

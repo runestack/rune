@@ -107,6 +107,7 @@ type fakeServer struct {
 	version, event string
 	ready          *bool
 	down           bool
+	events         []*generated.Event // instead of event
 }
 
 func (f *fakeServer) start(t *testing.T) (api *client.Client, stop func()) {
@@ -133,6 +134,9 @@ func (f *fakeServer) GetServerVersion(context.Context, *generated.GetServerVersi
 }
 
 func (f *fakeServer) ListEvents(context.Context, *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
+	if f.events != nil {
+		return &generated.ListEventsResponse{Events: f.events}, nil
+	}
 	if f.event == "" {
 		return &generated.ListEventsResponse{}, nil
 	}
@@ -190,5 +194,40 @@ func TestLaterOf(t *testing.T) {
 		if got := laterOf(at(c[0]), at(c[1]), at(c[2])); !got.Equal(at(c[3])) {
 			t.Errorf("%v: got %s", c, got.Sub(now))
 		}
+	}
+}
+
+// A server that answers as the target may still go back to the old version.
+func TestCheckDecided(t *testing.T) {
+	const target = "v0.0.1-dev.151"
+	yes, no := true, false
+	event := func(seq int64, reason, version string, ago time.Duration) *generated.Event {
+		return &generated.Event{Seq: seq, Reason: reason, LastSeen: time.Now().Add(-ago).UTC().Format(time.RFC3339),
+			Message: "Server upgrade to " + version + " staged by admin; applying now"}
+	}
+	for _, c := range []struct {
+		name      string
+		ready     *bool
+		events    []*generated.Event // newest first, as the server sends them
+		undecided bool
+		err       string
+	}{
+		{"no upgrade", &yes, nil, false, ""},
+		{"a release that doesn't report ready", nil, nil, false, ""},
+		{"still starting", &no, nil, true, ""},
+		{"not decided yet", &yes, []*generated.Event{event(2, "UpgradeStaged", target, time.Minute)}, true, ""},
+		{"kept", &yes, []*generated.Event{event(3, "UpgradeApplied", target, time.Minute), event(2, "UpgradeStaged", target, 2*time.Minute)}, false, ""},
+		{"staged again after a failure", &yes, []*generated.Event{event(4, "UpgradeStaged", target, time.Minute), event(3, "UpgradeFailed", target, time.Hour)}, true, ""},
+		{"the outcome was lost", &yes, []*generated.Event{event(2, "UpgradeStaged", target, 48*time.Hour)}, false, ""},
+		{"on its way to another version", &yes, []*generated.Event{event(2, "UpgradeStaged", "v0.0.1-dev.152", time.Minute)}, false, "in progress"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			api, _ := (&fakeServer{events: c.events}).start(t)
+			p := upgradePlan{target: target, server: &generated.GetServerVersionResponse{Version: target, Ready: c.ready}}
+			err := p.checkDecided(api)
+			if p.undecided != c.undecided || (err == nil) != (c.err == "") || (err != nil && !strings.Contains(err.Error(), c.err)) {
+				t.Errorf("undecided %v, %v", p.undecided, err)
+			}
+		})
 	}
 }

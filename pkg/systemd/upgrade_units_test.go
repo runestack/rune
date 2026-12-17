@@ -10,6 +10,7 @@ func TestRenderUpgradeUnits(t *testing.T) {
 		StagingDir:  "/srv/rune/upgrade",
 		ApplierPath: "/usr/local/lib/rune/apply-upgrade",
 		PendingPath: "/var/lib/rune-upgrade/pending.json",
+		WorkDir:     "/var/lib/rune-upgrade/work",
 	}
 	units, err := RenderUpgradeUnits(o)
 	if err != nil {
@@ -24,7 +25,7 @@ func TestRenderUpgradeUnits(t *testing.T) {
 			"TimeoutStartSec=infinity", "ExecStart=/usr/local/lib/rune/apply-upgrade --staging /srv/rune/upgrade\n",
 		},
 		"runed-upgrade-resume.service": {
-			"ConditionPathExists=/var/lib/rune-upgrade/pending.json", "WantedBy=multi-user.target", "After=runed.service",
+			"ConditionPathExists=|/var/lib/rune-upgrade/pending.json\nConditionPathExists=|/var/lib/rune-upgrade/work\n", "WantedBy=multi-user.target", "After=runed.service",
 			"ExecStart=/usr/local/lib/rune/apply-upgrade --staging /srv/rune/upgrade --resume\n",
 		},
 	} {

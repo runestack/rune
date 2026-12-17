@@ -17,6 +17,18 @@ func workDir() string       { return filepath.Join(stateDir, "work") }
 func backupDir() string     { return filepath.Join(stateDir, "backup") }
 func runedUnitPath() string { return filepath.Join(unitDir, runedUnit) }
 
+const reserveName = "reserve"
+
+// emptyWorkDir leaves only the reserve.
+func emptyWorkDir() {
+	entries, _ := os.ReadDir(workDir())
+	for _, e := range entries {
+		if e.Name() != reserveName {
+			_ = os.RemoveAll(filepath.Join(workDir(), e.Name()))
+		}
+	}
+}
+
 // How far an upgrade got.
 const (
 	stepPrepared  = "prepared"  // backed up; nothing replaced yet
@@ -170,10 +182,29 @@ func (p *pending) restore() error {
 		now, err := SHA256File(k.Path)
 		old, berr := SHA256File(k.Backup)
 		if err != nil || berr != nil || now != old {
-			errs = append(errs, copySynced(k.Backup, k.Path, k.Mode))
+			errs = append(errs, k.putBack())
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// putBack copies the backup. If that fails, for instance on a full disk, the
+// backup itself becomes the file. Not the first choice: it would keep the SELinux
+// label of the directory it was in.
+func (k kept) putBack() error {
+	err := copySynced(k.Backup, k.Path, k.Mode)
+	if err == nil {
+		return nil
+	}
+	tmp := tempName(k.Path)
+	if lerr := os.Link(k.Backup, tmp); lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	if rerr := os.Rename(tmp, k.Path); rerr != nil {
+		_ = os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
+	return syncDir(filepath.Dir(k.Path))
 }
 
 // copySynced replaces dst with a copy of src that survives a power cut.

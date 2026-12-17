@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,7 +82,7 @@ func TestApplierMarkerInInstallers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(b), applierMarker) {
+		if !bytes.Contains(b, applierMarker) {
 			t.Errorf("%s searches for another marker", s)
 		}
 	}

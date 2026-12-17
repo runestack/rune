@@ -95,6 +95,10 @@ type upgradePlan struct {
 	doServer       bool // a server half will run
 	serverAtTarget bool
 	clientAtTarget bool
+	// undecided: the server already answers as target, but is still starting, or
+	// the host hasn't decided yet whether to keep it. since is when that began.
+	undecided bool
+	since     eventBaseline
 }
 
 func runUpgrade(ctx context.Context, opts *upgradeOptions, target string) error {
@@ -118,7 +122,7 @@ func runUpgrade(ctx context.Context, opts *upgradeOptions, target string) error 
 		defer api.Close()
 	}
 
-	plan, err := buildUpgradePlan(ctx, hc, opts, server, target)
+	plan, err := buildUpgradePlan(ctx, hc, api, opts, server, target)
 	if err != nil {
 		return err
 	}
@@ -132,25 +136,31 @@ func runUpgrade(ctx context.Context, opts *upgradeOptions, target string) error 
 	return executeUpgradePlan(ctx, hc, api, plan, opts)
 }
 
-func buildUpgradePlan(ctx context.Context, hc *http.Client, opts *upgradeOptions, server *generated.GetServerVersionResponse, target string) (*upgradePlan, error) {
+// newestRelease is the newest one whose assets are fully uploaded: release
+// creation and asset upload are not atomic, and GitHub's /releases/latest would
+// exclude prereleases (i.e. every current Rune release) entirely.
+func newestRelease(ctx context.Context, hc *http.Client, server *generated.GetServerVersionResponse) (string, error) {
+	if _, err := upgrade.ParseVersion(version.Version); err != nil && server == nil {
+		return "", fmt.Errorf("this CLI reports version %q (a from-source build), so \"newest\" has no baseline — pass an explicit version", version.Version)
+	}
+	required := []string{upgrade.CLIAsset(runtime.GOOS, runtime.GOARCH)}
+	if server != nil {
+		required = append(required, upgrade.ServerAsset(server.GetArch()))
+	}
+	newest, err := upgrade.ResolveNewest(ctx, hc, required...)
+	if err != nil {
+		return "", fmt.Errorf("resolving the newest release: %w", err)
+	}
+	return newest, nil
+}
+
+func buildUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, opts *upgradeOptions, server *generated.GetServerVersionResponse, target string) (*upgradePlan, error) {
 	clientVer := version.Version
 
-	// The newest release is the newest whose assets are fully uploaded —
-	// release creation and asset upload are not atomic, and GitHub's
-	// /releases/latest would exclude prereleases (i.e. every current Rune
-	// release) entirely.
 	if target == "" {
-		if _, err := upgrade.ParseVersion(clientVer); err != nil && server == nil {
-			return nil, fmt.Errorf("this CLI reports version %q (a from-source build), so \"newest\" has no baseline — pass an explicit version", clientVer)
-		}
-		required := []string{upgrade.CLIAsset(runtime.GOOS, runtime.GOARCH)}
-		if server != nil {
-			required = append(required, upgrade.ServerAsset(server.GetArch()))
-		}
 		var err error
-		target, err = upgrade.ResolveNewest(ctx, hc, required...)
-		if err != nil {
-			return nil, fmt.Errorf("resolving the newest release: %w", err)
+		if target, err = newestRelease(ctx, hc, server); err != nil {
+			return nil, err
 		}
 	}
 	if _, err := upgrade.ParseVersion(target); err != nil {
@@ -176,10 +186,31 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, opts *upgradeOptions
 	}
 	fmt.Printf("Target  %s\n\n", target)
 
-	if (!plan.doServer || plan.serverAtTarget) && (plan.clientAtTarget || opts.serverOnly) {
+	if plan.doServer && plan.serverAtTarget {
+		if err := plan.checkDecided(api); err != nil {
+			return nil, err
+		}
+	}
+	if (!plan.doServer || plan.serverAtTarget) && !plan.undecided && (plan.clientAtTarget || opts.serverOnly) {
 		return nil, nil // nothing to do
 	}
 	return plan, nil
+}
+
+// checkDecided finds out whether a server that already answers as the target is
+// there to stay.
+func (p *upgradePlan) checkDecided(api *client.Client) error {
+	staged, age := unfinishedUpgrade(listEvents(api, 1000))
+	switch {
+	case staged == nil || age > 24*time.Hour:
+		p.undecided = p.server.Ready != nil && !p.server.GetReady()
+		p.since = eventSeqBaseline(api)
+	case strings.Contains(staged.GetMessage(), "upgrade to "+p.target+" "):
+		p.undecided, p.since = true, baselineOf(staged)
+	case age < upgradeWatchLimit:
+		return errors.New("another upgrade is in progress on the server; wait for it, then retry")
+	}
+	return nil
 }
 
 func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
@@ -195,7 +226,7 @@ func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
 		fmt.Println("Container instances keep running; process-mode services restart with it.")
 		fmt.Println()
 	}
-	if opts.yes {
+	if opts.yes || (!doClient && !doServer) {
 		return nil
 	}
 	what := "client"
@@ -221,6 +252,11 @@ func warnDowngrade(what, from, target string) {
 func executeUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, plan *upgradePlan, opts *upgradeOptions) error {
 	skipped := ""
 	switch {
+	case plan.undecided:
+		fmt.Printf("  server: answers as %s, but that isn't final yet; waiting\n", plan.target)
+		if err := watchServerUpgrade(ctx, api, "", plan.target, plan.since); err != nil {
+			return err
+		}
 	case plan.doServer && plan.serverAtTarget:
 		fmt.Printf("  server: already at %s\n", plan.target)
 	case plan.doServer:
@@ -363,14 +399,57 @@ func classifyStageError(err error, target string) (skipped string, hard error) {
 // staging, so the watch can tell this attempt's outcome from a previous one
 // without comparing a server timestamp to the local clock.
 func eventSeqBaseline(api *client.Client) eventBaseline {
-	ec := generated.NewEventServiceClient(api.Conn())
+	if newest := listEvents(api, 1); len(newest) > 0 {
+		return baselineOf(newest[0])
+	}
+	return eventBaseline{}
+}
+
+// listEvents returns the server's newest events, or none if it can't.
+func listEvents(api *client.Client, limit int32) []*generated.Event {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	resp, err := ec.ListEvents(ctx, &generated.ListEventsRequest{Limit: 1})
-	if err != nil || len(resp.GetEvents()) == 0 {
-		return eventBaseline{}
+	resp, err := generated.NewEventServiceClient(api.Conn()).ListEvents(ctx, &generated.ListEventsRequest{Limit: limit})
+	if err != nil {
+		return nil
 	}
-	return eventBaseline{seq: resp.GetEvents()[0].GetSeq(), lastSeen: resp.GetEvents()[0].GetLastSeen()}
+	return resp.GetEvents()
+}
+
+func baselineOf(e *generated.Event) eventBaseline {
+	return eventBaseline{seq: e.GetSeq(), lastSeen: e.GetLastSeen()}
+}
+
+// unfinishedUpgrade returns the event of the last upgrade that was staged, if no
+// outcome followed it. An old one is most likely over, and its outcome was lost.
+func unfinishedUpgrade(events []*generated.Event) (*generated.Event, time.Duration) {
+	var staged *generated.Event
+	for _, e := range events {
+		if e.GetReason() == "UpgradeStaged" && (staged == nil || e.GetLastSeen() > staged.GetLastSeen()) {
+			staged = e
+		}
+	}
+	if staged == nil {
+		return nil, 0
+	}
+	for _, e := range events {
+		if isUpgradeOutcome(e) && baselineOf(staged).newerThan(e.GetSeq(), e.GetLastSeen()) {
+			return nil, 0
+		}
+	}
+	at, err := time.Parse(time.RFC3339, staged.GetLastSeen())
+	if err != nil {
+		return nil, 0
+	}
+	return staged, time.Since(at)
+}
+
+func isUpgradeOutcome(e *generated.Event) bool {
+	switch e.GetReason() {
+	case eventApplied, eventApplied + "WithNote", "UpgradeRolledBack", "UpgradeFailed", "UpgradeSkipped":
+		return true
+	}
+	return false
 }
 
 // eventBaseline is the newest event before staging, by both of the server's
@@ -511,6 +590,9 @@ func (w *serverWatch) sawTarget() {
 }
 
 func (w *serverWatch) diagnosis(event string) error {
+	if w.from == "" && w.version != w.target {
+		w.from = w.version // joined late, when the new version answered already
+	}
 	return watchTimeoutDiagnosis(currentContextName(), w.from, w.target, w.version, w.ready, event)
 }
 
@@ -561,21 +643,10 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 // moment on the box — every instance reconcile emits — and the outcome
 // must not be crowded out by them.
 func latestTerminalUpgradeEvent(api *client.Client, since eventBaseline) string {
-	ec := generated.NewEventServiceClient(api.Conn())
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	resp, err := ec.ListEvents(ctx, &generated.ListEventsRequest{Limit: 50})
-	if err != nil {
-		return ""
-	}
-	for _, e := range resp.GetEvents() {
-		switch e.GetReason() {
-		case eventApplied, eventApplied + "WithNote", "UpgradeRolledBack", "UpgradeFailed", "UpgradeSkipped":
-			// Skip a previous attempt's outcome; see eventBaseline for why
-			// sequence alone is not enough.
-			if !since.newerThan(e.GetSeq(), e.GetLastSeen()) {
-				continue
-			}
+	for _, e := range listEvents(api, 50) {
+		// Not a previous attempt's outcome; see eventBaseline for why sequence
+		// alone is not enough.
+		if isUpgradeOutcome(e) && since.newerThan(e.GetSeq(), e.GetLastSeen()) {
 			return upgrade.SanitizeServerDetail(e.GetReason() + ": " + e.GetMessage())
 		}
 	}

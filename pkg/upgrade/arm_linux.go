@@ -33,7 +33,7 @@ func InstallApplier() error {
 		return err
 	}
 	units, err := systemd.RenderUpgradeUnits(systemd.UpgradeUnitOptions{
-		StagingDir: stagingDir, ApplierPath: ApplierPath, PendingPath: pendingPath(),
+		StagingDir: stagingDir, ApplierPath: ApplierPath, PendingPath: pendingPath(), WorkDir: workDir(),
 	})
 	if err != nil {
 		return err

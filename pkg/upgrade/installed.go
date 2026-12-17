@@ -15,7 +15,10 @@ import (
 // them would leave `rune upgrade` staging upgrades that nothing applies.
 //
 // It must never change. The shell installers search for the same bytes.
-const applierMarker = "rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b"
+//
+// A variable, not a constant: on amd64 the compiler would spread a constant over
+// several instructions, and nothing could find it.
+var applierMarker = []byte("rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b")
 
 // HasApplier reports whether the runed binary at path can apply upgrades.
 func HasApplier(path string) (bool, error) {
@@ -30,7 +33,7 @@ func HasApplier(path string) (bool, error) {
 	kept := 0
 	for {
 		n, err := io.ReadFull(f, buf[kept:])
-		if bytes.Contains(buf[:kept+n], []byte(applierMarker)) {
+		if bytes.Contains(buf[:kept+n], applierMarker) {
 			return true, nil
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
