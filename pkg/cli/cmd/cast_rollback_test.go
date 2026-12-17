@@ -2,6 +2,9 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -9,6 +12,7 @@ import (
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 )
 
@@ -318,4 +322,65 @@ func TestApproveRollback(t *testing.T) {
 	require.NoError(t, approveRollback(&out, "app", "default", update, nil, &castOptions{}))
 
 	require.ErrorContains(t, approveRollback(&out, "app", "default", &client.Plan{}, nil, &castOptions{yes: true}), "--adopt")
+}
+
+func TestApproveRollback_DryRunOnlyShowsThePlan(t *testing.T) {
+	var out bytes.Buffer
+	plan := &client.Plan{Changes: []client.PlannedChange{{Action: "prune", ResourceType: "volume", Name: "data"}}}
+	require.NoError(t, approveRollback(&out, "app", "default", plan, []string{"a note"}, &castOptions{dryRun: true}))
+	require.Contains(t, out.String(), "volume/data")
+	require.Contains(t, out.String(), "a note")
+	require.Contains(t, out.String(), "nothing was rolled back")
+}
+
+func TestValuesUnreadable(t *testing.T) {
+	denied := valuesUnreadable(fmt.Errorf("%w: no", client.ErrPermissionDenied))
+	require.ErrorContains(t, denied, "releases:reveal")
+	require.ErrorContains(t, denied, "cast the old version again")
+
+	other := valuesUnreadable(errors.New("service unavailable"))
+	require.ErrorContains(t, other, "service unavailable")
+	require.NotContains(t, other.Error(), "releases:reveal")
+}
+
+func TestRenderRevision_LeavesOutTheRenderedText(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(root+"/casts", 0o755))
+	require.NoError(t, os.WriteFile(root+"/runeset.yaml", []byte("name: app\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(root+"/casts/web.yaml", []byte("service:\n  name: web\n  image: i\n  scale: rndrd\n"), 0o600))
+	archive := t.TempDir() + "/app.runeset.tgz"
+	require.NoError(t, tarGzDir(root, archive))
+
+	opts := &castOptions{releaseName: "app"}
+	opts.namespace = "default"
+	rc, err := resolvePackageArchive(archive, opts)
+	require.NoError(t, err)
+	defer rc.cleanup()
+	_, err = renderRunesetValues(rc, opts, map[string]interface{}{})
+	require.ErrorContains(t, err, "rndrd", "otherwise this checks nothing")
+
+	rec := &types.Release{RenderedDigest: "d", Source: types.ReleaseSource{Type: types.RunesetSourceTypePackageArchive, Location: archive}}
+	_, cleanup, err := renderRevision(nil, releaseRevision{number: 1, final: rec, intent: rec}, opts)
+	defer cleanup()
+	require.ErrorContains(t, err, "no longer renders")
+	require.NotContains(t, err.Error(), "rndrd")
+}
+
+func TestReleaseCommands_LookWhereCastPutsTheRelease(t *testing.T) {
+	const key = "contexts.default.defaultNamespace"
+	old := viper.Get(key)
+	defer viper.Set(key, old)
+
+	for _, cmd := range newReleaseCmd().Commands() {
+		for _, tc := range []struct{ context, flag, want string }{
+			{"", "", "default"}, {"prod", "", "prod"}, {"prod", "dev", "dev"}, {"", "dev", "dev"},
+		} {
+			viper.Set(key, tc.context)
+			require.NoError(t, cmd.Flags().Set("namespace", tc.flag))
+			require.NotNil(t, cmd.PreRun, cmd.Name())
+			cmd.PreRun(cmd, nil)
+			require.Equal(t, tc.want, cmd.Flag("namespace").Value.String(), cmd.Name())
+			require.Equal(t, tc.want, releaseNamespace(tc.flag))
+		}
+	}
 }

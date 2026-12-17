@@ -50,7 +50,7 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 		defer cleanup()
 	}
 	if err != nil {
-		return fmt.Errorf("cannot roll back %s/%s to revision %d, nothing was changed: %w", namespace, name, target.number, err)
+		return rollbackRefused(namespace, name, target.number, err)
 	}
 	if err := rendered.lint(); err != nil {
 		return err
@@ -60,7 +60,8 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 		return err
 	}
 	if err := rendered.resolveSecretTemplates(api); err != nil {
-		return err
+		return rollbackRefused(namespace, name, target.number, fmt.Errorf("%w.\nMake sure that secret exists with that key, "+
+			"and that you have the secrets:reveal permission for it, then roll back again", err))
 	}
 
 	spec := rendered.toReleaseSpec(name, target.final.Source, &rollbackOpts)
@@ -74,7 +75,7 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	if plan.Revision != 0 && plan.Revision != current.Revision {
 		return rollbackOvertaken(errors.New("the release has changed since this started"), target.number)
 	}
-	if err := approveRollback(os.Stdout, name, namespace, plan, notes, &rollbackOpts); err != nil {
+	if err := approveRollback(os.Stdout, name, namespace, plan, notes, &rollbackOpts); err != nil || opts.dryRun {
 		return err
 	}
 
@@ -105,6 +106,10 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 		format.Success("✓"), namespace, name, target.number, rel.Revision)
 	printPlanNotes(os.Stdout, plan)
 	return nil
+}
+
+func rollbackRefused(namespace, name string, revision int, why error) error {
+	return fmt.Errorf("cannot roll back %s/%s to revision %d, nothing was changed: %w", namespace, name, revision, why)
 }
 
 // rollbackOvertaken names the revision, since the default may be another one now.
@@ -178,12 +183,17 @@ func outsideRefs(release map[secretKey]*types.Secret, s *types.Secret, seen map[
 }
 
 // approveRollback shows the plan and returns an error unless it may be applied.
+// For a dry run, showing it is all.
 func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, notes []string, opts *castOptions) error {
 	renderPlanBlock(w, name, namespace, 0, plan)
 	for _, note := range notes {
 		fmt.Fprintf(w, "\n%s\n", note)
 	}
 	fmt.Fprintln(w)
+	if opts.dryRun {
+		fmt.Fprintln(w, format.Dim("dry-run: nothing was rolled back. Run it again without --dry-run to do it."))
+		return nil
+	}
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
 	}
@@ -380,8 +390,7 @@ func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOp
 	if rev.final.HasValues {
 		recorded, err := rcl.RevealValues(opts.namespace, opts.releaseName, rev.number)
 		if err != nil {
-			return nil, rc.cleanup, fmt.Errorf("reading its recorded values requires the releases:reveal "+
-				"permission (they may contain secrets): %w", err)
+			return nil, rc.cleanup, valuesUnreadable(err)
 		}
 		if recorded != nil {
 			values = recorded
@@ -389,7 +398,9 @@ func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOp
 	}
 	rendered, err := renderRunesetValues(rc, opts, values)
 	if err != nil {
-		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer renders: %v", rev.final.Source.Location, err))
+		// The error is left out because it can quote the rendered text.
+		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer renders with the revision's stored values. "+
+			"It has probably changed since", rev.final.Source.Location))
 	}
 	if !rendered.matches(rev.intent) {
 		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer gives what the revision deployed. "+
@@ -397,6 +408,13 @@ func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOp
 			"stored exactly, such as a date", rev.final.Source.Location))
 	}
 	return rendered, rc.cleanup, nil
+}
+
+func valuesUnreadable(err error) error {
+	if errors.Is(err, client.ErrPermissionDenied) {
+		return recastInstead("you need the releases:reveal permission to read the revision's stored values, as they can hold secrets")
+	}
+	return fmt.Errorf("reading the revision's stored values: %w", err)
 }
 
 // matches reports whether r is what rel set out to deploy. The digest covers
