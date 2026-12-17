@@ -170,7 +170,7 @@ func orphanMayRun(service *types.Service, data *ServiceInstanceData, name string
 }
 
 func (r *Reconciler) logWaiting(service *types.Service, instance string) {
-	r.logger.Warn("Not creating an instance yet: the old container may still be running, with the same volume",
+	r.logger.Info("Not creating an instance yet: the old container may still be running, with the same volume",
 		log.Str("service", service.Name),
 		log.Str("instance", instance))
 }

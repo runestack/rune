@@ -69,11 +69,12 @@ func (c *Controller) restartsOf(ctx context.Context, service *types.Service, nam
 	all = slices.DeleteFunc(all, func(inst types.Instance) bool {
 		return inst.ServiceID != service.ID || inst.Name != name
 	})
-	for _, inst := range Restarted(all, time.Now()) {
-		if inst.Metadata == nil {
-			return 1
-		}
-		return inst.Metadata.RestartCount + 1
+	waiting := Restarted(all, time.Now())
+	switch {
+	case len(waiting) == 0:
+		return 0
+	case waiting[0].Metadata == nil:
+		return 1
 	}
-	return 0
+	return waiting[0].Metadata.RestartCount + 1
 }
