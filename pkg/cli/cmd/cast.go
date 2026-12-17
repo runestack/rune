@@ -78,13 +78,7 @@ func newCastCmd() *cobra.Command {
 		Args:         cobra.MinimumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// Resolve the release's home namespace: --namespace flag, else the
-			// current context's defaultNamespace (from config), else "default".
-			// A release record requires a namespace, so this must never be empty.
-			opts.namespace = effectiveCmdNS(opts.namespace)
-			if opts.namespace == "" {
-				opts.namespace = "default"
-			}
+			opts.namespace = releaseNamespace(opts.namespace)
 			return runCast(cmd.Context(), args, opts)
 		},
 	}

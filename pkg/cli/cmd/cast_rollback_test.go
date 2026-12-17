@@ -2,6 +2,9 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -9,6 +12,7 @@ import (
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 )
 
@@ -324,14 +328,85 @@ func TestApproveRollback(t *testing.T) {
 	var out bytes.Buffer
 
 	// go test gives no terminal, as in CI.
-	err := approveRollback(&out, "app", "default", prune, []string{"a note"}, &castOptions{})
+	err := approveRollback(&out, "app", "default", prune, []string{"a note"}, &castOptions{}, false)
 	require.ErrorContains(t, err, "--yes")
 	require.Contains(t, out.String(), "volume/data")
 	require.Contains(t, out.String(), "a note")
-	require.NoError(t, approveRollback(&out, "app", "default", prune, nil, &castOptions{yes: true}))
+	require.NoError(t, approveRollback(&out, "app", "default", prune, nil, &castOptions{yes: true}, false))
 
 	update := &client.Plan{Applyable: true, Changes: prune.Changes[:1]}
-	require.NoError(t, approveRollback(&out, "app", "default", update, nil, &castOptions{}))
+	require.NoError(t, approveRollback(&out, "app", "default", update, nil, &castOptions{}, false))
 
-	require.ErrorContains(t, approveRollback(&out, "app", "default", &client.Plan{}, nil, &castOptions{yes: true}), "--adopt")
+	require.ErrorContains(t, approveRollback(&out, "app", "default", &client.Plan{}, nil, &castOptions{yes: true}, false), "--adopt")
+}
+
+func TestApproveRollback_DryRunShowsThePlanAndDoesNotAsk(t *testing.T) {
+	var out bytes.Buffer
+	plan := &client.Plan{Applyable: true, Changes: []client.PlannedChange{{Action: "prune", ResourceType: "volume", Name: "data"}}}
+	require.NoError(t, approveRollback(&out, "app", "default", plan, []string{"a note"}, &castOptions{}, true))
+	require.Contains(t, out.String(), "volume/data")
+	require.Contains(t, out.String(), "a note")
+
+	plan.Applyable = false
+	require.ErrorContains(t, approveRollback(&out, "app", "default", plan, nil, &castOptions{}, true), "with --adopt",
+		"a dry run fails where the rollback would")
+}
+
+func TestSecretUnreadable(t *testing.T) {
+	require.ErrorContains(t, secretUnreadable(fmt.Errorf("secret %w: a/b", client.ErrNotFound)), "Create it")
+	require.ErrorContains(t, secretUnreadable(fmt.Errorf("%w: no", client.ErrPermissionDenied)), "secrets:reveal")
+	other := errors.New("service unavailable")
+	require.Equal(t, other, secretUnreadable(other))
+}
+
+func TestValuesUnreadable(t *testing.T) {
+	denied := valuesUnreadable(fmt.Errorf("%w: no", client.ErrPermissionDenied))
+	require.ErrorContains(t, denied, "releases:reveal")
+	require.ErrorContains(t, denied, "cast the old version again")
+
+	other := valuesUnreadable(errors.New("service unavailable"))
+	require.ErrorContains(t, other, "service unavailable")
+	require.NotContains(t, other.Error(), "releases:reveal")
+}
+
+func TestRenderRevision_LeavesOutTheRenderedText(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(root+"/casts", 0o755))
+	require.NoError(t, os.WriteFile(root+"/runeset.yaml", []byte("name: app\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(root+"/casts/web.yaml", []byte("service:\n  name: web\n  image: i\n  scale: rndrd\n"), 0o600))
+	archive := t.TempDir() + "/app.runeset.tgz"
+	require.NoError(t, tarGzDir(root, archive))
+
+	opts := &castOptions{releaseName: "app"}
+	opts.namespace = "default"
+	rc, err := resolvePackageArchive(archive, opts)
+	require.NoError(t, err)
+	defer rc.cleanup()
+	_, err = renderRunesetValues(rc, opts, map[string]interface{}{})
+	require.ErrorContains(t, err, "rndrd", "otherwise this checks nothing")
+
+	rec := &types.Release{RenderedDigest: "d", Source: types.ReleaseSource{Type: types.RunesetSourceTypePackageArchive, Location: archive}}
+	_, cleanup, err := renderRevision(nil, releaseRevision{number: 1, final: rec, intent: rec}, opts)
+	defer cleanup()
+	require.ErrorContains(t, err, "no longer renders")
+	require.NotContains(t, err.Error(), "rndrd")
+}
+
+func TestReleaseCommands_LookWhereCastPutsTheRelease(t *testing.T) {
+	const key = "contexts.default.defaultNamespace"
+	old := viper.Get(key)
+	defer viper.Set(key, old)
+
+	for _, cmd := range newReleaseCmd().Commands() {
+		for _, tc := range []struct{ context, flag, want string }{
+			{"", "", "default"}, {"prod", "", "prod"}, {"prod", "dev", "dev"}, {"", "dev", "dev"},
+		} {
+			viper.Set(key, tc.context)
+			require.NoError(t, cmd.Flags().Set("namespace", tc.flag))
+			require.NotNil(t, cmd.PreRun, cmd.Name())
+			cmd.PreRun(cmd, nil)
+			require.Equal(t, tc.want, cmd.Flag("namespace").Value.String(), cmd.Name())
+			require.Equal(t, tc.want, releaseNamespace(tc.flag))
+		}
+	}
 }

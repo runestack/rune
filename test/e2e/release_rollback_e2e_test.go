@@ -199,9 +199,18 @@ func rollbackAfterFailedAtomic(c rollbackCase) {
 }
 
 func rollbackAsksBeforePruning(c rollbackCase) {
-	c.cast(c.pkg("one", "one"))
+	c.cast(c.pkg("one", "one", "configmap:\n  name: mode\n  data:\n    - key: mode\n      value: \"{{ context:mode }}\"\n"))
 	c.cast(c.pkg("two", "two", rollbackDB))
 	c.refused("requires confirmation")
+
+	before := c.history()
+	out := c.cli.MustRun(c.T, "release", "rollback", c.release, "--dry-run").Stdout
+	if !strings.Contains(out, "service/"+c.release+"-db") || !strings.Contains(out, "nothing was rolled back") {
+		c.Errorf("the dry run doesn't show what it would prune:\n%s", out)
+	}
+	if after := c.history(); after != before {
+		c.Errorf("a dry run changed the history from\n%s\nto\n%s", before, after)
+	}
 	c.live("two")
 	c.cli.MustRun(c.T, "get", "service", c.release+"-db")
 	c.cli.MustRun(c.T, "get", "volume", c.release+"-data")
@@ -398,4 +407,8 @@ func rollbackSaysWhatSecretsGet(c rollbackCase) {
 			c.Errorf("secret %s = %s, want %s", name, got, want)
 		}
 	}
+
+	c.cli.MustRun(c.T, "release", "delete", "base", "--yes")
+	c.refused("nothing was changed", "--to", "2")
+	c.refused("secret not found: default/base. Create it", "--to", "2")
 }
