@@ -266,9 +266,8 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Run init steps before the main container is created (RUNE-121).
 	// On failure this sets instance.Status=Failed and returns an error.
 	if err := c.runInitSteps(ctx, serviceRunner, service, instance); err != nil {
-		wrapped := fmt.Errorf("init steps failed: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
-		return wrapped
+		c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
+		return err
 	}
 
 	// Update instance with pending status

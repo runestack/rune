@@ -1,10 +1,9 @@
 # RUNE-121 — Init steps demo: TigerBeetle-style scratch volume formatting.
 #
 # Shows the canonical "format an empty volume before the main process
-# starts" pattern. The format step runs only on a fresh volume thanks to
-# the implicit runIf.type=freshVolume; once it succeeds, the controller
-# stamps Volume.InitializedFor[<service>] and never re-runs format on
-# subsequent restarts of the same instance.
+# starts" pattern. The format step runs only on an empty volume thanks to
+# the implicit runIf.type=freshVolume, so never on existing data: not after
+# a restart, nor on a volume kept from a deleted service.
 #
 # Cast it with:
 #   rune cast examples/init/tigerbeetle.yaml
@@ -37,8 +36,7 @@ spec:
           capacity: "1Gi"
   initSteps:
     # Format a fresh data volume into a TigerBeetle ledger file.
-    # Runs only on the first start of an instance whose data volume
-    # has never been initialised for this service.
+    # Runs only on the first start of an instance whose data volume is empty.
     - name: format
       image: ghcr.io/tigerbeetle/tigerbeetle:0.16.11
       command: tigerbeetle
