@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -23,13 +24,15 @@ func TestReconcile_StatefulScaleDownKeepsTheLowestSlots(t *testing.T) {
 		names   []string
 		want    []string // IDs left once it settles
 		created []string
+		blocked bool // nothing can be created
 	}{
-		{"created in order", 2, []string{"0", "1", "2"}, []string{"api-0", "api-1", "api-2"}, []string{"0", "1"}, nil},
-		{"first slot is the newest", 2, []string{"1", "2", "0"}, []string{"api-1", "api-2", "api-0"}, []string{"0", "1"}, nil},
-		{"to zero", 0, []string{"0", "1"}, []string{"api-0", "api-1"}, nil, nil},
-		{"a kept slot is empty", 2, []string{"0", "2", "3"}, []string{"api-0", "api-2", "api-3"}, []string{"0", "new-api-1"}, []string{"api-1"}},
-		{"two hold one slot", 2, []string{"old", "0", "1"}, []string{"api-0", "api-0", "api-1"}, []string{"0", "1"}, nil},
-		{"left from before it was stateful", 1, []string{"0", "hash"}, []string{"api-0", "api-x7k2p"}, []string{"0"}, nil},
+		{"created in order", 2, []string{"0", "1", "2"}, []string{"api-0", "api-1", "api-2"}, []string{"0", "1"}, nil, false},
+		{"first slot is the newest", 2, []string{"1", "2", "0"}, []string{"api-1", "api-2", "api-0"}, []string{"0", "1"}, nil, false},
+		{"to zero", 0, []string{"0", "1"}, []string{"api-0", "api-1"}, nil, nil, false},
+		{"a kept slot is empty", 2, []string{"0", "2", "3"}, []string{"api-0", "api-2", "api-3"}, []string{"0", "new-api-1"}, []string{"api-1"}, false},
+		{"two hold one slot", 2, []string{"old", "0", "1"}, []string{"api-0", "api-0", "api-1"}, []string{"0", "1"}, nil, false},
+		{"left from before it was stateful", 1, []string{"0", "hash"}, []string{"api-0", "api-x7k2p"}, []string{"0"}, nil, false},
+		{"the lowest slot can't be filled", 2, []string{"3", "0", "2"}, []string{"api-3", "api-0", "api-2"}, []string{"0", "2"}, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -52,6 +55,9 @@ func TestReconcile_StatefulScaleDownKeepsTheLowestSlots(t *testing.T) {
 			var created []string
 			running := len(tc.running)
 			ic.CreateInstanceFunc = func(_ context.Context, _ *types.Service, name string, _ int) (*types.Instance, error) {
+				if tc.blocked {
+					return nil, errors.New("no room")
+				}
 				created = append(created, name)
 				running++
 				return put("new-"+name, name, time.Now()), nil

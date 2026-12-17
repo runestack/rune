@@ -4,9 +4,13 @@
 package reconciler
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -214,9 +218,10 @@ func (r *Reconciler) scaleDownService(ctx context.Context, service *types.Servic
 }
 
 // outsideSlots returns the instances that do not hold one of the service's
-// slots, keeping their order. Age must not decide: the oldest replica is
-// usually the first slot's, and removing it only gets it created again. If two
-// hold the same slot, the first one given keeps it.
+// slots, in the order to remove them: those without a slot of their own, then
+// the highest slots. Age must not decide: the oldest replica is usually the
+// first slot's, and removing it only gets it created again. If two hold the
+// same slot, the first one given keeps it.
 func outsideSlots(service *types.Service, instances []types.Instance) []types.Instance {
 	free := make(map[string]bool, service.Scale)
 	for i := range service.Scale {
@@ -230,6 +235,14 @@ func outsideSlots(service *types.Service, instances []types.Instance) []types.In
 		}
 		outside = append(outside, inst)
 	}
+	slot := func(inst types.Instance) int {
+		i, err := strconv.Atoi(strings.TrimPrefix(inst.Name, service.Name+"-"))
+		if err != nil || i < service.Scale {
+			return math.MaxInt
+		}
+		return i
+	}
+	slices.SortStableFunc(outside, func(a, b types.Instance) int { return cmp.Compare(slot(b), slot(a)) })
 	return outside
 }
 
