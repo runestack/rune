@@ -728,6 +728,7 @@ func (s *startedMeanwhile) UpdateFunc(ctx context.Context, rt types.ResourceType
 		if err := s.Store.UpdateFunc(ctx, rt, ns, name, &v, func() error {
 			v.Initializing = nil
 			v.InitializedFor = map[string]time.Time{"default/id": time.Unix(1, 0).UTC()}
+			v.Status, v.OwnedBy = types.VolumeStatusBound, &types.OwnedBy{Release: "app", Namespace: "ns", Manager: types.ManagerRuneset}
 			return nil
 		}); err != nil {
 			return err
@@ -743,10 +744,14 @@ func TestVolumeService_UpdateKeepsAnInitializationThatJustFinished(t *testing.T)
 	ctx := context.Background()
 	seedRawVolume(t, svc, &types.Volume{ID: "v", Name: "data", Namespace: "ns", Size: "1Gi", StorageClassName: "local",
 		AccessMode: types.AccessModeRWO, Initializing: map[string]types.VolumeInit{"default/db": {Dirs: map[string]types.DirInit{".": {}}}}})
-	if _, err := svc.UpdateVolume(ctx, &generated.UpdateVolumeRequest{Volume: &generated.Volume{
+	resp, err := svc.UpdateVolume(ctx, &generated.UpdateVolumeRequest{Volume: &generated.Volume{
 		Name: "data", Namespace: "ns", Size: "2Gi", StorageClassName: "local", AccessMode: string(types.AccessModeRWO),
-	}}); err != nil {
+	}})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if resp.Volume.Status != string(types.VolumeStatusBound) {
+		t.Fatalf("answered with the old status %q", resp.Volume.Status)
 	}
 	got, err := svc.repo.Get(ctx, "ns", "data")
 	if err != nil {
@@ -754,5 +759,8 @@ func TestVolumeService_UpdateKeepsAnInitializationThatJustFinished(t *testing.T)
 	}
 	if got.Size != "2Gi" || len(got.Initializing) != 0 || len(got.InitializedFor) != 1 {
 		t.Fatalf("size %s, initializing %v, initialized %v", got.Size, got.Initializing, got.InitializedFor)
+	}
+	if got.OwnedBy == nil {
+		t.Fatal("took the volume from the release that had just adopted it")
 	}
 }

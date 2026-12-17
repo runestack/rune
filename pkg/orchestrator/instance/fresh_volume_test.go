@@ -388,6 +388,63 @@ func TestFreshVolume_RunsOnceTheVolumeIsEmptied(t *testing.T) {
 	assert.Equal(t, "format", tr.InitCalls[1].Step.Name)
 }
 
+// Someone can go back to a version that looks only for the plain key, also
+// while a later step keeps the service from starting.
+func TestFreshVolume_AnOlderVersionSkipsItToo(t *testing.T) {
+	for name, fails := range map[string]bool{"the service started": false, "a later step failed": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ts, tr, c := setupTestController(t)
+			f := newFreshVolume(t, ts,
+				types.InitStep{Name: "format", Image: "x", Command: "x"},
+				types.InitStep{Name: "check", Image: "x", Command: "x", RunIf: types.RunIf{Type: types.RunIfAlways}, RestartPolicy: types.InitStepRestartNever})
+			f.write("rows")
+			if fails {
+				tr.InitFunc = func(int, types.InitStep) (int, error) { return 1, nil }
+				require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+			} else {
+				require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+			}
+			assert.Contains(t, f.volume().InitializedFor, volumeKey(f.svc))
+
+			// Older versions drop what they don't know when they write a volume.
+			v := f.volume()
+			v.InitReported, v.Initializing = nil, nil
+			require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
+			tr.InitFunc, tr.InitCalls = nil, nil
+			require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+			assert.Equal(t, []string{"check"}, stepNames(tr.InitCalls))
+			assert.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[0].Reason, "the key doesn't say it was initialized")
+			require.NoError(t, os.Remove(filepath.Join(f.dir, "rows")))
+			tr.InitCalls = nil
+			require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+			assert.Equal(t, []string{"format", "check"}, stepNames(tr.InitCalls))
+		})
+	}
+}
+
+// What an older version recorded still counts once a step was skipped.
+func TestFreshVolume_KeepsTheRecordOfAnOlderVersion(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x"})
+	v := f.volume()
+	v.InitializedFor = map[string]time.Time{volumeKey(f.svc): time.Now()}
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
+	f.write("old/rows")
+	require.NoError(t, os.Mkdir(filepath.Join(f.dir, "new"), 0o755))
+	f.inst.Metadata.VolumeMounts[0].SubPath = "new"
+	wal := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(wal, "rows"), nil, 0o600))
+	f.addVolume("wal", wal)
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	require.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[0].Reason)
+
+	f.inst.Metadata.VolumeMounts = f.inst.Metadata.VolumeMounts[:1]
+	f.inst.Metadata.VolumeMounts[0].SubPath = "old"
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Empty(t, f.inst.InitStates[0].Reason)
+	assert.Empty(t, tr.InitCalls)
+}
+
 // Without the record, the next start would run the step on the service's data.
 func TestFreshVolume_TheServiceWaitsForTheRecord(t *testing.T) {
 	ctx, ts, tr, c := setupTestController(t)
@@ -1344,6 +1401,9 @@ func TestFreshVolume_ANewVolumeNextToAnInitializedOne(t *testing.T) {
 		assert.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[0].Reason)
 		assert.Contains(t, f.inst.InitStates[0].Message, "volume default/wal isn't marked as initialized, but volume default/data already is")
 	}
+	var v types.Volume
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "wal", &v))
+	assert.Contains(t, v.InitializedFor, volumeKey(f.svc), "the service writes there now, so an older version must not run a step on it")
 	// Emptying it wouldn't help, so the message must not say so.
 	require.NoError(t, os.WriteFile(filepath.Join(wal, "rows"), nil, 0o600))
 	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
@@ -1369,7 +1429,8 @@ func TestFreshVolume_ASkippedStepLeavesItUninitialized(t *testing.T) {
 	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
 	require.Len(t, tr.InitCalls, 1, "seed is skipped")
 	assert.Contains(t, f.inst.InitStates[1].Message, "empty everything it uses first: volume default/data, volume default/wal")
-	assert.Empty(t, f.volume().InitializedFor)
+	assert.True(t, f.volume().InitializedFor[volumeKey(f.svc)].IsZero())
+	assert.NotContains(t, f.volume().InitializedFor, initializedKey(f.svc, "."))
 	require.NoError(t, os.Remove(filepath.Join(wal, "rows")))
 	tr.InitCalls = nil
 	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
@@ -1415,6 +1476,35 @@ type brokenVolumes struct {
 func (s *brokenVolumes) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target any, mutate func() error, opts ...store.UpdateOption) error {
 	if s.now && rt == types.ResourceTypeVolume {
 		return errors.New("disk full")
+	}
+	return s.Store.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// A step can fail because the start was cancelled. Data that someone adds after
+// that must not look like the step's.
+func TestFreshVolume_DataAddedAfterACancelledStart(t *testing.T) {
+	_, ts, tr, c := setupTestController(t)
+	c.store = untilCancelled{ts}
+	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
+	ctx, cancel := context.WithCancel(context.Background())
+	tr.InitFunc = func(int, types.InitStep) (int, error) {
+		f.write("half")
+		cancel()
+		return 1, nil
+	}
+	require.Error(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	f.write("backup")
+	tr.InitCalls = nil
+	require.ErrorContains(t, c.runInitSteps(context.Background(), tr, f.svc, f.inst), "volume default/data was changed")
+	assert.Empty(t, tr.InitCalls)
+}
+
+// untilCancelled is a store that refuses to write once it is cancelled.
+type untilCancelled struct{ store.Store }
+
+func (s untilCancelled) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target any, mutate func() error, opts ...store.UpdateOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return s.Store.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
 }

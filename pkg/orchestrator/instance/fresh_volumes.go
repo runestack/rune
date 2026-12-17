@@ -85,8 +85,22 @@ func onlyVolumeKey(vol *types.Volume, svc *types.Service) bool {
 			return false
 		}
 	}
-	_, ok := vol.InitializedFor[volumeKey(svc)]
-	return ok
+	return !vol.InitializedFor[volumeKey(svc)].IsZero()
+}
+
+// keepFromOlder stops older versions from running the service's steps on vol:
+// they look only for the key, and would erase data that this version left
+// alone. The zero time tells this version that nothing was initialized.
+func keepFromOlder(vol *types.Volume, svc *types.Service) (changed bool) {
+	if _, ok := vol.InitializedFor[volumeKey(svc)]; ok {
+		return false
+	}
+	vol.InitializedFor = maps.Clone(vol.InitializedFor)
+	if vol.InitializedFor == nil {
+		vol.InitializedFor = map[string]time.Time{}
+	}
+	vol.InitializedFor[volumeKey(svc)] = time.Time{}
+	return true
 }
 
 // initializingKey is the key a service has in Volume.Initializing. It has no
@@ -302,7 +316,10 @@ func (f *freshVolumes) recordBegin(ctx context.Context, m *initMount, dir types.
 	if err != nil {
 		return err
 	}
-	return f.update(ctx, m, func(_ *types.Volume, init *types.VolumeInit) {
+	return f.update(ctx, m, func(vol *types.Volume, init *types.VolumeInit) {
+		if dir.Used {
+			keepFromOlder(vol, f.service)
+		}
 		// Another instance can have begun since.
 		dir.Running = slices.DeleteFunc(slices.Clone(init.Dirs[m.sub()].Running), func(id string) bool {
 			return id == f.instance.ID || (slices.Contains(before, id) && !slices.Contains(running, id))
@@ -647,6 +664,9 @@ func (f *freshVolumes) settle(vol *types.Volume, name string) bool {
 			}
 			at := time.Now().UTC()
 			vol.InitializedFor[key], vol.InitializedFor[volumeKey(f.service)] = at, at
+			changed = true
+		}
+		if held && keepFromOlder(vol, f.service) {
 			changed = true
 		}
 		if steps := f.stepsOn(m); held && !slices.Equal(vol.InitReported[key], steps) {

@@ -150,7 +150,8 @@ type Volume struct {
 	// InitializedFor records when a service's init steps all finished on
 	// this volume, by "<namespace>/<service ID>:<directory>", so that the
 	// freshVolume ones don't run there again. The key without a directory is
-	// for older versions, which know no other and would run the steps.
+	// for older versions, which know no other and would run the steps. Its time
+	// is zero if nothing was initialized, only skipped.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
 
 	// InitReported holds, under the keys of InitializedFor, the init steps that
