@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -20,19 +21,26 @@ type deniedLog struct {
 	mu    sync.Mutex
 	since time.Time
 	seen  map[string]struct{}
+	full  bool // said so this minute
 }
 
-func (d *deniedLog) allow(key string, now time.Time) bool {
+// allow reports whether to log a refusal, and whether to say that further
+// sources aren't logged.
+func (d *deniedLog) allow(key string, now time.Time) (ok, full bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.seen == nil || now.Sub(d.since) >= deniedLogEvery {
-		d.since, d.seen = now, map[string]struct{}{}
+		d.since, d.seen, d.full = now, map[string]struct{}{}, false
 	}
-	if _, ok := d.seen[key]; ok || len(d.seen) >= deniedLogMax {
-		return false
+	if _, seen := d.seen[key]; seen {
+		return false, false
+	}
+	if len(d.seen) >= deniedLogMax {
+		full, d.full = !d.full, true
+		return false, full
 	}
 	d.seen[key] = struct{}{}
-	return true
+	return true, false
 }
 
 // recordDenied counts a refused connection or datagram. The metric has all of
@@ -42,8 +50,17 @@ func (l *listener) recordDenied(res policy.Result, src net.IP, proto string) {
 	l.metrics.incTotal(l.service, proto, "policy_denied")
 	l.metrics.incPolicyDrop(l.service, deniedBy, string(res.Direction), string(res.Reason))
 	write := l.log.Debug
-	if l.denied.allow(src.String()+" "+string(res.Reason), time.Now()) {
+	ok, full := l.denied.allow(src.String()+" "+string(res.Reason), time.Now())
+	if ok {
 		write = l.log.Warn
+	}
+	if full {
+		l.log.Warn("more refused sources not logged for now; rune_policy_drops_total counts them all",
+			log.Str("service", l.service.Name),
+			log.Str("namespace", l.service.Namespace),
+			log.Int("port", l.servicePort),
+			log.Str("protocol", proto),
+		)
 	}
 	fields := []log.Field{
 		log.Str("service_id", l.serviceID),
@@ -69,6 +86,11 @@ func (l *listener) recordDenied(res policy.Result, src net.IP, proto string) {
 		msg = "refused a caller that may be on another machine"
 		fields = append(fields, log.Str("hint", "to allow it, give the service an ingress rule with \"cidr: "+src.String()+
 			"/32\" and one for everyone else who uses it (public visitors and programs on the node come from cluster_cidr); from then on, only callers its ingress rules list get in"))
+	}
+	if o := res.OtherNamespace; o.Name != "" {
+		fields = append(fields, log.Str("hint", fmt.Sprintf(
+			"the policy names service %q without a namespace, which means its own; to allow this one as well, add {service: %s, namespace: %s}",
+			o.Name, o.Name, o.Namespace)))
 	}
 	write(msg, fields...)
 }
