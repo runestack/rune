@@ -41,6 +41,31 @@ type HealthService struct {
 	capacityCPU float64
 	capacityMem int64
 	hasCapacity bool
+
+	warnings []func() []types.Warning
+}
+
+// AddWarnings adds a source for the "warnings" component type. It is called on
+// every request, so it should report what is already known. Not safe once the
+// server is running.
+func (s *HealthService) AddWarnings(source func() []types.Warning) {
+	s.warnings = append(s.warnings, source)
+}
+
+func (s *HealthService) getWarnings() *generated.GetHealthResponse {
+	resp := &generated.GetHealthResponse{Status: &generated.Status{Code: int32(codes.OK), Message: "warnings"}}
+	for _, source := range s.warnings {
+		for _, w := range source() {
+			st := generated.HealthStatus_HEALTH_STATUS_DEGRADED
+			if w.Error {
+				st = generated.HealthStatus_HEALTH_STATUS_UNHEALTHY
+			}
+			resp.Warnings = append(resp.Warnings, &generated.HealthWarning{
+				Code: w.Code, Status: st, Message: w.Message, Action: w.Action,
+			})
+		}
+	}
+	return resp
 }
 
 // NewHealthService creates a new HealthService. runners may be nil (the
@@ -258,6 +283,8 @@ func (s *HealthService) GetHealth(ctx context.Context, req *generated.GetHealthR
 		return s.getStoreHealth(ctx, req)
 	case "gpu":
 		return s.getGPUHealth(ctx, req)
+	case "warnings":
+		return s.getWarnings(), nil
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unknown component type: %s", req.ComponentType)
 	}
