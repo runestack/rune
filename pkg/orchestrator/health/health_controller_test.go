@@ -751,7 +751,20 @@ func TestHealthControllerNilContext(t *testing.T) {
 
 // An instance can be removed and added again. Loops left from before would
 // probe it too, and reach its failure threshold sooner.
-func TestRemoveInstance_StopsItsLoops(t *testing.T) {
+func TestStopsTheLoopsOfAnInstanceItDrops(t *testing.T) {
+	for name, drop := range map[string]func(*healthController) error{
+		"removed": func(c *healthController) error { return c.RemoveInstance("i") },
+		"restarted": func(c *healthController) error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.restartInstanceWithBackoff("i", c.instances["i"])
+		},
+	} {
+		t.Run(name, func(t *testing.T) { testLoopsStop(t, drop) })
+	}
+}
+
+func testLoopsStop(t *testing.T, drop func(*healthController) error) {
 	ctx, _, _, controller := setupHealthController(t)
 	require.NoError(t, controller.Start(ctx))
 	hc := controller.(*healthController)
@@ -762,7 +775,7 @@ func TestRemoveInstance_StopsItsLoops(t *testing.T) {
 	for range 2 {
 		require.NoError(t, controller.AddInstance(service, instance))
 		time.Sleep(100 * time.Millisecond) // until they run
-		require.NoError(t, controller.RemoveInstance("i"))
+		require.NoError(t, drop(hc))
 	}
 	stopped := make(chan struct{})
 	go func() { hc.wg.Wait(); close(stopped) }()

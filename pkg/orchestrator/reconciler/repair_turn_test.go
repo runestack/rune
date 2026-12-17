@@ -88,7 +88,7 @@ func TestRepairs_AServiceBeingTornDownHasNotFinished(t *testing.T) {
 	ctx, _, _, r, services := staleServices(t, 2)
 	require.Empty(t, r.takeRepairTurn(ctx, services[0]))
 	assert.NotEmpty(t, r.takeRepairTurn(ctx, services[1]))
-	r.repairs.replaced(true)
+	r.repairs.replaced(services[0], true)
 	assert.Empty(t, r.takeRepairTurn(ctx, services[1]))
 }
 
@@ -208,16 +208,29 @@ func TestRepairs_ContinueAfterAPartlyFailedTeardown(t *testing.T) {
 	assert.Len(t, liveInstances(t, ctx, st), 2)
 	assert.Equal(t, []string{"s0"}, notServing(ctx, r, services))
 	assert.Empty(t, r.repairs.notBefore)
+	assert.Less(t, time.Until(r.repairs.until), repairTurnLimit, "the drain no longer counts")
 }
 
-// Draining can take an hour. It must not use up the time to become ready.
-func TestRepairs_TheLimitStartsOnceTheReplacementExists(t *testing.T) {
+// Draining can take an hour. It must not use up the time to become ready, but
+// a teardown that hangs must not block the others for good either.
+func TestRepairs_TheLimitStartsOnceTheOldInstanceIsGone(t *testing.T) {
 	ctx, _, _, r, services := staleServices(t, 2)
+	drain := 3600
+	services[0].DrainSeconds = &drain
 	require.Empty(t, r.takeRepairTurn(ctx, services[0]))
-	r.repairs.until = time.Now().Add(-time.Hour)
-	assert.NotEmpty(t, r.takeRepairTurn(ctx, services[1]), "still being replaced")
-	r.repairs.replaced(true)
+	assert.WithinDuration(t, time.Now().Add(time.Hour+repairTurnLimit), r.repairs.until, time.Minute)
+	assert.Contains(t, r.takeRepairTurn(ctx, services[1]), "default/s0")
+	r.repairs.tornDown(services[0])
 	assert.WithinDuration(t, time.Now().Add(repairTurnLimit), r.repairs.until, time.Minute)
+
+	r.repairs.until = time.Now()
+	require.Empty(t, r.takeRepairTurn(ctx, services[1]), "s0 hangs")
+	until := r.repairs.until
+	r.repairs.tornDown(services[0])
+	r.repairs.replaced(services[0], true)
+	assert.Equal(t, "default/s1", r.repairs.holder)
+	assert.True(t, r.repairs.replacing)
+	assert.Equal(t, until, r.repairs.until)
 }
 
 // A service that fails hours after its repair didn't fail because of it.

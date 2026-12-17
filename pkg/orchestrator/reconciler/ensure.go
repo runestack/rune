@@ -52,12 +52,13 @@ func (r *Reconciler) ensureServiceInstances(ctx context.Context, service *types.
 		log.Int("desired", service.Scale),
 		log.Int("current", len(instanceData.Instances)))
 
+	r.endRepairTurn(ctx, service)
+
 	// Stateful services (per-replica volume claimTemplates) keep stable
 	// {service}-{ordinal} slot names so replicas rebind their volumes across
 	// restarts; stateless services get unique {service}-{shorthash} names per
 	// lifetime (#84). The two need different reconcile identity models — slot
 	// matching vs. count-based — so dispatch here.
-	r.endRepairTurn(ctx, service)
 	if serviceHasStableIdentity(service) {
 		// The stateful path only ever creates or replaces in-slot, so the
 		// old all-or-nothing gate is still the right shape for it.

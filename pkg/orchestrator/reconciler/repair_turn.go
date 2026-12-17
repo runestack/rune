@@ -15,7 +15,7 @@ import (
 
 const (
 	// repairTurnLimit is how long a service may hold up the others' repairs
-	// once it has its replacement. Some are slow to serve; some never do.
+	// once its old instance is gone. Some are slow to serve; some never do.
 	repairTurnLimit = 3 * time.Minute
 	// repairRetryDelay is how long a service whose repair failed is left
 	// alone, so that each attempt doesn't cost it another instance.
@@ -34,10 +34,10 @@ const (
 type repairTurn struct {
 	mu     sync.Mutex
 	holder string // namespace/name, or "" if nobody's
-	// replacing is set until the holder has its new instance. It may still
-	// look like it is serving, and draining can take longer than the limit.
+	// replacing is set until the holder has its new instance. It may look
+	// like it is serving until then.
 	replacing bool
-	until     time.Time // the limit, from then on
+	until     time.Time
 	// notBefore holds the services whose last repair failed.
 	notBefore map[string]time.Time
 	waiting   map[string]struct{}
@@ -58,16 +58,16 @@ func (r *Reconciler) takeRepairTurn(ctx context.Context, service *types.Service)
 	defer t.mu.Unlock()
 
 	if t.holder != "" && (t.replacing || !r.isServing(ctx, t.holder)) {
-		if t.replacing || now.Before(t.until) {
-			if t.holder == key {
-				t.replacing = true
-				return ""
-			}
+		if t.holder != key && now.Before(t.until) {
 			r.waitForTurn(key)
-			return "another service is being repaired"
+			return "waiting for the repair of " + t.holder
+		}
+		if now.Before(t.until) {
+			t.take(service, now)
+			return ""
 		}
 		r.logger.Warn("Service is still not serving after its repair; continuing with the others",
-			log.Str("service", t.holder), log.Duration("waited", repairTurnLimit))
+			log.Str("service", t.holder))
 		t.postpone(t.holder, now)
 	}
 	t.holder = ""
@@ -75,8 +75,23 @@ func (r *Reconciler) takeRepairTurn(ctx context.Context, service *types.Service)
 		return "its last repair failed, so the next one has to wait"
 	}
 	delete(t.notBefore, key)
-	t.holder, t.replacing = key, true
+	t.take(service, now)
 	return ""
+}
+
+// take needs t.mu. Draining can take an hour, so it comes on top of the limit.
+func (t *repairTurn) take(service *types.Service, now time.Time) {
+	t.holder, t.replacing = serviceKey(service), true
+	t.until = now.Add(service.DrainWindow() + repairTurnLimit)
+}
+
+// tornDown starts the limit, now that service's old instance is gone.
+func (t *repairTurn) tornDown(service *types.Service) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.holder == serviceKey(service) {
+		t.until = time.Now().Add(repairTurnLimit)
+	}
 }
 
 // endRepairTurn ends service's turn if it serves again. Others find out for
@@ -104,15 +119,20 @@ func (t *repairTurn) forget(key string) {
 }
 
 // replaced ends the part of service's turn in which it replaces an instance.
-// If that wasn't possible, the turn is over.
-func (t *repairTurn) replaced(ok bool) {
-	now := time.Now()
+// If that wasn't possible, the turn is over. It may have run out meanwhile and
+// be another service's by now.
+func (t *repairTurn) replaced(service *types.Service, ok bool) {
+	key := serviceKey(service)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.replacing, t.until = false, now.Add(repairTurnLimit)
 	if !ok {
-		t.postpone(t.holder, now)
-		t.holder = ""
+		t.postpone(key, time.Now())
+	}
+	if t.holder == key {
+		t.replacing = false
+		if !ok {
+			t.holder = ""
+		}
 	}
 }
 

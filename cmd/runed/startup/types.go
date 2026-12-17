@@ -77,9 +77,9 @@ type node struct {
 	dns       *dnssub.Subsystem
 	volumes   *volsub.Subsystem
 
-	// Both are nil unless this is an edge node. Routes are loaded before
-	// ingress listens, so that it knows them from the first request.
-	// Certificates are asked for afterwards: the check calls :80, and Let's
-	// Encrypt counts failures.
+	// Both are nil unless this is an edge node. Loading the routes begins
+	// before ingress listens, so that they are normally there for the first
+	// request. Certificates are asked for afterwards: the check calls :80,
+	// and Let's Encrypt counts failures.
 	routes, certificates func(context.Context)
 }

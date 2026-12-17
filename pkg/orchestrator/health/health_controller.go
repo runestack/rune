@@ -289,14 +289,17 @@ func (c *healthController) RemoveInstance(instanceID string) error {
 		return nil
 	}
 
-	// Remove instance from monitored instances, and stop its loops: if it is
-	// added again they would probe it next to the new ones.
+	c.dropLocked(instanceID, ih)
+	return nil
+}
+
+// dropLocked forgets an instance and stops its loops: if it is added again,
+// they would probe it next to the new ones. Caller must hold c.mu.
+func (c *healthController) dropLocked(instanceID string, ih *instanceHealth) {
 	delete(c.instances, instanceID)
 	if ih.stop != nil {
 		ih.stop()
 	}
-
-	return nil
 }
 
 // GetHealthStatus gets the current health status of an instance
@@ -911,7 +914,7 @@ func (c *healthController) restartInstanceWithBackoff(instanceID string, ih *ins
 	// be an inline delete rather than RemoveInstance (which would deadlock).
 	// Doing it first also means the restart goroutine below cannot race a
 	// probe against a slot we are about to replace.
-	delete(c.instances, instanceID)
+	c.dropLocked(instanceID, ih)
 	c.logger.Info("Removing instance from health monitoring",
 		log.Str("instance", instanceID))
 

@@ -61,7 +61,7 @@ func (r *Reconciler) replaceStale(ctx context.Context, service *types.Service, v
 		return nil
 	}
 	kept := false
-	defer func() { r.repairs.replaced(!kept) }()
+	defer func() { r.repairs.replaced(service, !kept) }()
 
 	r.logger.Info("Replacing instance with stale settings",
 		log.Str("service", service.Name),
@@ -79,6 +79,7 @@ func (r *Reconciler) replaceStale(ctx context.Context, service *types.Service, v
 		}
 		return nil
 	}
+	r.repairs.tornDown(service)
 	if err != nil {
 		r.logger.Error("Failed to retire instance",
 			log.Str("instance", inst.ID), log.Err(err))
