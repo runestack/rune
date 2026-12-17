@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/spf13/cobra"
@@ -68,9 +70,53 @@ func newAdminPolicyGetCmd() *cobra.Command {
 		}
 		defer api.Close()
 		ac := generated.NewAdminServiceClient(api.Conn())
-		_, err = ac.PolicyGet(context.Background(), &generated.PolicyGetRequest{Name: name})
-		return err
+		resp, err := ac.PolicyGet(context.Background(), &generated.PolicyGetRequest{Name: name})
+		if err != nil {
+			return err
+		}
+		printPolicy(cmd.OutOrStdout(), resp.GetPolicy())
+		return nil
 	}}
+}
+
+// printPolicy writes a policy so an admin can read back what each rule grants.
+// The scope matters most: a rule with no namespace (or "*") applies everywhere,
+// so it is spelled out as "all namespaces" rather than shown as a blank, which
+// would read like a rule scoped to nothing.
+func printPolicy(w io.Writer, p *generated.Policy) {
+	if p == nil {
+		fmt.Fprintln(w, "(no policy returned)")
+		return
+	}
+	fmt.Fprintf(w, "Policy: %s", p.GetName())
+	if p.GetBuiltin() {
+		fmt.Fprint(w, " (built-in)")
+	}
+	fmt.Fprintln(w)
+	if d := p.GetDescription(); d != "" {
+		fmt.Fprintf(w, "Description: %s\n", d)
+	}
+	if len(p.GetRules()) == 0 {
+		fmt.Fprintln(w, "Rules: (none)")
+		return
+	}
+	fmt.Fprintln(w, "Rules:")
+	for _, r := range p.GetRules() {
+		verbs := strings.Join(r.GetVerbs(), ", ")
+		if verbs == "" {
+			verbs = "(no verbs)"
+		}
+		fmt.Fprintf(w, "  - %s [%s] in %s\n", r.GetResource(), verbs, policyRuleScope(r.GetNamespace()))
+	}
+}
+
+// policyRuleScope renders a rule's namespace scope. An empty namespace and "*"
+// both match every namespace in the authorizer, so both read as "all namespaces".
+func policyRuleScope(ns string) string {
+	if ns == "" || ns == "*" {
+		return "all namespaces"
+	}
+	return fmt.Sprintf("namespace %q", ns)
 }
 
 func newAdminPolicyDeleteCmd() *cobra.Command {
