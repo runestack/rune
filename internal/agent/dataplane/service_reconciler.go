@@ -130,11 +130,15 @@ func (s *Subsystem) currentService(ctx context.Context, svc *types.Service) (cur
 	if s.cfg.Store == nil {
 		return svc, svc.Status != types.ServiceStatusDeleted
 	}
+	// A service leaves the store once its cleanup has finished, whatever the
+	// event's copy says is left.
+	gone := *svc
+	gone.Metadata = nil
 	var stored types.Service
 	err := s.cfg.Store.Get(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, &stored)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		return svc, false
+		return &gone, false
 	case err != nil:
 		s.log.Warn("Failed to read a changed service; using the event's copy",
 			log.Str("namespace", svc.Namespace),
@@ -142,7 +146,7 @@ func (s *Subsystem) currentService(ctx context.Context, svc *types.Service) (cur
 			log.Err(err))
 		return svc, svc.Status != types.ServiceStatusDeleted
 	case stored.ID != svc.ID:
-		return svc, false
+		return &gone, false
 	}
 	return &stored, stored.Status != types.ServiceStatusDeleted
 }
