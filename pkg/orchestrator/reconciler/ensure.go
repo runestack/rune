@@ -216,6 +216,20 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		Now:            time.Now(),
 		CreatesBlocked: createsBlocked,
 	})
+	if plan.Holding && r.queue != nil {
+		// Crossing minReady changes availability without a store event.
+		// Wake for the first such transition; recompute against live state then.
+		var next time.Time
+		for _, v := range views {
+			if v.Class != instancectl.CompatBroken && !v.Terminating &&
+				!v.AvailableAt.IsZero() && (next.IsZero() || v.AvailableAt.Before(next)) {
+				next = v.AvailableAt
+			}
+		}
+		if !next.IsZero() {
+			r.queue.AddAfter(service.Namespace+"/"+service.Name, time.Until(next))
+		}
+	}
 
 	// 1. Retire, oldest/least-valuable first as the planner ordered them.
 	//
