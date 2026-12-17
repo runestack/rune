@@ -14,6 +14,8 @@ import (
 
 // vipHost puts service VIPs on this node's loopback.
 type vipHost interface {
+	// holdRange keeps connections to VIPs that aren't there on this node.
+	holdRange() error
 	add(net.IP) error
 	remove(net.IP)
 }

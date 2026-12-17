@@ -231,7 +231,7 @@ func New(cfg Config) (*Subsystem, error) {
 		serviceByName:  make(map[types.NamespacedName]string),
 		retired:        make(map[string]bool),
 		localInstances: policy.NewLocalInstancesTable(nodeID),
-		vipHost:        newLocalVIPHost(),
+		vipHost:        newLocalVIPHost(cfg.ServiceRange),
 		svcRegistered:  make(map[string]string),
 	}
 	s.proxy = newProxyManager(cfg, cache, m, gauges, s.fresh, s.evaluatePolicy)
@@ -554,6 +554,13 @@ func (s *Subsystem) Start(ctx context.Context) error {
 	s.markFresh()
 
 	close(s.readyCh)
+
+	// Before any VIP is on the node: containers may be dialing them already.
+	if s.cfg.Mode != ModeDev {
+		if err := s.vipHost.holdRange(); err != nil {
+			s.log.Error("Failed to keep connections to service addresses on this node; network policy can miss containers that dial while runed is down", log.Err(err))
+		}
+	}
 
 	if s.cfg.Store != nil {
 		// Watch before listing. A teardown that finished in between would

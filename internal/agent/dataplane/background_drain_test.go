@@ -63,11 +63,12 @@ func (f *drainFixture) echo(t *testing.T) {
 
 // One service's open connections must not delay another's policy.
 func TestDrain_DoesNotHoldUpOtherServices(t *testing.T) {
+	newPort := mustFreePort(t)
 	for name, change := range map[string]func(*types.Service){
 		"deleted":       func(s *types.Service) { s.Status = types.ServiceStatusDeleted },
 		"ports removed": func(s *types.Service) { s.Ports = nil },
 		"port changed": func(s *types.Service) {
-			s.Ports = []types.ServicePort{{Name: "http", Port: s.Ports[0].Port + 1, TargetPort: s.Ports[0].TargetPort}}
+			s.Ports = []types.ServicePort{{Name: "http", Port: newPort, TargetPort: s.Ports[0].TargetPort}}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
