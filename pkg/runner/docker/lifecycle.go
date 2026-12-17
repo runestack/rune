@@ -5,6 +5,7 @@
 package docker
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -292,7 +293,7 @@ func (r *DockerRunner) List(ctx context.Context, namespace string) ([]*runetypes
 		if instanceID == "" {
 			r.logger.Warn("Found container without instance ID",
 				log.Str("container_id", c.ID),
-				log.Str("container_name", c.Names[0]))
+				log.Str("container_name", containerName(c)))
 			continue
 		}
 
@@ -306,7 +307,7 @@ func (r *DockerRunner) List(ctx context.Context, namespace string) ([]*runetypes
 		instance := &runetypes.Instance{
 			ID:          instanceID,
 			ContainerID: c.ID,
-			Name:        c.Names[0][1:], // Remove leading slash from container name
+			Name:        cmp.Or(containerName(c), instanceID),
 			Namespace:   c.Labels["rune.namespace"],
 			ServiceID:   c.Labels["rune.service.id"],
 			ServiceName: c.Labels["rune.service.name"],
@@ -335,6 +336,15 @@ func (r *DockerRunner) List(ctx context.Context, namespace string) ([]*runetypes
 	}
 
 	return instances, nil
+}
+
+// containerName is empty for a container that lost its name, as one can when
+// Docker is killed.
+func containerName(c container.Summary) string {
+	if len(c.Names) == 0 {
+		return ""
+	}
+	return strings.TrimPrefix(c.Names[0], "/")
 }
 
 // getContainerID gets the container ID for an instance.

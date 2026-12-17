@@ -5,6 +5,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -70,6 +71,7 @@ func (r *Reconciler) runHousekeeping(ctx context.Context) {
 }
 
 func (r *Reconciler) cleanUpOrphanedInstances(ctx context.Context, orphanedInstances []*types.Instance) error {
+	var errs []error
 	for _, instance := range orphanedInstances {
 		if instance != nil {
 			r.logger.Info("Cleaning up orphaned instance",
@@ -79,12 +81,12 @@ func (r *Reconciler) cleanUpOrphanedInstances(ctx context.Context, orphanedInsta
 				r.logger.Error("Failed to clean up orphaned instance",
 					log.Str("instance", instance.ID),
 					log.Err(err))
-				return err
+				errs = append(errs, err) // the others can still go
 			}
 
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // runGarbageCollection removes instances that have been marked as deleted

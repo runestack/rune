@@ -62,9 +62,8 @@ type Config struct {
 	// route table from the store as a safety net. Defaults to 2s.
 	ReconcilePeriod time.Duration
 	// ReservedHostPorts are host ports owned by the edge ingress
-	// listener (typically 80/443). The dataplane does not open VIP
-	// listeners on these ports, so Resolve must dial container
-	// endpoints from the cache instead of the service VIP.
+	// listener (typically 80/443). Resolve dials containers directly for
+	// services on them, instead of the service VIP.
 	ReservedHostPorts []int
 }
 
@@ -148,10 +147,9 @@ func New(cfg Config) *Controller {
 // healthy cached endpoint for that ID.
 //
 // port is the service's port. The VIP listens on it; a container listens on
-// its targetPort. If the ingress owns either, the container is dialled: a
-// reserved port has no VIP listener, and a network policy can't name the
-// ingress, so sending a reserved targetPort through the VIP could cut off a
-// service that works.
+// its targetPort. If the ingress owns either, the container is dialled: those
+// services always were, and a network policy can't name the ingress, so moving
+// them to the VIP could cut off one that works.
 func (c *Controller) Resolve(namespace, service string, port int) (string, bool) {
 	if service == "" || port == 0 {
 		return "", false

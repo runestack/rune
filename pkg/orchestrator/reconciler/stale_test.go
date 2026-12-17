@@ -251,18 +251,25 @@ func TestReconcile_KeepsAStaleInstanceWhoseSecretIsGone(t *testing.T) {
 
 // A pass that creates an instance replaces none as well: that would be two
 // missing at once.
-func TestReconcile_ScaleDownAndRepairTakeTurns(t *testing.T) {
+func TestReconcile_FillsAnEmptySlotBeforeRepairing(t *testing.T) {
 	ctx, st, sr, r, svc := repairFixture(t, true)
-	first, err := st.GetInstanceByID(ctx, "default", "api-0")
-	require.NoError(t, err)
-	// Scaling down removes the oldest, so slot 0 is created again.
-	first.CreatedAt = first.CreatedAt.Add(-time.Hour)
-	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", first.ID, first))
+	require.NoError(t, st.Delete(ctx, types.ResourceTypeInstance, "default", "api-0"))
+
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Len(t, liveInstances(t, ctx, st), 3)
+	assert.Equal(t, 2, staleLeft(t, ctx, st, sr))
+}
+
+// Scaling down removes no instance that stays, so one can be repaired in the
+// same pass.
+func TestReconcile_ScaleDownThenRepair(t *testing.T) {
+	ctx, st, sr, r, svc := repairFixture(t, true)
 	svc.Scale = 2
 	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
 
 	require.NoError(t, r.reconcileService(ctx, svc))
-	assert.Equal(t, 2, staleLeft(t, ctx, st, sr))
+	assert.Len(t, liveInstances(t, ctx, st), 2)
+	assert.Equal(t, 1, staleLeft(t, ctx, st, sr))
 }
 
 func TestReconcile_FillsAMissingInstanceBeforeRepairing(t *testing.T) {
