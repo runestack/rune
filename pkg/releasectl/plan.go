@@ -82,11 +82,6 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	// Admit every prune before touching anything: uninstall deletes what the
 	// release owns, so it needs the same delete verbs a direct delete would.
 	order := reverseDependencyOrder(rel.Owns)
-	if opts.KeepVolumes {
-		if err := c.checkVolumesKept(ctx, order); err != nil {
-			return err
-		}
-	}
 	prunes := make([]release.PlannedChange, 0, len(order))
 	for _, ref := range order {
 		if opts.KeepVolumes && ref.ResourceType == types.ResourceTypeVolume {
@@ -96,6 +91,11 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	}
 	if err := c.admission.AdmitReleaseChanges(ctx, prunes); err != nil {
 		return err
+	}
+	if opts.KeepVolumes {
+		if err := c.checkVolumesKept(ctx, rel, opts.Purge); err != nil {
+			return err
+		}
 	}
 
 	// Take the record for this uninstall, and mark it so a crash mid-prune is
@@ -167,12 +167,11 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	return err
 }
 
-// checkVolumesKept refuses if deleting refs would destroy volumes although they
-// are to be kept.
-func (c *Controller) checkVolumesKept(ctx context.Context, refs []types.OwnerRef) error {
+// checkVolumesKept refuses if uninstalling rel can't keep all its volumes.
+func (c *Controller) checkVolumesKept(ctx context.Context, rel *types.Release, purge bool) error {
 	var all []*types.Volume
 	seen := map[string]bool{}
-	for _, ref := range refs {
+	for _, ref := range rel.Owns {
 		if ref.ResourceType != types.ResourceTypeService || seen[ref.Namespace] {
 			continue
 		}
@@ -183,7 +182,7 @@ func (c *Controller) checkVolumesKept(ctx context.Context, refs []types.OwnerRef
 		}
 		all = append(all, vols...)
 	}
-	return types.CheckVolumesKept(refs, all)
+	return types.CheckVolumesKept(rel, purge, all)
 }
 
 // reverseDependencyOrder returns the owned refs ordered for deletion: the

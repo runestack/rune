@@ -190,8 +190,9 @@ default (Decision D4) so the release stays visible in 'release list --all' and
 can be reinstalled or rolled back.
 
   --keep-volumes  keep the release's volumes. Refuses if its services made
-                  volumes that would be destroyed. If a delete was
-                  interrupted, repeat it with this flag
+                  volumes that would be destroyed, or if the release is
+                  deleted already. If a delete was interrupted, repeat it
+                  with this flag
   --purge         remove the release record entirely (forget it)
 
 Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,

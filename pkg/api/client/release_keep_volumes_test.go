@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -11,16 +10,19 @@ import (
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type keepVolumesSvc struct {
 	generated.ReleaseServiceClient
 	release *generated.Release
+	err     error
 	deletes []*generated.DeleteReleaseRequest
 }
 
 func (s *keepVolumesSvc) GetRelease(context.Context, *generated.GetReleaseRequest, ...grpc.CallOption) (*generated.ReleaseResponse, error) {
-	return &generated.ReleaseResponse{Release: s.release}, nil
+	return &generated.ReleaseResponse{Release: s.release}, s.err
 }
 
 func (s *keepVolumesSvc) DeleteRelease(_ context.Context, req *generated.DeleteReleaseRequest, _ ...grpc.CallOption) (*generated.Status, error) {
@@ -57,9 +59,16 @@ func TestDeleteRelease_KeepVolumesRefusal(t *testing.T) {
 
 	err := rc.DeleteRelease("default", "app", true, false)
 	require.ErrorIs(t, err, types.ErrVolumesNotKept)
-	require.ErrorContains(t, err, "default/data-db-0, b/data-web-0.")
-	vols.err = errors.New("unreachable")
-	require.ErrorContains(t, rc.DeleteRelease("default", "app", true, false), "this command deleted nothing")
+	require.ErrorContains(t, err, "\n  rune volume detach data-db-0 -n default\n  rune volume detach data-web-0 -n b")
+	for _, code := range []codes.Code{codes.PermissionDenied, codes.NotFound, codes.Unavailable, codes.Internal} {
+		vols.err = status.Error(code, "why it failed")
+		require.ErrorContains(t, rc.DeleteRelease("default", "app", true, false), "why it failed")
+		require.ErrorIs(t, rc.DeleteRelease("default", "app", true, false), types.ErrVolumesNotKept)
+		svc.err, vols.err = vols.err, nil
+		require.ErrorContains(t, rc.DeleteRelease("default", "app", true, false), "why it failed")
+		require.ErrorIs(t, rc.DeleteRelease("default", "app", true, false), types.ErrVolumesNotKept)
+		svc.err = nil
+	}
 	require.Empty(t, svc.deletes)
 
 	require.NoError(t, rc.DeleteRelease("default", "app", false, false), "without the flag there is nothing to check")
@@ -67,4 +76,9 @@ func TestDeleteRelease_KeepVolumesRefusal(t *testing.T) {
 	require.NoError(t, rc.DeleteRelease("default", "app", true, false))
 	require.Len(t, svc.deletes, 2)
 	require.True(t, svc.deletes[1].KeepVolumes)
+
+	svc.release = &generated.Release{Status: string(types.ReleaseStatusUninstalled)}
+	require.ErrorContains(t, rc.DeleteRelease("default", "app", true, false), "deleted already")
+	require.NoError(t, rc.DeleteRelease("default", "app", true, true), "purging removes only the record")
+	require.Len(t, svc.deletes, 3)
 }

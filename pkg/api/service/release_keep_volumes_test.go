@@ -26,5 +26,5 @@ func TestDeleteRelease_KeepVolumesRefusal(t *testing.T) {
 		&types.Volume{Name: "data-web-0", Namespace: "default", OwnerService: "default/web", ReclaimPolicy: types.ReclaimPolicyDelete}))
 	_, err = s.DeleteRelease(ctx, &generated.DeleteReleaseRequest{Namespace: "default", Name: "app", KeepVolumes: true})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.Regexp(t, "^this command deleted nothing: .*default/data-web-0", status.Convert(err).Message())
+	require.Regexp(t, "^this command deleted nothing: (?s).*detach data-web-0 -n default$", status.Convert(err).Message())
 }
