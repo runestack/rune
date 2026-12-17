@@ -244,64 +244,39 @@ func TestMetrics_LateEventsOfAReplacedServiceAreIgnored(t *testing.T) {
 	wantNoAPIGauges(t, scrape(t, dp))
 }
 
-// A connection still draining when its service is deleted and recreated
-// decrements the gauge the new service shares. It ends at 0, is never
-// negative, and its close brings no deleted series back.
-func TestMetrics_ConnectionDrainingAcrossARecreate(t *testing.T) {
-	for _, recreate := range []bool{true, false} {
-		echo := startEcho(t)
-		dp := startDataplane(t)
-		dp.proxy.cfg.DrainTimeout = 20 * time.Millisecond
-		start := func(id string) net.Conn {
-			t.Helper()
-			port := mustFreePort(t)
-			publishEndpoint(t, dp, id, "127.0.0.1", echo.Port)
-			waitForCache(dp, id, 1, 2*time.Second)
-			dp.handleServiceWatchEvent(context.Background(), store.WatchEvent{
-				Type: store.WatchEventCreated, Resource: metricsService(id, "api", "prod", port, echo.Port, "127.0.0.0/8"),
-			})
-			conn := dialPort(t, port)
-			_, _ = conn.Write([]byte("x"))
-			if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
-				t.Fatalf("connection not proxied: %v", err)
-			}
-			return conn
-		}
-		draining := start("id-old")
-		wantSeries(t, scrape(t, dp), apiActive, "1")
-
-		tombstone := metricsService("id-old", "api", "prod", 0, 0, "127.0.0.0/8")
-		tombstone.Status = types.ServiceStatusDeleted
-		dp.handleServiceWatchEvent(context.Background(), store.WatchEvent{Type: store.WatchEventUpdated, Resource: tombstone})
-		got := scrape(t, dp)
-		wantSeries(t, got, apiActive, "1")
-		wantSeries(t, got, apiTotalOK, "1") // counters outlive the service
-		wantNoAPIGauges(t, got)
-
-		wantEnd := "1"
-		if recreate {
-			fresh := start("id-new")
-			wantSeries(t, scrape(t, dp), apiActive, "2")
-			_ = fresh.Close()
-			wantEnd = "2"
-		}
-		_ = draining.Close()
-		eventually(t, "active connections to reach 0", func() bool {
-			v := scrape(t, dp)[apiActive]
-			if strings.HasPrefix(v, "-") {
-				t.Fatalf("active connections went negative: %s", v)
-			}
-			return v == "0"
+// Deleting a service ends the connections that outlast the drain, so none is
+// left to count against a new service of the same name.
+func TestMetrics_ConnectionOpenAcrossARecreate(t *testing.T) {
+	echo := startEcho(t)
+	dp := startDataplane(t)
+	dp.proxy.cfg.DrainTimeout = 20 * time.Millisecond
+	start := func(id string) {
+		t.Helper()
+		port := mustFreePort(t)
+		publishEndpoint(t, dp, id, "127.0.0.1", echo.Port)
+		waitForCache(dp, id, 1, 2*time.Second)
+		dp.handleServiceWatchEvent(context.Background(), store.WatchEvent{
+			Type: store.WatchEventCreated, Resource: metricsService(id, "api", "prod", port, echo.Port, "127.0.0.0/8"),
 		})
-		got = scrape(t, dp)
-		wantSeries(t, got, apiTotalOK, wantEnd) // the counter carries on across the recreate
-		if recreate {
-			wantSeries(t, got, apiListeners, "1")
-			wantSeries(t, got, apiEndpoints, "1")
-		} else {
-			wantNoAPIGauges(t, got)
-		}
+		ping(t, dialPort(t, port))
 	}
+	start("id-old")
+	wantSeries(t, scrape(t, dp), apiActive, "1")
+
+	tombstone := metricsService("id-old", "api", "prod", 0, 0, "127.0.0.0/8")
+	tombstone.Status = types.ServiceStatusDeleted
+	dp.handleServiceWatchEvent(context.Background(), store.WatchEvent{Type: store.WatchEventUpdated, Resource: tombstone})
+	got := scrape(t, dp)
+	wantSeries(t, got, apiActive, "0")
+	wantSeries(t, got, apiTotalOK, "1") // counters outlive the service
+	wantNoAPIGauges(t, got)
+
+	start("id-new")
+	got = scrape(t, dp)
+	wantSeries(t, got, apiActive, "1")
+	wantSeries(t, got, apiTotalOK, "2")
+	wantSeries(t, got, apiListeners, "1")
+	wantSeries(t, got, apiEndpoints, "1")
 }
 
 // Service and endpoint events come from separate goroutines. Whatever the
