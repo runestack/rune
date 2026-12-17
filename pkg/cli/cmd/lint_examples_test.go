@@ -47,10 +47,14 @@ func TestLint_Examples(t *testing.T) {
 
 func lintExample(t *testing.T, name, path string) {
 	t.Run(name, func(t *testing.T) {
+		old := lintOutputFormat
+		t.Cleanup(func() { lintOutputFormat = old })
+		lintOutputFormat = "json" // the text output puts the reasons on stderr
 		var err error
 		out := captureStdout(t, func() { err = runLintCmd(nil, []string{path}) })
 		if name == "rune-hello-world/service-invalid.yaml" {
 			require.Error(t, err, "this example shows what lint refuses")
+			require.Contains(t, out, "unknown field 'invalidField'")
 			return
 		}
 		require.NoError(t, err, out)

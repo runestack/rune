@@ -30,5 +30,7 @@ jobs:
         with:
           server: ${{ vars.RUNED_HOST }}
           token: ${{ secrets.RUNE_TOKEN }}
+          # Removing a file from services/ deletes its service, so the deploy fails until `yes: true` is set here.
+          # It deploys to the namespace `default`. For another one, set `namespace:` here.
           source: services
           recursive: true
