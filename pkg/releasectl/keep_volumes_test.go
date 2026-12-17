@@ -543,3 +543,30 @@ func TestUninstall_KeepVolumesLeavesThoseOfOthers(t *testing.T) {
 	require.Equal(t, []string{"data-db-0"}, kept)
 	require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0", "data-web-0", "shared"))
 }
+
+// The release was taken over once this cast's time was up, e.g. by a delete that
+// keeps the volumes again.
+func TestEndKeep_OnlyWhileTheCastHoldsTheRelease(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, declaredVolume("shared"))
+	require.NoError(t, err)
+	_, err = f.c.volumes.Keep(f.ctx, "default", "shared")
+	require.NoError(t, err)
+	a := &applier{c: f.c, op: "old", stamp: types.OwnedBy{Release: "app", Namespace: "default"},
+		p: Payloads{Volumes: map[string]*types.Volume{volRef("shared").Key(): declaredVolume("shared")}}}
+	a.endKeep(f.ctx)
+	require.Equal(t, []string{"shared"}, f.marked("shared"))
+	a.op = f.release("app").Operation
+	a.endKeep(f.ctx)
+	require.Empty(t, f.marked("shared"))
+}
+
+// A volume that is deleted before it can be marked is no reason to fail.
+func TestKeep_SkipsWhatIsGone(t *testing.T) {
+	f := newKeptFixture(t)
+	f.made("data-db-0", "default/db")
+	kept, err := f.c.keep(f.ctx, []*types.Volume{declaredVolume("gone"), declaredVolume("data-db-0")})
+	require.NoError(t, err)
+	require.Len(t, kept, 1)
+	require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0"))
+}

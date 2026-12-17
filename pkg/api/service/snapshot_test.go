@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/api/authctx"
 	"github.com/runestack/rune/pkg/api/generated"
@@ -174,6 +175,16 @@ func TestSnapshotServiceRestoreVolume(t *testing.T) {
 		t.Fatalf("promote: %v", err)
 	}
 
+	// The source being kept on purpose says nothing about the new volume.
+	var src types.Volume
+	if err := st.UpdateFunc(ctx, types.ResourceTypeVolume, "prod", "data", &src, func() error {
+		src.ReclaimPolicy = types.ReclaimPolicyDelete
+		src.Keep(time.Now())
+		return nil
+	}); err != nil {
+		t.Fatalf("keep the source: %v", err)
+	}
+
 	resp, err := svc.RestoreVolume(ctx, &generated.RestoreVolumeRequest{
 		SnapshotName:      "snap1",
 		SnapshotNamespace: "prod",
@@ -181,6 +192,9 @@ func TestSnapshotServiceRestoreVolume(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("restore: %v", err)
+	}
+	if resp.Volume.ReclaimPolicy != "delete" || resp.Volume.Kept != nil {
+		t.Fatalf("the new volume took the source's mark: %v", resp.Volume)
 	}
 	if resp.Volume.Name != "data-restored" {
 		t.Fatalf("target name: %s", resp.Volume.Name)

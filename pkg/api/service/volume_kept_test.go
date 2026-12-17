@@ -38,7 +38,13 @@ func (s *lastRow) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, nam
 
 func keptVolumeFixture(t *testing.T, own types.ReclaimPolicy, kept bool) (*VolumeService, *lastRow) {
 	t.Helper()
-	svc := deleteFixture(t, types.InstanceStatusStopped)
+	return keptVolumeOf(t, types.InstanceStatusStopped, own, kept)
+}
+
+// keptVolumeOf is keptVolumeFixture with an instance in status that has the volume.
+func keptVolumeOf(t *testing.T, instance types.InstanceStatus, own types.ReclaimPolicy, kept bool) (*VolumeService, *lastRow) {
+	t.Helper()
+	svc := deleteFixture(t, instance)
 	var v types.Volume
 	require.NoError(t, svc.store.UpdateFunc(context.Background(), types.ResourceTypeVolume, "ns", "data", &v, func() error {
 		v.ReclaimPolicy = own
@@ -146,4 +152,16 @@ func TestVolumeService_ShowsAndCarriesTheMark(t *testing.T) {
 	created, err := svc.repo.Get(ctx, "ns", "new")
 	require.NoError(t, err)
 	require.Nil(t, created.Kept, "a client can't set it")
+}
+
+// Stopping the instance wouldn't help, so that isn't what to say first.
+func TestDeleteVolume_KeptAndInUse(t *testing.T) {
+	svc, _ := keptVolumeOf(t, types.InstanceStatusRunning, types.ReclaimPolicyDelete, true)
+	_, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns"})
+	require.ErrorContains(t, err, "kept on purpose")
+	_, err = svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns", ConfirmKept: true})
+	require.ErrorContains(t, err, "in use by instance")
+	v, ok := storedDeleteFixture(t, svc)
+	require.True(t, ok)
+	require.NotNil(t, v.Kept)
 }

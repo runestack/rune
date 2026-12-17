@@ -121,6 +121,11 @@ func TestClaimTemplateNotes(t *testing.T) {
 			want: []string{"volume data: the claim template change applies only to replicas without a volume yet"},
 		},
 		{
+			name: "a kept volume takes the template's policy",
+			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.ReclaimPolicy = types.ReclaimPolicyDelete },
+			vols: []*types.Volume{func() *types.Volume { v := claimVolume("data-web-0", "10Gi"); v.Keep(time.Now()); return v }()},
+		},
+		{
 			name: "another service's or another mount's volumes",
 			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.Size = "20Gi" },
 			vols: []*types.Volume{
