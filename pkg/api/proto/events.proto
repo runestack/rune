@@ -48,8 +48,9 @@ message ListEventsRequest {
   int32 limit = 3;
   // To follow events: the last_seq of the previous response. A response can
   // have fewer events than limit, or none, while there are more: read on
-  // until last_seq stays the same. An event that repeats is returned again,
-  // with the same id and a higher count. Not together with for.
+  // until last_seq stays the same. An event that directly repeats the last one
+  // of its resource is returned again, with the same id and a higher count. Not
+  // together with for.
   optional int64 after_seq = 4;
 }
 

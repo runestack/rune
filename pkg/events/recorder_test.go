@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -305,6 +306,31 @@ func TestRecorder_SeqResumesAfterEventsExpired(t *testing.T) {
 	evs, _, err := r2.ListSince(ctx, "", 3, 10)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{4}, seqsOf(evs))
+}
+
+// The number of an event that couldn't be written is used again after a restart,
+// so a follower must not get it as its cursor.
+func TestRecorder_FailedWriteIsNotACursor(t *testing.T) {
+	ctx := context.Background()
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	r1, err := NewRecorder(db, log.GetDefaultLogger(), Options{})
+	require.NoError(t, err)
+	emitN(t, r1, "a", 1)
+	tooLong := mkEvent("R", "m")
+	tooLong.Name = strings.Repeat("x", 70000)
+	require.Error(t, r1.Emit(ctx, tooLong))
+	_, cursor, err := r1.ListSince(ctx, "", 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), cursor)
+
+	r2, err := NewRecorder(db, log.GetDefaultLogger(), Options{})
+	require.NoError(t, err)
+	emitN(t, r2, "a", 2)
+	evs, _, err := r2.ListSince(ctx, "", cursor, 10)
+	require.NoError(t, err)
+	assert.Len(t, evs, 2)
 }
 
 // Per-key ring is bounded — older events are dropped from the cache

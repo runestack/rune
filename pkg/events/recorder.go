@@ -13,7 +13,7 @@
 //	events/<ns>/<kind>/<name>/<seqBE>   → JSON(Event)
 //	eventseq/<seqBE>                    → JSON(Event)   (denormalised for cursor reads)
 //	eventcursors/<consumerID>           → int64 (last delivered Seq)
-//	eventlastseq                        → int64 (highest Seq given out)
+//	eventlastseq                        → int64 (highest Seq so far)
 //
 // Both event indexes carry the same TTL and the same payload; the other
 // two are never TTL'd.
@@ -81,6 +81,7 @@ type Recorder struct {
 
 	mu      sync.Mutex
 	nextSeq int64
+	stored  int64 // the highest Seq that is in the store
 	// cache holds the most recent events per (namespace, kind, name).
 	// Newest entry is at index len-1. Unbounded number of keys in v1
 	// — small per-entry footprint; an LRU eviction is a follow-up if
@@ -149,7 +150,7 @@ func (r *Recorder) restoreNextSeq() error {
 	if err != nil {
 		return err
 	}
-	r.nextSeq = last + 1
+	r.stored, r.nextSeq = last, last+1
 	return nil
 }
 
@@ -218,7 +219,7 @@ func (r *Recorder) persist(e types.Event, replaced ...[]byte) error {
 	}
 	resKey := resourceKey(e.Namespace, e.Kind, e.Name, e.Seq)
 	seqKey := seqKey(e.Seq)
-	return r.db.Update(func(txn *badger.Txn) error {
+	err = r.db.Update(func(txn *badger.Txn) error {
 		for _, key := range replaced {
 			if err := txn.Delete(key); err != nil {
 				return err
@@ -232,6 +233,10 @@ func (r *Recorder) persist(e types.Event, replaced ...[]byte) error {
 		}
 		return txn.SetEntry(badger.NewEntry(seqKey, payload).WithTTL(r.ttl))
 	})
+	if err == nil {
+		r.stored = e.Seq
+	}
+	return err
 }
 
 // ListByResource returns up to limit most-recent events for the
@@ -365,12 +370,12 @@ func (r *Recorder) ListSince(ctx context.Context, namespace string, cursor int64
 	return evs, last, err
 }
 
-// lastSeq returns the highest Seq given out so far. Every event up to it is
-// stored, as Emit holds the lock until then.
+// lastSeq returns the highest stored Seq. One whose write failed doesn't count:
+// it isn't known after a restart, and is then given to another event.
 func (r *Recorder) lastSeq() int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.nextSeq - 1
+	return r.stored
 }
 
 // LoadCursor returns the last-delivered Seq for the consumer, or 0 if

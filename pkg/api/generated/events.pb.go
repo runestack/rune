@@ -171,8 +171,9 @@ type ListEventsRequest struct {
 	Limit int32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
 	// To follow events: the last_seq of the previous response. A response can
 	// have fewer events than limit, or none, while there are more: read on
-	// until last_seq stays the same. An event that repeats is returned again,
-	// with the same id and a higher count. Not together with for.
+	// until last_seq stays the same. An event that directly repeats the last one
+	// of its resource is returned again, with the same id and a higher count. Not
+	// together with for.
 	AfterSeq      *int64 `protobuf:"varint,4,opt,name=after_seq,json=afterSeq,proto3,oneof" json:"after_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
