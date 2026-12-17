@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/runestack/rune/test/e2e/harness"
@@ -141,6 +142,8 @@ func TestReleaseRollback(t *testing.T) {
 		"failed":    rollbackAfterFailedCast,
 		"by-hand":   rollbackAfterCastingOldAgain,
 		"secrets":   rollbackSaysWhatSecretsGet,
+		"meanwhile": rollbackAppliesOnlyTheShownPlan,
+		"preparing": rollbackStopsIfTheReleaseChangesFirst,
 	} {
 		t.Run(name, func(t *testing.T) {
 			run(rollbackCase{T: t, cli: ctx.CLI, release: name, dir: t.TempDir()})
@@ -207,6 +210,94 @@ func rollbackAsksBeforePruning(c rollbackCase) {
 	c.live("one")
 	if res := c.cli.Run(c.T, "get", "service", c.release+"-db"); res.ExitCode == 0 {
 		c.Errorf("%s-db is still there:\n%s", c.release, res.Stdout)
+	}
+}
+
+// While each prompt shows one prune, another cast gives the release a second
+// thing to prune.
+func rollbackAppliesOnlyTheShownPlan(c rollbackCase) {
+	extra := func(n string) string {
+		return "configmap:\n  name: " + n + "\n  data:\n    - key: k\n      value: v\n"
+	}
+	one, two := c.pkg("one", "one"), c.pkg("two", "two", extra("first"))
+	three := c.pkg("three", "three", extra("first")+"---\n"+extra("second"))
+	for _, args := range [][]string{
+		{"cast", one, "--release", c.release}, // in the end revision 3
+		{"release", "rollback", c.release, "--to", "3"},
+	} {
+		c.cast(two)
+		res := c.cli.RunAtPrompt(c.T, "Only 'yes'", func() { c.cast(three) }, "yes", args...)
+		if res.ExitCode == 0 || !res.Contains("the plan has changed") || !res.Contains("second") {
+			c.Errorf("want it refused, with the new plan: %s", res)
+		}
+		c.live("three")
+		c.cli.MustRun(c.T, "get", "configmap", "first")
+		c.cli.MustRun(c.T, "get", "configmap", "second")
+
+		if res := c.cli.RunAtPrompt(c.T, "Only 'yes'", func() {}, "yes", args...); res.ExitCode != 0 {
+			c.Errorf("an unchanged plan was refused: %s", res)
+		}
+		c.live("one")
+	}
+}
+
+// The rollback reads the release, then fetches the package. A named pipe in its
+// place holds it there while the release changes.
+func rollbackStopsIfTheReleaseChangesFirst(c rollbackCase) {
+	for name, change := range map[string]func(c rollbackCase){
+		"cast":      func(c rollbackCase) { c.cast(c.pkg("three", "three")) },
+		"uninstall": func(c rollbackCase) { c.cli.MustRun(c.T, "release", "delete", c.release, "--yes") },
+		"purge":     func(c rollbackCase) { c.cli.MustRun(c.T, "release", "delete", c.release, "--yes", "--purge") },
+	} {
+		c := rollbackCase{T: c.T, cli: c.cli, release: c.release + "-" + name, dir: c.T.TempDir()}
+		one := c.pkg("one", "one")
+		c.cast(one)
+		c.cast(c.pkg("two", "two"))
+
+		var after string
+		res := c.whileFetching(one, func() { change(c); after = c.history() },
+			"release", "rollback", c.release, "--to", "1", "--yes")
+		if res.ExitCode == 0 || !res.Contains("the release has changed") {
+			c.Errorf("%s: want it refused: %s", name, res)
+		}
+		if got := c.history(); got != after {
+			c.Errorf("%s: the refused rollback changed the history from\n%s\nto\n%s", name, after, got)
+		}
+	}
+}
+
+// whileFetching runs a command that reads pkg, and calls change once it does.
+func (c rollbackCase) whileFetching(pkg string, change func(), args ...string) harness.Result {
+	c.Helper()
+	data, err := os.ReadFile(pkg)
+	if err != nil {
+		c.Fatal(err)
+	}
+	if err := os.Remove(pkg); err != nil {
+		c.Fatal(err)
+	}
+	if err := syscall.Mkfifo(pkg, 0o600); err != nil {
+		c.Fatal(err)
+	}
+	done := make(chan harness.Result, 1)
+	go func() { done <- c.cli.Run(c.T, args...) }()
+	opened := make(chan *os.File, 1)
+	go func() {
+		f, _ := os.OpenFile(pkg, os.O_WRONLY, 0) // blocks until the command opens it
+		opened <- f
+	}()
+	select {
+	case f := <-opened:
+		change()
+		_, err = f.Write(data)
+		f.Close()
+		if err != nil {
+			c.Fatal(err)
+		}
+		return <-done
+	case res := <-done:
+		c.Fatalf("it finished without fetching the package: %s", res)
+		return res
 	}
 }
 

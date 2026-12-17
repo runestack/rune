@@ -12,6 +12,7 @@ import (
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/cli/format"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/cobra"
 )
@@ -236,6 +237,8 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		return fmt.Errorf("cast aborted by user")
 	}
 
+	spec.Expected = expectedPlan(plan, opts)
+
 	// 7) Apply via the Cast RPC (server reconciles: create → update → verify →
 	// prune-last; C1). A spinner shows activity while the blocking reconcile runs
 	// (rune-scale-style loading UX); detach returns near-instantly.
@@ -266,6 +269,12 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		if errors.Is(err, client.ErrDetachWouldPrune) {
 			return fmt.Errorf("--detach is not allowed: this plan prunes resources (detach is create/update-only)")
 		}
+		if errors.Is(err, client.ErrPlanChanged) {
+			if !opts.outputJSON {
+				showNewPlan(os.Stdout, rcl, spec)
+			}
+			return fmt.Errorf("%w, so nothing was applied. Check the new plan, for example with --dry-run, and cast again", err)
+		}
 		return err
 	}
 	if appliedPlan != nil {
@@ -279,6 +288,16 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	printCastReleaseSummary(rel, startTime, opts)
 	printPlanNotes(os.Stdout, plan)
 	return nil
+}
+
+// expectedPlan is the only plan the server may apply, or nil for any. --yes and
+// --detach accept whatever the plan turns out to be. Otherwise only the one
+// shown was accepted, or needed no asking.
+func expectedPlan(plan *client.Plan, opts *castOptions) *release.Plan {
+	if opts.yes || opts.detach {
+		return nil
+	}
+	return plan.Expected()
 }
 
 // releaseToResult projects an applied Release for the JSON output.

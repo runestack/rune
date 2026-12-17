@@ -19,6 +19,10 @@ var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --ado
 // would delete resources (Decision C3: detach is create/update-only).
 var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that prunes resources")
 
+// ErrPlanChanged is returned when a cast would no longer do what the caller
+// was shown.
+var ErrPlanChanged = errors.New("the plan has changed since it was made")
+
 // ErrReleaseConflict is returned when the stored release record is not at the
 // revision a write expected: another writer changed it since it was read.
 var ErrReleaseConflict = errors.New("release record changed concurrently")
@@ -43,6 +47,10 @@ type ReleaseSpec struct {
 	RollbackOf int
 	Resources  []DesiredResource
 	Options    Options
+
+	// Expected is the plan the caller was shown, or nil. Prepare returns
+	// ErrPlanChanged if its own plan is not the same.
+	Expected *Plan
 
 	// Detach requests create/update-only async completion (Decision C3). A
 	// detach spec whose plan prunes is rejected with ErrDetachWouldPrune.
@@ -107,8 +115,8 @@ type PreparedCast struct {
 // Pending release and no bumped revision behind.
 type Admit func(ctx context.Context, plan *Plan) error
 
-// Prepare runs the 3-way plan, validates it (admit when non-nil, conflicts,
-// detach-prune), and writes the pending release intent. It does NOT mutate the cluster — that is
+// Prepare runs the 3-way plan, validates it (admit when non-nil, the expected
+// plan, conflicts, detach-prune), and writes the pending release intent. It does NOT mutate the cluster — that is
 // the returned PreparedCast.Execute closure's job. On a validation error it
 // still returns a PreparedCast carrying the Plan (Release nil) so callers can
 // surface it.
@@ -132,6 +140,9 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		if err := admit(ctx, plan); err != nil {
 			return nil, err
 		}
+	}
+	if spec.Expected != nil && !plan.Same(spec.Expected) {
+		return &PreparedCast{Plan: plan}, ErrPlanChanged
 	}
 	if !plan.Applyable() {
 		return &PreparedCast{Plan: plan}, ErrConflicts
