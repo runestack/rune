@@ -22,6 +22,22 @@ type staleRunner struct {
 	*runner.TestRunner
 	stale map[string]string
 	err   error
+	// stuck makes every container impossible to stop or remove.
+	stuck bool
+}
+
+func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Duration) error {
+	if r.stuck {
+		return errors.New("daemon busy")
+	}
+	return r.TestRunner.Stop(ctx, inst, d)
+}
+
+func (r *staleRunner) Remove(ctx context.Context, inst *types.Instance, force bool) error {
+	if r.stuck {
+		return errors.New("daemon busy")
+	}
+	return r.TestRunner.Remove(ctx, inst, force)
 }
 
 func (r *staleRunner) StaleSettings(_ context.Context, inst *types.Instance) (string, error) {

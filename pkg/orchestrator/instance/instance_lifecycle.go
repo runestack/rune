@@ -671,6 +671,17 @@ func (c *Controller) StopInstance(ctx context.Context, instance *types.Instance)
 
 // DeleteInstance marks an instance for deletion and cleans up runner resources
 func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instance) error {
+	return c.deleteInstance(ctx, instance, false)
+}
+
+// TryDeleteInstance is DeleteInstance for a teardown that can wait. If the
+// container could be neither stopped nor removed, it may still be running, so
+// the instance goes back to what it was.
+func (c *Controller) TryDeleteInstance(ctx context.Context, instance *types.Instance) error {
+	return c.deleteInstance(ctx, instance, true)
+}
+
+func (c *Controller) deleteInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error {
 	c.logger.Info("Marking instance for deletion",
 		log.Str("instance", instance.ID),
 		log.Str("namespace", instance.Namespace),
@@ -684,6 +695,7 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	// one shared drain, which makes this false and skips the per-instance
 	// wait here.
 	wasServing := instance.Status == types.InstanceStatusRunning
+	prevStatus, prevMessage := instance.Status, instance.StatusMessage
 
 	// Flip to Terminating immediately so `rune get instances` shows
 	// the truth ("this is being torn down") instead of Running during
@@ -731,29 +743,13 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	// for instances that never had a container.
 	c.snapshotInstanceLogs(ctx, instance)
 
-	// Get the runner for this instance
-	runner, err := c.runnerManager.GetInstanceRunner(instance)
+	failedToStop, failedToRemove, err := c.stopAndRemove(ctx, instance)
+	if keepIfRunning && failedToStop && failedToRemove {
+		c.undoTeardown(ctx, owningService, instance, prevStatus, prevMessage)
+		return fmt.Errorf("failed to stop and remove instance; it was left as it is")
+	}
 	if err != nil {
-		return fmt.Errorf("failed to get runner for instance: %w", err)
-	}
-
-	// Track failures separately for better error reporting
-	failedToStop := false
-	failedToRemove := false
-
-	// Try to stop and remove with runner
-	if err := runner.Stop(ctx, instance, 10*time.Second); err != nil {
-		c.logger.Debug("Failed to stop instance with runner",
-			log.Str("instance", instance.ID),
-			log.Err(err))
-		failedToStop = true
-	}
-
-	if err := runner.Remove(ctx, instance, true); err != nil {
-		c.logger.Debug("Failed to remove instance with runner",
-			log.Str("instance", instance.ID),
-			log.Err(err))
-		failedToRemove = true
+		return err
 	}
 
 	// Mark the instance as deleted in the store
@@ -801,6 +797,47 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	}
 
 	return nil
+}
+
+// stopAndRemove tears down the instance's container and says which part of it
+// failed. An error means neither could be tried.
+func (c *Controller) stopAndRemove(ctx context.Context, instance *types.Instance) (failedToStop, failedToRemove bool, err error) {
+	runner, err := c.runnerManager.GetInstanceRunner(instance)
+	if err != nil {
+		return true, true, fmt.Errorf("failed to get runner for instance: %w", err)
+	}
+	if err := runner.Stop(ctx, instance, 10*time.Second); err != nil {
+		c.logger.Debug("Failed to stop instance with runner",
+			log.Str("instance", instance.ID),
+			log.Err(err))
+		failedToStop = true
+	}
+	if err := runner.Remove(ctx, instance, true); err != nil {
+		c.logger.Debug("Failed to remove instance with runner",
+			log.Str("instance", instance.ID),
+			log.Err(err))
+		failedToRemove = true
+	}
+	return failedToStop, failedToRemove, nil
+}
+
+// undoTeardown puts an instance marked Terminating back into service.
+func (c *Controller) undoTeardown(ctx context.Context, service *types.Service, instance *types.Instance, status types.InstanceStatus, message string) {
+	var fresh types.Instance
+	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
+		if fresh.Status != types.InstanceStatusTerminating {
+			return store.ErrSkipUpdate
+		}
+		fresh.Status, fresh.StatusMessage, fresh.UpdatedAt = status, message, time.Now()
+		return nil
+	}); err != nil {
+		c.logger.Error("Failed to put instance back after a failed teardown",
+			log.Str("instance", instance.ID), log.Err(err))
+		return
+	}
+	instance.Status, instance.StatusMessage = status, message
+	c.republishService(ctx, service)
+	c.republishLocalInstances(ctx)
 }
 
 // RestartInstance restarts an instance with respect to the service's restart policy

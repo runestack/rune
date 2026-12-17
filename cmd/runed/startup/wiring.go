@@ -10,8 +10,9 @@ import (
 	"github.com/runestack/rune/pkg/orchestrator/wiring"
 )
 
-// nodeWiring collects what creating an instance needs from the node. Every part is known once the subsystems are
-// registered, so this needs the node built, not running.
+// nodeWiring collects what creating an instance needs from the node. Every
+// part is known once the subsystems are registered, so this needs the node
+// built, not running.
 func nodeWiring(b *boot, cp *controlPlane, n *node) wiring.Node {
 	logger := b.logger
 	w := wiring.Node{ID: b.identity.NodeID}

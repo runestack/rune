@@ -6,6 +6,7 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/runestack/rune/pkg/log"
@@ -44,7 +45,8 @@ const (
 )
 
 // CompatVerdict carries the class plus the human-facing reason that has
-// always been logged and surfaced in events.
+// always been logged and surfaced in events. A CompatOK with a reason is an
+// instance that ought to be replaced, but could not be started again.
 type CompatVerdict struct {
 	Class  CompatClass
 	Reason string
@@ -275,32 +277,34 @@ func (c *Controller) ClassifyInstance(ctx context.Context, instance *types.Insta
 	}
 	obs := c.observeInstance(ctx, instance)
 	v := classifyObserved(instance, service, obs, c.logger)
-	if v.Class == CompatStale && !c.canRecreate(ctx, service, instance) {
-		return CompatVerdict{CompatOK, ""}
+	if v.Class == CompatStale {
+		if err := c.canRecreate(ctx, service, instance); err != nil {
+			return CompatVerdict{CompatOK, fmt.Sprintf("%s; a new one could not start: %v", v.Reason, err)}
+		}
 	}
 	return v
 }
 
-// canRecreate reports whether a replacement for a running instance would get
-// everything it needs to start. The instance already has it all, so its
+// canRecreate returns what a replacement for a running instance would lack to
+// start, nil for nothing. The instance already has it all, so its
 // secret or config can have been deleted since, and its volumes may not be
 // mounted as far as the agent knows: while runed starts, or while a cloud
 // API rejects its token.
-func (c *Controller) canRecreate(ctx context.Context, service *types.Service, instance *types.Instance) bool {
+func (c *Controller) canRecreate(ctx context.Context, service *types.Service, instance *types.Instance) error {
 	if service.RestartPolicy == types.RestartPolicyNever {
-		return false
+		return errors.New("its restart policy is Never")
 	}
-	_, err := c.prepareEnvVars(ctx, service, instance)
-	if err == nil {
-		// Resolving a volume binds it, so leave those to volumesMounted.
-		files := *service
-		files.Volumes = nil
-		err = c.resolveMounts(ctx, &files, &types.Instance{Namespace: instance.Namespace})
+	if _, err := c.prepareEnvVars(ctx, service, instance); err != nil {
+		return err
 	}
-	if err != nil {
-		c.logger.Debug("Keeping an instance with stale settings; a new one could not start",
-			log.Str("instance", instance.Name), log.Err(err))
-		return false
+	// Resolving a volume binds it, so leave those to volumesMounted.
+	files := *service
+	files.Volumes = nil
+	if err := c.resolveMounts(ctx, &files, &types.Instance{Namespace: instance.Namespace}); err != nil {
+		return err
 	}
-	return c.mounts.volumesMounted(ctx, service, instance)
+	if !c.mounts.volumesMounted(ctx, service, instance) {
+		return errors.New("its volumes are not mounted")
+	}
+	return nil
 }

@@ -2,7 +2,9 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/runner"
@@ -77,6 +79,47 @@ func TestClassifyInstance_StaleSettings(t *testing.T) {
 			}
 			tr.StatusResults[inst.ID] = tc.runner
 			assert.Equal(t, tc.want, c.ClassifyInstance(ctx, inst, svc).Class)
+		})
+	}
+}
+
+type stuckRunner struct {
+	*runner.TestRunner
+	stop, remove error
+}
+
+func (r stuckRunner) Stop(context.Context, *types.Instance, time.Duration) error { return r.stop }
+func (r stuckRunner) Remove(context.Context, *types.Instance, bool) error        { return r.remove }
+
+// The container is certainly gone or stopped unless both calls failed.
+func TestTryDeleteInstance(t *testing.T) {
+	ctx, busy := context.Background(), errors.New("daemon busy")
+	for name, tc := range map[string]struct {
+		stop, remove error
+		want         types.InstanceStatus
+	}{
+		"removed":          {nil, nil, types.InstanceStatusDeleted},
+		"only stopped":     {nil, busy, types.InstanceStatusDeleted},
+		"removed by force": {busy, nil, types.InstanceStatusDeleted},
+		"neither":          {busy, busy, types.InstanceStatusRunning},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := store.NewTestStore()
+			mgr := manager.NewTestRunnerManager(nil)
+			mgr.SetDockerRunner(stuckRunner{runner.NewTestRunner(), tc.stop, tc.remove})
+			c := NewController(st, mgr, log.NewTestLogger())
+			inst := &types.Instance{ID: "db-0", Name: "db-0", Namespace: "default", ServiceName: "db",
+				Runner: types.RunnerTypeDocker, Status: types.InstanceStatusRunning, StatusMessage: "ok", ContainerID: "c"}
+			require.NoError(t, st.Create(ctx, types.ResourceTypeInstance, "default", inst.ID, inst))
+
+			err := c.TryDeleteInstance(ctx, inst)
+			assert.Equal(t, tc.stop != nil || tc.remove != nil, err != nil)
+			got, getErr := st.GetInstanceByID(ctx, "default", "db-0")
+			require.NoError(t, getErr)
+			assert.Equal(t, tc.want, got.Status)
+			if tc.want == types.InstanceStatusRunning {
+				assert.Equal(t, "ok", got.StatusMessage)
+			}
 		})
 	}
 }

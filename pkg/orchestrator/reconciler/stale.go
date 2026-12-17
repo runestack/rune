@@ -51,20 +51,33 @@ func takeStale(views []instanceView) *instanceView {
 // replaceStale recreates one stale instance under name. There is no extra
 // copy to bridge the gap, as some services cannot run one, so the
 // replacement must not depend on more than it has to: it uses the image the
-// node already has. That also keeps it on the version that was running,
-// when a tag has moved since.
+// node already has. That is the version that was running, unless somebody
+// has pulled or built a newer one under the same tag since.
 func (r *Reconciler) replaceStale(ctx context.Context, service *types.Service, v *instanceView, name string, ordinal int) error {
 	inst := v.Instance
+	if wait := r.takeRepairTurn(ctx, service); wait != "" {
+		r.logHeldBack(service, inst, v.Reason+"; "+wait)
+		return nil
+	}
+	done := false
+	defer func() { r.repairs.replaced(service, done) }()
+
 	r.logger.Info("Replacing instance with stale settings",
 		log.Str("service", service.Name),
 		log.Str("instance", inst.Name),
 		log.Str("reason", v.Reason))
 	r.healthController.RemoveInstance(inst.ID)
-	if err := r.instanceController.DeleteInstance(ctx, inst); err != nil {
-		// Its record is marked deleted all the same, so the slot is free.
-		r.logger.Error("Failed to retire instance",
-			log.Str("instance", inst.ID), log.Err(err))
+	if err := r.instanceController.TryDeleteInstance(ctx, inst); err != nil {
+		// It may still be running, and a second container could write to the
+		// same volume. Nobody asked for this, so keep what there is.
+		r.logHeldBack(service, inst, v.Reason+"; "+err.Error())
+		if service.Health != nil {
+			return r.healthController.AddInstance(service, inst)
+		}
+		return nil
 	}
+	done = true
+	r.logHeldBack(service, inst, "")
 	r.emitService(ctx, service, types.EventLevelInfo, eventInstanceRetired,
 		fmt.Sprintf("retired %s: %s", inst.Name, v.Reason))
 	local := *service

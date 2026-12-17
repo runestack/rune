@@ -36,6 +36,7 @@ type InstanceOps interface {
 	UpdateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error
 	StopInstance(ctx context.Context, instance *types.Instance) error
 	DeleteInstance(ctx context.Context, instance *types.Instance) error
+	TryDeleteInstance(ctx context.Context, instance *types.Instance) error
 	WithdrawServiceInstances(ctx context.Context, service *types.Service, instances []*types.Instance)
 	RepublishService(ctx context.Context, service *types.Service)
 	ClassifyInstance(ctx context.Context, instance *types.Instance, service *types.Service) instancectl.CompatVerdict
@@ -62,6 +63,7 @@ type Reconciler struct {
 	events            events.EventLog
 	reconcileInterval time.Duration
 	queue             *queue.Queue
+	repairs           repairTurn
 	mu                sync.Mutex
 	isRunning         bool
 	ctx               context.Context

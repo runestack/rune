@@ -76,4 +76,9 @@ type node struct {
 	dataplane *dataplane.Subsystem
 	dns       *dnssub.Subsystem
 	volumes   *volsub.Subsystem
+
+	// onceListening runs when every subsystem has started. A certificate
+	// asked for before ingress listens on :80 fails its check, and Let's
+	// Encrypt counts the attempt.
+	onceListening []func(context.Context)
 }

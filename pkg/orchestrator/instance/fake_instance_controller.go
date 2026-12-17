@@ -515,6 +515,11 @@ func (c *FakeController) RestartInstance(ctx context.Context, instance *types.In
 	return nil
 }
 
+// TryDeleteInstance is DeleteInstance: the fake has no containers to keep.
+func (c *FakeController) TryDeleteInstance(ctx context.Context, instance *types.Instance) error {
+	return c.DeleteInstance(ctx, instance)
+}
+
 // WithdrawServiceInstances records a batch withdrawal (RUNE-042 Phase 0).
 // The fake mirrors the real controller's contract: Running instances are
 // flipped to Terminating in place; no drain is taken.

@@ -1,28 +1,27 @@
 package startup
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/internal/agent"
 	dnssub "github.com/runestack/rune/internal/agent/dns"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/orderedlog"
+	"github.com/runestack/rune/pkg/types"
 )
 
-// A container keeps the settings it was created with, so the orchestrator
-// starts only with a wiring.Node, and that has to be complete. Anything
-// missing here is missing from every container created on this node: one
-// without DNSServers cannot look up services for as long as it lives.
-//
-// It fails when a field is added to wiring.Node and not set by nodeWiring,
-// and when a subsystem containers need is not on the node or not registered
-// with the agent. The agent is never started, which is how Run calls this.
-func TestNodeWiring_IsCompleteBeforeTheAgentStarts(t *testing.T) {
+// testBoot is what mustBuildNode needs, on a throwaway store.
+func testBoot(t *testing.T, role, acmeDirectory string) (*boot, *controlPlane) {
+	t.Helper()
 	logger := log.NewTestLogger()
 	bs := store.NewBadgerStore(logger)
 	if err := bs.Open(t.TempDir()); err != nil {
@@ -37,12 +36,25 @@ func TestNodeWiring_IsCompleteBeforeTheAgentStarts(t *testing.T) {
 
 	b := &boot{
 		ctx: t.Context(), logger: logger, identity: agent.Identity{NodeID: "node-a"},
-		flags: &Flags{DevMode: true, DataDir: t.TempDir(), GPUProvider: "none"},
+		flags: &Flags{DevMode: true, DataDir: t.TempDir(), GPUProvider: "none", NodeRole: role, ACMEDirectory: acmeDirectory},
 	}
 	cp := &controlPlane{store: bs, olog: olog}
 	candidates := dnsBindCandidates
 	dnsBindCandidates = func(bool, log.Logger) []string { return []string{"127.0.0.1:0"} }
 	t.Cleanup(func() { dnsBindCandidates = candidates })
+	return b, cp
+}
+
+// A container keeps the settings it was created with, so the orchestrator
+// starts only with a wiring.Node, and that has to be complete. Anything
+// missing here is missing from every container created on this node: one
+// without DNSServers cannot look up services for as long as it lives.
+//
+// It fails when a field is added to wiring.Node and not set by nodeWiring,
+// and when a subsystem containers need is not on the node or not registered
+// with the agent. The agent is never started, which is how Run calls this.
+func TestNodeWiring_IsCompleteBeforeTheAgentStarts(t *testing.T) {
+	b, cp := testBoot(t, "", "")
 	n := mustBuildNode(b, cp)
 	for _, sub := range []agent.Subsystem{n.dataplane, n.dns, n.volumes} {
 		if reflect.ValueOf(sub).IsNil() {
@@ -55,9 +67,9 @@ func TestNodeWiring_IsCompleteBeforeTheAgentStarts(t *testing.T) {
 
 	// Which bridges this machine has must not decide the test.
 	dns, err := dnssub.New(dnssub.Config{
-		Zone:      dnssub.NewStoreZone(bs, nil, logger),
+		Zone:      dnssub.NewStoreZone(cp.store, nil, b.logger),
 		BindAddrs: []string{"127.0.0.123:53", "172.17.0.1:53"},
-		Logger:    logger,
+		Logger:    b.logger,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -87,5 +99,45 @@ func TestSubsystemOrder(t *testing.T) {
 	want := []string{"NodeInfo", "Dataplane", "DNS", "Volumes", "Forwarder", "Ingress"}
 	if !slices.Equal(got, want) {
 		t.Errorf("subsystems start in order %v, want %v", got, want)
+	}
+}
+
+// Let's Encrypt checks a host by calling it on :80 and counts failed tries, so
+// nothing may ask for a certificate while the node is only being built.
+func TestCertificatesAreRequestedOnceTheAgentHasStarted(t *testing.T) {
+	asked := make(chan struct{}, 100)
+	ca := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked <- struct{}{}
+		http.Error(w, "no", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(ca.Close)
+	b, cp := testBoot(t, "edge", ca.URL)
+	b.flags.IngressHTTP, b.flags.IngressHTTPS = "127.0.0.1:0", "127.0.0.1:0"
+	free, err := net.Listen("tcp", "127.0.0.1:0") // the dataplane listens here
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := free.Addr().(*net.TCPAddr).Port
+	_ = free.Close()
+	svc := &types.Service{ID: "web", Name: "web", Namespace: "default", Image: "web",
+		Ports:     []types.ServicePort{{Name: "http", Port: port}},
+		Discovery: &types.ServiceDiscovery{VIP: "127.0.0.1"},
+		Expose:    &types.ServiceExpose{Port: "http", Host: "web.example.test", TLS: &types.ExposeServiceTLS{Auto: true}}}
+	if err := cp.store.Create(t.Context(), types.ResourceTypeService, "default", "web", svc); err != nil {
+		t.Fatal(err)
+	}
+
+	n := mustBuildNode(b, cp)
+	select {
+	case <-asked:
+		t.Fatal("asked for a certificate before the agent started")
+	case <-time.After(300 * time.Millisecond):
+	}
+	stop := mustStartAgent(b, cp, n)
+	defer stop()
+	select {
+	case <-asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("never asked for a certificate")
 	}
 }

@@ -1,0 +1,177 @@
+package reconciler
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/runestack/rune/pkg/orchestrator/health"
+	"github.com/runestack/rune/pkg/orchestrator/queue"
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// staleServices is n services, each with one stale instance named s<i>-0.
+func staleServices(t *testing.T, n int) (context.Context, *store.TestStore, *staleRunner, *Reconciler, []*types.Service) {
+	t.Helper()
+	ctx, st, tr, r := updateFixture(t)
+	r.queue = queue.New("test", queue.DefaultRateLimiter())
+	sr := &staleRunner{TestRunner: tr, stale: map[string]string{}}
+	useRunner(r, st, sr)
+	var services []*types.Service
+	for i := range n {
+		name := fmt.Sprintf("s%d", i)
+		svc := &types.Service{ID: name, Name: name, Namespace: "default", Image: "app:v1", Scale: 1,
+			Runtime: types.RuntimeTypeContainer, Metadata: &types.ServiceMetadata{Generation: 1, TemplateGeneration: 1}}
+		require.NoError(t, st.CreateService(ctx, svc))
+		seedInstance(t, ctx, st, tr, svc, name+"-0", 1, time.Minute)
+		sr.stale[name+"-0"] = "no DNS"
+		services = append(services, svc)
+	}
+	return ctx, st, sr, r, services
+}
+
+func reconcileAll(t *testing.T, ctx context.Context, r *Reconciler, services []*types.Service) {
+	t.Helper()
+	for _, svc := range services {
+		require.NoError(t, r.reconcileService(ctx, svc))
+	}
+}
+
+// notServing names the services that are down.
+func notServing(ctx context.Context, r *Reconciler, services []*types.Service) (down []string) {
+	for _, svc := range services {
+		if !r.isServing(ctx, "default/"+svc.Name) {
+			down = append(down, svc.Name)
+		}
+	}
+	return down
+}
+
+// Every container on a node can be stale at once. Each service has a single
+// replica, so repairing them all together would take the whole node down.
+func TestRepairs_OneServiceAtATime(t *testing.T) {
+	ctx, st, sr, r, services := staleServices(t, 8)
+	for left := 7; left >= 0; left-- {
+		reconcileAll(t, ctx, r, services)
+		reconcileAll(t, ctx, r, services)
+		assert.Equal(t, left, staleLeft(t, ctx, st, sr))
+		assert.Len(t, notServing(ctx, r, services), 1)
+		settle(t, ctx, st, sr)
+	}
+}
+
+// One that never becomes ready holds the others up only for a while, and its
+// own turn doesn't come round again until it has had time to recover.
+func TestRepairs_MoveOnFromAServiceThatDoesNotComeBack(t *testing.T) {
+	ctx, st, sr, r, services := staleServices(t, 2)
+	reconcileAll(t, ctx, r, services)
+	require.Equal(t, []string{"s0"}, notServing(ctx, r, services))
+
+	r.repairs.until = time.Now()
+	reconcileAll(t, ctx, r, services)
+	require.Zero(t, staleLeft(t, ctx, st, sr))
+
+	settle(t, ctx, st, sr)
+	assert.NotEmpty(t, r.takeRepairTurn(ctx, services[0]), "it just failed")
+	assert.Empty(t, r.repairs.holder)
+	r.repairs.notBefore["default/s0"] = time.Now()
+	assert.Empty(t, r.takeRepairTurn(ctx, services[0]))
+}
+
+// Until the old instance is marked as leaving, its service still looks fine.
+func TestRepairs_AServiceBeingTornDownHasNotFinished(t *testing.T) {
+	ctx, _, _, r, services := staleServices(t, 2)
+	require.Empty(t, r.takeRepairTurn(ctx, services[0]))
+	assert.NotEmpty(t, r.takeRepairTurn(ctx, services[1]))
+	r.repairs.replaced(services[0], true)
+	assert.Empty(t, r.takeRepairTurn(ctx, services[1]))
+}
+
+func TestRepairs_DoNotWaitForAServiceThatIsGone(t *testing.T) {
+	for name, remove := range map[string]func(*types.Service){
+		"being deleted": func(svc *types.Service) {
+			now := time.Now()
+			svc.Metadata = &types.ServiceMetadata{DeletionTimestamp: &now}
+		},
+		"scaled to zero": func(svc *types.Service) { svc.Scale = 0 },
+		"deleted":        nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, st, _, r, services := staleServices(t, 2)
+			require.NoError(t, r.reconcileService(ctx, services[0]))
+			if remove == nil {
+				require.NoError(t, st.Delete(ctx, types.ResourceTypeService, "default", "s0"))
+			} else {
+				remove(services[0])
+				require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", "s0", services[0]))
+			}
+			assert.Empty(t, r.takeRepairTurn(ctx, services[1]))
+		})
+	}
+}
+
+func TestRepairs_WaitingServicesAreLookedAtAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, _, _, r, services := staleServices(t, 3)
+		for range 5 { // a service is reconciled for other reasons too
+			reconcileAll(t, ctx, r, services)
+		}
+		require.Zero(t, r.queue.Len())
+		time.Sleep(repairPoll)
+		synctest.Wait()
+		assert.Equal(t, 2, r.queue.Len())
+		assert.Empty(t, r.repairs.waiting)
+	})
+}
+
+// A container that could not be stopped may still be writing to its volume,
+// so nothing may be started next to it.
+func TestRepairs_KeepAnInstanceThatCannotBeRemoved(t *testing.T) {
+	for _, stateful := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateful=%v", stateful), func(t *testing.T) {
+			ctx, st, sr, r, svc := repairFixture(t, stateful)
+			svc.Health = &types.HealthCheck{Readiness: &types.Probe{Type: "http", Path: "/", Port: 8080}}
+			require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+			events := &recordingEventLog{}
+			r.SetEventLog(events)
+			before := liveInstances(t, ctx, st)
+			sr.stuck = true
+			hc := r.healthController.(*health.FakeController)
+			for pass := range 2 {
+				require.NoError(t, r.reconcileService(ctx, svc))
+				if pass == 0 {
+					added := hc.AddedInstances()
+					assert.Equal(t, hc.RemovedInstanceIDs()[0], added[len(added)-1].Instance.ID, "nothing checks its health")
+				}
+				after := liveInstances(t, ctx, st)
+				require.ElementsMatch(t, instanceIDs(before), instanceIDs(after))
+				for _, inst := range after {
+					assert.Equal(t, types.InstanceStatusRunning, inst.Status)
+				}
+			}
+			require.Len(t, hc.RemovedInstanceIDs(), 1, "tried again at once")
+			assert.Zero(t, events.countOf(eventInstanceRetired))
+
+			sr.stuck = false
+			r.repairs.notBefore = nil
+			require.NoError(t, r.reconcileService(ctx, svc))
+			assert.Equal(t, 2, staleLeft(t, ctx, st, sr))
+		})
+	}
+}
+
+// A held-back instance looks healthy, so the log has to say it isn't fine.
+func TestRepairs_RecordWhyAnInstanceIsHeldBack(t *testing.T) {
+	ctx, st, _, r, services := staleServices(t, 2)
+	services[0].EnvFrom = []types.EnvFromSource{{SecretName: "gone", Namespace: "default"}}
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", "s0", services[0]))
+	reconcileAll(t, ctx, r, services)
+	assert.Contains(t, r.repairs.held["s0-0"], "no DNS")
+	assert.Contains(t, r.repairs.held["s0-0"], "gone")
+	assert.NotContains(t, r.repairs.held, "s1-0", "it was replaced")
+}

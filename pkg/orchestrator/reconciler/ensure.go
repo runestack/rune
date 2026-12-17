@@ -267,6 +267,13 @@ func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Servi
 		verdict := r.instanceController.ClassifyInstance(ctx, inst, service)
 		v := newInstanceView(inst, verdict.Class, params.MinReady, now)
 		v.Reason = verdict.Reason
+		switch verdict.Class {
+		case instancectl.CompatOK:
+			r.logHeldBack(service, inst, verdict.Reason)
+		case instancectl.CompatStale: // takeStale decides
+		default:
+			r.logHeldBack(service, inst, "")
+		}
 		if verdict.Class != instancectl.CompatOK {
 			r.logger.Debug("Instance classified",
 				log.Str("service", service.Name),

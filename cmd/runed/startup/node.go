@@ -323,12 +323,11 @@ func registerIngress(b *boot, cp *controlPlane, a *agent.Agent, n *node) error {
 		return err
 	}
 
-	go func() {
-		if err := orch.Run(b.ctx); err != nil && !errors.Is(err, context.Canceled) {
+	n.onceListening = append(n.onceListening, ictl.Run, func(ctx context.Context) {
+		if err := orch.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			b.logger.Warn("acme orchestrator stopped", log.Err(err))
 		}
-	}()
-	go ictl.Run(b.ctx)
+	})
 	b.logger.Info("Ingress + ACME enabled (edge node)",
 		log.Str("http", httpAddr),
 		log.Str("https", httpsAddr))
@@ -359,6 +358,9 @@ func mustStartAgent(b *boot, cp *controlPlane, n *node) func() {
 		logger.Error("Failed to start agent", log.Err(err))
 		_ = cp.api.Stop()
 		os.Exit(1)
+	}
+	for _, run := range n.onceListening {
+		go run(b.ctx)
 	}
 	identity := n.agent.Identity()
 	logger.Info("Agent started",
