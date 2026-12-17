@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,10 +53,21 @@ func (s *HealthService) AddWarnings(source func() []types.Warning) {
 	s.warnings = append(s.warnings, source)
 }
 
+// askForWarnings keeps a source that panics from hiding what the others report.
+func (s *HealthService) askForWarnings(source func() []types.Warning) (warnings []types.Warning) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("Could not collect some warnings", log.Any("panic", r), log.Str("stack", string(debug.Stack())))
+			warnings = []types.Warning{{Code: "warnings-incomplete", Message: "some warnings could not be collected", Action: "see runed's log, and report this as a bug"}}
+		}
+	}()
+	return source()
+}
+
 func (s *HealthService) getWarnings() *generated.GetHealthResponse {
 	resp := &generated.GetHealthResponse{Status: &generated.Status{Code: int32(codes.OK), Message: "warnings"}}
 	for _, source := range s.warnings {
-		for _, w := range source() {
+		for _, w := range s.askForWarnings(source) {
 			st := generated.HealthStatus_HEALTH_STATUS_DEGRADED
 			if w.Error {
 				st = generated.HealthStatus_HEALTH_STATUS_UNHEALTHY

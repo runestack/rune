@@ -16,6 +16,8 @@ import (
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // statusTable returns a pterm table configured the same way as the rest of
@@ -157,8 +159,11 @@ type clusterReport struct {
 	// "GPUs: none".
 	GPUs map[string]string `json:"gpus,omitempty" yaml:"gpus,omitempty"`
 
-	// Warnings are what the server wants the operator to act on.
-	Warnings []warningBrief `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+	// Warnings are what the server wants the operator to act on. Nil if the
+	// server didn't say, so that a script can tell that from none.
+	Warnings *[]warningBrief `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+	// WarningsError says why, unless the server is too old to have any.
+	WarningsError string `json:"warningsError,omitempty" yaml:"warningsError,omitempty"`
 }
 
 type warningBrief struct {
@@ -168,14 +173,15 @@ type warningBrief struct {
 	Action   string `json:"action,omitempty" yaml:"action,omitempty"`
 }
 
-// collectWarnings returns nothing for an older server, which refuses the
-// component type.
-func collectWarnings(ctx context.Context, hc generated.HealthServiceClient) []warningBrief {
+func (cr *clusterReport) collectWarnings(ctx context.Context, hc generated.HealthServiceClient) {
 	resp, err := hc.GetHealth(ctx, &generated.GetHealthRequest{ComponentType: "warnings"})
 	if err != nil {
-		return nil
+		if st := status.Convert(err); st.Code() != codes.InvalidArgument { // an older server
+			cr.WarningsError = st.Message()
+		}
+		return
 	}
-	var out []warningBrief
+	out := []warningBrief{}
 	for _, c := range resp.GetWarnings() {
 		severity := "warning"
 		if c.Status == generated.HealthStatus_HEALTH_STATUS_UNHEALTHY {
@@ -183,7 +189,7 @@ func collectWarnings(ctx context.Context, hc generated.HealthServiceClient) []wa
 		}
 		out = append(out, warningBrief{Code: c.Code, Severity: severity, Message: c.Message, Action: c.Action})
 	}
-	return out
+	cr.Warnings = &out
 }
 
 // nodeUsageBrief is live node pressure: CPU as a percent of capacity
@@ -405,7 +411,7 @@ func collectCluster(api *client.Client) *clusterReport {
 		cancel()
 	}
 	if ctx, cancel := api.Context(); true {
-		cr.Warnings = collectWarnings(ctx, hc)
+		cr.collectWarnings(ctx, hc)
 		cancel()
 	}
 	// Live node pressure (CPU%/mem). Single-node today, so "node" == host.
@@ -719,11 +725,16 @@ func renderCluster(w *os.File, c *clusterReport) {
 		return
 	}
 	fmt.Fprintln(w, format.Highlight("Cluster"))
-	for _, warning := range c.Warnings {
-		fmt.Fprintf(w, "  %-11s %s\n", "Warning:", warning.Message)
-		if warning.Action != "" {
-			fmt.Fprintf(w, "  %-11s %s\n", "", warning.Action)
+	if c.Warnings != nil {
+		for _, warning := range *c.Warnings {
+			fmt.Fprintf(w, "  %-11s %s\n", "Warning:", warning.Message)
+			if warning.Action != "" {
+				fmt.Fprintf(w, "  %-11s %s\n", "", warning.Action)
+			}
 		}
+	}
+	if c.WarningsError != "" {
+		fmt.Fprintf(w, "  %-11s could not be read: %s\n", "Warnings:", c.WarningsError)
 	}
 	if c.ServerVersion != "" {
 		fmt.Fprintf(w, "  %-11s %s\n", "Server:", c.ServerVersion)

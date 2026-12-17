@@ -248,7 +248,8 @@ func WithExtraGRPCRegistrar(reg func(grpc.ServiceRegistrar)) Option {
 }
 
 // WithWarnings adds a source of warnings for `rune status` and the dashboard.
-// It is called on every request, so it should report what is already known.
+// It is called on every request, so it should report what is already known. See
+// types.Warning for what the texts must not contain.
 func WithWarnings(source func() []types.Warning) Option {
 	return func(opts *Options) {
 		if source != nil {
