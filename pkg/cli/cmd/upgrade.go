@@ -222,7 +222,8 @@ func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
 	if doServer {
 		warnDowngrade("server", plan.server.GetVersion(), plan.target)
 		fmt.Println("Ingress and service-to-service traffic pause while the server restarts —")
-		fmt.Println("typically ~15s, up to a few minutes if the upgrade rolls back.")
+		fmt.Println("typically seconds, up to half a minute while open connections finish, and a few")
+		fmt.Println("minutes if the upgrade rolls back.")
 		fmt.Println("Container instances keep running; process-mode services restart with it.")
 		fmt.Println()
 	}
@@ -607,7 +608,7 @@ const eventApplied = "UpgradeApplied"
 func printWatchSuccess(target string, downFor time.Duration, event string) {
 	down := ""
 	if downFor > 0 {
-		down = fmt.Sprintf(" (was down %ds)", int(downFor.Seconds()))
+		down = fmt.Sprintf(" (its API was down %ds)", int(downFor.Seconds()))
 	}
 	fmt.Printf("  server: %s is running and healthy%s\n", target, down)
 	// The host kept the new version but left something for the operator to do.

@@ -56,6 +56,7 @@ func newHost(t *testing.T) *host {
 		return nil
 	})
 	setVar(t, &runsInstalled, func(string) bool { return false })
+	setVar(t, &hostStopping, func() bool { return false })
 	for _, d := range []string{"bin", "etc", "lib", "units", "data/upgrade"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
@@ -543,6 +544,28 @@ func TestApply_ToAReleaseWithoutAnApplier(t *testing.T) {
 			t.Errorf("the path unit wasn't started again: %v", h.systemctl)
 		}
 	})
+}
+
+// systemd cancels the restart then, which says nothing about the release.
+func TestApply_WhileTheHostShutsDown(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	works := systemctl
+	systemctl = func(args ...string) error {
+		if args[0] == "restart" {
+			return errors.New("Job for runed.service canceled.")
+		}
+		return works(args...)
+	}
+	hostStopping = func() bool { return true }
+	mustFail(t, h.Apply(t.Context()))
+	stateLock.Close()
+	if v := h.version(t); v != after || h.exists("run/"+resultName) {
+		t.Errorf("gave up on a release that was never started; installed is %s", v)
+	}
+	systemctl, hostStopping = works, func() bool { return false }
+	must(t, h.Resume(t.Context()))
+	h.done(t, "success", after)
 }
 
 // TestResume cuts an upgrade short at each step, as a reboot would.

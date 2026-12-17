@@ -330,6 +330,12 @@ func (a *Applier) updateApplier(p *pending) error {
 }
 
 func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
+	if hostStopping() {
+		// Then systemd cancels the restart, which says nothing about the release.
+		// The record stays, so the next boot goes on from there.
+		logf("the host is shutting down (%v); the next boot goes on with the upgrade", cause)
+		return cause
+	}
 	logf("❌ %v", cause)
 	logf("rolling back to %s", p.from())
 	_ = os.RemoveAll(workDir()) // the space is needed now
@@ -396,6 +402,12 @@ func startInstalled(p *pending) error {
 		return nil
 	}
 	return restartRuned()
+}
+
+// hostStopping is a variable only for tests.
+var hostStopping = func() bool {
+	out, _ := exec.Command("systemctl", "is-system-running").Output() // fails unless all is well
+	return strings.TrimSpace(string(out)) == "stopping"
 }
 
 // runsInstalled is a variable only for tests.
