@@ -282,6 +282,10 @@ func (c *Controller) republishLocalInstances(ctx context.Context) {
 	if publisher == nil || nodeID == "" {
 		return
 	}
+	// Held from the listing to the publish, so that an older listing never
+	// replaces a newer one and drops a container that has started since.
+	c.localInstancesMu.Lock()
+	defer c.localInstancesMu.Unlock()
 	running, _, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		c.logger.Warn("republishLocalInstances: collectRunning failed", log.Err(err))

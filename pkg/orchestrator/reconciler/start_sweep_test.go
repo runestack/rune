@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -20,6 +21,12 @@ import (
 type leftovers struct {
 	*instancectl.FakeController
 	running map[string]*instancectl.RunningInstance
+	delete  func(ctx context.Context, instance *types.Instance) error
+}
+
+// DeleteInstance, unlike the fake's, can run for several instances at a time.
+func (l leftovers) DeleteInstance(ctx context.Context, instance *types.Instance) error {
+	return l.delete(ctx, instance)
 }
 
 func (l leftovers) CollectRunningInstances(context.Context) (map[string]*instancectl.RunningInstance, []types.RunnerType, error) {
@@ -37,13 +44,13 @@ func TestStart_DoesNotWaitForLeftoverContainers(t *testing.T) {
 		require.NoError(t, st.Create(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc))
 
 		running := map[string]*instancectl.RunningInstance{}
-		for _, id := range []string{"a", "b", "c"} {
+		for i := range 2*orphanCleanupLimit + 1 {
+			id := fmt.Sprint("left-", i)
 			running[id] = &instancectl.RunningInstance{Instance: &types.Instance{
 				ID: id, ServiceName: svc.Name, Namespace: svc.Namespace, Status: types.InstanceStatusRunning}}
 		}
 		var begun, done atomic.Int32
-		fake := instancectl.NewFakeController()
-		fake.DeleteInstanceFunc = func(ctx context.Context, _ *types.Instance) error {
+		remove := func(ctx context.Context, _ *types.Instance) error {
 			begun.Add(1)
 			select {
 			case <-ctx.Done():
@@ -52,20 +59,25 @@ func TestStart_DoesNotWaitForLeftoverContainers(t *testing.T) {
 			}
 			return ctx.Err()
 		}
-		r := New(st, leftovers{fake, running}, nil, log.NewTestLogger())
+		r := New(st, leftovers{instancectl.NewFakeController(), running, remove}, nil, log.NewTestLogger())
 
 		began := time.Now()
 		require.NoError(t, r.Start(ctx))
 		assert.Zero(t, time.Since(began))
 
-		time.Sleep(time.Second)
+		time.Sleep(19 * time.Second)
+		assert.EqualValues(t, orphanCleanupLimit, begun.Load())
 		queued := r.queue.Stats().Adds
-		time.Sleep(34 * time.Second) // past the first resync
+		time.Sleep(6 * time.Second)
+		assert.EqualValues(t, orphanCleanupLimit, done.Load())
+		assert.Greater(t, r.queue.Stats().Adds, queued, "the service isn't tried again once its leftover is gone")
+		queued = r.queue.Stats().Adds
+
+		time.Sleep(10 * time.Second) // past the first resync
 		assert.Greater(t, r.queue.Stats().Adds, queued, "no resync")
-		assert.EqualValues(t, 1, done.Load())
 		stopping := time.Now()
 		r.Stop()
 		assert.Zero(t, time.Since(stopping))
-		assert.EqualValues(t, 2, begun.Load(), "the third is left for the next start")
+		assert.EqualValues(t, 2*orphanCleanupLimit, begun.Load(), "the last is left for the next start")
 	})
 }

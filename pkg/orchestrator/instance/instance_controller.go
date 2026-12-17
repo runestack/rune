@@ -69,6 +69,10 @@ type Controller struct {
 	publishedMu   sync.Mutex
 	lastPublished map[string]string
 
+	// localInstancesMu lets one caller at a time publish this node's
+	// instance table.
+	localInstancesMu sync.Mutex
+
 	teardowns teardowns
 
 	// nodeID is the identity of the machine this controller places
