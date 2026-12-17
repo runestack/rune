@@ -357,12 +357,15 @@ func mergeRunesetValuesTemplated(mf types.RunesetManifest, root string, ctx map[
 	if err != nil {
 		return nil, err
 	}
-	// 7) Final resolve pass over merged map (handles remaining templated strings)
-	r := utils.NewRenderer(root, mv, ctx)
-	if err := r.RenderValuesMapFixpoint(mv, 3); err != nil {
+	if err := resolveRunesetValues(root, mv, ctx); err != nil {
 		return nil, err
 	}
 	return mv, nil
+}
+
+// resolveRunesetValues resolves templated strings in values, in place.
+func resolveRunesetValues(root string, values, ctx map[string]interface{}) error {
+	return utils.NewRenderer(root, values, ctx).RenderValuesMapFixpoint(values, 3)
 }
 
 // mergeValuesFromDir merges all YAML files in a directory into target in lexicographic order.

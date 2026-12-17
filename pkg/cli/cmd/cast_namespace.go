@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/runestack/rune/pkg/api/client"
-	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -92,7 +91,11 @@ func ownsOnlyIn(rel *types.Release, namespace string) bool {
 // refuseDuplicates returns an error if two resources are the same one. Only
 // one of them would be deployed, and if the release had both, the other deleted.
 func (r *renderedRelease) refuseDuplicates(overridden bool) error {
-	twice := duplicates(r.resources)
+	refs := make([]types.OwnerRef, 0, len(r.resources))
+	for _, res := range r.resources {
+		refs = append(refs, res.Ref)
+	}
+	twice := duplicates(refs)
 	if len(twice) == 0 {
 		return nil
 	}
@@ -107,15 +110,16 @@ func duplicateError(ref types.OwnerRef, overridden bool) error {
 	return fmt.Errorf("%s, and only one of them would be deployed. Give them different names or namespaces", msg)
 }
 
-func duplicates(resources []release.DesiredResource) []types.OwnerRef {
+// duplicates returns the refs that are there more than once.
+func duplicates(refs []types.OwnerRef) []types.OwnerRef {
 	var twice []types.OwnerRef
 	count := map[string]int{}
-	for _, res := range resources {
-		if res.Ref.Namespace == "" {
+	for _, ref := range refs {
+		if ref.Namespace == "" {
 			continue // shared, and only referenced
 		}
-		if count[res.Ref.Key()]++; count[res.Ref.Key()] == 2 {
-			twice = append(twice, res.Ref)
+		if count[ref.Key()]++; count[ref.Key()] == 2 {
+			twice = append(twice, ref)
 		}
 	}
 	return twice

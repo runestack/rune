@@ -142,6 +142,9 @@ func TestLintRuneset_AssumedNamespace(t *testing.T) {
 		"another one is certain too": {"", []string{none, in("staging"), in("default") + "---\n" + in("staging")}, 3, false},
 		"set in runeset.yaml":        {"namespace: default\n", []string{none, in("default")}, 2, false},
 		"not the same":               {"", []string{none, in("staging")}, 0, false},
+		"both from the context":      {"", []string{in(`"{{context:namespace}}-db"`), in(`"{{context:namespace}}-db"`)}, 2, false},
+		"one from the context":       {"", []string{in(`"{{context:namespace}}-db"`), in("default-db")}, 0, true},
+		"names from the context":     {"", []string{strings.Replace(none, "c\n", "\"c-{{context:namespace}}\"\n", 1), strings.Replace(none, "c\n", "\"c-{{context:namespace}}\"\n", 1)}, 2, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir, tree := t.TempDir(), map[string]string{"runeset.yaml": "name: app\nversion: 1.0.0\n" + tc.manifest, "values/values.yaml": "ns: \"{{context:namespace}}\"\n"}
@@ -161,9 +164,9 @@ func TestLintRuneset_AssumedNamespace(t *testing.T) {
 				if strings.Contains(tc.casts[i], "staging") {
 					require.Contains(t, errs[0], "in namespace staging", "the certain one, not the first")
 				}
-				require.Contains(t, errs[0], "configmap c is there twice")
+				require.Regexp(t, "configmap c(-default)? is there twice", errs[0])
 			}
-			warnings := strings.Count(printed, "configmap c is there twice if this is cast to namespace default, which lint assumed")
+			warnings := strings.Count(printed, "if this is cast to default, which lint assumed. Set namespace in "+filepath.Join(dir, "runeset.yaml"))
 			if tc.warns {
 				require.Equal(t, 1, warnings, printed)
 			} else {
@@ -172,6 +175,30 @@ func TestLintRuneset_AssumedNamespace(t *testing.T) {
 			require.NotContains(t, printed+fmt.Sprint(got), "lint-other-namespace")
 		})
 	}
+}
+
+// A values file can be a pipe, which can be read only once.
+func TestLintRuneset_ReadsValuesOnce(t *testing.T) {
+	dir := t.TempDir()
+	files := writeTree(t, dir, map[string]string{
+		"runeset.yaml": "name: app\n",
+		"casts/a.yaml": "configmap:\n  name: \"{{values:n}}\"\n  data: {a: b}\n",
+		"casts/b.yaml": "configmap:\n  name: \"{{values:n}}\"\n  namespace: default\n  data: {a: b}\n",
+	})
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+	_, err = w.WriteString("n: c\n")
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	var got map[string][]string
+	printed := captureStdout(t, func() {
+		got = lintAll(t, dir, files, &castOptions{valuesFiles: []string{fmt.Sprintf("/dev/fd/%d", r.Fd())}})
+	})
+	for cast, errs := range got {
+		require.Empty(t, errs, cast)
+	}
+	require.Contains(t, printed, "configmap c is there twice in namespace default if")
 }
 
 func TestLintRuneset_CantBeRendered(t *testing.T) {
