@@ -24,7 +24,7 @@ func TestWatchTimeoutDiagnosis(t *testing.T) {
 		terminalEvent string
 		wantSubstring string
 	}{
-		{"crash-looping", target, false, "", "journalctl -u runed "},
+		{"still starting", target, false, "", "hasn't finished starting"},
 		{"rolled back", from, false, "UpgradeRolledBack: rolled-back v0.0.1-dev.147", "rolled back"},
 		// The stager's UpgradeStaged is emitted on EVERY attempt before
 		// the trigger exists, so only terminal events count — an empty
@@ -32,7 +32,7 @@ func TestWatchTimeoutDiagnosis(t *testing.T) {
 		{"no outcome recorded", from, false, "", "journalctl -u runed-upgrade"},
 		{"failed closed", from, false, "UpgradeFailed: sha mismatch", "journalctl -u runed-upgrade"},
 		{"given up on", target, true, "UpgradeRolledBack: rolled-back", "gave up on"},
-		{"nobody answering", "", false, "", "wasn't answering"},
+		{"nobody answering", "", false, "", "isn't answering"},
 	}
 	for _, tc := range cases {
 		err := watchTimeoutDiagnosis("prod", from, target, tc.lastVersion, tc.lastReady, tc.terminalEvent)
@@ -180,5 +180,15 @@ func TestServerWatch(t *testing.T) {
 				t.Errorf("says that a server which is down reports %s", w.version)
 			}
 		})
+	}
+}
+
+func TestLaterOf(t *testing.T) {
+	now := time.Now()
+	at := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
+	for _, c := range [][4]int{{12, 7, 27, 12}, {12, 20, 27, 20}, {20, 29, 27, 27}} {
+		if got := laterOf(at(c[0]), at(c[1]), at(c[2])); !got.Equal(at(c[3])) {
+			t.Errorf("%v: got %s", c, got.Sub(now))
+		}
 	}
 }

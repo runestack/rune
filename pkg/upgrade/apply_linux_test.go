@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/runestack/rune/pkg/api/generated"
 )
 
 const (
@@ -659,5 +661,55 @@ func TestStager_RefusesBeforeDownloading(t *testing.T) {
 	}
 	if err := s.checkHost(after); reason(err) != ReasonHost {
 		t.Errorf("no runefile: %v", err)
+	}
+}
+
+// Slow is fine, as long as it's the new version that answers. Silence, the old
+// version and crashes aren't.
+func TestStart(t *testing.T) {
+	yes, no := true, false
+	answer := func(v string, ready *bool) *generated.GetServerVersionResponse {
+		return &generated.GetServerVersionResponse{Version: v, Ready: ready}
+	}
+	oldOne, starting, up := answer(before, &yes), answer(after, &no), answer(after, &yes)
+	type step struct {
+		at       time.Duration
+		resp     *generated.GetServerVersionResponse
+		restarts int
+		failed   bool
+	}
+	for _, c := range []struct {
+		name  string
+		steps []step // the last one must decide
+		err   string // "": up
+	}{
+		{"quick", []step{{0, nil, 0, false}, {5 * time.Second, up, 0, false}}, ""},
+		{"a release that doesn't report ready", []step{{0, answer(after, nil), 0, false}}, ""},
+		{"ready after 14 minutes", []step{{time.Minute, starting, 0, false}, {3 * time.Minute, starting, 0, false}, {6 * time.Minute, starting, 0, false},
+			{9 * time.Minute, starting, 0, false}, {12 * time.Minute, starting, 0, false}, {14 * time.Minute, up, 0, false}}, ""},
+		{"still not ready after 15", []step{{time.Minute, starting, 0, false}, {13 * time.Minute, starting, 0, false}, {15*time.Minute + time.Second, starting, 0, false}}, "wasn't ready after 15m"},
+		{"silent", []step{{179 * time.Second, nil, 0, false}, {181 * time.Second, nil, 0, false}}, "did not answer"},
+		{"the old version", []step{{179 * time.Second, oldOne, 0, false}, {181 * time.Second, oldOne, 0, false}}, "did not answer as " + after},
+		{"silent after it had answered", []step{{time.Minute, starting, 0, false}, {239 * time.Second, nil, 0, false}, {241 * time.Second, nil, 0, false}}, "stopped answering"},
+		{"a crash or two", []step{{time.Second, nil, 2, false}, {10 * time.Second, up, 2, false}}, ""},
+		{"keeps crashing", []step{{time.Second, starting, 2, false}, {10 * time.Second, starting, 3, false}}, "keeps crashing"},
+		{"systemd gave up", []step{{time.Second, nil, 1, true}}, "keeps crashing"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			began := time.Now()
+			s := newStart(after, true, verifyBudget, began, runedState{restarts: 7})
+			for i, st := range c.steps {
+				up, err := s.look(began.Add(st.at), st.resp, runedState{restarts: 7 + st.restarts, failed: st.failed})
+				last := i == len(c.steps)-1
+				switch {
+				case !last && (up || err != nil):
+					t.Fatalf("after %s: up %v, %v", st.at, up, err)
+				case last && c.err == "" && (!up || err != nil):
+					t.Errorf("want up, got %v, %v", up, err)
+				case last && c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)):
+					t.Errorf("want %q, got %v, %v", c.err, up, err)
+				}
+			}
+		})
 	}
 }

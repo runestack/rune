@@ -32,11 +32,17 @@ type upgradeOptions struct {
 // budget: the default 30s call timeout would cancel the download before the
 // retry ever ran. The watch deadline is derived from the applier's worst
 // case — checksum fetch (up to 4m) + swap + verify (3m) + hold-down + a
-// rollback restart and its verify (1m) — with margin. Both are deliberately
-// constants, not flags: on expiry the output names what to check.
+// rollback restart and its verify (1m) — with margin. While the new server
+// answers but is still starting, the host waits longer, and so does the CLI.
+// All are deliberately constants, not flags: on expiry the output names what to
+// check.
 const (
 	upgradeStageTimeout  = 6 * time.Minute
 	upgradeWatchDeadline = 12 * time.Minute
+	// After the new server last answered as still starting: the host may wait
+	// three more minutes, and then rolls back.
+	upgradeStartingGrace = 6 * time.Minute
+	upgradeWatchLimit    = upgradeWatchDeadline + upgrade.StartingBudget
 )
 
 func newUpgradeCmd() *cobra.Command {
@@ -391,9 +397,14 @@ func (b eventBaseline) newerThan(seq int64, lastSeen string) bool {
 // few seconds each time, and the host then goes back to the old one.
 func watchServerUpgrade(ctx context.Context, api *client.Client, fromVersion, target string, since eventBaseline) error {
 	w := serverWatch{api: api, from: fromVersion, target: target, since: since}
-	for poll := 1; poll <= int(upgradeWatchDeadline/watchInterval); poll++ {
+	began := time.Now()
+	deadline := began.Add(upgradeWatchDeadline)
+	for poll := 1; time.Now().Before(deadline); poll++ {
 		if done, err := w.poll(ctx, poll%5 == 0); done {
 			return err
+		}
+		if w.starting() {
+			deadline = laterOf(deadline, time.Now().Add(upgradeStartingGrace), began.Add(upgradeWatchLimit))
 		}
 		if poll%15 == 0 {
 			w.progress()
@@ -467,9 +478,24 @@ func (w *serverWatch) progress() {
 	switch {
 	case w.version == "" && !w.downSince.IsZero():
 		fmt.Printf("  server: down (it first stopped answering %s ago)\n", time.Since(w.downSince).Round(time.Second))
-	case w.version == w.target && !w.ready:
-		fmt.Printf("  server: %s answers, but is still starting\n", w.target)
+	case w.starting():
+		fmt.Printf("  server: %s answers and is still starting, for instance mounting volumes; the host waits up to %d minutes\n",
+			w.target, int(upgrade.StartingBudget.Minutes()))
 	}
+}
+
+// starting: the new version answers, but isn't ready yet.
+func (w *serverWatch) starting() bool { return w.version == w.target && !w.ready }
+
+// laterOf returns the later of a and b, but nothing after limit.
+func laterOf(a, b, limit time.Time) time.Time {
+	if b.After(a) {
+		a = b
+	}
+	if a.After(limit) {
+		return limit
+	}
+	return a
 }
 
 func (w *serverWatch) sawTarget() {
@@ -518,7 +544,7 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 	case lastVersion == target && terminalEvent != "":
 		return fmt.Errorf("the host gave up on %s — see: journalctl -u runed-upgrade on %s\n(%s)", target, host, terminalEvent)
 	case lastVersion == target && !lastReady:
-		return fmt.Errorf("server is running %s but has not finished starting after %s — it may be crash-looping; on %s check: journalctl -u runed -n 50", target, upgradeWatchDeadline, host)
+		return fmt.Errorf("the server runs %s but hasn't finished starting, and the host hasn't decided about it — on %s check: journalctl -u runed -u runed-upgrade -n 80", target, host)
 	case lastVersion == fromVersion && strings.Contains(terminalEvent, "rolled-back"):
 		return fmt.Errorf("server rolled back to %s — see: journalctl -u runed-upgrade on %s\n(%s)", fromVersion, host, terminalEvent)
 	case lastVersion == fromVersion && terminalEvent == "":
@@ -526,7 +552,7 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 	case lastVersion == fromVersion:
 		return fmt.Errorf("server still reports %s (%s) — see journalctl -u runed-upgrade on %s", fromVersion, terminalEvent, host)
 	default:
-		return fmt.Errorf("the server wasn't answering as expected after %s — on %s check: systemctl status runed, then journalctl -u runed -u runed-upgrade -n 80", upgradeWatchDeadline, host)
+		return fmt.Errorf("the server isn't answering as expected, and it's taking too long — on %s check: systemctl status runed, then journalctl -u runed -u runed-upgrade -n 80", host)
 	}
 }
 

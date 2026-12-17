@@ -60,6 +60,9 @@ const (
 	verifyBudget         = 180 * time.Second
 	verifyHoldDown       = 10 * time.Second
 	rollbackVerifyBudget = 60 * time.Second
+	// maxCrashes is how often runed may crash while it starts. One or two can
+	// have a passing cause.
+	maxCrashes = 3
 )
 
 func logf(format string, args ...any) {
@@ -647,25 +650,26 @@ func (a *Applier) address() (string, error) {
 	return unit.address()
 }
 
-// waitHealthy asks the server for its version until it answers with the
-// one wanted ("" accepts any) and, if requireReady, doesn't say that it is still
-// starting. Then it waits and asks again, and checks that systemd didn't restart
-// runed in between: a crash-looping runed answers for a few seconds each time.
+// waitHealthy waits until the server answers with the version wanted ("" accepts
+// any) and, if requireReady, doesn't say that it is still starting. Then it waits
+// and asks again, and checks that systemd didn't restart runed in between: a
+// crash-looping runed answers for a few seconds each time.
 func waitHealthy(ctx context.Context, address func() (string, error), version string, requireReady bool, budget time.Duration) error {
-	where := "an unknown address"
-	probe := func() bool {
+	ask := func() *generated.GetServerVersionResponse {
 		addr, err := address()
 		if err != nil {
-			return false
+			return nil
 		}
-		where = addr
-		resp := serverVersion(ctx, addr)
-		return resp != nil && (version == "" || resp.GetVersion() == version) && (!requireReady || resp.Ready == nil || resp.GetReady())
+		return serverVersion(ctx, addr)
 	}
-	deadline := time.Now().Add(budget)
-	for !probe() {
-		if time.Now().After(deadline) {
-			return fmt.Errorf("the server at %s did not answer healthy as %s within %s", where, version, budget)
+	s := newStart(version, requireReady, budget, time.Now(), readRunedState())
+	for {
+		up, err := s.look(time.Now(), ask(), readRunedState())
+		if err != nil {
+			return err
+		}
+		if up {
+			break
 		}
 		select {
 		case <-ctx.Done():
@@ -673,20 +677,80 @@ func waitHealthy(ctx context.Context, address func() (string, error), version st
 		case <-time.After(2 * time.Second):
 		}
 	}
-	before := nRestarts()
+	before := readRunedState().restarts
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(verifyHoldDown):
 	}
-	if !probe() {
+	if !s.good(ask()) {
 		return fmt.Errorf("the server answered as %s but did not stay up for %s", version, verifyHoldDown)
 	}
-	if after := nRestarts(); after != before {
-		return fmt.Errorf("runed restarted within %s (NRestarts %s -> %s): crash loop", verifyHoldDown, before, after)
+	if after := readRunedState().restarts; after != before {
+		return fmt.Errorf("runed restarted within %s (NRestarts %d -> %d): crash loop", verifyHoldDown, before, after)
 	}
 	logf("server answering healthy as %s, stable over %s", version, verifyHoldDown)
 	return nil
+}
+
+// start follows a runed that was just started, and decides when to give up.
+type start struct {
+	version      string
+	requireReady bool
+	budget       time.Duration // for a server that doesn't answer as version
+
+	began, deadline time.Time
+	restarts        int // systemd's count at the beginning
+	// starting is since when the server answers as version but isn't ready.
+	starting, logged time.Time
+}
+
+func newStart(version string, requireReady bool, budget time.Duration, now time.Time, state runedState) *start {
+	return &start{version: version, requireReady: requireReady, budget: budget, began: now, deadline: now.Add(budget), restarts: state.restarts}
+}
+
+func (s *start) right(resp *generated.GetServerVersionResponse) bool {
+	return resp != nil && (s.version == "" || resp.GetVersion() == s.version)
+}
+
+func (s *start) good(resp *generated.GetServerVersionResponse) bool {
+	return s.right(resp) && (!s.requireReady || resp.Ready == nil || resp.GetReady())
+}
+
+// look takes the server's latest answer, nil if there was none. An error means
+// that it's time to give up.
+func (s *start) look(now time.Time, resp *generated.GetServerVersionResponse, state runedState) (up bool, err error) {
+	if state.failed || state.restarts-s.restarts >= maxCrashes {
+		return false, fmt.Errorf("runed keeps crashing as %s", s.version)
+	}
+	if s.good(resp) {
+		return true, nil
+	}
+	if s.right(resp) {
+		// It works, and is only not ready yet. Cloud volumes can take minutes
+		// to mount, and the old release would have to wait for them too.
+		if s.starting.IsZero() {
+			s.starting = now
+		}
+		s.deadline = now.Add(s.budget)
+		if limit := s.began.Add(StartingBudget); s.deadline.After(limit) {
+			s.deadline = limit
+		}
+		if now.Sub(s.logged) >= time.Minute {
+			s.logged = now
+			logf("the server answers as %s and is still starting, for instance mounting volumes; waiting up to %s", s.version, StartingBudget)
+		}
+	}
+	switch {
+	case !now.After(s.deadline):
+		return false, nil
+	case s.right(resp):
+		return false, fmt.Errorf("the server answers as %s, but wasn't ready after %s", s.version, StartingBudget)
+	case !s.starting.IsZero():
+		return false, fmt.Errorf("the server answered as %s, then stopped answering before it was ready", s.version)
+	default:
+		return false, fmt.Errorf("the server did not answer as %s within %s", s.version, s.budget)
+	}
 }
 
 // serverVersion asks once, with TLS and without: which one the server speaks
@@ -714,12 +778,24 @@ func serverVersion(ctx context.Context, addr string) *generated.GetServerVersion
 	return nil
 }
 
-func nRestarts() string {
-	out, err := exec.Command("systemctl", "show", runedUnit, "-p", "NRestarts", "--value").Output()
-	if err != nil {
-		return "?"
+// runedState is what systemd knows about runed's restarts.
+type runedState struct {
+	restarts int
+	failed   bool // systemd has given up on starting it
+}
+
+func readRunedState() runedState {
+	out, _ := exec.Command("systemctl", "show", runedUnit, "-p", "NRestarts", "-p", "ActiveState").Output()
+	var s runedState
+	for _, line := range strings.Split(string(out), "\n") {
+		switch k, v, _ := strings.Cut(line, "="); k {
+		case "NRestarts":
+			s.restarts, _ = strconv.Atoi(v)
+		case "ActiveState":
+			s.failed = v == "failed"
+		}
 	}
-	return strings.TrimSpace(string(out))
+	return s
 }
 
 // systemctl is a variable only for tests.

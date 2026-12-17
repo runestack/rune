@@ -1,5 +1,7 @@
 package upgrade
 
+import "time"
+
 // Where things are on a host. Variables only so that tests can use a temporary
 // directory, as an ordinary user.
 var (
@@ -26,3 +28,7 @@ var (
 	trustedUID  uint32
 	trustedBase = "/"
 )
+
+// StartingBudget is how long the host waits for a new server that already
+// answers but isn't ready. One that doesn't answer gets much less.
+const StartingBudget = 15 * time.Minute
