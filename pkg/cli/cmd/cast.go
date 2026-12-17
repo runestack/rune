@@ -70,8 +70,8 @@ func newCastCmd() *cobra.Command {
 	  rune cast services/*.yaml
 	  rune cast my-service.yml --force
 	  rune cast github.com/org/repo/path@ref --create-namespace
-	  rune cast https://example.com/runeset.tgz --release=my-release
-	  rune cast ./runeset.tgz --release=my-release
+	  rune cast https://example.com/app.runeset.tgz --release=my-release
+	  rune cast ./app.runeset.tgz --release=my-release
 	  rune cast ./runeset --render --set=key=value
 	  rune cast ./runeset --render --values=values.yaml`,
 		Args:         cobra.MinimumNArgs(1),
