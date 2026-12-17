@@ -263,6 +263,8 @@ const (
 	InitStepReasonNonZeroExit      = "NonZeroExit"
 	InitStepReasonTimeout          = "Timeout"
 	InitStepReasonRuntimeError     = "RuntimeError"
+	// A freshVolume step was skipped because a volume holds data or is in use.
+	InitStepReasonVolumeInUse = "VolumeInUse"
 )
 
 // InitStepState records the per-instance, per-step execution outcome

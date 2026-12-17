@@ -2,12 +2,14 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/runestack/rune/pkg/events"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -109,7 +111,7 @@ func TestFreshVolume_FinishesWhatItStarted(t *testing.T) {
 	require.Error(t, start("seed", "check"))
 	fails = ""
 	require.NoError(t, start("check"))
-	assert.Contains(t, f.volume().InitializedFor, initStepServiceKey(f.svc))
+	assert.Contains(t, f.volume().InitializedFor, initializedKey(f.svc))
 	assert.Empty(t, f.volume().Initializing)
 	require.NoError(t, start("check"))
 }
@@ -179,6 +181,13 @@ func TestFreshVolume_NoRetryOnceAServiceRan(t *testing.T) {
 		"another service": {main: func(t *testing.T, f *freshVolume, start start) {
 			require.NoError(t, start(f, &types.Service{ID: "other", Namespace: "default"}, f.inst))
 		}},
+		"another service, with the whole volume": {main: func(t *testing.T, f *freshVolume, start start) {
+			other := *f.inst
+			mount := f.inst.Metadata.VolumeMounts[0]
+			mount.SubPath = ""
+			other.Metadata = &types.InstanceMetadata{VolumeMounts: []types.ResolvedVolumeMount{mount}}
+			require.NoError(t, start(f, &types.Service{ID: "other", Namespace: "default"}, &other))
+		}},
 		"another service, in another directory": {retry: 1, main: func(t *testing.T, f *freshVolume, start start) {
 			other := *f.inst
 			mount := f.inst.Metadata.VolumeMounts[0]
@@ -238,6 +247,7 @@ func TestFreshVolume_NotNextToARunningWriter(t *testing.T) {
 	}{
 		"RWX, before":                {mode: types.AccessModeRWX},
 		"ROX, before":                {mode: types.AccessModeROX},
+		"it has the whole volume":    {mode: types.AccessModeRWX, subPath: "."},
 		"during the first try":       {mode: types.AccessModeROX, from: 1, runs: []string{"format"}},
 		"during the first step":      {mode: types.AccessModeROX, from: 2, runs: []string{"format", "format"}},
 		"it only reads":              {mode: types.AccessModeROX, readOnly: true, runs: []string{"format", "format", "seed"}},
@@ -380,23 +390,266 @@ func TestFreshVolume_AnInitializedVolumeStaysSo(t *testing.T) {
 	ctx, ts, tr, c := setupTestController(t)
 	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x"})
 	v := f.volume()
-	v.InitializedFor = map[string]time.Time{initStepServiceKey(f.svc): time.Now()}
-	v.Initializing = map[string]types.VolumeInit{initStepServiceKey(f.svc): {SubPaths: []string{"."}}}
+	v.InitializedFor = map[string]time.Time{initializedKey(f.svc): time.Now()}
+	v.Initializing = map[string]types.VolumeInit{initializingKey(f.svc): {SubPaths: []string{"."}}}
 	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
 	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
 	assert.Empty(t, tr.InitCalls)
 }
 
-// Databases often take their directory for themselves. If runed isn't root, it
-// can't look inside.
-func TestFreshVolume_ALockedVolumeIsInUse(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can read it")
+// A rollback deletes the service, so the corrected cast brings another one. It
+// goes on where the first stopped.
+func TestFreshVolume_TheNextCastFinishesIt(t *testing.T) {
+	sub := ""
+	setup := func(t *testing.T) (*freshVolume, func(svc *types.Service, want ...string) error) {
+		ctx, ts, tr, c := setupTestController(t)
+		f := newFreshVolume(t, ts,
+			types.InitStep{Name: "format", Image: "x", Command: "x"},
+			types.InitStep{Name: "seed", Image: "x", Command: "wrong", RestartPolicy: types.InitStepRestartNever})
+		return f, func(svc *types.Service, want ...string) error {
+			var ran []string
+			tr.InitFunc = func(_ int, step types.InitStep) (int, error) {
+				ran = append(ran, step.Name)
+				f.write(filepath.Join(sub, step.Name))
+				if step.Command == "wrong" {
+					return 1, nil
+				}
+				return 0, nil
+			}
+			err := c.runInitSteps(ctx, tr, svc, f.inst)
+			assert.Equal(t, want, ran)
+			return err
+		}
 	}
+	again := func(f *freshVolume) *types.Service {
+		svc := *f.svc
+		svc.ID = "another"
+		svc.InitSteps = []types.InitStep{f.svc.InitSteps[0], {Name: "seed", Image: "x", Command: "right"}}
+		return &svc
+	}
+	t.Run("corrected", func(t *testing.T) {
+		f, start := setup(t)
+		require.Error(t, start(f.svc, "format", "seed"))
+		svc := again(f)
+		require.NoError(t, start(svc, "seed"))
+		assert.Contains(t, f.volume().InitializedFor, initializedKey(svc))
+		assert.Empty(t, f.volume().Initializing)
+	})
+	t.Run("emptied meanwhile", func(t *testing.T) {
+		f, start := setup(t)
+		require.Error(t, start(f.svc, "format", "seed"))
+		require.NoError(t, os.Remove(filepath.Join(f.dir, "format")))
+		require.NoError(t, os.Remove(filepath.Join(f.dir, "seed")))
+		require.NoError(t, start(again(f), "format", "seed"))
+	})
+	t.Run("one of two directories is still empty", func(t *testing.T) {
+		f, start := setup(t)
+		require.NoError(t, os.Mkdir(filepath.Join(f.dir, "pg"), 0o755))
+		require.NoError(t, os.Mkdir(filepath.Join(f.dir, "log"), 0o755))
+		sub = "pg"
+		pg := f.inst.Metadata.VolumeMounts[0]
+		pg.SubPath = "pg"
+		logs := pg
+		logs.Name, logs.SubPath = "log", "log"
+		f.inst.Metadata.VolumeMounts = []types.ResolvedVolumeMount{logs, pg}
+		require.Error(t, start(f.svc, "format", "seed"))
+		require.NoError(t, start(again(f), "seed"))
+	})
+}
+
+// What a step did is worth nothing if the main container starts without the
+// record: the service's data would look like the step's.
+func TestFreshVolume_TheServiceWaitsForTheEnd(t *testing.T) {
 	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts,
+		types.InitStep{Name: "format", Image: "x", Command: "x"},
+		types.InitStep{Name: "check", Image: "x", Command: "x", RunIf: types.RunIf{Type: types.RunIfAlways}})
+	broken := &brokenVolumes{Store: ts}
+	c.store = broken
+	tr.InitFunc = func(_ int, step types.InitStep) (int, error) {
+		broken.now = step.Name == "check"
+		return 0, nil
+	}
+	require.ErrorContains(t, c.runInitSteps(ctx, tr, f.svc, f.inst), "record on volume default/data that the service starts")
+	assert.Equal(t, types.InstanceStatusFailed, f.inst.Status)
+}
+
+type brokenVolumes struct {
+	store.Store
+	now bool
+}
+
+func (s *brokenVolumes) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target any, mutate func() error, opts ...store.UpdateOption) error {
+	if s.now && rt == types.ResourceTypeVolume {
+		return errors.New("disk full")
+	}
+	return s.Store.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// The service may be running on a volume that was never initialized.
+func TestFreshVolume_WarnsAboutASkippedStep(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	seen := &seenEvents{}
+	c.events = seen
 	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x"})
-	require.NoError(t, os.Chmod(f.dir, 0))
-	t.Cleanup(func() { _ = os.Chmod(f.dir, 0o700) })
 	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
-	assert.Empty(t, tr.InitCalls)
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Equal(t, types.InitStepStatusSkipped, f.inst.InitStates[0].Status)
+	assert.Empty(t, f.inst.InitStates[0].Reason, "an initialized volume is nothing to warn about")
+
+	again := *f.svc
+	again.ID = "another"
+	f.write("rows")
+	before := time.Now()
+	require.NoError(t, c.runInitSteps(ctx, tr, &again, f.inst))
+	assert.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[0].Reason)
+	assert.False(t, f.inst.InitStates[0].FinishedAt.Before(before))
+	require.Len(t, seen.all, 1)
+	assert.Equal(t, "InitStepSkipped", seen.all[0].Reason)
+	assert.Equal(t, types.EventLevelWarn, seen.all[0].Level)
+	assert.Contains(t, seen.all[0].Message, "default/data already holds data")
+}
+
+type seenEvents struct {
+	events.EventLog
+	all []types.Event
+}
+
+func (s *seenEvents) Emit(_ context.Context, e types.Event) error {
+	s.all = append(s.all, e)
+	return nil
+}
+
+func (f *freshVolume) lock(path string, mode os.FileMode) {
+	if os.Geteuid() == 0 {
+		f.t.Skip("root can read it")
+	}
+	dir := filepath.Join(f.dir, path)
+	require.NoError(f.t, os.Chmod(dir, mode))
+	f.t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+}
+
+func (f *freshVolume) mode() os.FileMode {
+	info, err := os.Stat(f.dir)
+	require.NoError(f.t, err)
+	return info.Mode().Perm()
+}
+
+// fsUser, fsGroup and fsMode can lock runed out of a volume, and so can a
+// database. That must neither stop a first initialization nor hide data.
+func TestFreshVolume_ALockedVolume(t *testing.T) {
+	step := types.InitStep{Name: "format", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever}
+	for name, tc := range map[string]struct {
+		holds string
+		mode  types.AccessMode
+		runs  int
+	}{
+		"new":                 {runs: 1},
+		"new and shared":      {mode: types.AccessModeRWX, runs: 1},
+		"with data":           {holds: "rows"},
+		"with data in a path": {holds: "pg/rows"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ts, tr, c := setupTestController(t)
+			f := newFreshVolume(t, ts, step)
+			v := f.volume()
+			v.AccessMode = tc.mode
+			require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
+			f.svc.Volumes = []types.VolumeMount{{Name: "data", FSMode: "0300"}}
+			if tc.holds != "" {
+				f.write(tc.holds)
+				f.inst.Metadata.VolumeMounts[0].SubPath = filepath.Dir(tc.holds)
+				f.lock(".", 0o300)
+			}
+			tr.InitFunc = func(int, types.InitStep) (int, error) {
+				assert.Equal(t, os.FileMode(0o300), f.mode())
+				return 1, nil
+			}
+			for range 2 { // the second start finds it locked
+				err := c.runInitSteps(ctx, tr, f.svc, f.inst)
+				assert.Equal(t, tc.runs > 0, err != nil, "%v", err)
+				assert.Equal(t, os.FileMode(0o300), f.mode())
+			}
+			assert.Len(t, tr.InitCalls, 2*tc.runs)
+		})
+	}
+}
+
+func TestFreshVolume_ALookLeavesNoTrace(t *testing.T) {
+	_, ts, _, _ := setupTestController(t)
+	f := newFreshVolume(t, ts)
+	f.write("rows")
+	f.lock(".", 0o300)
+	holds, err := lookInside(initMount{ResolvedVolumeMount: f.inst.Metadata.VolumeMounts[0]}, ".")
+	require.NoError(t, err)
+	assert.Equal(t, someData, holds)
+	assert.Equal(t, os.FileMode(0o300), f.mode())
+}
+
+func TestVolumeOwnership_WithoutInitSteps(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts)
+	f.svc.Volumes = []types.VolumeMount{{Name: "data", FSMode: "0711"}}
+	require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
+	assert.Equal(t, os.FileMode(0o711), f.mode())
+}
+
+// If runed can't tell, running the step could erase data and skipping it could
+// leave the volume uninitialized.
+func TestFreshVolume_AVolumeItCannotRead(t *testing.T) {
+	step := types.InitStep{Name: "format", Image: "x", Command: "x", Volumes: []string{"data"}}
+	setup := func(t *testing.T, step types.InitStep) (f *freshVolume, start func() error, calls func() int) {
+		ctx, ts, tr, c := setupTestController(t)
+		f = newFreshVolume(t, ts, step)
+		f.write("pg/rows")
+		f.inst.Metadata.VolumeMounts[0].SubPath = "pg"
+		f.lock("pg", 0)
+		return f, func() error { return c.runInitSteps(ctx, tr, f.svc, f.inst) }, func() int { return len(tr.InitCalls) }
+	}
+	t.Run("stops the service", func(t *testing.T) {
+		f, start, calls := setup(t, step)
+		err := start()
+		require.ErrorContains(t, err, "can't tell whether volume default/data holds data")
+		require.ErrorContains(t, err, filepath.Join(f.dir, "pg"))
+		assert.Equal(t, types.InstanceStatusFailed, f.inst.Status)
+		f.lock("pg", 0o705)
+		require.NoError(t, start())
+		assert.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[0].Reason)
+		assert.Zero(t, calls())
+	})
+	t.Run("that no freshVolume step uses", func(t *testing.T) {
+		always := step
+		always.RunIf.Type = types.RunIfAlways
+		_, start, calls := setup(t, always)
+		require.NoError(t, start())
+		assert.Equal(t, 1, calls())
+	})
+	t.Run("shared, next to a writer", func(t *testing.T) {
+		f, start, calls := setup(t, step)
+		v := f.volume()
+		v.AccessMode, v.BoundNode = types.AccessModeRWX, "n"
+		require.NoError(t, f.ts.Update(context.Background(), types.ResourceTypeVolume, "default", "data", v))
+		require.ErrorContains(t, start(), "can't tell")
+		require.NoError(t, f.ts.CreateInstance(context.Background(), &types.Instance{ID: "web-0", Name: "web-0", Namespace: "default",
+			NodeID: "n", Status: types.InstanceStatusRunning, Metadata: f.inst.Metadata}))
+		require.NoError(t, start())
+		assert.Contains(t, f.inst.InitStates[0].Message, "is in use by default/web-0")
+		assert.Zero(t, calls())
+	})
+	// A shared volume is looked at again before each step, when fsMode has
+	// locked it again.
+	t.Run("shared, let in once", func(t *testing.T) {
+		f, start, calls := setup(t, step)
+		v := f.volume()
+		v.AccessMode = types.AccessModeRWX
+		require.NoError(t, f.ts.Update(context.Background(), types.ResourceTypeVolume, "default", "data", v))
+		f.inst.Metadata.VolumeMounts[0].SubPath = ""
+		f.svc.Volumes = []types.VolumeMount{{Name: "data", FSMode: "0300"}}
+		f.lock(".", 0o300)
+		require.ErrorContains(t, start(), "can't tell")
+		f.lock(".", 0o705)
+		require.NoError(t, start())
+		assert.Equal(t, os.FileMode(0o300), f.mode())
+		assert.Zero(t, calls())
+	})
 }

@@ -152,8 +152,8 @@ type Volume struct {
 	// don't run on it again.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
 
-	// Initializing holds, by the same key, what a service's init steps have
-	// begun on this volume and not finished.
+	// Initializing holds, by "<namespace>/<service name>", what a service's
+	// init steps have begun on this volume and not finished.
 	Initializing map[string]VolumeInit `json:"initializing,omitempty" yaml:"initializing,omitempty"`
 
 	// Creation timestamp.

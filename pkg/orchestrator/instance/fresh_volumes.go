@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/runestack/rune/pkg/store"
@@ -26,10 +25,10 @@ import (
 // and only init steps have written to it since. Volume.Initializing records
 // that, and lasts until a main container that mounts the volume starts.
 type freshVolumes struct {
-	c          *Controller
-	instance   *types.Instance
-	serviceKey string
-	mounts     []initMount
+	c        *Controller
+	instance *types.Instance
+	service  *types.Service
+	mounts   []initMount
 }
 
 type initMount struct {
@@ -47,23 +46,29 @@ func onFreshVolume(step types.InitStep) bool {
 	return step.RunIf.Type == "" || step.RunIf.Type == types.RunIfFreshVolume
 }
 
-// initStepServiceKey is the key a service has in Volume.InitializedFor and
-// Volume.Initializing.
-func initStepServiceKey(svc *types.Service) string {
-	return svc.Namespace + "/" + svc.ID
-}
+// initializedKey is the key a service has in Volume.InitializedFor.
+func initializedKey(svc *types.Service) string { return svc.Namespace + "/" + svc.ID }
 
-// beginInit looks at the instance's volumes before any step runs, and records
-// which are empty: the first step's output must not make them look used to the
-// next, or to a retry.
+// initializingKey is the key a service has in Volume.Initializing. It has no
+// ID, so that a service cast again after a rollback goes on where it stopped.
+func initializingKey(svc *types.Service) string { return svc.Namespace + "/" + svc.Name }
+
+// beginInit looks at the volumes that freshVolume steps can write to before any
+// step runs, and records which are empty: the first step's output must not make
+// them look used to the next, or to a retry.
 func (c *Controller) beginInit(ctx context.Context, service *types.Service, instance *types.Instance) (*freshVolumes, error) {
-	f := &freshVolumes{c: c, instance: instance, serviceKey: initStepServiceKey(service)}
+	f := &freshVolumes{c: c, instance: instance, service: service}
 	if instance.Metadata == nil {
 		return f, nil
 	}
 	for _, rm := range instance.Metadata.VolumeMounts {
 		if rm.VolumeName == "" {
 			continue // host-only mount, no Volume resource to consult
+		}
+		if !slices.ContainsFunc(service.InitSteps, func(s types.InitStep) bool {
+			return onFreshVolume(s) && (s.Volumes == nil || slices.Contains(s.Volumes, rm.Name))
+		}) {
+			continue
 		}
 		m := initMount{ResolvedVolumeMount: rm, ns: initVolumeNamespace(instance, rm)}
 		if err := f.look(ctx, &m); err != nil {
@@ -80,8 +85,8 @@ func (f *freshVolumes) look(ctx context.Context, m *initMount) error {
 	if err := f.c.store.Get(ctx, types.ResourceTypeVolume, m.ns, m.VolumeName, &vol); err != nil {
 		return fmt.Errorf("read volume %s: %w", m.volume(), err)
 	}
-	begun := vol.Initializing[f.serviceKey]
-	_, m.initialized = vol.InitializedFor[f.serviceKey]
+	begun := vol.Initializing[initializingKey(f.service)]
+	_, m.initialized = vol.InitializedFor[initializedKey(f.service)]
 	m.stepsDone = begun.StepsDone
 	m.shared = vol.AccessMode == types.AccessModeRWX || vol.AccessMode == types.AccessModeROX
 	m.used = ""
@@ -93,19 +98,28 @@ func (f *freshVolumes) look(ctx context.Context, m *initMount) error {
 	}
 
 	sub := path.Clean(m.SubPath)
+	if len(begun.StepsDone) > 0 && emptied(*m, append(slices.Clone(begun.SubPaths), sub)) {
+		// Somebody emptied it, or it was made anew: the steps' output is gone.
+		m.stepsDone = nil
+		if err := f.record(ctx, *m, func(v *types.VolumeInit) { v.StepsDone = nil }); err != nil {
+			return err
+		}
+	}
 	// A step that had the whole volume can have made the directory.
 	if !slices.ContainsFunc(begun.SubPaths, func(p string) bool { return pathIn(sub, p) }) {
-		dir := filepath.Join(m.Source, m.SubPath)
-		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-			// Nothing can be mounted there. Not recorded, as the spec may name
-			// the wrong directory.
-			return nil
+		holds, err := lookInside(*m, sub)
+		if errors.Is(err, os.ErrPermission) {
+			return f.unreadable(ctx, m, vol, sub)
 		}
-		empty, err := emptyDir(dir)
 		if err != nil {
 			return fmt.Errorf("check whether volume %s is empty: %w", m.volume(), err)
 		}
-		if !empty {
+		switch holds {
+		case noDirectory:
+			// Nothing can be mounted there. Not recorded, as the spec may name
+			// the wrong directory.
+			return nil
+		case someData:
 			m.used = "already holds data"
 			return nil
 		}
@@ -127,6 +141,24 @@ func (f *freshVolumes) look(ctx context.Context, m *initMount) error {
 	return f.record(ctx, *m, func(v *types.VolumeInit) {
 		v.SubPaths = slices.DeleteFunc(v.SubPaths, func(p string) bool { return pathsOverlap(p, sub) })
 	})
+}
+
+// unreadable stops the service: a step could erase data that runed can't see,
+// and without the step the volume may never be initialized.
+func (f *freshVolumes) unreadable(ctx context.Context, m *initMount, vol types.Volume, sub string) error {
+	if m.shared {
+		writer, err := f.writer(ctx, vol, sub)
+		if err != nil {
+			return err
+		}
+		if writer != "" {
+			m.used = "is in use by " + writer
+			return nil
+		}
+	}
+	return fmt.Errorf("can't tell whether volume %s holds data that a freshVolume init step could erase: "+
+		"runed isn't allowed to read %s. Make that directory readable to it for the next attempt, for example with chmod o+rx",
+		m.volume(), filepath.Join(m.Source, sub))
 }
 
 // writer names an instance whose main container may write to sub on vol, if
@@ -153,14 +185,14 @@ func (f *freshVolumes) writer(ctx context.Context, vol types.Volume, sub string)
 func (f *freshVolumes) record(ctx context.Context, m initMount, change func(*types.VolumeInit)) error {
 	var vol types.Volume
 	err := f.c.store.UpdateFunc(ctx, types.ResourceTypeVolume, m.ns, m.VolumeName, &vol, func() error {
-		begun := vol.Initializing[f.serviceKey]
+		begun := vol.Initializing[initializingKey(f.service)]
 		begun.SubPaths, begun.StepsDone = slices.Clone(begun.SubPaths), slices.Clone(begun.StepsDone)
 		change(&begun)
 		vol.Initializing = maps.Clone(vol.Initializing)
 		if vol.Initializing == nil {
 			vol.Initializing = map[string]types.VolumeInit{}
 		}
-		vol.Initializing[f.serviceKey] = begun
+		vol.Initializing[initializingKey(f.service)] = begun
 		return nil
 	})
 	if err != nil {
@@ -190,32 +222,30 @@ func (f *freshVolumes) of(step types.InitStep) []initMount {
 }
 
 // skip says why a freshVolume step must not run now, or "" if it should. It
-// looks at shared volumes again, as another service can have started since.
-func (f *freshVolumes) skip(ctx context.Context, step types.InitStep) (string, error) {
+// looks at shared volumes again, as another service can have started since. held
+// means that the volume may not be initialized, so somebody should know.
+func (f *freshVolumes) skip(ctx context.Context, step types.InitStep) (reason string, held bool, err error) {
 	used := ""
 	for _, m := range f.of(step) {
-		if m.shared {
+		if m.shared && m.used == "" {
 			if err := f.look(ctx, &m); err != nil {
-				return "", err
+				return "", false, err
 			}
 		}
 		if m.initialized {
-			return fmt.Sprintf("freshVolume: %s already initialised for %s", m.volume(), f.serviceKey), nil
+			return fmt.Sprintf("freshVolume: %s already initialised for %s", m.volume(), initializedKey(f.service)), false, nil
 		}
 		if slices.Contains(m.stepsDone, step.Name) {
-			return "freshVolume: it finished in an earlier attempt", nil
+			return "freshVolume: it finished in an earlier attempt", false, nil
 		}
 		if m.used != "" {
 			used = m.volume() + " " + m.used
 		}
 	}
 	if used == "" {
-		return "", nil
+		return "", false, nil
 	}
-	f.c.emit(types.EventLevelWarn, f.instance, "InitStepSkipped", fmt.Sprintf(
-		"Init step %q didn't run: volume %s, and the step could erase data there. To run it, empty the volume first",
-		step.Name, used))
-	return "freshVolume: " + used, nil
+	return fmt.Sprintf("volume %s, and the step could erase data there. To run it, empty the volume first", used), true, nil
 }
 
 // done records that step finished, so that a retry after a later step fails
@@ -241,14 +271,14 @@ func (f *freshVolumes) done(ctx context.Context, step types.InitStep) error {
 
 // finish marks the volumes that steps ran on as initialized.
 func (f *freshVolumes) finish(ctx context.Context) error {
-	return f.c.beforeMain(ctx, f.instance, f.serviceKey)
+	return f.c.beforeMain(ctx, f.instance, f.service)
 }
 
 // beforeMain ends, on the volumes the main container can write to, every
 // service's claim that only init steps have written there. The container must
 // not start if that fails: a step could then run on its data later.
-// initialized is the service whose init steps have all finished, if any.
-func (c *Controller) beforeMain(ctx context.Context, instance *types.Instance, initialized string) error {
+// initialized is the instance's service if its init steps have all finished.
+func (c *Controller) beforeMain(ctx context.Context, instance *types.Instance, initialized *types.Service) error {
 	if instance.Metadata == nil {
 		return nil
 	}
@@ -262,14 +292,18 @@ func (c *Controller) beforeMain(ctx context.Context, instance *types.Instance, i
 			if len(vol.Initializing) == 0 {
 				return store.ErrSkipUpdate
 			}
-			if len(vol.Initializing[initialized].StepsDone) > 0 {
+			done := ""
+			if initialized != nil {
+				done = initializingKey(initialized)
+			}
+			if len(vol.Initializing[done].StepsDone) > 0 {
 				vol.InitializedFor = maps.Clone(vol.InitializedFor)
 				if vol.InitializedFor == nil {
 					vol.InitializedFor = map[string]time.Time{}
 				}
-				vol.InitializedFor[initialized] = time.Now().UTC()
+				vol.InitializedFor[initializedKey(initialized)] = time.Now().UTC()
 			}
-			vol.Initializing = stillInitializing(vol.Initializing, initialized, m)
+			vol.Initializing = stillInitializing(vol.Initializing, done, m)
 			return nil
 		})
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -308,17 +342,4 @@ func initVolumeNamespace(instance *types.Instance, m types.ResolvedVolumeMount) 
 		return m.VolumeNamespace
 	}
 	return instance.Namespace
-}
-
-// emptyDir reports whether dir has nothing in it. A new ext4 filesystem has
-// lost+found, which doesn't count.
-func emptyDir(dir string) (bool, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOTDIR) {
-		return false, nil // a database took it for itself, or it is a file
-	}
-	if err != nil {
-		return false, err
-	}
-	return !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() != "lost+found" }), nil
 }

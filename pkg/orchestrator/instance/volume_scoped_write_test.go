@@ -75,11 +75,12 @@ func TestRecordInitKeepsConcurrentOwnedBy(t *testing.T) {
 		VolumeMounts: []types.ResolvedVolumeMount{{Name: "data", MountPath: "/data", VolumeName: "data", Source: t.TempDir()}},
 	}}
 
-	_, err := ic.beginInit(context.Background(), &types.Service{ID: "svc-1", Namespace: "default"}, inst)
+	_, err := ic.beginInit(context.Background(), &types.Service{ID: "svc-1", Name: "web", Namespace: "default",
+		InitSteps: []types.InitStep{{Name: "format"}}}, inst)
 	require.NoError(t, err)
 
 	var v types.Volume
 	require.NoError(t, ts.Get(context.Background(), types.ResourceTypeVolume, "default", "data", &v))
-	assert.Equal(t, []string{"."}, v.Initializing["default/svc-1"].SubPaths)
+	assert.Equal(t, []string{"."}, v.Initializing["default/web"].SubPaths)
 	require.NotNil(t, v.OwnedBy, "the concurrent OwnedBy stamp must survive")
 }

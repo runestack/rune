@@ -263,7 +263,7 @@ func classifyCreateError(err error) string {
 		return "ConfigmapNotFound"
 	case strings.Contains(msg, "prepare environment variables"):
 		return "EnvResolveFailed"
-	case strings.Contains(msg, "init steps failed"):
+	case strings.HasPrefix(msg, "init step "):
 		return "InitStepFailed"
 	case strings.Contains(msg, "get runner"):
 		return "RunnerUnavailable"

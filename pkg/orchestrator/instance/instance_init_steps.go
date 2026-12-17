@@ -47,7 +47,10 @@ var initStepOnFailureBackoff = 1 * time.Second
 //   - freshVolume  → see freshVolumes
 func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runner, service *types.Service, instance *types.Instance) error {
 	if len(service.InitSteps) == 0 {
-		return c.beforeMain(ctx, instance, "")
+		if err := applyVolumeOwnership(service, instance); err != nil {
+			return err
+		}
+		return c.beforeMain(ctx, instance, nil)
 	}
 
 	// Move to Initializing so watchers (cast --wait, get service) can
@@ -87,14 +90,18 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 	if err != nil {
 		return fail(service.InitSteps[0].Name, err.Error(), err)
 	}
+	// Only now, as it can lock runed out of the volumes.
+	if err := applyVolumeOwnership(service, instance); err != nil {
+		return err
+	}
 
 	for i := range service.InitSteps {
 		step := service.InitSteps[i]
 		state := &instance.InitStates[i]
 
-		skipReason := ""
+		skipReason, held := "", false
 		if onFreshVolume(step) {
-			if skipReason, err = fresh.skip(ctx, step); err != nil {
+			if skipReason, held, err = fresh.skip(ctx, step); err != nil {
 				return fail(step.Name, err.Error(), err)
 			}
 		} else {
@@ -103,6 +110,12 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 		if skipReason != "" {
 			state.Status = types.InitStepStatusSkipped
 			state.Message = skipReason
+			state.FinishedAt = time.Now().UTC()
+			if held {
+				state.Reason = types.InitStepReasonVolumeInUse
+				c.emit(types.EventLevelWarn, instance, "InitStepSkipped",
+					fmt.Sprintf("Init step %q didn't run: %s", step.Name, skipReason))
+			}
 			c.persistInitStates(ctx, instance)
 			c.logger.Info("Init step skipped",
 				log.Str("instance", instance.ID),
@@ -158,7 +171,7 @@ func (c *Controller) executeInitStep(
 			return ctx.Err()
 		}
 		if attempt > 1 && onFreshVolume(step) {
-			skip, err := fresh.skip(ctx, step)
+			skip, _, err := fresh.skip(ctx, step)
 			if err == nil && skip != "" {
 				err = errors.New(skip)
 			}
