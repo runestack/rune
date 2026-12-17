@@ -32,15 +32,12 @@ func NewEventService(eventLog events.EventLog, logger log.Logger) *EventService 
 	}
 }
 
-// ListEvents returns the most-recent events for the requested target.
-// For="<kind>/<name>" narrows to one resource; empty For lists across
-// the namespace (currently implemented as "all recent events" — the
-// EventLog has no namespace-wide indexed view yet, so we fall back to
-// the global Seq cursor and filter by namespace in process). Limit
-// defaults to 20 when zero.
 // maxEventLimit bounds what one request may ask for.
 const maxEventLimit = 1000
 
+// ListEvents returns the most-recent events for the requested target.
+// For="<kind>/<name>" narrows to one resource; empty For lists across
+// the namespace. Limit defaults to 20 when zero.
 func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
 	if s.log == nil {
 		return nil, status.Error(codes.Unavailable, "event log not configured on this server")

@@ -30,15 +30,14 @@ func newUpgradeStager(dataDir, nodeID string, eventLog events.EventLog, logger l
 
 // upgradeEvent maps an applier result to the event that reports it.
 //
-// A successful apply that still carries a reason is the declined unit
-// refresh: it gets its own slug so consumers match on that rather than on
-// the wording of the message.
+// A successful apply that still carries a reason left something for the
+// operator to do, so it gets a reason of its own.
 func upgradeEvent(res *upgrade.Result) (types.EventLevel, string, string) {
 	level, reason := types.EventLevelInfo, "UpgradeApplied"
 	switch res.Outcome {
 	case "success":
 		if res.Reason != "" {
-			reason = "UpgradeAppliedUnitUnchanged"
+			reason = "UpgradeAppliedWithNote"
 		}
 	case "rolled-back":
 		level, reason = types.EventLevelWarn, "UpgradeRolledBack"
@@ -60,7 +59,7 @@ func upgradeEvent(res *upgrade.Result) (types.EventLevel, string, string) {
 // runed never restarts), and emitting only at next startup would sit on a
 // failure until some unrelated restart weeks later surfaces a stale alarm.
 //
-// The file lives in the root-owned workdir, which is what makes it
+// The file lives in a directory only root can write to, which is what makes it
 // unforgeable by this (unprivileged) process's own account; ownership is
 // re-checked before trusting the content.
 func watchUpgradeResult(ctx context.Context, eventLog events.EventLog, nodeID string, logger log.Logger) {

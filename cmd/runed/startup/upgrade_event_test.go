@@ -20,7 +20,7 @@ func TestUpgradeEvent(t *testing.T) {
 		{"plain success", upgrade.Result{Outcome: "success"}, "UpgradeApplied", types.EventLevelInfo},
 		{"success with a declined unit refresh",
 			upgrade.Result{Outcome: "success", Reason: "left /etc/systemd/system/runed.service unchanged: it sets EnvironmentFile"},
-			"UpgradeAppliedUnitUnchanged", types.EventLevelInfo},
+			"UpgradeAppliedWithNote", types.EventLevelInfo},
 		{"rolled back", upgrade.Result{Outcome: "rolled-back", Reason: "verify failed"}, "UpgradeRolledBack", types.EventLevelWarn},
 		{"failed", upgrade.Result{Outcome: "failed", Reason: "digest mismatch"}, "UpgradeFailed", types.EventLevelWarn},
 		{"noop", upgrade.Result{Outcome: "noop", Reason: "already at target"}, "UpgradeSkipped", types.EventLevelInfo},

@@ -101,8 +101,7 @@ func dispatchSubcommand() (handled bool, exitCode int) {
 	case "install-upgrader":
 		return true, runInstallUpgrader(os.Args[2:], os.Stderr)
 	default:
-		// Falls through to the daemon path; main() rejects unknown
-		// positional args.
+		// Falls through to the daemon path.
 		return false, 0
 	}
 }

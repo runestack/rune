@@ -46,7 +46,7 @@ func (m *Manifest) Stale(now time.Time) bool {
 	return now.Sub(m.StagedAt) > manifestMaxAge
 }
 
-// Result is the applier's terminal record, written to workdir/resultName on
+// Result is the applier's terminal record, written to resultDir/resultName on
 // every apply — success included — so runed can emit the matching event
 // within seconds and the CLI can tell "rolled back" from "never fired".
 type Result struct {
@@ -60,25 +60,25 @@ type Result struct {
 
 // WriteResult writes the result file (root-owned, world-readable).
 func WriteResult(r Result) error {
-	if err := os.MkdirAll(workdir, 0o755); err != nil {
+	if err := os.MkdirAll(resultDir, 0o755); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(workdir, "."+resultName+".tmp")
+	tmp := filepath.Join(resultDir, "."+resultName+".tmp")
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(workdir, resultName))
+	return os.Rename(tmp, filepath.Join(resultDir, resultName))
 }
 
 // ReadResult loads the applier's result file. Callers that trust the
 // content for anything (event emission) must first check the file is
 // root-owned — see ResultOwnedByRoot.
 func ReadResult() (*Result, os.FileInfo, error) {
-	p := filepath.Join(workdir, resultName)
+	p := filepath.Join(resultDir, resultName)
 	fi, err := os.Stat(p)
 	if err != nil {
 		return nil, nil, err

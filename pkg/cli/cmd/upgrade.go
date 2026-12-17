@@ -211,50 +211,38 @@ func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
 }
 
 func executeUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, plan *upgradePlan, opts *upgradeOptions) error {
-	serverUpgraded := !plan.doServer || plan.serverAtTarget
-	var serverSkipped *degradeSkipped
-	var seq eventBaseline
+	skipped := ""
 	switch {
-	case plan.doServer && !plan.serverAtTarget:
-		proceeded, skipped, staged, err := upgradeServer(ctx, api, plan.server, plan.checksums, plan.target, opts)
-		if err != nil {
+	case plan.doServer && plan.serverAtTarget:
+		fmt.Printf("  server: already at %s\n", plan.target)
+	case plan.doServer:
+		var err error
+		if skipped, err = upgradeServer(ctx, api, plan.server, plan.checksums, plan.target); err != nil {
 			return err
 		}
-		serverUpgraded = proceeded
-		serverSkipped = skipped
-		seq = staged
-		if proceeded {
+		if skipped == "" {
 			postRestartSweep(api)
+			break
 		}
-	case plan.doServer:
-		fmt.Printf("  server: already at %s\n", plan.target)
+		if opts.serverOnly {
+			return errors.New(skipped)
+		}
+		fmt.Printf("  server: not upgraded — %s\n", skipped)
 	}
 
-	if opts.serverOnly {
-		fmt.Printf("✓ upgraded to %s\n", plan.target)
-		return nil
-	}
-	if !plan.clientAtTarget {
-		if err := upgradeClient(ctx, hc, plan.checksums, plan.target); err != nil {
+	if !opts.serverOnly {
+		if plan.clientAtTarget {
+			fmt.Printf("  client: already at %s\n", plan.target)
+		} else if err := upgradeClient(ctx, hc, plan.checksums, plan.target); err != nil {
 			return err
 		}
-	} else {
-		fmt.Printf("  client: already at %s\n", plan.target)
 	}
-	// Never report more than happened. The partial result gets no ✓, and
-	// says the fact once — as the error when someone can act on it.
-	if serverUpgraded && plan.doServer {
-		reportUnitLeftUnchanged(api, seq)
+	if skipped != "" {
+		// Not a failure: nothing here is for this user to fix.
+		fmt.Printf("CLI upgraded to %s; server still on %s.\n", plan.target, plan.server.GetVersion())
+		return nil
 	}
-	if !serverUpgraded {
-		summary := fmt.Sprintf("CLI upgraded to %s; server still on %s.", plan.target, plan.server.GetVersion())
-		if serverSkipped != nil && !serverSkipped.actionable {
-			fmt.Println(summary)
-			return nil
-		}
-		return fmt.Errorf("%s", summary)
-	}
-	fmt.Printf("✓ upgraded to %s\n", plan.target)
+	fmt.Printf("✓ now on %s\n", plan.target)
 	return nil
 }
 
@@ -273,26 +261,29 @@ func probeServerVersion() (*generated.GetServerVersionResponse, *client.Client) 
 		_ = api.Close()
 		return nil, nil
 	}
+	// These are printed, and the server may not be what we think it is.
+	resp.Version = upgrade.SanitizeServerDetail(resp.GetVersion())
+	resp.Os = upgrade.SanitizeServerDetail(resp.GetOs())
+	resp.Arch = upgrade.SanitizeServerDetail(resp.GetArch())
 	return resp, api
 }
 
-// upgradeServer stages the upgrade over the RPC and watches the restart
-// window. Returns whether the server half actually ran (false = degraded
-// to client-only); a hard error aborts the command.
-func upgradeServer(ctx context.Context, api *client.Client, server *generated.GetServerVersionResponse, checksums upgrade.Checksums, target string, opts *upgradeOptions) (bool, *degradeSkipped, eventBaseline, error) {
+// upgradeServer stages the upgrade over the RPC and watches the host apply it.
+// A non-empty skipped says why the server can't be upgraded by this user or
+// where it runs, which doesn't stop the CLI from upgrading itself. Everything
+// else is an error, so that the CLI never gets ahead of a server that somebody
+// can still fix.
+func upgradeServer(ctx context.Context, api *client.Client, server *generated.GetServerVersionResponse, checksums upgrade.Checksums, target string) (skipped string, err error) {
 	if server.GetOs() != "linux" {
-		proceed, _, skipped, hard := degrade(degradeSkipped{
-			reason: fmt.Sprintf("it runs %s/%s; servers self-upgrade on linux only", server.GetOs(), server.GetArch()),
-		}, opts)
-		return proceed, skipped, eventBaseline{}, hard
+		return fmt.Sprintf("it runs on %s; servers upgrade themselves on linux only", server.GetOs()), nil
 	}
 	digest, err := checksums.Digest(upgrade.ServerAsset(server.GetArch()))
 	if err != nil {
-		return false, nil, eventBaseline{}, err
+		return "", err
 	}
 
 	fmt.Printf("  server: staging %s ...\n", target)
-	seqBaseline := eventSeqBaseline(api)
+	since := eventSeqBaseline(api)
 	ac := generated.NewAdminServiceClient(api.Conn())
 	rctx, cancel := api.ContextWithTimeout(upgradeStageTimeout)
 	defer cancel()
@@ -300,130 +291,64 @@ func upgradeServer(ctx context.Context, api *client.Client, server *generated.Ge
 		Version: target,
 		Sha256:  digest,
 	})
-	stagedUncertain := false
 	if err != nil {
-		proceed, watchAnyway, skipped, herr := classifyStageError(err, target, opts)
-		if herr != nil {
-			return false, nil, seqBaseline, herr
+		if skipped, err = classifyStageError(err, target); skipped != "" || err != nil {
+			return skipped, err
 		}
-		if !proceed {
-			return false, skipped, seqBaseline, nil // degraded to client-only; message already printed
-		}
-		stagedUncertain = watchAnyway
-	}
-	if !stagedUncertain {
+		fmt.Println("  server: connection dropped during staging — watching for the new version anyway")
+	} else {
 		fmt.Println("  server: staged (sha256 verified)")
 	}
 	fmt.Println("  server: applying — connection will drop while runed restarts")
 	fmt.Println("          Ctrl-C is safe: the upgrade finishes or rolls back on the host")
 
-	return true, nil, seqBaseline, watchServerUpgrade(ctx, api, server.GetVersion(), target, seqBaseline)
+	return "", watchServerUpgrade(ctx, api, server.GetVersion(), target, since)
 }
 
-// classifyStageError maps an UpgradeServer failure to what to do next:
-// proceed+watch (the restart may have raced the reply), degrade to a
-// client-only upgrade with an explanation, or fail hard.
-func classifyStageError(err error, target string, opts *upgradeOptions) (proceed, watchAnyway bool, skipped *degradeSkipped, hard error) {
+// classifyStageError maps an UpgradeServer failure to what it means here; see
+// upgradeServer. Neither a reason nor an error means that the reply may have
+// been lost to the restart, so the upgrade may be under way.
+func classifyStageError(err error, target string) (skipped string, hard error) {
 	st, ok := status.FromError(err)
 	if !ok {
-		return true, true, nil, nil
+		return "", nil
 	}
-	// Sanitise once, here, rather than at each site that prints it: this
-	// text crosses a channel with no transport authentication, and the
-	// per-site approach already grew a sixth unsanitised site a round
-	// after five were counted.
+	// The connection may not be authenticated, so this text could be anyone's:
+	// no escapes reach the terminal, and it is marked as the server's.
 	msg := upgrade.SanitizeServerDetail(st.Message())
-	sshOneLiner := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/%s/%s/scripts/upgrade-server.sh | sudo bash -s -- --version %s --refresh-unit",
-		upgrade.Repo, target, target)
-	if dir := upgrade.DataDirFromMessage(msg); dir != "" {
-		// The server's data dir is somewhere other than the default, so
-		// the remedy has to install units that watch it.
-		sshOneLiner += " --data-dir " + dir
+	withCommand := func(why, command string) error {
+		return fmt.Errorf("%s\n\n  %s\n\nThe CLI wasn't changed either. To upgrade only the CLI:  rune upgrade --client %s", why, command, target)
 	}
+	onHost := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/%s/%s/scripts/upgrade-server.sh | sudo bash -s -- --version %s",
+		upgrade.Repo, target, target)
 
 	switch st.Code() {
 	case codes.Unauthenticated:
-		return degrade(degradeSkipped{reason: "your session has expired", nextStep: "run `rune login`, then retry", actionable: true}, opts)
+		return "", errors.New("your session has expired — run `rune login`, then retry")
 	case codes.PermissionDenied:
-		return degrade(degradeSkipped{reason: "you need an admin token"}, opts)
+		return "you need an admin token", nil
 	case codes.Unimplemented:
-		return degrade(degradeSkipped{reason: "this server is too old to upgrade itself",
-			nextStep: "run this on the host once:\n" + sshOneLiner, actionable: true}, opts)
-	case codes.FailedPrecondition:
-		switch reason := upgrade.PreconditionReason(msg); reason {
-		case upgrade.ReasonInProgress:
-			return false, false, nil, fmt.Errorf("an upgrade is already in progress on the server: %s", msg)
-		case upgrade.ReasonNoSystemd:
-			return degrade(degradeSkipped{reason: "it isn't running under systemd, so it can't restart itself"}, opts)
-		case upgrade.ReasonUnitsMissing:
-			why := "its upgrade helper isn't installed yet"
-			// The generic "X not installed" adds nothing; a mismatched
-			// staging path is the variant worth quoting.
-			if d := msg; strings.Contains(d, "stages to") {
-				// Just the mismatch, not the whole message — the remedy
-				// below already says to reinstall, and the one-liner
-				// already carries the right --data-dir.
-				if w, s2, ok := strings.Cut(d, " watches "); ok {
-					_ = w
-					if watched, staged, ok2 := strings.Cut(s2, ", but this server stages to "); ok2 {
-						staged = strings.TrimSuffix(strings.TrimSpace(staged), " — reinstall the units")
-						why += " (it watches " + strings.TrimSpace(watched) + ", not " + staged + ")"
-					}
-				}
-			}
-			return degrade(degradeSkipped{reason: why,
-				nextStep: "run this on the host once:\n" + sshOneLiner, actionable: true}, opts)
-		case upgrade.ReasonUnitsStopped:
-			return degrade(degradeSkipped{reason: "its upgrade helper is stopped",
-				nextStep: "run this on the host, then retry:\nsudo systemctl enable --now " + upgrade.UpgradePathUnit, actionable: true}, opts)
-		case upgrade.ReasonHost:
-			// Quoted as the server's words, not as a command to run.
-			_, detail, _ := strings.Cut(msg, ": ")
-			return degrade(degradeSkipped{reason: "the host isn't ready for it: " + detail,
-				nextStep: "this fixes most cases; run it on the host:\n" + sshOneLiner, actionable: true}, opts)
-		case upgrade.ReasonNeedsPermit:
-			return degrade(degradeSkipped{reason: "root must allow a downgrade on the host",
-				nextStep: "run this on the host, then retry. It works once, for this version:\n" + upgrade.PermitCommand(target), actionable: true}, opts)
-		default:
-			return false, false, nil, fmt.Errorf("server refused the upgrade: %s", msg)
-		}
+		return "", withCommand("this server is too old to upgrade itself. Run this on the host, once:", onHost)
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
-		// The reply may have raced the restart: treat as possibly staged
-		// and watch rather than reporting failure for a success.
-		fmt.Println("  server: connection dropped during staging — watching for the new version anyway")
-		return true, true, nil, nil
+		return "", nil
+	case codes.FailedPrecondition:
 	default:
-		return false, false, nil, fmt.Errorf("staging upgrade: %s", msg)
+		return "", fmt.Errorf("staging the upgrade failed. The server says: %q", msg)
 	}
-}
-
-// degradeSkipped records why the server half did not run, and whether
-// anyone can do something about it. A developer without an admin token has
-// nothing to act on, so that path must not exit non-zero — an exit code
-// that always fires is an exit code people learn to ignore.
-type degradeSkipped struct {
-	reason     string
-	nextStep   string
-	actionable bool
-}
-
-// degrade prints the one-line reason (and its next step, if any) and
-// records it for the summary. The `client:` line that follows proves the
-// CLI half still ran, so the reason never repeats it.
-func degrade(d degradeSkipped, opts *upgradeOptions) (bool, bool, *degradeSkipped, error) {
-	if opts.serverOnly {
-		if d.nextStep != "" {
-			return false, false, nil, fmt.Errorf("%s\n\n  %s", d.reason, strings.ReplaceAll(d.nextStep, "\n", "\n  "))
-		}
-		return false, false, nil, fmt.Errorf("%s", d.reason)
+	switch upgrade.PreconditionReason(msg) {
+	case upgrade.ReasonInProgress:
+		return "", errors.New("another upgrade is in progress on the server; wait for it, then retry")
+	case upgrade.ReasonNoSystemd:
+		return "it isn't running under systemd, so it can't restart itself", nil
+	case upgrade.ReasonUnitsMissing:
+		return "", withCommand("the server's upgrade helper isn't set up, or not for its data directory. Run this on the host, once:", onHost)
+	case upgrade.ReasonUnitsStopped:
+		return "", withCommand("the server's upgrade helper is stopped. Run this on the host, then retry:", "sudo systemctl enable --now "+upgrade.UpgradePathUnit)
+	case upgrade.ReasonNeedsPermit:
+		return "", withCommand("root must allow a downgrade on the host. Run this there, then retry. It works once, for this version:", upgrade.PermitCommand(target))
+	default:
+		return "", fmt.Errorf("the host isn't ready for the upgrade. The server says: %q", msg)
 	}
-	fmt.Printf("  server: not upgraded — %s\n", d.reason)
-	for _, line := range strings.Split(d.nextStep, "\n") {
-		if line != "" {
-			fmt.Printf("          %s\n", line)
-		}
-	}
-	return false, false, &d, nil
 }
 
 // eventSeqBaseline records the newest event's sequence and timestamp before
@@ -459,103 +384,124 @@ func (b eventBaseline) newerThan(seq int64, lastSeen string) bool {
 	return b.lastSeen != "" && lastSeen > b.lastSeen
 }
 
-// watchServerUpgrade polls the public GetServerVersion through the restart
-// window until the target version answers ready, then reports. On the
-// deadline it distinguishes the terminal states instead of guessing.
+// watchServerUpgrade waits until the host has decided about the upgrade. That
+// is not yet when the new version answers: a crash-looping one does too, for a
+// few seconds each time, and the host then goes back to the old one.
 func watchServerUpgrade(ctx context.Context, api *client.Client, fromVersion, target string, since eventBaseline) error {
-	hc := generated.NewHealthServiceClient(api.Conn())
-	deadline := time.Now().Add(upgradeWatchDeadline)
-	var downSince time.Time
-	lastVersion, lastReady := "", false
-
-	requireReady := watchRequiresReady(target, fromVersion)
-
-	for poll := 0; time.Now().Before(deadline); poll++ {
-		// After a minute down, gRPC would wait up to two between attempts.
-		api.Conn().ResetConnectBackoff()
-		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		resp, err := hc.GetServerVersion(pctx, &generated.GetServerVersionRequest{})
-		cancel()
-		switch {
-		case err != nil:
-			if downSince.IsZero() {
-				downSince = time.Now()
-			}
-			// The only state that can reach the full deadline in silence.
-			if poll%15 == 14 {
-				fmt.Printf("  server: still down (%s)\n", time.Since(downSince).Round(time.Second))
-			}
-		case resp.GetVersion() == target && (resp.GetReady() || !requireReady):
-			printWatchSuccess(target, downSince)
-			return nil
-		default:
-			lastVersion, lastReady = resp.GetVersion(), resp.GetReady()
-			if done := earlyOutcome(api, since, poll, fromVersion, target, lastVersion, lastReady); done != nil {
-				return done
-			}
+	w := serverWatch{api: api, from: fromVersion, target: target, since: since, requireReady: watchRequiresReady(target, fromVersion)}
+	for poll := 1; poll <= int(upgradeWatchDeadline/watchInterval); poll++ {
+		if done, err := w.poll(ctx, poll%5 == 0); done {
+			return err
+		}
+		if poll%15 == 0 && !w.downSince.IsZero() && !w.cameUp {
+			fmt.Printf("  server: still down (%s)\n", time.Since(w.downSince).Round(time.Second))
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(watchInterval):
 		}
 	}
-	return diagnoseWatchTimeout(api, since, fromVersion, target, lastVersion, lastReady)
+	return w.diagnosis(latestTerminalUpgradeEvent(api, since))
 }
 
-// earlyOutcome ends the wait as soon as this attempt's outcome is on the
-// record: a refusal or a verification failure lands as an event within
-// seconds, and holding the full deadline to report it would be a long stare
-// at a known answer. Returns nil while the outcome is still open.
-func earlyOutcome(api *client.Client, since eventBaseline, poll int, fromVersion, target, lastVersion string, lastReady bool) error {
-	if poll%5 != 4 || lastVersion != fromVersion {
-		return nil
-	}
-	ev := latestTerminalUpgradeEvent(api, since)
-	if ev == "" {
-		return nil
-	}
-	return watchTimeoutDiagnosis(currentContextName(), fromVersion, target, lastVersion, lastReady, ev)
+const watchInterval = 2 * time.Second
+
+// serverWatch is what the CLI has seen of the server during an upgrade.
+type serverWatch struct {
+	api          *client.Client
+	from, target string
+	since        eventBaseline
+	requireReady bool
+
+	version string // what the server last answered
+	ready   bool
+	// downSince is when it first stopped answering, cameUp whether the new
+	// version has answered since, and downFor how long that took.
+	downSince time.Time
+	cameUp    bool
+	downFor   time.Duration
+	// goodSince is since when the new version has answered without a break.
+	goodSince time.Time
 }
 
-// reportUnitLeftUnchanged prints the applier's refusal to touch this host's
-// unit, if there was one. A refused refresh leaves the unit frozen relative
-// to the binary — every later release's unit directives pass it by — and
-// nothing else on a successful run would tell the operator.
-//
-// Read here rather than at the success line because the applier records it
-// only after its hold-down, roughly ten seconds after the CLI can first see
-// the server healthy. By this point the client half has downloaded and
-// verified its own tarball, so the event has long since landed and no wait
-// was added to get it.
-func reportUnitLeftUnchanged(api *client.Client, since eventBaseline) {
-	note := unitUnchangedNote(api, since)
-	if note == "" {
+// poll asks the server once, and reports whether the outcome is known. While
+// the old version answers, it only looks for events if told to.
+func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, err error) {
+	// After a minute down, gRPC would wait up to two between attempts.
+	w.api.Conn().ResetConnectBackoff()
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	resp, err := generated.NewHealthServiceClient(w.api.Conn()).GetServerVersion(pctx, &generated.GetServerVersionRequest{})
+	if err != nil {
+		w.goodSince = time.Time{}
+		if w.downSince.IsZero() {
+			w.downSince = time.Now()
+		}
+		return false, nil
+	}
+	w.version, w.ready = upgrade.SanitizeServerDetail(resp.GetVersion()), resp.GetReady()
+	good := w.version == w.target && (w.ready || !w.requireReady)
+	if !good {
+		w.goodSince = time.Time{}
+	} else if w.goodSince.IsZero() {
+		w.sawTarget()
+	}
+	event := ""
+	if good || checkEvents {
+		event = latestTerminalUpgradeEvent(w.api, w.since)
+	}
+	applied := strings.HasPrefix(event, eventApplied)
+	if good && (applied || (event == "" && time.Since(w.goodSince) > upgradeSettled)) {
+		printWatchSuccess(w.target, w.downFor, event)
+		return true, nil
+	}
+	if event != "" && !applied {
+		return true, w.diagnosis(event)
+	}
+	return false, nil
+}
+
+func (w *serverWatch) sawTarget() {
+	w.goodSince = time.Now()
+	if w.cameUp {
 		return
 	}
-	fmt.Printf("\nnote: the server's upgrade needs a look: %s\n", note)
-}
-
-// watchRequiresReady mirrors the applier: a downgrade target may predate the
-// ready flag, so the watch demands it only in the upgrade direction.
-func watchRequiresReady(target, fromVersion string) bool {
-	cmp, err := upgrade.CompareVersions(target, fromVersion)
-	return err != nil || cmp >= 0
-}
-
-func printWatchSuccess(target string, downSince time.Time) {
-	downFor := ""
-	if !downSince.IsZero() {
-		downFor = fmt.Sprintf(" (was down %ds)", int(time.Since(downSince).Seconds()))
+	w.cameUp = true
+	if !w.downSince.IsZero() {
+		w.downFor = time.Since(w.downSince)
 	}
-	fmt.Printf("  server: %s answering and healthy%s\n", target, downFor)
+	fmt.Printf("  server: %s is up; waiting until the host is sure of it\n", w.target)
 }
 
-// diagnoseWatchTimeout names the state at the deadline. The four cases are
-// genuinely different nights for the operator; reporting only "rolled
-// back" would be wrong in three of them.
-func diagnoseWatchTimeout(api *client.Client, since eventBaseline, fromVersion, target, lastVersion string, lastReady bool) error {
-	return watchTimeoutDiagnosis(currentContextName(), fromVersion, target, lastVersion, lastReady, latestTerminalUpgradeEvent(api, since))
+func (w *serverWatch) diagnosis(event string) error {
+	return watchTimeoutDiagnosis(currentContextName(), w.from, w.target, w.version, w.ready, event)
+}
+
+// upgradeSettled is how long the new version must answer without a break if the
+// host doesn't say that it's sure, as after a downgrade to a release that has
+// no such event. It is longer than the host takes to notice a crash loop.
+const upgradeSettled = 40 * time.Second
+
+// eventApplied starts the reason of every event for an upgrade that was kept.
+const eventApplied = "UpgradeApplied"
+
+// watchRequiresReady: an older release may not report that it's ready.
+func watchRequiresReady(target, fromVersion string) bool {
+	older, err := upgrade.IsOlder(target, fromVersion)
+	return err != nil || !older
+}
+
+func printWatchSuccess(target string, downFor time.Duration, event string) {
+	down := ""
+	if downFor > 0 {
+		down = fmt.Sprintf(" (was down %ds)", int(downFor.Seconds()))
+	}
+	fmt.Printf("  server: %s is running and healthy%s\n", target, down)
+	// The host kept the new version but left something for the operator to do.
+	if strings.HasPrefix(event, eventApplied+"WithNote") {
+		fmt.Printf("  note: the server says: %q\n", event)
+	}
 }
 
 // watchTimeoutDiagnosis is the pure decision; terminalEvent is the most
@@ -565,6 +511,8 @@ func diagnoseWatchTimeout(api *client.Client, since eventBaseline, fromVersion, 
 // undetectable.
 func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastReady bool, terminalEvent string) error {
 	switch {
+	case lastVersion == target && terminalEvent != "":
+		return fmt.Errorf("the host gave up on %s and is going back to %s — see: journalctl -u runed-upgrade on %s\n(%s)", target, fromVersion, host, terminalEvent)
 	case lastVersion == target && !lastReady:
 		return fmt.Errorf("server is running %s but has not finished starting after %s — it may be crash-looping; on %s check: journalctl -u runed -n 50", target, upgradeWatchDeadline, host)
 	case lastVersion == fromVersion && strings.Contains(terminalEvent, "rolled-back"):
@@ -576,32 +524,6 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 	default:
 		return fmt.Errorf("server did not answer within %s — it may still be mid-rollback; on %s check: journalctl -u runed -u runed-upgrade -n 80", upgradeWatchDeadline, host)
 	}
-}
-
-// unitUnchangedNote returns the applier's declined-refresh message, matched
-// on its own event reason rather than on the wording of the message.
-func unitUnchangedNote(api *client.Client, since eventBaseline) string {
-	ec := generated.NewEventServiceClient(api.Conn())
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	resp, err := ec.ListEvents(ctx, &generated.ListEventsRequest{Limit: 50})
-	if err != nil {
-		return ""
-	}
-	for _, e := range resp.GetEvents() {
-		if e.GetReason() != "UpgradeAppliedUnitUnchanged" {
-			continue
-		}
-		if !since.newerThan(e.GetSeq(), e.GetLastSeen()) {
-			continue
-		}
-		msg := upgrade.SanitizeServerDetail(e.GetMessage())
-		if _, note, ok := strings.Cut(msg, "("); ok {
-			return strings.TrimSuffix(note, ")")
-		}
-		return msg
-	}
-	return ""
 }
 
 // latestTerminalUpgradeEvent returns this attempt's apply outcome ("" when
@@ -618,7 +540,7 @@ func latestTerminalUpgradeEvent(api *client.Client, since eventBaseline) string 
 	}
 	for _, e := range resp.GetEvents() {
 		switch e.GetReason() {
-		case "UpgradeApplied", "UpgradeAppliedUnitUnchanged", "UpgradeRolledBack", "UpgradeFailed", "UpgradeSkipped":
+		case eventApplied, eventApplied + "WithNote", "UpgradeRolledBack", "UpgradeFailed", "UpgradeSkipped":
 			// Skip a previous attempt's outcome; see eventBaseline for why
 			// sequence alone is not enough.
 			if !since.newerThan(e.GetSeq(), e.GetLastSeen()) {
@@ -658,8 +580,9 @@ func postRestartSweep(api *client.Client) {
 		if why == "" {
 			why = svc.GetStatus().String()
 		}
+		ns, name := upgrade.SanitizeServerDetail(svc.GetNamespace()), upgrade.SanitizeServerDetail(svc.GetName())
 		fmt.Printf("  note: %s/%s is not running (%s) — re-arm it with: rune restart %s -n %s\n",
-			svc.GetNamespace(), svc.GetName(), why, svc.GetName(), svc.GetNamespace())
+			ns, name, upgrade.SanitizeServerDetail(why), name, ns)
 	}
 }
 
@@ -681,13 +604,13 @@ func upgradeClient(ctx context.Context, hc *http.Client, checksums upgrade.Check
 }
 
 func confirmDowngrade(from, target string, yes bool) error {
-	cmp, err := upgrade.CompareVersions(target, from)
+	older, err := upgrade.IsOlder(target, from)
 	if err != nil {
 		// The server's version may be unparseable (a from-source build);
 		// treat as not-a-downgrade and let the host decide.
 		return nil
 	}
-	if cmp >= 0 {
+	if !older {
 		return nil
 	}
 	fmt.Printf("⚠️  %s is OLDER than the current %s — this is a downgrade.\n", target, from)

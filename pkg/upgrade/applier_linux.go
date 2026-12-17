@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,7 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/api/generated"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -76,6 +74,13 @@ func (a *Applier) Apply(ctx context.Context) error {
 		a.dropStaged()
 		return record("failed", "", "", err)
 	}
+	defer os.RemoveAll(workDir())
+	// Or a restarted runed would report the last upgrade's result as this one's.
+	// Not in a resume, which also runs after every failure.
+	if err := os.Remove(filepath.Join(resultDir, resultName)); err != nil && !os.IsNotExist(err) {
+		a.dropStaged()
+		return err
+	}
 	if p != nil {
 		// Both may start at boot. The unfinished one comes first, and what was
 		// staged meanwhile was staged against a version that may not stay.
@@ -84,13 +89,11 @@ func (a *Applier) Apply(ctx context.Context) error {
 		return a.finishInterrupted(ctx, p)
 	}
 
-	// Copied, not renamed: the staging dir and /run are different
-	// filesystems. It removes the staged files whatever happens.
+	// It removes the staged files whatever happens.
 	m, tarball, err := a.consume()
 	if err != nil {
 		return record("failed", "", "", fmt.Errorf("taking the staged upgrade: %w", err))
 	}
-	defer os.Remove(tarball)
 	logf("staged upgrade to %s (staged %s)", m.Version, m.StagedAt.Format(time.RFC3339))
 
 	p, skip, err := a.prepare(ctx, m, tarball)
@@ -115,21 +118,29 @@ func (a *Applier) Resume(ctx context.Context) error {
 	if err != nil {
 		return record("failed", "", "", err)
 	}
+	defer os.RemoveAll(workDir())
 	if p == nil {
 		return nil
 	}
 	return a.finishInterrupted(ctx, p)
 }
 
-// begin takes the lock and returns the unfinished upgrade, if there is one.
+// begin takes the lock, clears what an earlier run left, and returns the
+// unfinished upgrade, if there is one.
 func (a *Applier) begin() (*pending, error) {
-	if err := os.MkdirAll(workdir, 0o755); err != nil {
+	if err := os.MkdirAll(resultDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := checkRootOwned(workdir); err != nil {
+	if err := checkRootOwned(resultDir); err != nil {
 		return nil, err
 	}
 	if err := lockState(); err != nil {
+		return nil, err
+	}
+	if err := os.RemoveAll(workDir()); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(workDir(), 0o700); err != nil {
 		return nil, err
 	}
 	return readPending()
@@ -159,16 +170,16 @@ func (a *Applier) finishInterrupted(ctx context.Context, p *pending) error {
 }
 
 // prepare decides whether the staged upgrade may go ahead, and leaves
-// everything ready to replace files: the new binaries verified in the workdir,
-// the old files backed up, and the record written. A non-empty skip says why
-// there is nothing to do. p.From is set even with an error.
+// everything ready to replace files: the new binaries verified in the work
+// directory, the old files backed up, and the record written. A non-empty skip
+// says why there is nothing to do. p.From is set even with an error.
 func (a *Applier) prepare(ctx context.Context, m *Manifest, tarball string) (p *pending, skip string, err error) {
 	p = &pending{To: m.Version}
 	unit, err := a.readUnit()
 	if err != nil {
 		return p, "", err
 	}
-	if err := unit.Check(); err != nil {
+	if p.GRPCAddr, err = unit.Check(); err != nil {
 		return p, "", err
 	}
 	p.Runed = unit.BinaryPath
@@ -182,15 +193,12 @@ func (a *Applier) prepare(ctx context.Context, m *Manifest, tarball string) (p *
 		return p, "it was staged too long ago", nil
 	}
 	if m.Version == p.From {
-		return p, "already at " + m.Version, nil
+		return p, alreadyInstalled(m.Version), nil
 	}
 	if p.Downgrade = needsPermit(m.Version, p.From); p.Downgrade {
 		if err := a.checkPermit(m.Version, p.From); err != nil {
 			return p, "", err
 		}
-	}
-	if p.GRPCAddr, err = unit.grpcAddr(); err != nil {
-		return p, "", err
 	}
 
 	newRune, newRuned, err := a.verifyAndUnpack(ctx, m, tarball)
@@ -241,8 +249,6 @@ func (a *Applier) replace(p *pending) error {
 	if err := copySynced(p.newRuned, p.Runed, 0o755); err != nil {
 		return err
 	}
-	_ = os.Remove(p.newRune) // the workdir is in memory
-	_ = os.Remove(p.newRuned)
 	logf("installed the %s binaries in %s", p.To, filepath.Dir(p.Runed))
 	if p.HasApplier {
 		p.Note = refreshRunedUnit(p.unit)
@@ -286,7 +292,9 @@ func (a *Applier) updateApplier(p *pending) error {
 	if err := VerifyDigest(got, p.RunedSHA); err != nil {
 		return fmt.Errorf("%s changed since it was installed, so the upgrade helper stays at its old version: %w", p.Runed, err)
 	}
-	if out, err := exec.Command(p.Runed, "install-upgrader", "--staging", a.StagingDir).CombinedOutput(); err != nil { // #nosec G204 -- root's own binary, digest checked above
+	cmd := exec.Command(p.Runed, "install-upgrader") // #nosec G204 -- root's own binary, digest checked above
+	cmd.Env = append(os.Environ(), "HOME=/root")     // systemd doesn't set it; the default data dir depends on it
+	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("the upgrade helper stays at its old version: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -361,26 +369,7 @@ func (a *Applier) checkPermit(target, installed string) error {
 	return nil
 }
 
-// readPermit returns the version root allows to go back to, "" if none. A
-// permit that anyone else could have written is an error.
-func readPermit(path string) (string, error) {
-	if _, err := os.Lstat(path); os.IsNotExist(err) {
-		return "", nil
-	}
-	if err := checkRootOwned(path); err != nil {
-		return "", err
-	}
-	b, err := os.ReadFile(path)
-	return strings.TrimSpace(string(b)), err
-}
-
-// maxConsumeBytes caps what the applier copies into the workdir. The
-// workdir is tmpfs (RAM), so this bounds both a legit apply's peak and a
-// hostile service account ballooning /run before verification. Real
-// server tarballs are ~40-60 MB.
-const maxConsumeBytes = 256 << 20
-
-// consume moves manifest+tarball into the workdir via validated fds and
+// consume moves manifest+tarball into the work directory via validated fds and
 // removes ready/manifest/tarball from the staging dir — on EVERY outcome.
 // An error that left `ready` behind would make systemd refire the oneshot
 // in a loop until the path unit trips its trigger limit and lands in
@@ -411,8 +400,7 @@ func (a *Applier) consume() (*Manifest, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	tarLocal := filepath.Join(workdir, tarballName)
-	_ = os.Remove(tarLocal)
+	tarLocal := filepath.Join(workDir(), tarballName)
 	if _, err := consumeFileAt(dirfd, a.StagingDir, tarballName, dirStat.Uid, tarLocal); err != nil {
 		return nil, "", err
 	}
@@ -425,8 +413,18 @@ func (a *Applier) consume() (*Manifest, string, error) {
 }
 
 func unlinkStaged(dirfd int) {
-	for _, name := range []string{manifestName, tarballName, readyName} {
-		_ = syscall.Unlinkat(dirfd, name)
+	// By the open descriptor, not by path, and whatever rune made of them: a
+	// directory called `ready` would start the applier for ever.
+	root, err := os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", dirfd))
+	if err != nil {
+		logf("⚠️  %v", err)
+		return
+	}
+	defer root.Close()
+	for _, name := range []string{readyName, manifestName, tarballName} {
+		if err := root.RemoveAll(name); err != nil {
+			logf("⚠️  %v", err)
+		}
 	}
 }
 
@@ -447,7 +445,8 @@ func (a *Applier) dropStaged() {
 // name — the service user owns those inodes and can swap them at any
 // moment; the fd is the only trustworthy handle.
 func consumeFileAt(dirfd int, dir, name string, wantUID uint32, dst string) ([]byte, error) {
-	fd, err := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	// Non-blocking, or opening a named pipe would wait for ever.
+	fd, err := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s/%s: %w", dir, name, err)
 	}
@@ -475,16 +474,16 @@ func consumeFileAt(dirfd int, dir, name string, wantUID uint32, dst string) ([]b
 		return nil, err
 	}
 	defer out.Close()
-	n, err := io.Copy(out, io.LimitReader(f, maxConsumeBytes+1))
+	n, err := io.Copy(out, io.LimitReader(f, maxArtifactBytes+1))
 	if err != nil {
 		_ = os.Remove(dst)
 		return nil, err
 	}
-	if n > maxConsumeBytes {
+	if n > maxArtifactBytes {
 		_ = os.Remove(dst)
 		// Refuse rather than truncate: a silently truncated copy would
 		// die later as a misleading digest mismatch.
-		return nil, fmt.Errorf("%s/%s exceeds the %dMB consume cap", dir, name, maxConsumeBytes>>20)
+		return nil, fmt.Errorf("%s/%s exceeds the %dMB consume cap", dir, name, maxArtifactBytes>>20)
 	}
 	return nil, nil
 }
@@ -514,14 +513,12 @@ func (a *Applier) verifyAndUnpack(ctx context.Context, m *Manifest, tarLocal str
 	}
 	logf("sha256 verified against %s from the %s release", ChecksumsAsset, m.Version)
 
-	newRune = filepath.Join(workdir, "rune.new")
-	newRuned = filepath.Join(workdir, "runed.new")
+	newRune = filepath.Join(workDir(), "rune")
+	newRuned = filepath.Join(workDir(), "runed")
 	if err := untarBinaries(tarLocal, map[string]string{"rune": newRune, "runed": newRuned}); err != nil {
 		return "", "", err
 	}
-	// The workdir is tmpfs (RAM): drop the tarball as soon as it is
-	// unpacked to bound peak usage.
-	_ = os.Remove(tarLocal)
+	_ = os.Remove(tarLocal) // the backups need the space
 	return newRune, newRuned, nil
 }
 
@@ -745,39 +742,6 @@ func serverVersion(ctx context.Context, addr string) *generated.GetServerVersion
 		}
 	}
 	return nil
-}
-
-// grpcAddr is where the health check finds runed, in runed's own order: flag,
-// environment, runefile.
-func (u LiveUnit) grpcAddr() (string, error) {
-	addr := u.GRPCAddr
-	// systemctl doesn't show what an EnvironmentFile= sets; the process has it.
-	if env, err := os.ReadFile(filepath.Join("/proc", u.MainPID, "environ")); addr == "" && err == nil {
-		for _, kv := range strings.Split(string(env), "\x00") {
-			if v, ok := strings.CutPrefix(kv, grpcAddrEnv); ok {
-				addr = v
-			}
-		}
-	}
-	if addr == "" {
-		path, err := u.Runefile()
-		if err != nil {
-			return "", err
-		}
-		cfg, err := config.Load(path)
-		if err != nil {
-			return "", fmt.Errorf("reading the gRPC address: %w", err)
-		}
-		addr = cfg.Server.GRPCAddr
-	}
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return "", fmt.Errorf("gRPC address %q: %w", addr, err)
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port), nil
 }
 
 func nRestarts() string {

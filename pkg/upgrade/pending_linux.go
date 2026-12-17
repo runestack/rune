@@ -12,11 +12,8 @@ import (
 	"syscall"
 )
 
-// stateDir is for what the applier needs to survive a reboot. It is not under
-// the data dir, which belongs to the service user. A variable only for tests.
-var stateDir = "/var/lib/rune-upgrade"
-
 func pendingPath() string   { return filepath.Join(stateDir, "pending.json") }
+func workDir() string       { return filepath.Join(stateDir, "work") }
 func backupDir() string     { return filepath.Join(stateDir, "backup") }
 func runedUnitPath() string { return filepath.Join(unitDir, runedUnit) }
 
@@ -66,14 +63,17 @@ type kept struct {
 	Mode   os.FileMode `json:"mode"`
 }
 
-// lockState creates the state directory and takes its lock, so that the
-// applier and a resume never work at the same time. The lock goes with the
-// process.
-func lockState() error {
+func makeStateDir() error {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
-	if err := checkRootOwned(stateDir); err != nil {
+	return checkRootOwned(stateDir)
+}
+
+// lockState takes the lock that the applier, a resume and the installers use,
+// so that only one of them replaces files. It goes with the process.
+func lockState() error {
+	if err := makeStateDir(); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(filepath.Join(stateDir, "lock"), os.O_CREATE|os.O_RDWR|syscall.O_CLOEXEC, 0o600)

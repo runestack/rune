@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Masterminds/semver/v3"
@@ -32,4 +33,20 @@ func CompareVersions(a, b string) (int, error) {
 		return 0, err
 	}
 	return av.Compare(bv), nil
+}
+
+// sinceTag is what `git describe` adds to the last release's tag in a build
+// from source.
+var sinceTag = regexp.MustCompile(`(-[0-9]+-g[0-9a-f]+)?(-dirty)?$`)
+
+// IsOlder reports whether going from installed to target is a downgrade. A
+// build from source counts as newer than the release it was built on and older
+// than the next one; plain semver would put it after every later dev.N.
+func IsOlder(target, installed string) (bool, error) {
+	base := sinceTag.ReplaceAllString(installed, "")
+	cmp, err := CompareVersions(target, base)
+	if err != nil {
+		return false, err
+	}
+	return cmp < 0 || (cmp == 0 && base != installed && target != installed), nil
 }

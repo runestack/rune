@@ -95,6 +95,11 @@ func TestNeedsPermit(t *testing.T) {
 		{"v0.0.1-dev.151", "v0.0.1-dev.150", false},
 		{"v0.0.1-dev.150", "v0.0.1-dev.150", false},
 		{"v0.0.1-dev.99", "v0.0.1-dev.150", true},
+		// Built from source, three commits after dev.150.
+		{"v0.0.1-dev.151", "v0.0.1-dev.150-3-g884716c", false},
+		{"v0.0.1-dev.151", "v0.0.1-dev.150-3-g884716c-dirty", false},
+		{"v0.0.1-dev.150", "v0.0.1-dev.150-3-g884716c", true},
+		{"v0.0.1-dev.150-3-g884716c", "v0.0.1-dev.150-3-g884716c", false},
 		{"v0.0.1-dev.151", "", true},
 		{"v0.0.1-dev.151", "dev", true},
 	} {

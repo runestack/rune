@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -43,7 +44,7 @@ func newHost(t *testing.T) *host {
 	h := &host{dir: dir}
 	setVar(t, &trustedBase, dir)
 	setVar(t, &trustedUID, uint32(os.Getuid()))
-	setVar(t, &workdir, filepath.Join(dir, "run"))
+	setVar(t, &resultDir, filepath.Join(dir, "run"))
 	setVar(t, &stateDir, filepath.Join(dir, "state"))
 	setVar(t, &unitDir, filepath.Join(dir, "units"))
 	setVar(t, &permitPath, filepath.Join(dir, "etc", "allow-downgrade"))
@@ -65,6 +66,9 @@ func newHost(t *testing.T) *host {
 		h.write(t, "units/"+u, "unit "+before)
 	}
 
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	h.Applier = NewApplier(h.path("data/upgrade"))
 	h.readUnit = func() (LiveUnit, error) {
 		u := LiveUnit{Ambient: "cap_net_bind_service"}
@@ -192,11 +196,83 @@ func TestApply(t *testing.T) {
 		t.Error("runed wasn't restarted")
 	}
 	calls, _ := os.ReadFile(h.path("calls"))
-	if !strings.Contains(string(calls), "install-upgrader --staging "+h.StagingDir) {
+	if !strings.Contains(string(calls), "install-upgrader") {
 		t.Errorf("the applier wasn't updated; calls: %s", calls)
 	}
-	if h.exists("state/backup") {
-		t.Error("the backups are still there")
+	if h.exists("state/backup") || h.exists("state/work") {
+		t.Error("files are left over")
+	}
+}
+
+// Otherwise runed, restarted by this upgrade, reports the last one's outcome.
+func TestApply_ForgetsTheLastResult(t *testing.T) {
+	h := newHost(t)
+	if err := writeResult("failed", before, after, "the last one"); err != nil {
+		t.Fatal(err)
+	}
+	h.stage(t, after, true)
+	seen := false
+	h.healthy = func(context.Context, string, string, bool, time.Duration) error {
+		_, _, err := ReadResult()
+		seen = err == nil
+		return nil
+	}
+	if err := h.Apply(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if seen {
+		t.Error("the old result was there when the new runed started")
+	}
+}
+
+// systemd starts a resume after every failure, and runed may not have read the
+// result yet.
+func TestResume_KeepsTheResult(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, "v0.0.1-dev.1", true) // needs a permit
+	if err := h.Apply(t.Context()); err == nil {
+		t.Fatal("want an error")
+	}
+	stateLock.Close()
+	if err := h.Resume(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r, _, err := ReadResult(); err != nil || r.Outcome != "failed" {
+		t.Errorf("got %+v, %v", r, err)
+	}
+}
+
+// The service user can put anything in the staging directory. None of it may
+// hang the applier or leave something that starts it again.
+func TestApply_HostileStaging(t *testing.T) {
+	for name, plant := range map[string]func(path string) error{
+		"a named pipe": func(p string) error { return syscall.Mkfifo(p, 0o644) },
+		"a directory":  func(p string) error { return os.MkdirAll(filepath.Join(p, "x"), 0o755) },
+		"a symlink":    func(p string) error { return os.Symlink("/etc/passwd", p) },
+	} {
+		for _, file := range []string{readyName, manifestName, tarballName} {
+			t.Run(name+" as "+file, func(t *testing.T) {
+				h := newHost(t)
+				h.stage(t, after, true)
+				p := filepath.Join(h.StagingDir, file)
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				if err := plant(p); err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan struct{})
+				go func() { defer close(done); _ = h.Apply(context.Background()) }()
+				select {
+				case <-done:
+				case <-time.After(20 * time.Second):
+					t.Fatal("the applier hangs")
+				}
+				if left, _ := os.ReadDir(h.StagingDir); len(left) > 0 {
+					t.Errorf("left: %v", left)
+				}
+			})
+		}
 	}
 }
 
@@ -316,8 +392,11 @@ func TestApply_PermitWorksOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.done(t, "success", older)
-	if h.exists("etc/allow-downgrade") {
-		t.Error("the permit is still there")
+	buildWithVersion(t, h.path("bin/runed"), before) // newer again
+	h.write(t, "bin/rune", "rune "+before)
+	h.stage(t, older, true)
+	if err := h.Apply(t.Context()); err == nil || !strings.Contains(err.Error(), "sudo tee") {
+		t.Errorf("the permit worked twice: %v", err)
 	}
 }
 
@@ -476,6 +555,9 @@ func TestStager_RefusesBeforeDownloading(t *testing.T) {
 	h, s := setup(t)
 	if err := s.checkHost(after); err != nil {
 		t.Errorf("a good host: %v", err)
+	}
+	if err := s.checkHost(before); reason(err) != ReasonHost || !strings.Contains(err.Error(), "restart runed") {
+		t.Errorf("already installed: %v", err)
 	}
 	if err := s.checkHost(older); reason(err) != ReasonNeedsPermit {
 		t.Errorf("a downgrade: %v", err)

@@ -69,13 +69,17 @@ func InstalledVersion(path string) (string, error) {
 // needsPermit reports whether going from installed to target takes a permit:
 // for an older version, and whenever the two can't be compared.
 func needsPermit(target, installed string) bool {
-	cmp, err := CompareVersions(target, installed)
-	return err != nil || cmp < 0
+	older, err := IsOlder(target, installed)
+	return err != nil || older
+}
+
+func alreadyInstalled(v string) string {
+	return v + " is already installed; if the server still reports another version, restart it:  sudo systemctl restart runed"
 }
 
 // whyPermit says why this upgrade takes a permit.
 func whyPermit(target, installed string) string {
-	if _, err := CompareVersions(target, installed); err != nil {
+	if _, err := IsOlder(target, installed); err != nil {
 		return fmt.Sprintf("the installed build doesn't say which version it is, so %s may be older", target)
 	}
 	return fmt.Sprintf("%s is older than the installed %s", target, installed)
@@ -84,4 +88,17 @@ func whyPermit(target, installed string) string {
 // PermitCommand is what root runs to allow a downgrade to target.
 func PermitCommand(target string) string {
 	return fmt.Sprintf("echo %s | sudo tee %s", target, permitPath)
+}
+
+// readPermit returns the version root allows to go back to, "" if none. A
+// permit that anyone else could have written is an error.
+func readPermit(path string) (string, error) {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return "", nil
+	}
+	if err := checkRootOwned(path); err != nil {
+		return "", err
+	}
+	b, err := os.ReadFile(path)
+	return strings.TrimSpace(string(b)), err
 }

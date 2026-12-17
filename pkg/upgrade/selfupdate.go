@@ -2,7 +2,9 @@ package upgrade
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -63,12 +65,16 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 	}
 
 	staged := filepath.Join(filepath.Dir(exe), ".rune.new")
-	if err := copyExecutable(newBin, staged); err != nil {
-		return exe, &ErrBinaryNotWritable{Path: exe, Err: err}
+	err = copyExecutable(newBin, staged)
+	if err == nil {
+		err = os.Rename(staged, exe)
 	}
-	if err := os.Rename(staged, exe); err != nil {
+	if err != nil {
 		_ = os.Remove(staged)
-		return exe, &ErrBinaryNotWritable{Path: exe, Err: err}
+		if errors.Is(err, fs.ErrPermission) {
+			return exe, &ErrBinaryNotWritable{Path: exe, Err: err}
+		}
+		return exe, err
 	}
 	return exe, nil
 }

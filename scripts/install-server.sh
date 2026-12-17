@@ -474,30 +474,26 @@ require_runed_up() {
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
 }
 
-# refuse_during_upgrade stops before `rune upgrade` and this script replace the
-# same files at the same time.
-refuse_during_upgrade() {
-  local unit
-  for unit in runed-upgrade.service runed-upgrade-resume.service; do
-    if [ "$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)" = activating ]; then
-      die "'rune upgrade' is working on this host right now. Wait for it to finish: journalctl -fu $unit"
-    fi
-  done
+# lock_out_upgrade keeps `rune upgrade` from replacing the same files while this
+# script runs, and stops if it is doing so now.
+lock_out_upgrade() {
+  install -d -m 0700 /var/lib/rune-upgrade
+  exec 9> /var/lib/rune-upgrade/lock
+  flock -n 9 || die "'rune upgrade' is working on this host right now. Wait for it to finish: journalctl -fu runed-upgrade"
 }
 
-# install_upgrader <runed> <data dir> sets this host up for `rune upgrade`, or
+# install_upgrader <runed> sets this host up for `rune upgrade`, or
 # takes that away again if this release can't do it. Call it once runed is up;
 # a problem here is no reason to fail.
 install_upgrader() {
-  # Left by an upgrade that this script has just replaced.
-  rm -rf "$2/upgrade" /var/lib/rune-upgrade/pending.json || true
+  rm -f /var/lib/rune-upgrade/pending.json # of an upgrade that this script replaced
   # Searched for, not asked: an older runed takes an argument it doesn't know
   # for none, and starts a second server.
   if grep -qF rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b "$1"; then
-    if "$1" install-upgrader --staging "$2/upgrade"; then
+    if "$1" install-upgrader; then
       log "This host is ready for 'rune upgrade'"
     else
-      log "⚠️  'rune upgrade' won't work on this host until that is fixed and this script run again"
+      log "⚠️  'rune upgrade' won't work on this host until that is fixed"
     fi
   elif [ -e /etc/systemd/system/runed-upgrade.path ]; then
     systemctl disable --now runed-upgrade.path || true
@@ -675,7 +671,7 @@ main() {
 
   log "Starting Rune Complete Server Installation..."
   ensure_root
-  refuse_during_upgrade
+  lock_out_upgrade
   find_runefile # first: it can refuse, and must leave the host alone
   install_docker
   ensure_user
@@ -690,7 +686,7 @@ main() {
 
   install_systemd
   verify_installation
-  install_upgrader /usr/local/bin/runed "$DATA_DIR"
+  install_upgrader /usr/local/bin/runed
 
   # Set up CLI access for primary users
   setup_cli_access

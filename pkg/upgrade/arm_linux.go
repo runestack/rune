@@ -12,8 +12,22 @@ import (
 
 // InstallApplier arms `rune upgrade` on this host: it copies the running
 // binary to ApplierPath, writes the units that start it, and enables them. The
-// installers run it as root, and so does the applier after a good upgrade.
-func InstallApplier(stagingDir string) error {
+// installers run it as root, and so does the applier after a good upgrade. An
+// error can also mean that all is in place but the host isn't ready yet.
+func InstallApplier() error {
+	runed, err := readLiveUnit()
+	if err != nil {
+		return err
+	}
+	stagingDir, err := runed.stagingDir()
+	if err != nil {
+		return err
+	}
+	// Staged for the version that has just been replaced.
+	NewApplier(stagingDir).dropStaged()
+	if err := makeStateDir(); err != nil {
+		return err
+	}
 	units, err := systemd.RenderUpgradeUnits(systemd.UpgradeUnitOptions{
 		StagingDir: stagingDir, ApplierPath: ApplierPath, PendingPath: pendingPath(),
 	})
@@ -52,7 +66,11 @@ func InstallApplier(stagingDir string) error {
 		return err
 	}
 	// restart, so that a path unit already running watches the new file.
-	return systemctl("restart", UpgradePathUnit)
+	if err := systemctl("restart", UpgradePathUnit); err != nil {
+		return err
+	}
+	_, err = runed.Check()
+	return err
 }
 
 // disarm removes what InstallApplier installed, for a release that has no

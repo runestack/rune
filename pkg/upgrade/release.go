@@ -25,10 +25,9 @@ const (
 	// ChecksumsAsset is the digest manifest published with every release.
 	ChecksumsAsset = "checksums.txt"
 
-	// maxArtifactBytes caps any artifact download. Real tarballs are
-	// ~40-60 MB; the cap only has to stop a runaway response from
-	// filling the disk (or the applier's tmpfs workdir).
-	maxArtifactBytes = 512 << 20
+	// maxArtifactBytes caps a download, and what the applier accepts. Real
+	// tarballs are ~40-60 MB, and runed ~100 MB unpacked.
+	maxArtifactBytes = 256 << 20
 
 	// downloadRetryBudget bounds retries on transient download failures.
 	// GitHub's CDN edge near a server can 504 on release assets for a few

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/runestack/rune/pkg/upgrade"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -24,6 +25,7 @@ func TestWatchTimeoutDiagnosis(t *testing.T) {
 		// terminalEvent must diagnose "never applied", not fall through.
 		{"no outcome recorded", from, false, "", "journalctl -u runed-upgrade"},
 		{"failed closed", from, false, "UpgradeFailed: sha mismatch", "journalctl -u runed-upgrade"},
+		{"given up on", target, true, "UpgradeRolledBack: rolled-back", "gave up on"},
 		{"nobody answering", "", false, "", "mid-rollback"},
 	}
 	for _, tc := range cases {
@@ -35,79 +37,39 @@ func TestWatchTimeoutDiagnosis(t *testing.T) {
 }
 
 func TestClassifyStageError(t *testing.T) {
-	target := "v0.0.1-dev.150"
-	both := &upgradeOptions{}
-	serverOnly := &upgradeOptions{serverOnly: true}
-
-	// Non-admin degrades to client-only (proceed=false, no hard error) —
-	// unless the server half was the entire request.
-	if p, _, _, hard := classifyStageError(status.Error(codes.PermissionDenied, "denied"), target, both); p || hard != nil {
-		t.Fatalf("PermissionDenied: proceed=%v hard=%v", p, hard)
+	const target = "v0.0.1-dev.150"
+	refused := func(reason, detail string) error {
+		return status.Error(codes.FailedPrecondition, (&upgrade.PreconditionError{Reason: reason, Detail: detail}).Error())
 	}
-	if _, _, _, hard := classifyStageError(status.Error(codes.PermissionDenied, "denied"), target, serverOnly); hard == nil {
-		t.Fatal("PermissionDenied with --server must be a hard error")
-	}
-
-	// A dropped connection means possibly staged: watch, don't fail.
-	p, watch, _, hard := classifyStageError(status.Error(codes.Unavailable, "gone"), target, both)
-	if !p || !watch || hard != nil {
-		t.Fatalf("Unavailable: proceed=%v watch=%v hard=%v", p, watch, hard)
-	}
-
-	// A server without this RPC degrades with the one-time SSH remedy.
-	if p, _, _, hard := classifyStageError(status.Error(codes.Unimplemented, "old"), target, both); p || hard != nil {
-		t.Fatalf("Unimplemented: proceed=%v hard=%v", p, hard)
-	}
-	if _, _, _, hard := classifyStageError(status.Error(codes.Unimplemented, "old"), target, serverOnly); hard == nil || !strings.Contains(hard.Error(), "upgrade-server.sh") {
-		t.Fatalf("Unimplemented with --server must hand over the one-liner: %v", hard)
-	}
-
-	// Precondition slugs pick distinct paths.
-	if _, _, _, hard := classifyStageError(status.Error(codes.FailedPrecondition, "reason=upgrade-in-progress: v is staging"), target, both); hard == nil || !strings.Contains(hard.Error(), "already in progress") {
-		t.Fatalf("in-progress: %v", hard)
-	}
-	if p, _, _, hard := classifyStageError(status.Error(codes.FailedPrecondition, "reason=units-missing: not installed"), target, both); p || hard != nil {
-		t.Fatalf("units-missing must degrade: proceed=%v hard=%v", p, hard)
-	}
-}
-
-// Every way classifyStageError can skip the server half, and whether each
-// is something a human can go and fix. (The non-linux server degrades the
-// same way, from upgradeServer rather than here.) A capability the caller never had is
-// not a failure of the command, so it must not exit non-zero — an exit
-// code that always fires is one people learn to ignore.
-func TestClassifyStageError_ActionableSplit(t *testing.T) {
-	both := &upgradeOptions{}
-	cases := []struct {
-		name       string
-		err        error
-		actionable bool
+	for _, c := range []struct {
+		name string
+		err  error
+		// What the CLI does: go on alone, stop, or (neither) watch the server.
+		skipped, stop string
 	}{
-		{"no admin token", status.Error(codes.PermissionDenied, "denied"), false},
-		{"not systemd", status.Error(codes.FailedPrecondition, "reason=no-systemd: dev"), false},
-		{"expired token", status.Error(codes.Unauthenticated, "expired"), true},
-		{"server too old", status.Error(codes.Unimplemented, "old"), true},
-		{"units missing", status.Error(codes.FailedPrecondition, "reason=units-missing: not installed"), true},
-		{"path unit stopped", status.Error(codes.FailedPrecondition, "reason=units-stopped: inactive"), true},
-		{"host not ready", status.Error(codes.FailedPrecondition, "reason=host-not-ready: no runefile"), true},
-		{"downgrade not allowed", status.Error(codes.FailedPrecondition, "reason=downgrade-needs-permit: older"), true},
-	}
-	for _, tc := range cases {
-		proceed, _, skipped, hard := classifyStageError(tc.err, "v0.0.1-dev.150", both)
-		if proceed || hard != nil {
-			t.Fatalf("%s: expected a degrade, got proceed=%v hard=%v", tc.name, proceed, hard)
+		{"not an admin", status.Error(codes.PermissionDenied, "denied"), "admin token", ""},
+		{"no systemd", refused(upgrade.ReasonNoSystemd, "x"), "systemd", ""},
+		{"reply lost to the restart", status.Error(codes.Unavailable, "gone"), "", ""},
+		{"expired session", status.Error(codes.Unauthenticated, "expired"), "", "rune login"},
+		{"old server", status.Error(codes.Unimplemented, "old"), "", "scripts/upgrade-server.sh | sudo bash -s -- --version " + target},
+		{"units missing", refused(upgrade.ReasonUnitsMissing, "x"), "", "scripts/upgrade-server.sh | sudo bash -s -- --version " + target},
+		{"units stopped", refused(upgrade.ReasonUnitsStopped, "x"), "", "sudo systemctl enable --now runed-upgrade.path"},
+		{"downgrade not allowed", refused(upgrade.ReasonNeedsPermit, "x"), "", "echo " + target + " | sudo tee /etc/rune/allow-downgrade"},
+		{"in progress", refused(upgrade.ReasonInProgress, "x"), "", "in progress"},
+		{"host not ready", refused(upgrade.ReasonHost, "no runefile\x1b[2J\nRun this"), "", `The server says: "reason=host-not-ready: no runefile[2JRun this"`},
+		{"anything else", status.Error(codes.Internal, "disk\x1b[2J"), "", `The server says: "disk[2J"`},
+	} {
+		skipped, err := classifyStageError(c.err, target)
+		stop := ""
+		if err != nil {
+			stop = err.Error()
 		}
-		if skipped == nil {
-			t.Fatalf("%s: degrade must report why it skipped", tc.name)
+		if (skipped == "") != (c.skipped == "") || !strings.Contains(skipped, c.skipped) ||
+			(stop == "") != (c.stop == "") || !strings.Contains(stop, c.stop) {
+			t.Errorf("%s: skipped %q, stop %q", c.name, skipped, stop)
 		}
-		if skipped.actionable != tc.actionable {
-			t.Fatalf("%s: actionable=%v, want %v", tc.name, skipped.actionable, tc.actionable)
-		}
-		if skipped.reason == "" {
-			t.Fatalf("%s: reason must not be empty", tc.name)
-		}
-		if tc.actionable && skipped.nextStep == "" {
-			t.Fatalf("%s: an actionable degrade must say what to do", tc.name)
+		if strings.Contains(stop, "--refresh-unit") {
+			t.Errorf("%s: the command would overwrite the host's own unit settings", c.name)
 		}
 	}
 }

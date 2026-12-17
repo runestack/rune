@@ -64,13 +64,13 @@ func untarBinary(tarball, name, dst string) error {
 	return untarBinaries(tarball, map[string]string{name: dst})
 }
 
-func copyFile(src, dst string, mode os.FileMode) error {
+func copyExecutable(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
 		return err
 	}
@@ -78,7 +78,10 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		out.Close()
 		return err
 	}
+	// The umask may have hidden it from other users.
+	if err := out.Chmod(0o755); err != nil {
+		out.Close()
+		return err
+	}
 	return out.Close()
 }
-
-func copyExecutable(src, dst string) error { return copyFile(src, dst, 0o755) }

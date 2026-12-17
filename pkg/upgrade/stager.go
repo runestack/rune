@@ -102,16 +102,7 @@ type Stager struct {
 // bad bytes fail minutes earlier than the applier's own independent
 // re-verification would catch them.
 func (s *Stager) Stage(ctx context.Context, version, sha256, requester string) error {
-	if runtime.GOOS != "linux" {
-		return &PreconditionError{Reason: ReasonNoSystemd, Detail: "server self-upgrade requires a linux systemd deployment"}
-	}
-	if _, err := ParseVersion(version); err != nil {
-		return fmt.Errorf("invalid target version: %w", err)
-	}
-	if len(sha256) != 64 {
-		return fmt.Errorf("sha256 must be a 64-char hex digest")
-	}
-	if err := s.checkUnits(); err != nil {
+	if err := s.checkRequest(version, sha256); err != nil {
 		return err
 	}
 
@@ -162,7 +153,13 @@ func (s *Stager) Stage(ctx context.Context, version, sha256, requester string) e
 	}
 	defer resp.Body.Close()
 
-	if err := s.checkDisk(staging, resp.ContentLength); err != nil {
+	err = s.checkDisk(staging, resp.ContentLength)
+	if err == nil {
+		// The applier needs room for the tarball, what is in it (two and a half
+		// times that), and as much again for the backups.
+		err = s.checkDisk(filepath.Dir(stateDir), 6*resp.ContentLength)
+	}
+	if err != nil {
 		_ = os.RemoveAll(staging)
 		return err
 	}
@@ -199,6 +196,23 @@ func (s *Stager) Stage(ctx context.Context, version, sha256, requester string) e
 		return fmt.Errorf("creating ready trigger: %w", err)
 	}
 	return nil
+}
+
+// checkRequest refuses what can never work on this host.
+func (s *Stager) checkRequest(version, sha256 string) error {
+	if runtime.GOOS != "linux" {
+		return &PreconditionError{Reason: ReasonNoSystemd, Detail: "server self-upgrade requires a linux systemd deployment"}
+	}
+	if _, err := os.Stat("/run/systemd/system"); err != nil {
+		return &PreconditionError{Reason: ReasonNoSystemd, Detail: "this server isn't running under systemd"}
+	}
+	if _, err := ParseVersion(version); err != nil {
+		return fmt.Errorf("invalid target version: %w", err)
+	}
+	if len(sha256) != 64 {
+		return fmt.Errorf("sha256 must be a 64-char hex digest")
+	}
+	return s.checkUnits()
 }
 
 // checkUnits verifies the applier units are installed and that the path
@@ -244,20 +258,22 @@ func (s *Stager) checkHost(target string) error {
 	if err != nil {
 		return err
 	}
-	if err := unit.Check(); err != nil {
-		return &PreconditionError{Reason: ReasonHost, Detail: err.Error()}
-	}
-	if _, err := unit.Runefile(); err != nil {
+	if _, err := unit.Check(); err != nil {
 		return &PreconditionError{Reason: ReasonHost, Detail: err.Error()}
 	}
 	installed, _ := InstalledVersion(unit.BinaryPath) // "" takes a permit
+	if installed == target {
+		return &PreconditionError{Reason: ReasonHost, Detail: alreadyInstalled(target)}
+	}
 	if !needsPermit(target, installed) {
 		return nil
 	}
-	// A permit that can't be read from here is for the applier to judge.
-	permit, err := os.ReadFile(permitPath)
-	if strings.TrimSpace(string(permit)) == target || os.IsPermission(err) {
-		return nil
+	permit, err := readPermit(permitPath)
+	if permit == target || os.IsPermission(err) {
+		return nil // one that can't be read from here is for the applier to judge
+	}
+	if err != nil {
+		return &PreconditionError{Reason: ReasonHost, Detail: err.Error()}
 	}
 	return &PreconditionError{Reason: ReasonNeedsPermit, Detail: whyPermit(target, installed)}
 }
@@ -276,7 +292,9 @@ var unitState = func(unit string) string {
 
 // inFlight reports an upgrade currently staged or applying.
 func (s *Stager) inFlight(staging string) (string, bool) {
-	if b, err := os.ReadFile(filepath.Join(staging, readyName)); err == nil {
+	ready := filepath.Join(staging, readyName)
+	if fi, err := os.Lstat(ready); err == nil && fi.Mode().IsRegular() {
+		b, _ := os.ReadFile(ready)
 		// A trigger older than the applier's staleness window is one the
 		// applier would consume as a no-op, so it must not block a new
 		// attempt for ever. Re-staging overwrites it.
@@ -377,41 +395,6 @@ func acquireFlock(path string) (*flock, error) {
 func (l *flock) release() {
 	_ = syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
 	_ = l.f.Close()
-}
-
-// DataDirFromMessage extracts the data directory a server reported in a
-// units-missing precondition, so the CLI's remedy can point the units at
-// the right place. The message names <data-dir>/upgrade/ready; the
-// installers take --data-dir and append "upgrade" themselves, so both
-// trailing components come off here. Returns "" when the message names
-// none, or names anything that is not a plain absolute path.
-//
-// The result is interpolated into a command the CLI prints for the operator
-// to run as root, and the message it comes from arrives over a channel with
-// no transport authentication — so anything that could turn one argument
-// into two commands (whitespace, shell metacharacters, control bytes) makes
-// this return "" and the remedy fall back to its flagless form.
-func DataDirFromMessage(msg string) string {
-	const marker = "but this server stages to "
-	i := strings.Index(msg, marker)
-	if i < 0 {
-		return ""
-	}
-	rest := msg[i+len(marker):]
-	if j := strings.IndexAny(rest, " \t\r\n"); j >= 0 {
-		rest = rest[:j]
-	}
-	rest = strings.TrimSuffix(rest, "/"+readyName)
-	rest = strings.TrimSuffix(rest, "/"+stagingDirName)
-	if !strings.HasPrefix(rest, "/") || strings.ContainsAny(rest, "\"'`$;&|<>()*?[]{}\\!#~") {
-		return ""
-	}
-	for _, r := range rest {
-		if r < 0x20 || r == 0x7f {
-			return ""
-		}
-	}
-	return rest
 }
 
 // SanitizeServerDetail strips control bytes from a server-supplied string
