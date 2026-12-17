@@ -10,6 +10,8 @@ import (
 	"github.com/runestack/rune/pkg/networking/acme"
 )
 
+func takeNone(net.Conn) bool { return false }
+
 // A connection that isn't the ingress's is handed over unread, on both
 // listeners, and the rest are still served.
 func TestServer_TakeConn(t *testing.T) {

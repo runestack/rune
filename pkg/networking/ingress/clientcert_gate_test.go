@@ -131,6 +131,7 @@ func newGateHarness(t *testing.T, ca *testCA) *gateHarness {
 	reg.Set(mtlsHost, ca.pool)
 
 	sub, err := New(Config{
+		TakeConn:   takeNone,
 		Router:     r,
 		Challenges: NewMemChallengeStore(),
 		Certs:      NewCertLoader(store),

@@ -217,6 +217,23 @@ func TestReservedPort_DrainsAndCountsLikeItsOwn(t *testing.T) {
 	}
 }
 
+func TestReservedPort_ResetsConnectionsThatOutlastTheDrain(t *testing.T) {
+	dp, port := reservedPortDataplane(t, ModeProduction)
+	target, upstreams := startUpstream(t)
+	require.NoError(t, dp.RegisterService(vipService(port, target, "")))
+	dp.cache.Set("id-a", []types.Endpoint{{IP: "127.0.0.1", Port: target, Healthy: true}})
+	client := dialPort(t, port)
+	defer client.Close()
+	upstream := <-upstreams
+	_, _ = upstream.Write([]byte("half of the download"))
+	_, _ = io.ReadFull(client, make([]byte, 4))
+
+	dp.proxy.cfg.DrainTimeout = 100 * time.Millisecond
+	dp.UnregisterService("id-a")
+	wantReset(t, "client", client)
+	wantReset(t, "upstream", upstream)
+}
+
 // The ingress only listens on TCP, so UDP gets a socket of its own.
 func TestReservedPort_UDP(t *testing.T) {
 	for _, mode := range []Mode{ModeProduction, ModeDev} {

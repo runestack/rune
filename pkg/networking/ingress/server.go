@@ -57,7 +57,7 @@ type Config struct {
 	// TakeConn is offered each connection before it is read, and returns
 	// true if it has taken it over. The listeners receive connections to
 	// every address of the node, including service VIPs, which aren't the
-	// ingress's to answer. Optional.
+	// ingress's to answer.
 	TakeConn func(net.Conn) bool
 
 	// Logger is the structured logger. Defaults to "ingress".
@@ -137,6 +137,9 @@ func New(cfg Config) (*Subsystem, error) {
 	if cfg.UpstreamResolver == nil {
 		return nil, errors.New("ingress: UpstreamResolver is required")
 	}
+	if cfg.TakeConn == nil {
+		return nil, errors.New("ingress: TakeConn is required")
+	}
 	cfg.defaults()
 	return &Subsystem{
 		cfg:       cfg,
@@ -164,7 +167,7 @@ func (s *Subsystem) Start(ctx context.Context) error {
 		cancel()
 		return fmt.Errorf("ingress: bind http: %w", err)
 	}
-	httpLn = s.withoutTaken(httpLn)
+	httpLn = &untakenListener{Listener: httpLn, take: s.cfg.TakeConn}
 	s.httpLn = httpLn
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -187,7 +190,7 @@ func (s *Subsystem) Start(ctx context.Context) error {
 			cancel()
 			return fmt.Errorf("ingress: bind https: %w", err)
 		}
-		httpsLn = s.withoutTaken(httpsLn)
+		httpsLn = &untakenListener{Listener: httpsLn, take: s.cfg.TakeConn}
 		s.httpsLn = httpsLn
 		tlsCfg := &tls.Config{
 			GetCertificate: s.cfg.Certs.GetCertificate,
@@ -238,14 +241,7 @@ func (s *Subsystem) Start(ctx context.Context) error {
 	return nil
 }
 
-// withoutTaken returns ln without the connections Config.TakeConn takes.
-func (s *Subsystem) withoutTaken(ln net.Listener) net.Listener {
-	if s.cfg.TakeConn == nil {
-		return ln
-	}
-	return &untakenListener{Listener: ln, take: s.cfg.TakeConn}
-}
-
+// untakenListener is a listener without the connections take takes over.
 type untakenListener struct {
 	net.Listener
 	take func(net.Conn) bool
