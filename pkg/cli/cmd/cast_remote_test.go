@@ -17,12 +17,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// runesetArchive holds files, all with the same contents. One given as
+// "name -> target" is a link.
 func runesetArchive(t *testing.T, files ...string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
 	for _, name := range files {
+		if name, target, ok := strings.Cut(name, " -> "); ok {
+			require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Linkname: target, Typeflag: tar.TypeSymlink}))
+			continue
+		}
 		body := "name: app\nversion: 0.1.0\n"
 		require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(body))}))
 		_, err := io.WriteString(tw, body)
@@ -78,12 +84,47 @@ func TestResolveRemoteArchive(t *testing.T) {
 	clean()
 }
 
+func TestRefusesAPackageWithLinkedCastsOrValues(t *testing.T) {
+	clean := remoteTemp(t)
+	for _, link := range []string{"casts -> ../casts", "./casts/b.yaml -> ../b.yaml", "values/prod.yaml -> ../prod.yaml"} {
+		archive := runesetArchive(t, "runeset.yaml", "values.yaml -> x", link)
+		path := filepath.Join(t.TempDir(), "app.runeset.tgz")
+		require.NoError(t, os.WriteFile(path, archive, 0o600))
+		_, err := resolvePackageArchive(path, &castOptions{})
+		require.ErrorContains(t, err, "is a link", link)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(archive) }))
+		_, err = resolveRemoteArchive(srv.URL+"/app.runeset.tgz", &castOptions{})
+		srv.Close()
+		require.ErrorContains(t, err, "is a link", link)
+	}
+	clean()
+}
+
+func TestExtractRunesetArchive_LeavesNothingBehindOnFailure(t *testing.T) {
+	clean := remoteTemp(t)
+	whole := runesetArchive(t, "runeset.yaml", "casts/b.yaml")
+	for name, archive := range map[string][]byte{
+		"unsafe": runesetArchive(t, "runeset.yaml", "../evil"),
+		"cut":    whole[:len(whole)-20],
+	} {
+		path := filepath.Join(t.TempDir(), "app.runeset.tgz")
+		require.NoError(t, os.WriteFile(path, archive, 0o600))
+		_, _, err := extractRunesetArchive(path)
+		require.Error(t, err, name)
+	}
+	clean()
+}
+
 func TestResolveGitHub(t *testing.T) {
 	clean := remoteTemp(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/org/repo/tar.gz/v1", "/org/repo/tar.gz/main", "/org/repo/tar.gz/feature/x":
-			_, _ = w.Write(runesetArchive(t, "repo-sha/runeset.yaml", "repo-sha/sets/app/runeset.yaml", "repo-sha/README.md"))
+		case "/org/repo/tar.gz/v1", "/org/repo/tar.gz/main", "/org/repo/tar.gz/feature/x", "/org/repo/tar.gz/fix#12":
+			_, _ = w.Write(runesetArchive(t, "repo-sha/runeset.yaml", "repo-sha/sets/app/runeset.yaml", "repo-sha/README.md",
+				// Neither is among the casts and values of sets/app.
+				"repo-sha/casts/shared.yaml -> ../shared.yaml", "repo-sha/sets/app/LICENSE -> ../../LICENSE",
+				"repo-sha/sets/linked/runeset.yaml", "repo-sha/sets/linked/casts/b.yaml -> ../../../shared/b.yaml"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -98,18 +139,21 @@ func TestResolveGitHub(t *testing.T) {
 		"https://github.com/org/repo/sets/app@v1": "v1",
 		"github.com/org/repo/sets/app/@feature/x": "feature/x",
 		"github.com/org/repo/sets/app":            "main",
-		"https://github.com/org/repo":             "main",
+		"https://github.com/org/repo/sets/app":    "main",
+		"github.com/org/repo/sets/app@fix#12":     "fix#12",
 	} {
 		rc, err := resolveCastSource([]string{source}, &castOptions{})
 		require.NoError(t, err, source)
 		require.Equal(t, types.ReleaseSource{Type: types.RunesetSourceTypeGitHub, Location: source, Ref: ref}, rc.source)
 		require.FileExists(t, filepath.Join(rc.runesetRoot, "runeset.yaml"))
-		require.Equal(t, strings.Contains(source, "sets/app"), strings.HasSuffix(rc.runesetRoot, "sets/app"), source)
+		require.True(t, strings.HasSuffix(rc.runesetRoot, "repo-sha/sets/app"), rc.runesetRoot)
 		rc.cleanup()
 	}
 	for source, want := range map[string]string{
 		"github.com/org/repo@gone":                      "github.com/org/repo at gone: download failed: 404",
 		"github.com/org/repo/nothing@v1":                `no runeset.yaml in "/nothing" of github.com/org/repo at v1`,
+		"github.com/org/repo@v1":                        "casts/shared.yaml is a link",
+		"github.com/org/repo/sets/linked@v1":            "casts/b.yaml is a link",
 		"github.com/org/repo/../../..@v1":               "unsafe path",
 		"github.com/org":                                "expected github.com/org/repo/path@ref",
 		"https://example.com/github.com/org/repo/x@v1":  "expected github.com/org/repo/path@ref",

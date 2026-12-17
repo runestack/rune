@@ -241,12 +241,15 @@ func resolveRemoteArchive(location string, opts *castOptions) (*resolvedCast, er
 	if err != nil {
 		return nil, err
 	}
-	tmpDir, err := extractRunesetArchive(tmpFile)
+	tmpDir, links, err := extractRunesetArchive(tmpFile)
 	_ = os.Remove(tmpFile)
 	if err != nil {
 		return nil, err
 	}
 	rc, err := resolveRunesetDir(tmpDir, opts)
+	if err == nil {
+		err = refuseLinks(tmpDir, links)
+	}
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
@@ -260,11 +263,14 @@ func resolveRemoteArchive(location string, opts *castOptions) (*resolvedCast, er
 }
 
 func resolvePackageArchive(path string, opts *castOptions) (*resolvedCast, error) {
-	tmpDir, err := extractRunesetArchive(path)
+	tmpDir, links, err := extractRunesetArchive(path)
 	if err != nil {
 		return nil, err
 	}
 	rc, err := resolveRunesetDir(tmpDir, opts)
+	if err == nil {
+		err = refuseLinks(tmpDir, links)
+	}
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
