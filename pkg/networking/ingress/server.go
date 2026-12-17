@@ -3,6 +3,7 @@ package ingress
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -326,26 +327,52 @@ func peerIP(remoteAddr string) net.IP {
 }
 
 // mtlsGate decides whether a request may proceed for a route that requires
-// inbound mTLS (expose.clientCert). It fails CLOSED: plaintext (:80) is
-// never allowed for an mTLS-locked origin (the handshake — and thus client
-// cert verification — only happens on :443), and even on :443 the per-host
-// CA pool must be loaded, else GetConfigForClient would fall through to the
-// no-client-auth base config and serve the origin unauthenticated. Returns
-// (status, false) to reject, or (0, true) to proceed.
-func mtlsGate(rt Route, scheme string, hasPool bool) (int, bool) {
+// inbound mTLS (expose.clientCert). It fails CLOSED and authorizes each request
+// against its Host's CA pool. The handshake's own client-cert verification is
+// selected by SNI (see ClientCARegistry.ConfigFor), which need not equal the
+// request Host, so authorization is redone here against the Host.
+//
+//   - plaintext (:80): no handshake, so no client cert -> 403
+//   - no CA pool for the Host: cannot verify -> 503
+//   - pool present but the presented chain does not verify against it:
+//     421 when the SNI did not match the Host (wrong connection; an HTTP/2
+//     client may retry on the right one), else 403
+//
+// clientVerified is the result of checking the presented chain against the
+// Host's current pool. Returns (status, false) to reject, or (0, true) to
+// proceed.
+func mtlsGate(rt Route, scheme string, hasPool, sniMatchesHost, clientVerified bool) (int, bool) {
 	if !rt.RequireClientCert {
 		return 0, true
 	}
 	if scheme != "https" {
-		// Plaintext can never carry a verified client cert.
 		return http.StatusForbidden, false
 	}
 	if !hasPool {
-		// Required but the CA isn't loaded (e.g. bad/missing caSecret).
-		// Refuse rather than serve without verifying the client.
 		return http.StatusServiceUnavailable, false
 	}
+	if !clientVerified {
+		if !sniMatchesHost {
+			return http.StatusMisdirectedRequest, false
+		}
+		return http.StatusForbidden, false
+	}
 	return 0, true
+}
+
+// clientChain returns the certificate chain to authorize a request against:
+// the chain the TLS stack already built when it verified the handshake (bounded
+// — the stack drops unrelated certs the client piled on), else the raw peer
+// certificates. Verifying the built chain, not every presented certificate,
+// keeps a client from forcing costly chain-building on each request.
+func clientChain(cs *tls.ConnectionState) []*x509.Certificate {
+	if cs == nil {
+		return nil
+	}
+	if len(cs.VerifiedChains) > 0 {
+		return cs.VerifiedChains[0]
+	}
+	return cs.PeerCertificates
 }
 
 func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string) {
@@ -356,7 +383,7 @@ func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string)
 	}
 	// Source-IP allowlist (origin hardening). Checked against the real TCP
 	// peer (r.RemoteAddr), never a forwarding header which the client can
-	// set. Empty allowlist = allow all. See RUNE-0XX.
+	// set. Empty allowlist = allow all.
 	if !rt.PeerAllowed(peerIP(r.RemoteAddr)) {
 		s.cfg.Logger.Warn("ingress: source not in allowCidrs; rejecting",
 			log.Str("host", r.Host),
@@ -364,16 +391,27 @@ func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// Inbound mTLS (origin hardening). Fail closed: refuse plaintext for an
-	// mTLS-locked host, and refuse :443 when the CA pool isn't loaded — so a
-	// clientCert origin is never served unauthenticated. See RUNE-0XX.
+	// Inbound mTLS (origin hardening). Fail closed. Authorize each request
+	// against its Host's CA pool. The handshake verified against the SNI host's
+	// pool, and the two can differ.
 	hasPool := s.cfg.ClientCAs.HasPool(rt.Host)
-	if code, allow := mtlsGate(rt, scheme, hasPool); !allow {
-		s.cfg.Logger.Warn("ingress: clientCert required; rejecting",
+	sniMatchesHost := r.TLS != nil && normalizeHost(r.TLS.ServerName) == rt.Host
+	clientVerified := r.TLS != nil && s.cfg.ClientCAs.Verify(rt.Host, clientChain(r.TLS))
+	if code, allow := mtlsGate(rt, scheme, hasPool, sniMatchesHost, clientVerified); !allow {
+		s.cfg.Logger.Warn("ingress: clientCert verification failed; rejecting",
 			log.Str("host", r.Host),
 			log.Str("scheme", scheme),
 			log.Bool("caLoaded", hasPool),
+			log.Bool("certPresented", r.TLS != nil && len(r.TLS.PeerCertificates) > 0),
+			log.Bool("sniMatch", sniMatchesHost),
 			log.Int("status", code))
+		// A 403 means this connection can't satisfy the Host: it was never
+		// asked for a cert (SNI had no pool when it opened) or presented an
+		// invalid one. Close it so the client reopens and is asked again. A
+		// 421 connection may still be fine for its own SNI host, so leave it.
+		if code == http.StatusForbidden {
+			w.Header().Set("Connection", "close")
+		}
 		http.Error(w, "forbidden", code)
 		return
 	}

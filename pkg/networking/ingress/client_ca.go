@@ -71,6 +71,10 @@ func (r *ClientCARegistry) HasPool(host string) bool {
 // verifies a client cert against it; otherwise return nil so the TLS stack
 // keeps using base (no client auth). base must carry GetCertificate so the
 // clone still serves the server cert.
+//
+// The handshake config is keyed by SNI, which need not equal the request Host,
+// so each request is authorized against its Host's pool — see Verify and the
+// listener's mtlsGate.
 func (r *ClientCARegistry) ConfigFor(hello *tls.ClientHelloInfo, base *tls.Config) *tls.Config {
 	if r == nil || hello == nil || base == nil {
 		return nil
@@ -83,4 +87,40 @@ func (r *ClientCARegistry) ConfigFor(hello *tls.ClientHelloInfo, base *tls.Confi
 	c.ClientCAs = pool
 	c.ClientAuth = tls.RequireAndVerifyClientCert
 	return c
+}
+
+// Verify reports whether the client chain presented on a request
+// authenticates against host's registered CA pool. It returns false when no
+// pool is registered for host (the caller fails closed with 503 separately via
+// HasPool) and when the chain does not validate. Nil-safe. This is the check
+// that actually authorizes an mTLS request: the handshake's own verification
+// is selected by SNI, which need not equal the request Host.
+func (r *ClientCARegistry) Verify(host string, certs []*x509.Certificate) bool {
+	if r == nil {
+		return false
+	}
+	pool, ok := r.pool(host)
+	if !ok {
+		return false
+	}
+	return verifyClientChain(pool, certs)
+}
+
+// verifyClientChain reports whether certs[0] chains to pool with the
+// client-auth extended key usage and is valid now. certs[1:] are offered as
+// intermediates. An empty chain (no certificate presented) is not valid.
+func verifyClientChain(pool *x509.CertPool, certs []*x509.Certificate) bool {
+	if pool == nil || len(certs) == 0 {
+		return false
+	}
+	inter := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		inter.AddCert(c)
+	}
+	_, err := certs[0].Verify(x509.VerifyOptions{
+		Roots:         pool,
+		Intermediates: inter,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	return err == nil
 }
