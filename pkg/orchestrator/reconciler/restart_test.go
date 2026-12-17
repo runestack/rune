@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -229,6 +230,25 @@ func TestReconcile_AnUpdateKeepsOneWriterPerVolume(t *testing.T) {
 			require.NoError(t, r.reconcileService(ctx, svc))
 			assert.Len(t, sr.CreatedInstances, 2)
 			assert.Zero(t, restarts(only(t, ctx, st)), "an update is not a restart")
+		})
+	}
+}
+
+// failingRetire is an instance controller that can't reach its store.
+type failingRetire struct{ InstanceOps }
+
+func (failingRetire) RetireInstance(context.Context, *types.Instance, bool) error {
+	return errors.New("store unavailable")
+}
+
+func TestReconcile_WaitsWhenTheTeardownCouldNotStart(t *testing.T) {
+	for _, kind := range restartKinds[:2] {
+		t.Run(kind, func(t *testing.T) {
+			ctx, _, sr, r, svc := restartFixture(t, kind)
+			sr.StatusResults["api-0"] = types.InstanceStatusFailed
+			r.instanceController = failingRetire{r.instanceController}
+			require.NoError(t, r.reconcileService(ctx, svc))
+			assert.Len(t, sr.CreatedInstances, 1)
 		})
 	}
 }

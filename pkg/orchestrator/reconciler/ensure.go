@@ -5,7 +5,6 @@ package reconciler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -111,16 +110,7 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 					// Always remove the old instance from health monitoring
 					// (regardless of current service.Health configuration)
 					r.healthController.RemoveInstance(instanceData.Instances[j].ID)
-					// Delete the old instance
-					err := r.instanceController.RetireInstance(ctx, &instanceData.Instances[j], true)
-					if errors.Is(err, instancectl.ErrInstanceKept) {
-						oldMayRun = true
-					}
-					if err != nil {
-						r.logger.Error("Failed to delete old instance during recreation",
-							log.Str("instance", instanceData.Instances[j].ID),
-							log.Err(err))
-					}
+					oldMayRun = r.retire(ctx, &instanceData.Instances[j], true) || oldMayRun
 				}
 			}
 		}
@@ -157,6 +147,17 @@ func (r *Reconciler) ensureStatefulInstances(ctx context.Context, service *types
 		return r.replaceStale(ctx, service, stale, stale.Instance.Name, slotOf(service, stale.Instance))
 	}
 	return nil
+}
+
+// retire tears down an instance that is to be replaced, and tells whether its
+// container may still be running.
+func (r *Reconciler) retire(ctx context.Context, inst *types.Instance, keepIfRunning bool) (mayRun bool) {
+	err := r.instanceController.RetireInstance(ctx, inst, keepIfRunning)
+	if err != nil {
+		r.logger.Error("Failed to retire instance",
+			log.Str("instance", inst.ID), log.Err(err))
+	}
+	return err != nil && inst.Status != types.InstanceStatusDeleted
 }
 
 // orphanMayRun tells whether a container may be running that has no instance
@@ -215,16 +216,6 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	if len(plan.Retire) > 1 {
 		r.instanceController.WithdrawServiceInstances(ctx, service, plan.Retire)
 	}
-	retire := func(inst *types.Instance) {
-		err := r.instanceController.RetireInstance(ctx, inst, oneWriter)
-		if err != nil {
-			r.logger.Error("Failed to retire instance",
-				log.Str("instance", inst.ID), log.Err(err))
-		}
-		if errors.Is(err, instancectl.ErrInstanceKept) {
-			oldMayRun = true
-		}
-	}
 	for _, inst := range plan.Retire {
 		r.logger.Info("Retiring instance",
 			log.Str("service", service.Name),
@@ -233,7 +224,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		r.emitService(ctx, service, types.EventLevelInfo, eventInstanceRetired,
 			fmt.Sprintf("retired %s: %s", inst.Name, plan.Reason))
 		r.healthController.RemoveInstance(inst.ID)
-		retire(inst)
+		oldMayRun = r.retire(ctx, inst, oneWriter) || oldMayRun
 	}
 
 	// 2. Repair broken instances — unbudgeted, because they serve nobody.
@@ -246,7 +237,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 			log.Str("service", service.Name),
 			log.Str("instance", inst.Name))
 		r.healthController.RemoveInstance(inst.ID)
-		retire(inst)
+		oldMayRun = r.retire(ctx, inst, oneWriter) || oldMayRun
 	}
 
 	// 3. Reconcile the survivors in place (health monitoring, env drift,

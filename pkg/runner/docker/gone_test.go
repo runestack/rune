@@ -39,29 +39,7 @@ func TestStopAndRemoveWhenTheContainerIsNotFound(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var done []string
-			docker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if strings.HasSuffix(r.URL.Path, "/containers/json") {
-					if tc.listFail {
-						w.WriteHeader(http.StatusInternalServerError)
-						return
-					}
-					list := []container.Summary{}
-					for _, id := range tc.listed {
-						list = append(list, container.Summary{ID: id})
-					}
-					_ = json.NewEncoder(w).Encode(list)
-					return
-				}
-				id := path.Base(strings.TrimSuffix(r.URL.Path, "/stop"))
-				if id != tc.known {
-					w.WriteHeader(http.StatusNotFound)
-					_, _ = w.Write([]byte(`{"message":"No such container"}`))
-					return
-				}
-				done = append(done, r.Method+" "+id)
-				w.WriteHeader(http.StatusNoContent)
-			}))
+			docker := httptest.NewServer(fakeDocker(tc.listed, tc.known, tc.listFail, &done))
 			defer docker.Close()
 			cli, err := client.NewClientWithOpts(client.WithHost("tcp://" + docker.Listener.Addr().String()))
 			require.NoError(t, err)
@@ -76,5 +54,33 @@ func TestStopAndRemoveWhenTheContainerIsNotFound(t *testing.T) {
 				assert.Equal(t, []string{"POST live", "DELETE live"}, done)
 			}
 		})
+	}
+}
+
+// fakeDocker lists the containers listed, or fails to with listFail, and knows
+// only the one called known. It adds what it did to done.
+func fakeDocker(listed []string, known string, listFail bool, done *[]string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/containers/json") {
+			if listFail {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			list := []container.Summary{}
+			for _, id := range listed {
+				list = append(list, container.Summary{ID: id})
+			}
+			_ = json.NewEncoder(w).Encode(list)
+			return
+		}
+		id := path.Base(strings.TrimSuffix(r.URL.Path, "/stop"))
+		if id != known {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"No such container"}`))
+			return
+		}
+		*done = append(*done, r.Method+" "+id)
+		w.WriteHeader(http.StatusNoContent)
 	}
 }

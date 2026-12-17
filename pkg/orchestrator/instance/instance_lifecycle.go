@@ -849,6 +849,10 @@ func (c *Controller) deleteInstance(ctx context.Context, instance *types.Instanc
 	c.republishLocalInstances(ctx)
 
 	// Report any runner errors
+	return teardownError(failedToStop, failedToRemove)
+}
+
+func teardownError(failedToStop, failedToRemove bool) error {
 	if failedToStop && failedToRemove {
 		return fmt.Errorf("failed to both stop and remove instance; instance marked as deleted but resources may remain")
 	}
