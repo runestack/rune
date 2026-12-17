@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"slices"
 	"strconv"
@@ -527,39 +526,6 @@ func (l *listener) deniedBy(res policy.Result) string {
 		return res.PolicyOwner.Name
 	}
 	return l.service.Name
-}
-
-// pipe shuttles bytes both directions until either side closes. Each
-// half-close is propagated to the other side, unless cut is done: then one
-// side's reset would reach the other as a normal close.
-func pipe(cut context.Context, a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(a, b)
-		if cut.Err() == nil {
-			_ = closeWrite(a)
-		}
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(b, a)
-		if cut.Err() == nil {
-			_ = closeWrite(b)
-		}
-		done <- struct{}{}
-	}()
-	<-done
-	<-done
-}
-
-// closeWrite half-closes a TCP conn's write side; for non-TCP conns
-// it falls back to a full close.
-func closeWrite(c net.Conn) error {
-	type closeWriter interface{ CloseWrite() error }
-	if cw, ok := c.(closeWriter); ok {
-		return cw.CloseWrite()
-	}
-	return c.Close()
 }
 
 // serveUDP is a single goroutine reading datagrams and forwarding
