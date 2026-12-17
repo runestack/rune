@@ -151,7 +151,7 @@ type Volume struct {
 	// this volume, by "<namespace>/<service ID>:<directory>", so that the
 	// freshVolume ones don't run there again. The key without a directory is
 	// for older versions, which know no other and would run the steps. Its time
-	// is zero if nothing was initialized, only skipped.
+	// is zero if nothing was initialized, only skipped or refused.
 	//
 	// "<namespace>/<service ID>#<file>" records that the file of a fileMissing
 	// step was there, or that all steps finished, and with " by <step>" that

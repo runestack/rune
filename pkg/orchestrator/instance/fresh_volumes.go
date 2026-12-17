@@ -147,10 +147,41 @@ func (c *Controller) beginInit(ctx context.Context, service *types.Service, inst
 	}
 	for _, m := range f.mounts {
 		if err := f.begin(ctx, m); err != nil {
+			f.protect(ctx)
 			return f, err
 		}
 	}
 	return f, nil
+}
+
+// protect keeps older versions from running the steps after this one refused to
+// start: people go back when a service doesn't. It covers each directory that
+// may hold data that the steps didn't leave, as begin didn't get to all.
+func (f *freshVolumes) protect(ctx context.Context) {
+	ctx = context.WithoutCancel(ctx)
+	for _, m := range f.mounts {
+		if m.initialized || m.recorded || m.ReadOnly || m.Source == "" {
+			continue
+		}
+		if err := f.protectDir(ctx, m); err != nil {
+			f.c.logger.Warn("Cannot keep an older version of runed from running init steps on a volume that may hold data",
+				log.Str("volume", m.place()), log.Err(err))
+		}
+	}
+}
+
+func (f *freshVolumes) protectDir(ctx context.Context, m *initMount) error {
+	var vol types.Volume
+	if err := f.c.store.Get(ctx, types.ResourceTypeVolume, m.ns, m.VolumeName, &vol); err != nil {
+		return err
+	}
+	m.shared = isShared(&vol)
+	now, err := whatIsLeft(m)
+	dir, begun := vol.Initializing[initializingKey(f.service)].Dirs[m.sub()]
+	if err == nil && (now == nothingLeft || (begun && !dir.Used && now == dir.Left)) {
+		return nil
+	}
+	return f.update(ctx, m, func(vol *types.Volume, _ *types.VolumeInit) { keepFromOlder(vol, f.service) })
 }
 
 // begin decides whether steps may run on m, and records it. It fails if the
@@ -444,7 +475,8 @@ func (f *freshVolumes) checkWriter(ctx context.Context, m *initMount) error {
 		return err
 	}
 	m.used = "is in use by " + writer
-	return f.update(ctx, m, func(_ *types.Volume, init *types.VolumeInit) {
+	return f.update(ctx, m, func(vol *types.Volume, init *types.VolumeInit) {
+		keepFromOlder(vol, f.service)
 		init.Dirs[m.sub()] = types.DirInit{Used: true}
 	})
 }

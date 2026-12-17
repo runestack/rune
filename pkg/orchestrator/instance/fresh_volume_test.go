@@ -301,6 +301,7 @@ func TestFreshVolume_NotNextToARunningWriter(t *testing.T) {
 			err := c.runInitSteps(ctx, tr, f.svc, f.inst)
 			assert.Equal(t, tc.from == 1, err != nil, "%v", err)
 			assert.Equal(t, tc.runs, ran)
+			assert.Contains(t, f.volume().InitializedFor, volumeKey(f.svc), "older versions must leave the other's data alone")
 		})
 	}
 }
@@ -596,7 +597,7 @@ func TestFreshVolume_DataAddedAfterAFailedAttempt(t *testing.T) {
 			f.svc.InitSteps = []types.InitStep{{Name: "check", Image: "x", Command: "x", RunIf: types.RunIf{Type: types.RunIfAlways}}}
 			require.NoError(t, c.runInitSteps(ctx, tr, f.svc, f.inst))
 			assert.Empty(t, f.volume().Initializing)
-			assert.Empty(t, f.volume().InitializedFor)
+			assert.Zero(t, f.volume().InitializedFor[volumeKey(f.svc)], "only for older versions")
 			f.svc.InitSteps = steps
 			ran = nil
 			require.NoError(t, os.RemoveAll(f.dir))
@@ -1683,6 +1684,106 @@ func TestFreshVolume_AVolumeItCannotRead(t *testing.T) {
 		require.NoError(t, start())
 		assert.Equal(t, os.FileMode(0o300), f.mode())
 		assert.Zero(t, calls())
+	})
+}
+
+// People go back to an older version when a service doesn't start. That one
+// skips the steps on any volume with the plain key.
+func TestFreshVolume_AnOlderVersionSkipsItAfterARefusal(t *testing.T) {
+	step := types.InitStep{Name: "format", Image: "x", Command: "x", Volumes: []string{"data"}}
+	second := types.InitStep{Name: "fails", Image: "x", Command: "x", Volumes: []string{"wal"}, RestartPolicy: types.InitStepRestartNever}
+	key := func(f *freshVolume, name string) (at time.Time, ok bool) {
+		var v types.Volume
+		require.NoError(t, f.ts.Get(context.Background(), types.ResourceTypeVolume, "default", name, &v))
+		at, ok = v.InitializedFor[volumeKey(f.svc)]
+		return at, ok
+	}
+	t.Run("a closed directory", func(t *testing.T) {
+		f, start, calls := newFileMissing(t, step)
+		f.write("pg/rows")
+		f.inst.Metadata.VolumeMounts[0].SubPath = "pg"
+		f.lock("pg", 0)
+		for range 2 {
+			require.ErrorContains(t, start(), "can't tell")
+			at, ok := key(f, "data")
+			assert.True(t, ok)
+			assert.Zero(t, at)
+		}
+		f.lock("pg", 0o750)
+		require.NoError(t, start())
+		assert.Equal(t, types.InitStepReasonVolumeInUse, f.inst.InitStates[0].Reason, "the key doesn't say it was initialized")
+		require.NoError(t, os.Remove(filepath.Join(f.dir, "pg", "rows")))
+		require.NoError(t, start())
+		assert.Equal(t, []string{"format"}, calls())
+	})
+	t.Run("data next to what a step left", func(t *testing.T) {
+		f, start, calls := newFileMissing(t, types.InitStep{Name: "fails", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
+		require.Error(t, start())
+		_, ok := key(f, "data")
+		require.False(t, ok, "it has to run again, also there")
+		f.write("rows")
+		require.ErrorContains(t, start(), "was changed after its init steps stopped")
+		_, ok = key(f, "data")
+		assert.True(t, ok)
+		require.NoError(t, os.Remove(filepath.Join(f.dir, "rows")))
+		calls()
+		require.Error(t, start())
+		assert.Equal(t, []string{"fails"}, calls(), "it still runs once the directory is as it was")
+	})
+	for name, tc := range map[string]struct {
+		holds     string
+		shared    bool
+		protected bool
+	}{
+		"another one with data":       {holds: "rows", protected: true},
+		"another one that is empty":   {},
+		"another one closed and full": {holds: "closed/rows", protected: true},
+		"another one that is shared":  {shared: true, protected: true}, // and closed, so nobody knows
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, start, calls := newFileMissing(t, step, second)
+			wal := t.TempDir()
+			f.addVolume("wal", wal)
+			if tc.holds != "" {
+				require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(wal, tc.holds)), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(wal, tc.holds), nil, 0o600))
+			}
+			if filepath.Dir(tc.holds) == "closed" {
+				f.inst.Metadata.VolumeMounts[1].SubPath = "closed"
+				require.NoError(t, os.Chmod(filepath.Join(wal, "closed"), 0))
+				t.Cleanup(func() { _ = os.Chmod(filepath.Join(wal, "closed"), 0o700) })
+			}
+			if tc.shared {
+				var v types.Volume
+				require.NoError(t, f.ts.Get(context.Background(), types.ResourceTypeVolume, "default", "wal", &v))
+				v.AccessMode = types.AccessModeRWX
+				require.NoError(t, f.ts.Update(context.Background(), types.ResourceTypeVolume, "default", "wal", &v))
+				require.NoError(t, os.Chmod(wal, 0o200))
+				t.Cleanup(func() { _ = os.Chmod(wal, 0o700) })
+			}
+			f.write("pg/rows")
+			f.inst.Metadata.VolumeMounts[0].SubPath = "pg"
+			f.lock("pg", 0)
+			require.ErrorContains(t, start(), "can't tell")
+			_, ok := key(f, "wal")
+			assert.Equal(t, tc.protected, ok)
+			assert.Empty(t, calls())
+		})
+	}
+	t.Run("another one with only what its step left", func(t *testing.T) {
+		f, start, _ := newFileMissing(t, step, second)
+		wal := t.TempDir()
+		f.addVolume("wal", wal)
+		require.Error(t, start())
+		_, ok := key(f, "data")
+		require.False(t, ok)
+		f.write("pg/rows")
+		f.lock("pg", 0)
+		require.ErrorContains(t, start(), "was changed after")
+		_, ok = key(f, "data")
+		assert.True(t, ok)
+		_, ok = key(f, "wal")
+		assert.False(t, ok, "its step still has to finish, also there")
 	})
 }
 
