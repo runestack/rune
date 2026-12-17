@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
@@ -66,12 +69,15 @@ func TestRunServiceDelete_IgnoresNotFoundBeforeConfirming(t *testing.T) {
 
 func TestAskYesNo(t *testing.T) {
 	for input, want := range map[string]bool{
-		"y\n": true, "YES\n": true, "y": true, "n\n": false, "\n": false, "sure\n": false,
+		"y\n": true, "YES\n": true, "y": true, "n\n": false, "\n": false, "sure\n": false, "y n\n": false,
 	} {
 		got, err := askYesNo(strings.NewReader(input), "")
 		require.NoError(t, err, "input %q", input)
 		assert.Equal(t, want, got, "input %q", input)
 	}
-	_, err := askYesNo(strings.NewReader(""), "")
-	require.ErrorContains(t, err, "nothing was deleted")
+	// nohup gives a command a stdin that fails to read, not an empty one.
+	for name, in := range map[string]io.Reader{"empty": strings.NewReader(""), "unreadable": iotest.ErrReader(os.ErrInvalid)} {
+		_, err := askYesNo(in, "")
+		require.ErrorContains(t, err, "nothing was deleted", name)
+	}
 }

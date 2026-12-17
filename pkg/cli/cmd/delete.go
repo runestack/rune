@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -565,18 +566,18 @@ func confirmDeletion(ctx context.Context, serviceClient *client.ServiceClient, s
 	return err
 }
 
-// askYesNo asks a question before a delete. No input at all is an error, not
+// askYesNo asks a question before a delete. No answer at all is an error, not
 // a no: a script without a terminal would otherwise take it for a delete that
 // worked.
 func askYesNo(in io.Reader, question string) (bool, error) {
 	fmt.Print(question)
-	var answer string
-	if _, err := fmt.Fscanln(in, &answer); errors.Is(err, io.EOF) {
+	line, err := bufio.NewReader(in).ReadString('\n')
+	answer := strings.ToLower(strings.TrimSpace(line))
+	if err != nil && answer == "" {
 		fmt.Println()
-		return false, errors.New("nothing was deleted, because there was no input to confirm it with. " +
-			"Pass --force to skip the question; it also skips the check for services that depend on this one")
+		return false, errors.New("nothing was deleted, because nothing answered the question. Pipe in y to confirm, " +
+			"or pass --force, which also skips the check for services that depend on this one")
 	}
-	answer = strings.ToLower(answer)
 	return answer == "y" || answer == "yes", nil
 }
 
