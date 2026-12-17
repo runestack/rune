@@ -612,6 +612,13 @@ func IsHostPathAllowed(abs string, allowlist []string) bool {
 	return false
 }
 
+// PreservesOnDelete reports whether the driver, configured with raw, keeps the
+// data of a deleted volume.
+func PreservesOnDelete(raw map[string]any) bool {
+	cfg, err := parseConfig(raw)
+	return err == nil && cfg.PreserveOnDelete
+}
+
 // AllowlistFromConfig extracts the hostPathAllowlist entries from a raw
 // runefile config map (the same shape consumed by factoryHost). Returns
 // nil for missing/empty/malformed entries — never errors. Exported so

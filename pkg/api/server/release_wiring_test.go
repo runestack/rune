@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/api/service"
 	"github.com/runestack/rune/pkg/log"
@@ -92,8 +95,17 @@ func TestReleaseService_RollbackKnowsLocalVolumesArePreserved(t *testing.T) {
 }
 
 func TestOptions_PreservesLocalVolumes(t *testing.T) {
-	driver := map[string]map[string]any{"local": {"preserveOnDelete": true}}
-	assert.False(t, (&Options{}).preservesLocalVolumes())
+	for runefile, want := range map[string]bool{
+		"": false,
+		"[storage.drivers.local]\npreserveOnDelete = true\n":  true,
+		"[storage.drivers.local]\npreserveOnDelete = false\n": false,
+		"[storage.drivers.other]\npreserveOnDelete = true\n":  false,
+	} {
+		path := filepath.Join(t.TempDir(), "runefile.toml")
+		require.NoError(t, os.WriteFile(path, []byte(runefile), 0o600))
+		cfg, err := config.Load(path)
+		require.NoError(t, err)
+		assert.Equal(t, want, (&Options{StorageDriverConfigs: cfg.Storage.Drivers}).preservesLocalVolumes(), runefile)
+	}
 	assert.True(t, (&Options{StoragePreserveOnDelete: true}).preservesLocalVolumes())
-	assert.True(t, (&Options{StorageDriverConfigs: driver}).preservesLocalVolumes())
 }

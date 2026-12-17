@@ -306,6 +306,7 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		teardown   []types.FinalizerType
+		deleting   bool // volumes
 		gone       bool // the teardown finished and removed the record
 		policy     types.ReclaimPolicy
 		snapshot   string
@@ -317,10 +318,11 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 		refused    string
 	}{
 		{name: "still on instances", teardown: onInstances, policy: types.ReclaimPolicyDelete},
-		{name: "on volumes", teardown: onVolumes, policy: types.ReclaimPolicyDelete, refused: "reclaimPolicy: delete"},
-		{name: "volumes done", policy: types.ReclaimPolicyDelete, refused: "reclaimPolicy: delete"},
+		{name: "waiting for another service to stop using a volume", teardown: onVolumes, policy: types.ReclaimPolicyDelete},
+		{name: "on volumes", teardown: onVolumes, deleting: true, policy: types.ReclaimPolicyDelete, refused: "reclaimPolicy: delete"},
+		{name: "volumes done", deleting: true, policy: types.ReclaimPolicyDelete, refused: "reclaimPolicy: delete"},
 		{name: "gone", gone: true, policy: types.ReclaimPolicyDelete, refused: "reclaimPolicy: delete"},
-		{name: "retain, on volumes", teardown: onVolumes, policy: types.ReclaimPolicyRetain},
+		{name: "retain, on volumes", teardown: onVolumes, deleting: true, policy: types.ReclaimPolicyRetain},
 		{name: "retain, gone", gone: true, policy: types.ReclaimPolicyRetain},
 		{name: "no policy, gone", gone: true},
 		{name: "retain from a snapshot, gone", gone: true, policy: types.ReclaimPolicyRetain, snapshot: "default/old", refused: "snapshot"},
@@ -364,7 +366,7 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 			require.NoError(t, a.Prune(ctx, ref))
 			if !tc.gone {
 				require.NoError(t, c.orch.UpdateServiceFunc(ctx, "default", "web", func(s *types.Service) error {
-					s.Metadata.Finalizers = tc.teardown
+					s.Metadata.Finalizers, s.Metadata.DeletingVolumes = tc.teardown, tc.deleting
 					return nil
 				}))
 			}
@@ -376,7 +378,7 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tc.refused)
 			}
-			live := getErr == nil && after.Metadata.DeletionTimestamp == nil
+			live := getErr == nil && after.Metadata.DeletionTimestamp == nil && !after.Metadata.DeletingVolumes
 			assert.Equal(t, tc.refused == "", live)
 		})
 	}
@@ -418,7 +420,7 @@ func TestDataLoss_NamesEveryVolumeTheSnapshotFirst(t *testing.T) {
 	}))
 	why, err = c.dataLoss(ctx, svcRef("default", "web"))
 	require.NoError(t, err)
-	assert.Regexp(t, `^the data of cache-web-0, tmp-web-0 is deleted .*Cast it again`, why)
+	assert.Regexp(t, `^the data of cache-web-0, tmp-web-0 is deleted .*Cast it again .*rune snapshot restore <snapshot> -n default --as <volume> --storage-class <its class>`, why)
 }
 
 // ...but not one somebody else started. An operator deleting a service during

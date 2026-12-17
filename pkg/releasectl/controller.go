@@ -1060,11 +1060,9 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			if !pi.Pruned && cur.Metadata != nil && cur.Metadata.DeletionTimestamp != nil {
 				return errBeingDeleted
 			}
-			// Volumes are deleted once the instances are, so that step still
-			// being ahead means none are gone, and lifting the teardown in
-			// this write keeps it that way.
-			if pi.DataLoss != "" && cur.Metadata != nil && cur.Metadata.DeletionTimestamp != nil &&
-				!slices.Contains(cur.Metadata.Finalizers, types.FinalizerTypeInstanceCleanup) {
+			// The teardown records that before it deletes the first volume.
+			// Lifting it in this write keeps it from starting.
+			if pi.DataLoss != "" && cur.Metadata != nil && cur.Metadata.DeletionTimestamp != nil && cur.Metadata.DeletingVolumes {
 				return errNotRestored(ref, pi.DataLoss)
 			}
 			vip := ""
@@ -1085,6 +1083,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			// Any teardown still here is the one this release's prune started.
 			next.Metadata.DeletionTimestamp = nil
 			next.Metadata.Finalizers = nil
+			next.Metadata.DeletingVolumes = false
 			*cur = *next
 			return nil
 		})
