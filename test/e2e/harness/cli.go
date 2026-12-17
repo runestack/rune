@@ -108,6 +108,49 @@ func (c *CLI) Run(t *testing.T, args ...string) Result {
 	return Result{Args: args, ExitCode: exitCode, Stdout: stdout.String(), Stderr: stderr.String()}
 }
 
+// RunAtPrompt runs `rune args...` in a terminal. Once prompt is printed it
+// calls meanwhile, then types answer. Both output streams come back as Stdout.
+func (c *CLI) RunAtPrompt(t *testing.T, prompt string, meanwhile func(), answer string, args ...string) Result {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), cliTimeout)
+	defer cancel()
+
+	const inTerminal = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))"
+	cmd := exec.CommandContext(ctx, "python3", append([]string{"-I", "-c", inTerminal, c.bin}, args...)...)
+	cmd.Env = append(scrubRuneEnv(os.Environ()), "RUNE_CLI_CONFIG="+c.configPath, "NO_COLOR=1", "TERM=dumb")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("harness: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("harness: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("harness: rune %v: %v", args, err)
+	}
+	var out strings.Builder
+	asked := false
+	buf := make([]byte, 4096)
+	for {
+		n, readErr := stdout.Read(buf)
+		out.Write(buf[:n])
+		if !asked && strings.Contains(out.String(), prompt) {
+			asked = true
+			meanwhile()
+			fmt.Fprintln(stdin, answer)
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	err = cmd.Wait()
+	if ctx.Err() != nil || !asked {
+		t.Fatalf("harness: rune %v never asked %q, or didn't finish in %s: %v\n%s", args, prompt, cliTimeout, err, out.String())
+	}
+	return Result{Args: args, ExitCode: cmd.ProcessState.ExitCode(), Stdout: out.String()}
+}
+
 // MustRun executes the command and fails the test unless it exits 0.
 func (c *CLI) MustRun(t *testing.T, args ...string) Result {
 	t.Helper()

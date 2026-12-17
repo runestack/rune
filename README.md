@@ -242,8 +242,9 @@ rune restart api
 rune stop api
 ```
 
-To go back to an older version, cast it again. Don't use `rune release rollback`:
-it can delete services ([#468](https://github.com/runestack/rune/issues/468)).
+To go back to an older version, cast it again. From v0.0.1-dev.153 you can also use
+`rune release rollback <name>`; see what it would do first with `--dry-run`. Don't use it on
+older versions: it can delete services ([#468](https://github.com/runestack/rune/issues/468)).
 
 ### Validation and Quality
 
