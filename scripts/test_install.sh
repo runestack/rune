@@ -380,7 +380,7 @@ printf '[Unit]\nConditionPathExists=\n[Service]\nExecStart=\nExecStart=/usr/bin/
 systemctl daemon-reload; systemctl start --no-block runed-upgrade.service; sleep 1
 before=$(pid); bin=$(sum /usr/local/bin/runed); run upgrade-server.sh
 check "exits non-zero" test "$rc" -ne 0
-check "says why" said "'rune upgrade' is working on this host"
+check "says why" said "is working on this host right now"
 check "left runed running" test "$(pid)" = "$before"
 systemctl stop runed-upgrade.service; rm -r /run/systemd/system/runed-upgrade.service.d; systemctl daemon-reload
 
