@@ -1,7 +1,11 @@
 package upgrade
 
-import "github.com/runestack/rune/pkg/systemd"
+import "testing"
 
-func defaultUnitOptionsForTest() systemd.UnitOptions {
-	return systemd.DefaultUnitOptions()
+// setVar sets a package variable for one test.
+func setVar[T any](t *testing.T, p *T, v T) {
+	t.Helper()
+	old := *p
+	*p = v
+	t.Cleanup(func() { *p = old })
 }

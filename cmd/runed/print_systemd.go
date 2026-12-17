@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/runestack/rune/pkg/systemd"
+	"github.com/runestack/rune/pkg/upgrade"
 )
 
 // runPrintSystemd handles `runed print-systemd`. Renders the canonical
@@ -33,10 +35,6 @@ func runPrintSystemd(args []string, stdout, stderr io.Writer) int {
 		group      = fs.String("group", defaults.Group, "Linux group runed runs as (usually matches --user)")
 		binaryPath = fs.String("binary", defaults.BinaryPath, "Absolute path to the runed binary on the host")
 		configPath = fs.String("config", defaults.ConfigPath, "Path passed to runed via --config (empty omits the flag and lets runed auto-discover)")
-
-		upgradeUnits    = fs.Bool("upgrade-units", false, "Render runed-upgrade.service (the root applier oneshot) instead of runed.service")
-		upgradePathUnit = fs.Bool("upgrade-path-unit", false, "Render runed-upgrade.path (watches the staging dir for a staged upgrade) instead of runed.service")
-		stagingDir      = fs.String("staging", "", "Staging directory the upgrade units act on, normally <data-dir>/upgrade (required with --upgrade-units / --upgrade-path-unit)")
 	)
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `Usage: runed print-systemd [flags]
@@ -69,25 +67,6 @@ Example:
 		return 2
 	}
 
-	if *upgradeUnits || *upgradePathUnit {
-		uo := systemd.UpgradeUnitOptions{
-			StagingDir: *stagingDir,
-			BinaryPath: *binaryPath,
-			ConfigPath: *configPath,
-		}
-		render := systemd.RenderUpgradeService
-		if *upgradePathUnit {
-			render = systemd.RenderUpgradePath
-		}
-		out, err := render(uo)
-		if err != nil {
-			fmt.Fprintf(stderr, "runed print-systemd: %v\n", err)
-			return 1
-		}
-		fmt.Fprint(stdout, out)
-		return 0
-	}
-
 	opts := systemd.UnitOptions{
 		User:       *user,
 		Group:      *group,
@@ -108,14 +87,19 @@ Example:
 // flag set (the `var (...)` block in main.go) doesn't need to know
 // these helper modes exist.
 func dispatchSubcommand() (handled bool, exitCode int) {
+	// Under this name the binary is root's copy, and only applies upgrades. It
+	// must never fall through and start a server.
+	if filepath.Base(os.Args[0]) == filepath.Base(upgrade.ApplierPath) {
+		return true, runApplyUpgrade(os.Args[1:], os.Stderr)
+	}
 	if len(os.Args) < 2 {
 		return false, 0
 	}
 	switch os.Args[1] {
 	case "print-systemd":
 		return true, runPrintSystemd(os.Args[2:], os.Stdout, os.Stderr)
-	case "apply-upgrade":
-		return true, runApplyUpgrade(os.Args[2:], os.Stdout, os.Stderr)
+	case "install-upgrader":
+		return true, runInstallUpgrader(os.Args[2:], os.Stderr)
 	default:
 		// Falls through to the daemon path; main() rejects unknown
 		// positional args.

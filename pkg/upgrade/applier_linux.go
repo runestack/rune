@@ -4,7 +4,9 @@ package upgrade
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -20,53 +22,44 @@ import (
 
 	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/api/generated"
-	"github.com/runestack/rune/pkg/systemd"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// Applier is the root side of RUNE-321: it consumes a staged upgrade,
-// independently re-verifies it against the release's published checksums,
-// swaps the binaries, refreshes the units, restarts runed and verifies it
-// healthy — rolling back on failure. It runs as `runed apply-upgrade` from
-// a root oneshot triggered by runed-upgrade.path.
+// Applier is the root side of `rune upgrade`: it takes a staged upgrade, checks
+// it against the release's published checksums, replaces the binaries, restarts
+// runed and watches it, and rolls back if it doesn't come up. systemd starts it
+// as root's own copy of runed, at ApplierPath.
 //
-// The staging directory is writable by the live, unprivileged service user
-// and is treated as hostile input throughout: every file is consumed
-// through a validated fd into the root-owned workdir before anything
-// believes its content, and no staging path is dereferenced after that.
+// The staging directory belongs to the unprivileged service user, so nothing in
+// it is believed: files are taken through checked descriptors into a directory
+// only root can write, and verified there.
 type Applier struct {
 	StagingDir string // <data-dir>/upgrade, from the unit's ExecStart
-	ConfigPath string // runefile passed to runed via --config ("" = defaults)
-	Runtime    ApplierRuntime
 
-	// unitRefreshNote records a skipped unit refresh so the operator sees
-	// it in the result and the event, not only in the journal.
-	unitRefreshNote string
-	// grpcAddrOverride is runed's bind address when the live unit sets it
-	// by flag or environment. runed resolves flag > env > runefile, and
-	// polling the wrong address rolls back a healthy upgrade, so the
-	// applier has to read the unit rather than the runefile alone.
-	grpcAddrOverride string
-	// fileCaps is the capability set the replaced binary carried, verbatim;
-	// setcap does not survive the copy that installs the new one.
-	fileCaps string
+	// Replaced in tests.
+	fetchSums func(ctx context.Context, tag string) (Checksums, error)
+	readUnit  func() (LiveUnit, error)
+	healthy   func(ctx context.Context, addr, version string, requireReady bool, budget time.Duration) error
 }
 
-// ApplierRuntime carries the host facts an apply needs; separated so tests
-// can exercise the decision logic without a systemd host.
-type ApplierRuntime struct {
-	CurrentVersion string // version of this (installed) runed binary
-	FloorPath      string
-	Now            func() time.Time
+// NewApplier returns the applier for a staging directory.
+func NewApplier(stagingDir string) *Applier {
+	return &Applier{
+		StagingDir: stagingDir,
+		fetchSums: func(ctx context.Context, tag string) (Checksums, error) {
+			return FetchChecksums(ctx, &http.Client{Timeout: 2 * time.Minute}, tag)
+		},
+		readUnit: readLiveUnit,
+		healthy:  waitHealthy,
+	}
 }
 
 const (
 	verifyBudget         = 180 * time.Second
 	verifyHoldDown       = 10 * time.Second
 	rollbackVerifyBudget = 60 * time.Second
-	runedUnit            = "runed.service"
-	runedUnitPath        = "/etc/systemd/system/runed.service"
 )
 
 func logf(format string, args ...any) {
@@ -75,76 +68,310 @@ func logf(format string, args ...any) {
 	fmt.Printf("[apply-upgrade] "+format+"\n", args...)
 }
 
-// Apply runs one apply attempt end to end. The returned error is for the
-// exit code; the durable record is the result file, written on every path.
+// Apply runs one upgrade end to end. The returned error is for the exit code;
+// what runed and the CLI see is the result file, written on every path.
 func (a *Applier) Apply(ctx context.Context) error {
-	now := a.Runtime.Now
-	if now == nil {
-		now = time.Now
+	p, err := a.begin()
+	if err != nil {
+		a.dropStaged()
+		return record("failed", "", "", err)
+	}
+	if p != nil {
+		// Both may start at boot. The unfinished one comes first, and what was
+		// staged meanwhile was staged against a version that may not stay.
+		logf("an earlier upgrade wasn't finished; dropping the staged one")
+		a.dropStaged()
+		return a.finishInterrupted(ctx, p)
 	}
 
-	if err := os.MkdirAll(Workdir, 0o755); err != nil {
-		return err
+	// Copied, not renamed: the staging dir and /run are different
+	// filesystems. It removes the staged files whatever happens.
+	m, tarball, err := a.consume()
+	if err != nil {
+		return record("failed", "", "", fmt.Errorf("taking the staged upgrade: %w", err))
 	}
+	defer os.Remove(tarball)
+	logf("staged upgrade to %s (staged %s)", m.Version, m.StagedAt.Format(time.RFC3339))
 
-	// Step 0: consume the trigger and the staged files. Copy (not rename:
-	// the staging dir and /run are different filesystems, rename(2) is
-	// EXDEV) through validated fds, then unlink the originals so the
-	// path unit cannot refire on this attempt's files.
-	m, tarLocal, consumeErr := a.consume()
-	if consumeErr != nil {
-		res := Result{Outcome: "failed", FromVersion: a.Runtime.CurrentVersion, Reason: fmt.Sprintf("consuming staged upgrade: %v", consumeErr), FinishedAt: now().UTC()}
-		_ = WriteResult(res)
-		return consumeErr
+	p, skip, err := a.prepare(ctx, m, tarball)
+	if err != nil {
+		// Nothing has been replaced up to here.
+		return record("failed", p.From, m.Version, err)
 	}
-	defer os.Remove(tarLocal)
-
-	from := a.Runtime.CurrentVersion
-	logf("staged upgrade: %s -> %s (staged %s)", from, m.Version, m.StagedAt.Format(time.RFC3339))
-
-	if m.Stale(now()) {
-		logf("manifest older than the staleness window; consuming as a no-op (a crash mid-staging must not replay at boot)")
-		_ = WriteResult(Result{Outcome: "noop", FromVersion: from, ToVersion: m.Version, Reason: "stale manifest", FinishedAt: now().UTC()})
+	if skip != "" {
+		logf("nothing to do: %s", skip)
+		_ = record("noop", p.From, m.Version, errors.New(skip))
 		return nil
 	}
-	if m.Version == from {
-		logf("target equals installed version; nothing to do")
-		_ = WriteResult(Result{Outcome: "noop", FromVersion: from, ToVersion: m.Version, Reason: "already at target", FinishedAt: now().UTC()})
+	if err := a.replace(p); err != nil {
+		return a.rollback(ctx, p, err)
+	}
+	return a.conclude(ctx, p)
+}
+
+// Resume finishes or undoes an upgrade that a reboot or a crash cut short.
+func (a *Applier) Resume(ctx context.Context) error {
+	p, err := a.begin()
+	if err != nil {
+		return record("failed", "", "", err)
+	}
+	if p == nil {
 		return nil
 	}
+	return a.finishInterrupted(ctx, p)
+}
 
-	if err := a.checkFloor(m); err != nil {
-		_ = WriteResult(Result{Outcome: "failed", FromVersion: from, ToVersion: m.Version, Reason: err.Error(), FinishedAt: now().UTC()})
-		return err
+// begin takes the lock and returns the unfinished upgrade, if there is one.
+func (a *Applier) begin() (*pending, error) {
+	if err := os.MkdirAll(workdir, 0o755); err != nil {
+		return nil, err
 	}
+	if err := checkRootOwned(workdir); err != nil {
+		return nil, err
+	}
+	if err := lockState(); err != nil {
+		return nil, err
+	}
+	return readPending()
+}
 
-	binDir, unitVals, err := a.currentUnitValues()
+func (a *Applier) finishInterrupted(ctx context.Context, p *pending) error {
+	logf("the upgrade from %s to %s was interrupted (%s)", p.from(), p.To, p.Step)
+	switch p.Step {
+	case stepPrepared:
+		if p.Downgrade {
+			if v, err := readPermit(permitPath); err == nil && v == p.To {
+				_ = os.Remove(permitPath)
+			}
+		}
+		if err := p.clear(); err != nil {
+			return record("failed", p.From, p.To, err)
+		}
+		return record("failed", p.From, p.To, errors.New("the upgrade was interrupted before anything was replaced; nothing changed"))
+	case stepReplaced:
+		if err := restartRuned(); err != nil {
+			return a.rollback(ctx, p, err)
+		}
+		return a.conclude(ctx, p)
+	default:
+		return a.rollback(ctx, p, errors.New("the upgrade was interrupted while files were being replaced"))
+	}
+}
+
+// prepare decides whether the staged upgrade may go ahead, and leaves
+// everything ready to replace files: the new binaries verified in the workdir,
+// the old files backed up, and the record written. A non-empty skip says why
+// there is nothing to do. p.From is set even with an error.
+func (a *Applier) prepare(ctx context.Context, m *Manifest, tarball string) (p *pending, skip string, err error) {
+	p = &pending{To: m.Version}
+	unit, err := a.readUnit()
 	if err != nil {
-		_ = WriteResult(Result{Outcome: "failed", FromVersion: from, ToVersion: m.Version, Reason: err.Error(), FinishedAt: now().UTC()})
-		return err
+		return p, "", err
 	}
-	newRune, newRuned, err := a.verifyAndUnpack(ctx, m, tarLocal)
+	if err := unit.Check(); err != nil {
+		return p, "", err
+	}
+	p.Runed = unit.BinaryPath
+	// The installed binary is the only record of the version that can't go
+	// stale. An error leaves it empty: a source build records none.
+	if p.From, err = InstalledVersion(p.Runed); err != nil {
+		logf("%v", err)
+	}
+	if m.Stale(time.Now()) {
+		// A crash while staging must not start an old upgrade at the next boot.
+		return p, "it was staged too long ago", nil
+	}
+	if m.Version == p.From {
+		return p, "already at " + m.Version, nil
+	}
+	if p.Downgrade = needsPermit(m.Version, p.From); p.Downgrade {
+		if err := a.checkPermit(m.Version, p.From); err != nil {
+			return p, "", err
+		}
+	}
+	if p.GRPCAddr, err = unit.grpcAddr(); err != nil {
+		return p, "", err
+	}
+
+	newRune, newRuned, err := a.verifyAndUnpack(ctx, m, tarball)
 	if err != nil {
-		_ = WriteResult(Result{Outcome: "failed", FromVersion: from, ToVersion: m.Version, Reason: err.Error(), FinishedAt: now().UTC()})
+		return p, "", err
+	}
+	if p.RunedSHA, err = SHA256File(newRuned); err != nil {
+		return p, "", err
+	}
+	if p.HasApplier, err = HasApplier(newRuned); err != nil {
+		return p, "", err
+	}
+	p.newRune, p.newRuned, p.unit = newRune, newRuned, unit
+
+	// The backups first: the record names them. Then the record, then the
+	// permit, so that a reboot in between can't use the permit twice.
+	if err := p.keep(p.rune(), p.Runed, runedUnitPath()); err != nil {
+		return p, "", err
+	}
+	if err := p.save(stepPrepared); err != nil {
+		return p, "", err
+	}
+	if p.Downgrade {
+		if err := os.Remove(permitPath); err != nil {
+			_ = p.clear()
+			return p, "", fmt.Errorf("using up %s: %w", permitPath, err)
+		}
+		_ = syncDir(filepath.Dir(permitPath))
+	}
+	return p, "", nil
+}
+
+// replace puts the new files in place. An error means: roll back.
+func (a *Applier) replace(p *pending) error {
+	if err := p.save(stepReplacing); err != nil {
 		return err
 	}
-	defer os.Remove(newRune)
-	defer os.Remove(newRuned)
-	// Nothing has been stopped and no binary touched up to here: every
-	// failure above leaves the running server untouched.
-
-	if err := a.swapAndRestart(ctx, m, binDir, unitVals, newRune, newRuned, from, now); err != nil {
+	if !p.HasApplier {
+		// Nothing may start an upgrade once the old release is in place.
+		logf("%s can't apply upgrades; stopping %s", p.To, UpgradePathUnit)
+		if err := systemctl("stop", UpgradePathUnit); err != nil {
+			return err
+		}
+	}
+	if err := copySynced(p.newRune, p.rune(), 0o755); err != nil {
 		return err
 	}
-
-	if err := WriteFloor(a.Runtime.FloorPath, m.Version); err != nil {
-		logf("warning: could not advance version floor: %v", err)
-	} else {
-		logf("version floor advanced to %s", m.Version)
+	if err := copySynced(p.newRuned, p.Runed, 0o755); err != nil {
+		return err
 	}
-	_ = WriteResult(Result{Outcome: "success", FromVersion: from, ToVersion: m.Version, Reason: a.unitRefreshNote, FinishedAt: now().UTC()})
-	logf("✅ upgrade to %s complete", m.Version)
+	_ = os.Remove(p.newRune) // the workdir is in memory
+	_ = os.Remove(p.newRuned)
+	logf("installed the %s binaries in %s", p.To, filepath.Dir(p.Runed))
+	if p.HasApplier {
+		p.Note = refreshRunedUnit(p.unit)
+	}
+	if err := p.save(stepReplaced); err != nil {
+		return err
+	}
+	return restartRuned()
+}
+
+// conclude decides the outcome of an upgrade whose files are all in place.
+func (a *Applier) conclude(ctx context.Context, p *pending) error {
+	// A release without an applier may not report `ready` either.
+	if err := a.healthy(ctx, p.GRPCAddr, p.To, p.HasApplier, verifyBudget); err != nil {
+		return a.rollback(ctx, p, err)
+	}
+	if err := a.updateApplier(p); err != nil {
+		logf("⚠️  %v", err)
+		p.Note = joinNotes(p.Note, err.Error())
+	}
+	_ = writeResult("success", p.From, p.To, p.Note)
+	if err := p.clear(); err != nil {
+		return err
+	}
+	_ = os.RemoveAll(backupDir())
+	logf("✅ upgrade to %s complete", p.To)
 	return nil
+}
+
+// updateApplier makes the units and root's copy match the release that just
+// proved healthy. Only now, so that a bad release never replaces the applier
+// that has to undo it.
+func (a *Applier) updateApplier(p *pending) error {
+	if !p.HasApplier {
+		return disarm()
+	}
+	got, err := SHA256File(p.Runed)
+	if err != nil {
+		return err
+	}
+	if err := VerifyDigest(got, p.RunedSHA); err != nil {
+		return fmt.Errorf("%s changed since it was installed, so the upgrade helper stays at its old version: %w", p.Runed, err)
+	}
+	if out, err := exec.Command(p.Runed, "install-upgrader", "--staging", a.StagingDir).CombinedOutput(); err != nil { // #nosec G204 -- root's own binary, digest checked above
+		return fmt.Errorf("the upgrade helper stays at its old version: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
+	logf("❌ %v", cause)
+	logf("rolling back to %s", p.from())
+	if err := p.restore(); err != nil {
+		// The record stays, so the next boot tries again.
+		return record("failed", p.From, p.To, fmt.Errorf("%w; rolling back failed too: %w; the old files are in %s", cause, err, backupDir()))
+	}
+	rerr := restartRuned()
+	if !p.HasApplier {
+		if err := systemctl("start", UpgradePathUnit); err != nil {
+			logf("⚠️  %v", err)
+		}
+	}
+	if rerr == nil {
+		// By version only: the old release may not report `ready`.
+		rerr = a.healthy(ctx, p.GRPCAddr, p.From, false, rollbackVerifyBudget)
+	}
+	outcome, reason := "rolled-back", cause
+	if rerr != nil {
+		outcome, reason = "failed", fmt.Errorf("%w; %s is back in place but didn't come up: %w; its files are also in %s", cause, p.from(), rerr, backupDir())
+	}
+	err := record(outcome, p.From, p.To, reason)
+	if cerr := p.clear(); cerr != nil {
+		logf("⚠️  %v", cerr)
+	} else if rerr == nil {
+		_ = os.RemoveAll(backupDir())
+		logf("rolled back to %s and verified", p.from())
+	}
+	return err
+}
+
+// record writes the result file and returns the reason, for the exit code.
+func record(outcome, from, to string, reason error) error {
+	logf("%s: %v", outcome, reason)
+	_ = writeResult(outcome, from, to, reason.Error())
+	return reason
+}
+
+func writeResult(outcome, from, to, reason string) error {
+	return WriteResult(Result{Outcome: outcome, FromVersion: from, ToVersion: to, Reason: reason, FinishedAt: time.Now().UTC()})
+}
+
+func joinNotes(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "; " + b
+}
+
+func restartRuned() error {
+	if err := systemctl("daemon-reload"); err != nil {
+		return err
+	}
+	logf("restarting %s; the API drops here", runedUnit)
+	return systemctl("restart", runedUnit)
+}
+
+// checkPermit refuses a downgrade that root hasn't allowed.
+func (a *Applier) checkPermit(target, installed string) error {
+	permit, err := readPermit(permitPath)
+	if err != nil {
+		return err
+	}
+	if permit != target {
+		return fmt.Errorf("%s, so it takes root's permission, once; run:  %s   and retry", whyPermit(target, installed), PermitCommand(target))
+	}
+	return nil
+}
+
+// readPermit returns the version root allows to go back to, "" if none. A
+// permit that anyone else could have written is an error.
+func readPermit(path string) (string, error) {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return "", nil
+	}
+	if err := checkRootOwned(path); err != nil {
+		return "", err
+	}
+	b, err := os.ReadFile(path)
+	return strings.TrimSpace(string(b)), err
 }
 
 // maxConsumeBytes caps what the applier copies into the workdir. The
@@ -173,11 +400,7 @@ func (a *Applier) consume() (*Manifest, string, error) {
 		return nil, "", fmt.Errorf("staging dir: %w", err)
 	}
 	defer syscall.Close(dirfd)
-	defer func() {
-		_ = syscall.Unlinkat(dirfd, manifestName)
-		_ = syscall.Unlinkat(dirfd, tarballName)
-		_ = syscall.Unlinkat(dirfd, readyName)
-	}()
+	defer unlinkStaged(dirfd)
 
 	var dirStat syscall.Stat_t
 	if err := syscall.Fstat(dirfd, &dirStat); err != nil {
@@ -188,7 +411,7 @@ func (a *Applier) consume() (*Manifest, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	tarLocal := filepath.Join(Workdir, tarballName)
+	tarLocal := filepath.Join(workdir, tarballName)
 	_ = os.Remove(tarLocal)
 	if _, err := consumeFileAt(dirfd, a.StagingDir, tarballName, dirStat.Uid, tarLocal); err != nil {
 		return nil, "", err
@@ -199,6 +422,22 @@ func (a *Applier) consume() (*Manifest, string, error) {
 		return nil, "", err
 	}
 	return m, tarLocal, nil
+}
+
+func unlinkStaged(dirfd int) {
+	for _, name := range []string{manifestName, tarballName, readyName} {
+		_ = syscall.Unlinkat(dirfd, name)
+	}
+}
+
+// dropStaged removes a staged upgrade without looking at it.
+func (a *Applier) dropStaged() {
+	dirfd, err := syscall.Open(a.StagingDir, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer syscall.Close(dirfd)
+	unlinkStaged(dirfd)
 }
 
 // consumeFileAt opens name relative to the staging dirfd with O_NOFOLLOW,
@@ -250,64 +489,18 @@ func consumeFileAt(dirfd int, dir, name string, wantUID uint32, dst string) ([]b
 	return nil, nil
 }
 
-func (a *Applier) checkFloor(m *Manifest) error {
-	// The downgrade opt-in is enforced here, not only displayed: a direct
-	// RPC (or forged manifest) with an old-but-above-floor target and no
-	// opt-in must not silently downgrade. The floor below remains the
-	// control the in-scope attackers cannot write.
-	if isDowngrade(m.Version, a.Runtime.CurrentVersion) && !m.AllowDowngrade {
-		return fmt.Errorf("target %s is older than the running %s and the request did not opt into a downgrade", m.Version, a.Runtime.CurrentVersion)
-	}
-
-	floor, err := ReadFloor(a.Runtime.FloorPath)
-	if err != nil {
-		return err // includes ErrFloorUnparseable: corruption fails closed
-	}
-	if floor == nil {
-		logf("⚠️  no version floor at %s (pre-seeding host) — allowing; the floor will be seeded on success", a.Runtime.FloorPath)
-		return nil
-	}
-	target, err := ParseVersion(m.Version)
-	if err != nil {
-		return err
-	}
-	if target.LessThan(floor) {
-		return fmt.Errorf("target %s is below the version floor %s; for a deliberate rollback, run (as root):  echo %s > %s   and retry",
-			m.Version, floor.Original(), m.Version, a.Runtime.FloorPath)
-	}
-	return nil
-}
-
-// isDowngrade reports target < current; unparseable versions (a "dev"
-// from-source build) report false and leave the decision to the floor.
-func isDowngrade(target, current string) bool {
-	cmp, err := CompareVersions(target, current)
-	return err == nil && cmp < 0
-}
-
-// targetRequiresReady decides whether the post-restart verify demands the
-// `ready` flag. Any target NEWER than this (already ready-aware) applier
-// carries the flag; a downgrade target may predate it — today every
-// released build does — and requiring it there would burn the verify
-// budget and roll back a working deliberate downgrade. Unparseable
-// versions default to requiring it.
-func targetRequiresReady(target, current string) bool {
-	return !isDowngrade(target, current)
-}
-
-// verifyAndUnpack is the trust anchor: the digest that authorizes the swap
-// comes from the release's checksums.txt fetched by THIS root process over
-// TLS from the pinned repo, never from anything the service user wrote. It
-// carries the same retry budget as the stager because it hits the same CDN
-// edge that 504s on freshly published releases.
+// verifyAndUnpack compares root's copy of the tarball with the digest in the
+// release's checksums.txt, which this root process fetches itself over TLS from
+// a host fixed in the code. Nothing the service user wrote is involved.
+//
+// It still trusts GitHub, and that nobody replaced the release's files: the
+// digest comes from the same place as the tarball, so it catches a damaged or
+// swapped staging file, not a malicious release.
 func (a *Applier) verifyAndUnpack(ctx context.Context, m *Manifest, tarLocal string) (newRune, newRuned string, err error) {
-	hc := &http.Client{Timeout: 2 * time.Minute}
-	cs, err := FetchChecksums(ctx, hc, m.Version)
+	cs, err := a.fetchSums(ctx, m.Version)
 	if err != nil {
 		return "", "", err
 	}
-	// This applier binary is the installed runed, so its own GOARCH is
-	// the host arch by construction.
 	want, err := cs.Digest(ServerAsset(runtime.GOARCH))
 	if err != nil {
 		return "", "", err
@@ -321,8 +514,8 @@ func (a *Applier) verifyAndUnpack(ctx context.Context, m *Manifest, tarLocal str
 	}
 	logf("sha256 verified against %s from the %s release", ChecksumsAsset, m.Version)
 
-	newRune = filepath.Join(Workdir, "rune.new")
-	newRuned = filepath.Join(Workdir, "runed.new")
+	newRune = filepath.Join(workdir, "rune.new")
+	newRuned = filepath.Join(workdir, "runed.new")
 	if err := untarBinaries(tarLocal, map[string]string{"rune": newRune, "runed": newRuned}); err != nil {
 		return "", "", err
 	}
@@ -332,173 +525,48 @@ func (a *Applier) verifyAndUnpack(ctx context.Context, m *Manifest, tarLocal str
 	return newRune, newRuned, nil
 }
 
-// swapAndRestart performs the mutating half: backup, swap, unit refresh,
-// restart, verify — and rolls back on verification failure.
-func (a *Applier) swapAndRestart(ctx context.Context, m *Manifest, binDir string, vals systemd.UnitOptions, newRune, newRuned, from string, now func() time.Time) error {
-	a.detectFileCaps(binDir)
-	backupRune := filepath.Join(binDir, ".rune.bak")
-	backupRuned := filepath.Join(binDir, ".runed.bak")
-	if err := copyFile(filepath.Join(binDir, "rune"), backupRune, 0o755); err != nil && !os.IsNotExist(err) {
-		return a.fail(m, from, now, fmt.Errorf("backing up rune: %w", err))
+// refreshRunedUnit rewrites runed.service from the new binary's template, keeping
+// the live unit's user, binary and config. It leaves the unit alone, and says
+// why, if that would lose something; a failed upgrade restores the backup.
+func refreshRunedUnit(unit LiveUnit) (note string) {
+	runedUnitPath := runedUnitPath()
+	if unit.User == "" {
+		return leftUnchanged("it runs runed as root, and the new one wouldn't")
 	}
-	if err := copyFile(filepath.Join(binDir, "runed"), backupRuned, 0o755); err != nil {
-		return a.fail(m, from, now, fmt.Errorf("backing up runed: %w", err))
+	// Writing here when systemd loads the unit from elsewhere would hide that
+	// one instead of refreshing it.
+	if liveFragmentPath() != runedUnitPath {
+		return leftUnchanged("systemd loads runed.service from elsewhere")
 	}
-	logf("backed up current binaries to %s / %s", backupRune, backupRuned)
-
-	if err := installFile(newRune, filepath.Join(binDir, "rune")); err != nil {
-		return a.fail(m, from, now, err)
+	out, err := exec.Command(unit.BinaryPath, "print-systemd", "--user", unit.User, "--group", unit.Group, // #nosec G204 -- root's own binary, just installed from verified bytes
+		"--binary", unit.BinaryPath, "--config", unit.ConfigPath).Output()
+	if err != nil {
+		return leftUnchanged(fmt.Sprintf("the new build couldn't print its unit: %v", err))
 	}
-	if err := installFile(newRuned, filepath.Join(binDir, "runed")); err != nil {
-		_ = installFile(backupRune, filepath.Join(binDir, "rune"))
-		return a.fail(m, from, now, err)
+	current, err := os.ReadFile(runedUnitPath)
+	if err != nil {
+		return leftUnchanged(err.Error())
 	}
-	logf("installed %s binaries to %s", m.Version, binDir)
-
-	unitBackedUp := a.refreshUnits(binDir, vals)
-	a.applyCaps(binDir)
-
-	if err := systemctl("daemon-reload"); err != nil {
-		logf("warning: daemon-reload: %v", err)
+	if string(current) == string(out) {
+		return ""
 	}
-	// The path unit was just rewritten from the new binary's template;
-	// restart it so systemd watches the unit as rendered rather than as it
-	// was loaded.
-	if err := systemctl("restart", UpgradePathUnit); err != nil {
-		logf("warning: could not re-arm %s: %v", UpgradePathUnit, err)
+	if reason := unitRefreshUnsafe(string(current), string(out)); reason != "" {
+		return leftUnchanged(reason)
 	}
-	logf("restarting %s — the API drops here", runedUnit)
-	if err := systemctl("restart", runedUnit); err != nil {
-		return a.rollback(ctx, m, binDir, backupRune, backupRuned, unitBackedUp, from, now, fmt.Errorf("systemctl restart: %w", err))
+	if err := writeSynced(runedUnitPath, out, 0o644); err != nil {
+		return leftUnchanged(err.Error())
 	}
-
-	if err := a.verify(ctx, m.Version, targetRequiresReady(m.Version, from), verifyBudget); err != nil {
-		return a.rollback(ctx, m, binDir, backupRune, backupRuned, unitBackedUp, from, now, err)
-	}
-	return nil
+	logf("refreshed %s; changes:", runedUnitPath)
+	journalDiff(string(current), string(out))
+	return ""
 }
 
-func (a *Applier) fail(m *Manifest, from string, now func() time.Time, err error) error {
-	_ = WriteResult(Result{Outcome: "failed", FromVersion: from, ToVersion: m.Version, Reason: err.Error(), FinishedAt: now().UTC()})
-	return err
-}
-
-func (a *Applier) rollback(ctx context.Context, m *Manifest, binDir, backupRune, backupRuned string, unitBackedUp bool, from string, now func() time.Time, cause error) error {
-	logf("❌ verification failed: %v", cause)
-	logf("rolling back to %s", from)
-	_ = installFile(backupRune, filepath.Join(binDir, "rune"))
-	_ = installFile(backupRuned, filepath.Join(binDir, "runed"))
-	if unitBackedUp {
-		_ = copyFile(runedUnitPath+".bak", runedUnitPath, 0o644)
-	}
-	for _, u := range []string{UpgradeServiceUnit, UpgradePathUnit} {
-		p := filepath.Join(unitDir, u)
-		if _, err := os.Stat(p + ".bak"); err == nil {
-			_ = copyFile(p+".bak", p, 0o644)
-		}
-	}
-	a.applyCaps(binDir)
-	_ = systemctl("daemon-reload")
-	_ = systemctl("restart", runedUnit)
-	// The rolled-back binary may predate the `ready` field, so rollback
-	// verification is version-only.
-	verr := a.verify(ctx, from, false, rollbackVerifyBudget)
-	outcome := "rolled-back"
-	reason := cause.Error()
-	if verr != nil {
-		outcome = "failed"
-		reason = fmt.Sprintf("%v; rollback verification also failed: %v — backups remain at %s/.{rune,runed}.bak", cause, verr, binDir)
-		logf("❌ %s", reason)
-	} else {
-		logf("rolled back to %s and verified", from)
-	}
-	_ = WriteResult(Result{Outcome: outcome, FromVersion: from, ToVersion: m.Version, Reason: reason, FinishedAt: now().UTC()})
-	return cause
-}
-
-// refreshUnits rewrites runed.service from the NEW binary's print-systemd,
-// preserving the live unit's user/binary/config values (a flagless render
-// would clobber a custom install — see ParseUnitShow), and re-renders the
-// applier's own units so they are not frozen at bootstrap forever. The
-// runed unit is skipped unless systemd loads it from exactly that path; the
-// applier's own units are refreshed either way. Returns whether the runed
-// unit was backed up, for rollback.
-func (a *Applier) refreshUnits(binDir string, vals systemd.UnitOptions) bool {
-	newBinary := filepath.Join(binDir, "runed")
-	render := func(args ...string) (string, error) {
-		out, err := exec.Command(newBinary, args...).Output()
-		return string(out), err
-	}
-
-	unitBackedUp := false
-	// Writing /etc/systemd/system when the live unit is a vendor unit under
-	// /lib does not refresh it, it shadows it — and rollback would have no
-	// backup to restore, leaving the old binary under the new unit.
-	// "Don't know" is treated as "don't touch it": systemctl is known to
-	// work by now (currentUnitValues hard-errors otherwise), so an empty
-	// answer means a transient unit or no unit at all — and a
-	// generator-written one answers with its /run path, which is equally
-	// not ours to overwrite. Writing /etc would shadow rather than refresh,
-	// with no backup for rollback to restore. The applier's own units are re-rendered below
-	// regardless: those always live in /etc and are always ours.
-	skipRunedUnit := liveFragmentPath() != runedUnitPath
-	if skipRunedUnit {
-		a.unitRefreshNote = "left " + runedUnitPath + " unchanged: systemd loads runed.service from elsewhere"
-		logf("⚠️  %s", a.unitRefreshNote)
-	}
-	newUnit, err := render("print-systemd", "--user", vals.User, "--group", vals.Group, "--binary", vals.BinaryPath, "--config", vals.ConfigPath)
-	if err != nil && !skipRunedUnit {
-		logf("warning: rendering refreshed unit failed (%v); leaving %s as is", err, runedUnitPath)
-	} else if !skipRunedUnit {
-		current, _ := os.ReadFile(runedUnitPath)
-		reason := unitRefreshUnsafe(string(current), newUnit)
-		switch {
-		case string(current) == newUnit:
-			// unchanged
-		case reason != "":
-			// Authored by something other than this binary; see
-			// unitRefreshUnsafe.
-			a.unitRefreshNote = "left " + runedUnitPath + " unchanged: " + reason
-			logf("⚠️  %s", a.unitRefreshNote)
-			logf("    apply any new directives by hand, or use a drop-in under %s.d/", runedUnitPath)
-		case len(current) > 0 && copyFile(runedUnitPath, runedUnitPath+".bak", 0o644) != nil:
-			// Never replace a unit we could not back up — a later
-			// rollback would have nothing to restore.
-			logf("warning: could not back up %s; leaving it unchanged", runedUnitPath)
-		default:
-			unitBackedUp = len(current) > 0
-			if err := os.WriteFile(runedUnitPath, []byte(newUnit), 0o644); err != nil {
-				// O_TRUNC may have left a partial unit; put the backup
-				// straight back rather than clearing unitBackedUp — a
-				// failed write is exactly when the backup matters.
-				logf("warning: writing refreshed unit: %v", err)
-				if unitBackedUp {
-					_ = copyFile(runedUnitPath+".bak", runedUnitPath, 0o644)
-				}
-			} else {
-				logf("refreshed %s (previous at %s.bak); changes:", runedUnitPath, runedUnitPath)
-				journalDiff(string(current), newUnit)
-			}
-		}
-	}
-
-	svc, err1 := render("print-systemd", "--upgrade-units", "--staging", a.StagingDir, "--binary", vals.BinaryPath, "--config", vals.ConfigPath)
-	path, err2 := render("print-systemd", "--upgrade-path-unit", "--staging", a.StagingDir)
-	if err1 == nil && err2 == nil {
-		svcPath := filepath.Join(unitDir, UpgradeServiceUnit)
-		pathPath := filepath.Join(unitDir, UpgradePathUnit)
-		// Backed up alongside runed.service: a rollback that left the new
-		// release's upgrade units in place would hand the old binary an
-		// ExecStart it may not accept, wedging every future upgrade.
-		_ = copyFile(svcPath, svcPath+".bak", 0o644)
-		_ = copyFile(pathPath, pathPath+".bak", 0o644)
-		_ = os.WriteFile(svcPath, []byte(svc), 0o644)
-		_ = os.WriteFile(pathPath, []byte(path), 0o644)
-		logf("refreshed own units from the new binary")
-	} else {
-		logf("warning: new binary cannot render upgrade units; leaving them as installed")
-	}
-	return unitBackedUp
+func leftUnchanged(reason string) string {
+	runedUnitPath := runedUnitPath()
+	note := "left " + runedUnitPath + " unchanged: " + reason
+	logf("⚠️  %s", note)
+	logf("    apply any new directives by hand, or use a drop-in under %s.d/", runedUnitPath)
+	return note
 }
 
 // liveFragmentPath returns the unit file systemd actually loaded runed
@@ -509,33 +577,6 @@ func liveFragmentPath() string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
-}
-
-// parseGetcap extracts the capability set from getcap output for binPath,
-// or "" when there is none.
-//
-// Every clause, not just the last: a file can carry
-// "cap_net_bind_service=ep cap_sys_admin=p", and setcap replaces the whole
-// set rather than adding to it, so keeping one clause silently drops the
-// rest. Older libcap prints "<path> = <caps>", so a bare "=" is dropped.
-func parseGetcap(out, binPath string) string {
-	rest := strings.TrimSpace(out)
-	// Strip the path we asked about rather than splitting on whitespace:
-	// a bin dir containing a space would otherwise fold part of the path
-	// into the capability string, setcap would reject it, and the upgrade
-	// would report success with runed unable to bind :80/:443.
-	rest, ok := strings.CutPrefix(rest, binPath)
-	if !ok {
-		// Not the file we asked about; anything else in this line is not
-		// a capability set we should hand to setcap.
-		return ""
-	}
-	rest = strings.TrimSpace(rest)
-	rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
-	if !strings.Contains(rest, "cap_") {
-		return ""
-	}
-	return rest
 }
 
 // unitRefreshUnsafe reports why the live runed unit must not be replaced by
@@ -645,101 +686,19 @@ func unitDirectives(unit string) map[string]bool {
 	return out
 }
 
-// applyCaps restores whichever capability mechanism the host was using. A
-// unit declaring AmbientCapabilities= is the source of truth, and file caps
-// on the binary suppress ambient caps, so strip them. Otherwise the file
-// caps are what let runed bind :80/:443 — and they are xattrs on the inode,
-// so the copy that replaced the binary dropped them; re-apply.
-func (a *Applier) applyCaps(binDir string) {
-	runedBin := filepath.Join(binDir, "runed")
-	current, err := os.ReadFile(runedUnitPath)
-	if err == nil && strings.Contains(string(current), "AmbientCapabilities=") {
-		_ = exec.Command("setcap", "-r", runedBin).Run()
-		return
-	}
-	if a.fileCaps != "" {
-		if err := exec.Command("setcap", a.fileCaps, runedBin).Run(); err != nil {
-			logf("warning: could not re-apply %q to %s: %v", a.fileCaps, runedBin, err)
-		} else {
-			logf("re-applied %q to %s", a.fileCaps, runedBin)
-		}
-	}
-}
-
-// detectFileCaps records the capability set the installed binary carries,
-// before it is replaced. The whole set, not just the one capability this
-// project usually grants — setcap replaces rather than adds, so
-// re-applying a narrowed set would silently drop the rest on a host that
-// had more.
-func (a *Applier) detectFileCaps(binDir string) {
-	out, err := exec.Command("getcap", filepath.Join(binDir, "runed")).Output()
-	if err != nil {
-		return
-	}
-	a.fileCaps = parseGetcap(string(out), filepath.Join(binDir, "runed"))
-}
-
-// currentUnitValues reads User/Group/ExecStart from the live unit via
-// `systemctl show` (canonical output — no unit-file parsing) and derives
-// the bin dir, binary path and --config argument.
-func (a *Applier) currentUnitValues() (string, systemd.UnitOptions, error) {
-	vals := systemd.DefaultUnitOptions()
-	vals.ConfigPath = a.ConfigPath
-
-	out, err := exec.Command("systemctl", "show", runedUnit, "-p", "User", "-p", "Group", "-p", "ExecStart", "-p", "Environment").Output()
-	if err != nil {
-		return "", vals, fmt.Errorf("systemctl show %s: %w", runedUnit, err)
-	}
-	binPath, cfg, grpcAddr := ParseUnitShow(string(out), &vals)
-	if binPath != "" {
-		vals.BinaryPath = binPath
-	}
-	if cfg != "" {
-		// The runefile runed actually reads, which is not necessarily the
-		// one the upgrade unit was installed with.
-		vals.ConfigPath = cfg
-		a.ConfigPath = cfg
-	}
-	a.grpcAddrOverride = grpcAddr
-	return filepath.Dir(vals.BinaryPath), vals, nil
-}
-
-// verify polls GetServerVersion on the server's own gRPC address until it
-// answers with the expected version — and, when requireReady is set, with
-// the startup-phase ready flag — then holds for stability: two positive
-// answers with systemd's NRestarts unchanged between them. Version alone
-// is not a health check: the API serves before the node phase finishes,
-// and a crash-looping binary answers with the new version for a few
-// seconds per loop.
-func (a *Applier) verify(ctx context.Context, wantVersion string, requireReady bool, budget time.Duration) error {
-	addr, err := a.grpcAddr()
-	if err != nil {
-		return err
-	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	hc := generated.NewHealthServiceClient(conn)
-
-	deadline := time.Now().Add(budget)
+// waitHealthy asks the server at addr for its version until it answers with the
+// one wanted ("" accepts any) and, if requireReady, says that it has finished
+// starting. Then it waits and asks again, and checks that systemd didn't restart
+// runed in between: a crash-looping runed answers for a few seconds each time.
+func waitHealthy(ctx context.Context, addr, version string, requireReady bool, budget time.Duration) error {
 	probe := func() bool {
-		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		resp, err := hc.GetServerVersion(cctx, &generated.GetServerVersionRequest{})
-		if err != nil {
-			return false
-		}
-		if resp.GetVersion() != wantVersion {
-			return false
-		}
-		return !requireReady || resp.GetReady()
+		resp := serverVersion(ctx, addr)
+		return resp != nil && (version == "" || resp.GetVersion() == version) && (!requireReady || resp.GetReady())
 	}
-
+	deadline := time.Now().Add(budget)
 	for !probe() {
 		if time.Now().After(deadline) {
-			return fmt.Errorf("server did not answer healthy as %s within %s (addr %s)", wantVersion, budget, addr)
+			return fmt.Errorf("the server at %s did not answer healthy as %s within %s", addr, version, budget)
 		}
 		select {
 		case <-ctx.Done():
@@ -747,7 +706,6 @@ func (a *Applier) verify(ctx context.Context, wantVersion string, requireReady b
 		case <-time.After(2 * time.Second):
 		}
 	}
-
 	before := nRestarts()
 	select {
 	case <-ctx.Done():
@@ -755,30 +713,66 @@ func (a *Applier) verify(ctx context.Context, wantVersion string, requireReady b
 	case <-time.After(verifyHoldDown):
 	}
 	if !probe() {
-		return fmt.Errorf("server answered as %s but did not stay up through the %s hold-down", wantVersion, verifyHoldDown)
+		return fmt.Errorf("the server answered as %s but did not stay up for %s", version, verifyHoldDown)
 	}
 	if after := nRestarts(); after != before {
-		return fmt.Errorf("runed restarted during the hold-down (NRestarts %s -> %s): crash loop", before, after)
+		return fmt.Errorf("runed restarted within %s (NRestarts %s -> %s): crash loop", verifyHoldDown, before, after)
 	}
-	logf("server answering healthy as %s (stable over %s)", wantVersion, verifyHoldDown)
+	logf("server answering healthy as %s, stable over %s", version, verifyHoldDown)
 	return nil
 }
 
-// grpcAddr derives the poll address from the same runefile the unit passes
-// via --config; the bind address is configurable, so localhost is a guess
-// only when the config binds a wildcard.
-func (a *Applier) grpcAddr() (string, error) {
-	addr := a.grpcAddrOverride
-	if addr == "" {
-		cfg, err := config.Load(a.ConfigPath)
+// serverVersion asks once, with TLS and without: which one the server speaks
+// may depend on the release. The certificate isn't checked, because this only
+// reads a version from a server that this host's own unit started.
+func serverVersion(ctx context.Context, addr string) *generated.GetServerVersionResponse {
+	for _, creds := range []credentials.TransportCredentials{
+		insecure.NewCredentials(),
+		credentials.NewTLS(&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}), // #nosec G402 -- see above
+	} {
+		// A new connection each time: a kept one waits longer and longer
+		// between attempts while runed is down.
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 		if err != nil {
-			return "", fmt.Errorf("loading runefile for the verify address: %w", err)
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		resp, err := generated.NewHealthServiceClient(conn).GetServerVersion(cctx, &generated.GetServerVersionRequest{})
+		cancel()
+		_ = conn.Close()
+		if err == nil {
+			return resp
+		}
+	}
+	return nil
+}
+
+// grpcAddr is where the health check finds runed, in runed's own order: flag,
+// environment, runefile.
+func (u LiveUnit) grpcAddr() (string, error) {
+	addr := u.GRPCAddr
+	// systemctl doesn't show what an EnvironmentFile= sets; the process has it.
+	if env, err := os.ReadFile(filepath.Join("/proc", u.MainPID, "environ")); addr == "" && err == nil {
+		for _, kv := range strings.Split(string(env), "\x00") {
+			if v, ok := strings.CutPrefix(kv, grpcAddrEnv); ok {
+				addr = v
+			}
+		}
+	}
+	if addr == "" {
+		path, err := u.Runefile()
+		if err != nil {
+			return "", err
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			return "", fmt.Errorf("reading the gRPC address: %w", err)
 		}
 		addr = cfg.Server.GRPCAddr
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", fmt.Errorf("grpc address %q: %w", addr, err)
+		return "", fmt.Errorf("gRPC address %q: %w", addr, err)
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
@@ -794,7 +788,8 @@ func nRestarts() string {
 	return strings.TrimSpace(string(out))
 }
 
-func systemctl(args ...string) error {
+// systemctl is a variable only for tests.
+var systemctl = func(args ...string) error {
 	out, err := exec.Command("systemctl", args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -813,26 +808,11 @@ func parseManifest(b []byte) (*Manifest, error) {
 	// The version is interpolated into the release URL this applier fetches
 	// its checksums from — the anchor for everything it installs. A version
 	// that is not a semver tag could redirect that fetch, so it never
-	// reaches DownloadURL unparsed. checkFloor cannot be relied on for this:
-	// it returns early on a host with no floor.
+	// reaches DownloadURL unparsed.
 	if _, err := ParseVersion(m.Version); err != nil {
 		return nil, fmt.Errorf("upgrade manifest: %w", err)
 	}
 	return &m, nil
-}
-
-// installFile is atomic: write beside dst, then rename over.
-func installFile(src, dst string) error {
-	tmp := dst + ".new"
-	if err := copyFile(src, tmp, 0o755); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
 }
 
 func journalDiff(oldContent, newContent string) {

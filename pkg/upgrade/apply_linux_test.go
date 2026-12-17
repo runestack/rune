@@ -1,0 +1,493 @@
+//go:build linux
+
+package upgrade
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	older  = "v0.0.1-dev.149"
+	before = "v0.0.1-dev.150"
+	after  = "v0.0.1-dev.151"
+)
+
+// A host in a temporary directory, with a runed of the version `before`.
+type host struct {
+	*Applier
+	dir       string
+	systemctl []string // what was asked of systemd
+	unhealthy string   // the version whose health check fails
+}
+
+func newHost(t *testing.T) *host {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := &host{dir: dir}
+	setVar(t, &trustedBase, dir)
+	setVar(t, &trustedUID, uint32(os.Getuid()))
+	setVar(t, &workdir, filepath.Join(dir, "run"))
+	setVar(t, &stateDir, filepath.Join(dir, "state"))
+	setVar(t, &unitDir, filepath.Join(dir, "units"))
+	setVar(t, &permitPath, filepath.Join(dir, "etc", "allow-downgrade"))
+	setVar(t, &ApplierPath, filepath.Join(dir, "lib", "apply-upgrade"))
+	setVar(t, &systemctl, func(args ...string) error {
+		h.systemctl = append(h.systemctl, strings.Join(args, " "))
+		return nil
+	})
+	for _, d := range []string{"bin", "etc", "lib", "units", "data/upgrade"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buildWithVersion(t, h.path("bin/runed"), before)
+	h.write(t, "bin/rune", "rune "+before)
+	h.write(t, "lib/apply-upgrade", "applier "+before)
+	h.write(t, "etc/runefile.toml", "[server]\ngrpc_address = \"0.0.0.0:7999\"\n")
+	for _, u := range []string{runedUnit, UpgradePathUnit, UpgradeServiceUnit, UpgradeResumeUnit} {
+		h.write(t, "units/"+u, "unit "+before)
+	}
+
+	h.Applier = NewApplier(h.path("data/upgrade"))
+	h.readUnit = func() (LiveUnit, error) {
+		u := LiveUnit{Ambient: "cap_net_bind_service"}
+		u.User, u.Group, u.BinaryPath, u.ConfigPath = "rune", "rune", h.path("bin/runed"), h.path("etc/runefile.toml")
+		return u, nil
+	}
+	h.healthy = func(_ context.Context, addr, version string, _ bool, _ time.Duration) error {
+		if addr != "127.0.0.1:7999" {
+			t.Errorf("health check asked %q", addr)
+		}
+		if version == h.unhealthy {
+			return errors.New("did not come up")
+		}
+		return nil
+	}
+	return h
+}
+
+func (h *host) path(p string) string { return filepath.Join(h.dir, p) }
+
+func (h *host) write(t *testing.T, p, text string) {
+	t.Helper()
+	if err := os.WriteFile(h.path(p), []byte(text), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// stage puts a release in the staging dir, as runed does, and publishes its
+// checksum. Its runed is a script that notes how it was called.
+func (h *host) stage(t *testing.T, version string, hasApplier bool) {
+	t.Helper()
+	runed := "#!/bin/sh\n# runed " + version + "\necho \"$@\" >> " + h.path("calls") + "\n"
+	if hasApplier {
+		runed += "# " + applierMarker + "\n"
+	}
+	tarball := filepath.Join(h.StagingDir, tarballName)
+	f, err := os.Create(tarball)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	for name, text := range map[string]string{"rune": "rune " + version, "runed": runed} {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len(text))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []interface{ Close() error }{tw, gz, f} {
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	digest, err := SHA256File(tarball)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetchSums = func(context.Context, string) (Checksums, error) {
+		return ParseChecksums(strings.NewReader(digest + "  dist/" + ServerAsset(runtime.GOARCH) + "\n"))
+	}
+	m, err := json.Marshal(Manifest{Version: version, StagedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, "data/upgrade/"+manifestName, string(m))
+	h.write(t, "data/upgrade/"+readyName, version)
+}
+
+// version says which release's files are installed, and fails if they're mixed.
+func (h *host) version(t *testing.T) string {
+	t.Helper()
+	rune_, err := os.ReadFile(h.path("bin/rune"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := strings.TrimPrefix(string(rune_), "rune ")
+	if got, err := InstalledVersion(h.path("bin/runed")); err == nil {
+		if got != v {
+			t.Fatalf("rune is %s but runed is %s", v, got)
+		}
+		return v
+	}
+	if b, _ := os.ReadFile(h.path("bin/runed")); !strings.Contains(string(b), "# runed "+v+"\n") {
+		t.Fatalf("rune is %s but runed isn't", v)
+	}
+	return v
+}
+
+func (h *host) exists(p string) bool {
+	_, err := os.Lstat(h.path(p))
+	return err == nil
+}
+
+// done checks the outcome, and that nothing is left to resume or start again.
+func (h *host) done(t *testing.T, outcome, version string) *Result {
+	t.Helper()
+	r, _, err := ReadResult()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Outcome != outcome {
+		t.Errorf("outcome %q (%s), want %q", r.Outcome, r.Reason, outcome)
+	}
+	if v := h.version(t); v != version {
+		t.Errorf("installed is %s, want %s", v, version)
+	}
+	for _, p := range []string{"state/pending.json", "data/upgrade/" + readyName, "data/upgrade/" + tarballName} {
+		if h.exists(p) {
+			t.Errorf("%s is still there", p)
+		}
+	}
+	return r
+}
+
+func TestApply(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	if err := h.Apply(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h.done(t, "success", after)
+	if !slices.Contains(h.systemctl, "restart "+runedUnit) {
+		t.Error("runed wasn't restarted")
+	}
+	calls, _ := os.ReadFile(h.path("calls"))
+	if !strings.Contains(string(calls), "install-upgrader --staging "+h.StagingDir) {
+		t.Errorf("the applier wasn't updated; calls: %s", calls)
+	}
+	if h.exists("state/backup") {
+		t.Error("the backups are still there")
+	}
+}
+
+func TestApply_RollsBackAnUnhealthyRelease(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	h.unhealthy = after
+	if h.Apply(t.Context()) == nil {
+		t.Fatal("want an error")
+	}
+	h.done(t, "rolled-back", before)
+	if b, _ := os.ReadFile(ApplierPath); string(b) != "applier "+before {
+		t.Error("a bad release replaced the applier")
+	}
+}
+
+func TestApply_KeepsBackupsIfTheOldReleaseIsDownToo(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	h.healthy = func(context.Context, string, string, bool, time.Duration) error { return errors.New("down") }
+	if h.Apply(t.Context()) == nil {
+		t.Fatal("want an error")
+	}
+	if r := h.done(t, "failed", before); !strings.Contains(r.Reason, backupDir()) {
+		t.Errorf("the reason doesn't say where the old files are: %s", r.Reason)
+	}
+	if !h.exists("state/backup/runed") {
+		t.Error("the backups are gone")
+	}
+}
+
+// Each refusal must leave the host alone and use the staged upgrade up, or
+// systemd starts the applier again and again.
+func TestApply_Refuses(t *testing.T) {
+	for name, c := range map[string]struct {
+		target string
+		break_ func(t *testing.T, h *host)
+		want   string
+	}{
+		"a tarball that isn't the release's": {after, func(t *testing.T, h *host) {
+			f, err := os.OpenFile(filepath.Join(h.StagingDir, tarballName), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.WriteString("x"); err != nil {
+				t.Fatal(err)
+			}
+		}, "staged tarball"},
+		"a downgrade without a permit": {older, nil, "echo " + older + " | sudo tee "},
+		"a permit for another version": {older, func(t *testing.T, h *host) {
+			h.write(t, "etc/allow-downgrade", before)
+		}, "echo " + older + " | sudo tee "},
+		"a permit that others can write": {older, func(t *testing.T, h *host) {
+			h.write(t, "etc/allow-downgrade", older)
+			if err := os.Chmod(h.path("etc/allow-downgrade"), 0o666); err != nil {
+				t.Fatal(err)
+			}
+		}, "writable by root only"},
+		"an installed build without a version": {after, func(t *testing.T, h *host) {
+			buildWithVersion(t, h.path("bin/runed"), "")
+			h.write(t, "bin/rune", "rune ?")
+		}, "sudo tee"},
+		"a binary that others can replace": {after, func(t *testing.T, h *host) {
+			if err := os.Chmod(h.path("bin"), 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, "chmod go-w"},
+		"a unit without its capabilities": {after, func(_ *testing.T, h *host) {
+			read := h.readUnit
+			h.readUnit = func() (LiveUnit, error) { u, err := read(); u.Ambient = ""; return u, err }
+		}, "AmbientCapabilities"},
+		"a host without a runefile": {after, func(t *testing.T, h *host) {
+			if err := os.Remove(h.path("etc/runefile.toml")); err != nil {
+				t.Fatal(err)
+			}
+		}, "runefile"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			h.stage(t, c.target, true)
+			if c.break_ != nil {
+				c.break_(t, h)
+			}
+			runed, _ := SHA256File(h.path("bin/runed"))
+			err := h.Apply(t.Context())
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got %v, want %q", err, c.want)
+			}
+			if r, _, err := ReadResult(); err != nil || r.Outcome != "failed" {
+				t.Errorf("result: %+v, %v", r, err)
+			}
+			if now, _ := SHA256File(h.path("bin/runed")); now != runed || len(h.systemctl) > 0 {
+				t.Errorf("the host was changed: %v", h.systemctl)
+			}
+			if h.exists("data/upgrade/"+readyName) || h.exists("state/pending.json") {
+				t.Error("something is left that would start again")
+			}
+		})
+	}
+}
+
+func TestApply_NothingToDo(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, before, true)
+	if err := h.Apply(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h.done(t, "noop", before)
+}
+
+func TestApply_PermitWorksOnce(t *testing.T) {
+	h := newHost(t)
+	h.write(t, "etc/allow-downgrade", older+"\n")
+	h.stage(t, older, true)
+	if err := h.Apply(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h.done(t, "success", older)
+	if h.exists("etc/allow-downgrade") {
+		t.Error("the permit is still there")
+	}
+}
+
+func TestApply_ToAReleaseWithoutAnApplier(t *testing.T) {
+	units := []string{"units/" + UpgradePathUnit, "units/" + UpgradeServiceUnit, "units/" + UpgradeResumeUnit, "lib/apply-upgrade"}
+	stop, start := "stop "+UpgradePathUnit, "start "+UpgradePathUnit
+
+	t.Run("healthy", func(t *testing.T) {
+		h := newHost(t)
+		h.write(t, "etc/allow-downgrade", older)
+		h.stage(t, older, false)
+		if err := h.Apply(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		h.done(t, "success", older)
+		for _, u := range units {
+			if h.exists(u) {
+				t.Errorf("%s is still there", u)
+			}
+		}
+		if s, r := slices.Index(h.systemctl, stop), slices.Index(h.systemctl, "restart "+runedUnit); s < 0 || s > r {
+			t.Errorf("the path unit must stop before the old release starts: %v", h.systemctl)
+		}
+		if b, err := os.ReadFile(h.path("calls")); err == nil {
+			t.Errorf("a release without an applier was run by root: %s", b)
+		}
+	})
+	t.Run("unhealthy", func(t *testing.T) {
+		h := newHost(t)
+		h.write(t, "etc/allow-downgrade", older)
+		h.stage(t, older, false)
+		h.unhealthy = older
+		if h.Apply(t.Context()) == nil {
+			t.Fatal("want an error")
+		}
+		h.done(t, "rolled-back", before)
+		for _, u := range units {
+			if !h.exists(u) {
+				t.Errorf("%s is gone", u)
+			}
+		}
+		if !slices.Contains(h.systemctl, start) {
+			t.Errorf("the path unit wasn't started again: %v", h.systemctl)
+		}
+	})
+}
+
+// TestResume cuts an upgrade short at each step, as a reboot would.
+func TestResume(t *testing.T) {
+	// prepared returns a host where everything is ready for replacing files.
+	prepared := func(t *testing.T) (*host, *pending) {
+		h := newHost(t)
+		h.write(t, "etc/allow-downgrade", older)
+		h.stage(t, older, true)
+		if _, err := h.begin(); err != nil {
+			t.Fatal(err)
+		}
+		m, tarball, err := h.consume()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, skip, err := h.prepare(t.Context(), m, tarball)
+		if err != nil || skip != "" {
+			t.Fatal(skip, err)
+		}
+		stateLock.Close() // as when the process dies
+		return h, p
+	}
+
+	t.Run("nothing replaced", func(t *testing.T) {
+		h, _ := prepared(t)
+		h.write(t, "etc/allow-downgrade", older) // cut short before it was used up
+		if h.Resume(t.Context()) == nil {
+			t.Fatal("want an error")
+		}
+		if r := h.done(t, "failed", before); !strings.Contains(r.Reason, "nothing changed") {
+			t.Error(r.Reason)
+		}
+		if h.exists("etc/allow-downgrade") {
+			t.Error("the permit would work a second time")
+		}
+	})
+	t.Run("half replaced", func(t *testing.T) {
+		h, p := prepared(t)
+		if err := p.save(stepReplacing); err != nil {
+			t.Fatal(err)
+		}
+		h.write(t, "bin/rune", "rune "+older)
+		h.write(t, "units/"+runedUnit, "unit "+older)
+		if h.Resume(t.Context()) == nil {
+			t.Fatal("want an error")
+		}
+		h.done(t, "rolled-back", before)
+		if b, _ := os.ReadFile(runedUnitPath()); string(b) != "unit "+before {
+			t.Errorf("the unit wasn't put back: %s", b)
+		}
+	})
+	t.Run("replaced and healthy", func(t *testing.T) {
+		h, p := prepared(t)
+		if err := h.replace(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Resume(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		h.done(t, "success", older)
+	})
+	t.Run("replaced and unhealthy", func(t *testing.T) {
+		h, p := prepared(t)
+		if err := h.replace(p); err != nil {
+			t.Fatal(err)
+		}
+		h.unhealthy = older
+		if h.Resume(t.Context()) == nil {
+			t.Fatal("want an error")
+		}
+		h.done(t, "rolled-back", before)
+	})
+	t.Run("a staged upgrade waits for the unfinished one", func(t *testing.T) {
+		h, p := prepared(t)
+		if err := h.replace(p); err != nil {
+			t.Fatal(err)
+		}
+		h.stage(t, after, true)
+		if err := h.Apply(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		h.done(t, "success", older)
+	})
+	t.Run("nothing to resume", func(t *testing.T) {
+		h := newHost(t)
+		if err := h.Resume(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestStager_RefusesBeforeDownloading(t *testing.T) {
+	setup := func(t *testing.T) (*host, *Stager) {
+		h := newHost(t)
+		return h, &Stager{readUnit: h.readUnit}
+	}
+	reason := func(err error) string {
+		var pe *PreconditionError
+		if errors.As(err, &pe) {
+			return pe.Reason
+		}
+		return ""
+	}
+	setVar(t, &unitState, func(string) string { return "inactive" })
+	_, s := setup(t)
+	if err := s.checkHost(after); reason(err) != ReasonUnitsStopped {
+		t.Errorf("a stopped path unit: %v", err)
+	}
+	setVar(t, &unitState, func(string) string { return "active" })
+	h, s := setup(t)
+	if err := s.checkHost(after); err != nil {
+		t.Errorf("a good host: %v", err)
+	}
+	if err := s.checkHost(older); reason(err) != ReasonNeedsPermit {
+		t.Errorf("a downgrade: %v", err)
+	}
+	h.write(t, "etc/allow-downgrade", older+"\n")
+	if err := s.checkHost(older); err != nil {
+		t.Errorf("an allowed downgrade: %v", err)
+	}
+	if err := os.Remove(h.path("etc/runefile.toml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkHost(after); reason(err) != ReasonHost {
+		t.Errorf("no runefile: %v", err)
+	}
+}

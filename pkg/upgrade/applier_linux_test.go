@@ -7,62 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
-
-func TestCheckFloor(t *testing.T) {
-	dir := t.TempDir()
-	floorPath := filepath.Join(dir, "version-floor")
-	a := &Applier{Runtime: ApplierRuntime{CurrentVersion: "v0.0.1-dev.150", FloorPath: floorPath}}
-
-	// Downgrade without the opt-in is refused even with no floor.
-	err := a.checkFloor(&Manifest{Version: "v0.0.1-dev.140"})
-	if err == nil || !strings.Contains(err.Error(), "did not opt into a downgrade") {
-		t.Fatalf("downgrade without opt-in: %v", err)
-	}
-
-	// Absent floor + upgrade: allowed.
-	if err := a.checkFloor(&Manifest{Version: "v0.0.1-dev.151"}); err != nil {
-		t.Fatalf("absent floor upgrade: %v", err)
-	}
-
-	// Below-floor is refused even with the opt-in; the error carries the
-	// exact root remedy.
-	if err := WriteFloor(floorPath, "v0.0.1-dev.145"); err != nil {
-		t.Fatal(err)
-	}
-	err = a.checkFloor(&Manifest{Version: "v0.0.1-dev.140", AllowDowngrade: true})
-	if err == nil || !strings.Contains(err.Error(), floorPath) {
-		t.Fatalf("below floor: %v", err)
-	}
-
-	// At-or-above floor downgrade with opt-in: allowed.
-	if err := a.checkFloor(&Manifest{Version: "v0.0.1-dev.146", AllowDowngrade: true}); err != nil {
-		t.Fatalf("above-floor downgrade with opt-in: %v", err)
-	}
-
-	// Corrupt floor fails closed.
-	if err := os.WriteFile(floorPath, []byte("junk"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.checkFloor(&Manifest{Version: "v0.0.1-dev.151"}); err == nil {
-		t.Fatal("unparseable floor must refuse")
-	}
-}
-
-func TestTargetRequiresReady(t *testing.T) {
-	// Upgrades demand the ready flag; downgrades may target pre-ready
-	// builds and must not (they would always roll back).
-	if !targetRequiresReady("v0.0.1-dev.151", "v0.0.1-dev.150") {
-		t.Fatal("upgrade must require ready")
-	}
-	if targetRequiresReady("v0.0.1-dev.140", "v0.0.1-dev.150") {
-		t.Fatal("downgrade must not require ready")
-	}
-	if !targetRequiresReady("v0.0.1-dev.151", "dev") {
-		t.Fatal("unparseable current must default to requiring ready")
-	}
-}
 
 // TestConsume_ErrorStillConsumesReady pins the no-refire contract: a
 // consume that fails (here: ready exists but the manifest is missing)
@@ -73,7 +18,7 @@ func TestConsume_ErrorStillConsumesReady(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(staging, readyName), []byte("v1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	a := &Applier{StagingDir: staging, Runtime: ApplierRuntime{CurrentVersion: "v0.0.1-dev.150", Now: time.Now}}
+	a := NewApplier(staging)
 	if _, _, err := a.consume(); err == nil {
 		t.Fatal("consume with no manifest must error")
 	}
@@ -140,8 +85,7 @@ WantedBy=multi-user.target
 // The staged version is interpolated into the release URL this applier
 // fetches its checksums from — the anchor for every byte it installs. A
 // version that is not a semver tag could point that fetch somewhere else,
-// so parseManifest refuses it before it can reach DownloadURL. checkFloor
-// cannot be relied on for this: it returns early on a floor-less host.
+// so parseManifest refuses it before it can reach DownloadURL.
 func TestParseManifest_RejectsNonSemverVersion(t *testing.T) {
 	for _, bad := range []string{
 		`{"version":"../../../attacker/evil/releases/download/v1"}`,
@@ -208,34 +152,5 @@ func TestUnitRefreshUnsafe_FalsePositives(t *testing.T) {
 	wrapped := "[Unit]\nDescription=Rune Server\n\n[Service]\nUser=rune\nGroup=rune\nExecStart=/usr/local/bin/runed \\\n  --config=/etc/rune/runefile.toml\n"
 	if why := unitRefreshUnsafe(wrapped, render); strings.Contains(why, "--config") {
 		t.Fatalf("a continuation line must not register as a directive: %q", why)
-	}
-}
-
-// setcap replaces the capability set rather than adding to it, so keeping
-// only one clause of a multi-clause set silently drops the rest — on a host
-// that had more than this project usually grants.
-func TestParseGetcap(t *testing.T) {
-	const bin = "/usr/local/bin/runed"
-	cases := map[string]string{
-		bin + " cap_net_bind_service=ep":                 "cap_net_bind_service=ep",
-		bin + " cap_net_bind_service=ep cap_sys_admin=p": "cap_net_bind_service=ep cap_sys_admin=p",
-		bin + " = cap_net_bind_service+ep":               "cap_net_bind_service+ep",
-		bin:                                              "",
-		"":                                               "",
-		bin + " something-else":                          "",
-	}
-	for out, want := range cases {
-		if got := parseGetcap(out, bin); got != want {
-			t.Fatalf("parseGetcap(%q) = %q, want %q", out, got, want)
-		}
-	}
-
-	// A bin dir containing a space must not fold part of the path into the
-	// capability string: setcap would reject it, the failure is only
-	// logged, and the upgrade would report success with runed unable to
-	// bind :80/:443.
-	const spaced = "/opt/my rune/runed"
-	if got := parseGetcap(spaced+" cap_net_bind_service=ep", spaced); got != "cap_net_bind_service=ep" {
-		t.Fatalf("spaced bin dir: %q", got)
 	}
 }

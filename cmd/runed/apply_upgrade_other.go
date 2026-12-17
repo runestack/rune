@@ -7,10 +7,15 @@ import (
 	"io"
 )
 
-// The applier drives systemd and swaps linux binaries; on any other
-// platform the subcommand exists only to fail with a clear message
-// instead of falling through to the daemon.
-func runApplyUpgrade(_ []string, _, stderr io.Writer) int {
-	fmt.Fprintln(stderr, "runed apply-upgrade: only supported on linux systemd hosts")
+func runApplyUpgrade(_ []string, stderr io.Writer) int {
+	return linuxOnly("apply-upgrade", stderr)
+}
+
+func runInstallUpgrader(_ []string, stderr io.Writer) int {
+	return linuxOnly("runed install-upgrader", stderr)
+}
+
+func linuxOnly(name string, stderr io.Writer) int {
+	fmt.Fprintf(stderr, "%s: only works on linux with systemd\n", name)
 	return 1
 }

@@ -49,11 +49,9 @@ type AdminServiceClient interface {
 	AdminBootstrap(ctx context.Context, in *AdminBootstrapRequest, opts ...grpc.CallOption) (*AdminBootstrapResponse, error)
 	// UpgradeServer stages an in-band server upgrade. Maps to the dedicated
 	// ("server","upgrade") RBAC action, which of the shipped builtins only
-	// root and admin grant, and deliberately NOT to resource "admin", so it
-	// is exempt from the admin localhost-only gate (remote upgrade is the
-	// point) without
-	// opening the rest of the admin surface via allow_remote_admin.
-	// It must never be exempted from authentication.
+	// root and admin grant, and deliberately NOT to resource "admin" — that
+	// resource carries a localhost-only gate, and remote upgrade is the
+	// point of the feature. It must never be exempted from authentication.
 	UpgradeServer(ctx context.Context, in *UpgradeServerRequest, opts ...grpc.CallOption) (*UpgradeServerResponse, error)
 	PolicyCreate(ctx context.Context, in *PolicyCreateRequest, opts ...grpc.CallOption) (*PolicyCreateResponse, error)
 	PolicyUpdate(ctx context.Context, in *PolicyUpdateRequest, opts ...grpc.CallOption) (*PolicyUpdateResponse, error)
@@ -304,11 +302,9 @@ type AdminServiceServer interface {
 	AdminBootstrap(context.Context, *AdminBootstrapRequest) (*AdminBootstrapResponse, error)
 	// UpgradeServer stages an in-band server upgrade. Maps to the dedicated
 	// ("server","upgrade") RBAC action, which of the shipped builtins only
-	// root and admin grant, and deliberately NOT to resource "admin", so it
-	// is exempt from the admin localhost-only gate (remote upgrade is the
-	// point) without
-	// opening the rest of the admin surface via allow_remote_admin.
-	// It must never be exempted from authentication.
+	// root and admin grant, and deliberately NOT to resource "admin" — that
+	// resource carries a localhost-only gate, and remote upgrade is the
+	// point of the feature. It must never be exempted from authentication.
 	UpgradeServer(context.Context, *UpgradeServerRequest) (*UpgradeServerResponse, error)
 	PolicyCreate(context.Context, *PolicyCreateRequest) (*PolicyCreateResponse, error)
 	PolicyUpdate(context.Context, *PolicyUpdateRequest) (*PolicyUpdateResponse, error)

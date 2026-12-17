@@ -54,7 +54,7 @@ func TestClassifyStageError(t *testing.T) {
 		t.Fatalf("Unavailable: proceed=%v watch=%v hard=%v", p, watch, hard)
 	}
 
-	// Pre-RUNE-321 server degrades with the one-time SSH remedy.
+	// A server without this RPC degrades with the one-time SSH remedy.
 	if p, _, _, hard := classifyStageError(status.Error(codes.Unimplemented, "old"), target, both); p || hard != nil {
 		t.Fatalf("Unimplemented: proceed=%v hard=%v", p, hard)
 	}

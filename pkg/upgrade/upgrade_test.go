@@ -49,39 +49,6 @@ func TestCompareVersions_DevPrereleaseIsNumeric(t *testing.T) {
 	}
 }
 
-func TestFloor_SeedAdvanceAndFailClosed(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "version-floor")
-
-	// Absent: pre-seeding state.
-	v, err := ReadFloor(p)
-	if err != nil || v != nil {
-		t.Fatalf("absent floor: %v %v", v, err)
-	}
-
-	if err := WriteFloor(p, "v0.0.1-dev.150"); err != nil {
-		t.Fatal(err)
-	}
-	v, err = ReadFloor(p)
-	if err != nil || v.Original() != "v0.0.1-dev.150" {
-		t.Fatalf("floor readback: %v %v", v, err)
-	}
-
-	// Present-but-unparseable fails closed, distinguishably.
-	if err := os.WriteFile(p, []byte("garbage\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	var unparseable *ErrFloorUnparseable
-	if _, err := ReadFloor(p); !errors.As(err, &unparseable) {
-		t.Fatalf("corrupt floor must fail closed with ErrFloorUnparseable, got %v", err)
-	}
-
-	// The writer refuses to write what it can't read back.
-	if err := WriteFloor(p, "not-a-version"); err == nil {
-		t.Fatal("WriteFloor must refuse unparseable values")
-	}
-}
-
 func TestManifestStale(t *testing.T) {
 	m := &Manifest{Version: "v0.0.1-dev.150", StagedAt: time.Now().Add(-20 * time.Minute)}
 	if !m.Stale(time.Now()) {
@@ -106,8 +73,8 @@ func TestPreconditionReasonRoundTrip(t *testing.T) {
 
 func TestCheckUnits_Preconditions(t *testing.T) {
 	dataDir := t.TempDir()
-	unitDir := t.TempDir()
-	s := &Stager{DataDir: dataDir, UnitDir: unitDir}
+	setVar(t, &unitDir, t.TempDir())
+	s := &Stager{DataDir: dataDir}
 
 	err := s.checkUnits()
 	var pe *PreconditionError
@@ -121,6 +88,7 @@ func TestCheckUnits_Preconditions(t *testing.T) {
 		os.WriteFile(filepath.Join(unitDir, UpgradePathUnit),
 			[]byte("[Path]\nPathExists="+pathExists+"\n"), 0o644)
 		os.WriteFile(filepath.Join(unitDir, UpgradeServiceUnit), []byte("[Service]\n"), 0o644)
+		os.WriteFile(filepath.Join(unitDir, UpgradeResumeUnit), []byte("[Service]\n"), 0o644)
 	}
 	writeUnit("/somewhere/else/ready")
 	err = s.checkUnits()
@@ -169,57 +137,30 @@ func TestUntarBinaries_ExtractsOnlyWanted(t *testing.T) {
 	}
 }
 
-func TestParseUnitShow(t *testing.T) {
-	out := "User=custom\nGroup=customgrp\n" +
-		"ExecStart={ path=/opt/rune/runed ; argv[]=/opt/rune/runed --config /etc/rune/custom.toml ; ignore_errors=no }\n"
-	vals := defaultUnitOptionsForTest()
-	bin, cfg, _ := ParseUnitShow(out, &vals)
-	if bin != "/opt/rune/runed" || cfg != "/etc/rune/custom.toml" {
-		t.Fatalf("bin=%q cfg=%q", bin, cfg)
-	}
-	if vals.User != "custom" || vals.Group != "customgrp" {
-		t.Fatalf("user/group: %+v", vals)
-	}
-	// Empty show output leaves defaults intact.
-	vals2 := defaultUnitOptionsForTest()
-	bin, cfg, _ = ParseUnitShow("User=\nGroup=\n", &vals2)
-	if bin != "" || cfg != "" || vals2.User != vals2.Group {
-		// user/group both default to "rune"
-		t.Fatalf("empty show must not clobber: bin=%q cfg=%q %+v", bin, cfg, vals2)
+func TestParseLiveUnit(t *testing.T) {
+	u := ParseLiveUnit("User=custom\nGroup=customgrp\nAmbientCapabilities=cap_net_admin\nMainPID=42\n" +
+		"ExecStart={ path=/opt/rune/runed ; argv[]=/opt/rune/runed --config /etc/rune/custom.toml ; ignore_errors=no }\n")
+	want := LiveUnit{Ambient: "cap_net_admin", MainPID: "42"}
+	want.User, want.Group, want.BinaryPath, want.ConfigPath = "custom", "customgrp", "/opt/rune/runed", "/etc/rune/custom.toml"
+	if u != want {
+		t.Fatalf("got %+v, want %+v", u, want)
 	}
 }
 
-// The applier polls the address runed actually binds; runed resolves
-// flag > env > runefile, so a unit that pins either must win over the file
-// or a healthy upgrade gets rolled back.
-func TestParseUnitShow_BindAddressOverrides(t *testing.T) {
-	vals := defaultUnitOptionsForTest()
-	_, _, addr := ParseUnitShow(
-		"ExecStart={ path=/usr/local/bin/runed ; argv[]=/usr/local/bin/runed --grpc-addr 127.0.0.1:9999 ; ignore_errors=no }\n", &vals)
-	if addr != "127.0.0.1:9999" {
-		t.Fatalf("flag address: %q", addr)
-	}
-
-	vals = defaultUnitOptionsForTest()
-	_, _, addr = ParseUnitShow(
-		"Environment=RUNE_SERVER_GRPC_ADDRESS=0.0.0.0:9001 OTHER=x\nExecStart={ path=/usr/local/bin/runed ; argv[]=/usr/local/bin/runed }\n", &vals)
-	if addr != "0.0.0.0:9001" {
-		t.Fatalf("env address: %q", addr)
-	}
-
-	vals = defaultUnitOptionsForTest()
-	if _, _, addr = ParseUnitShow("ExecStart={ path=/usr/local/bin/runed ; argv[]=/usr/local/bin/runed }\n", &vals); addr != "" {
-		t.Fatalf("no override must yield empty, got %q", addr)
-	}
-
-	// Flag beats env, in either print order.
-	for _, out := range []string{
-		"Environment=RUNE_SERVER_GRPC_ADDRESS=0.0.0.0:9001\nExecStart={ path=/x ; argv[]=/x --grpc-addr 127.0.0.1:9999 }\n",
-		"ExecStart={ path=/x ; argv[]=/x --grpc-addr 127.0.0.1:9999 }\nEnvironment=RUNE_SERVER_GRPC_ADDRESS=0.0.0.0:9001\n",
+// The health check must ask where runed listens: flag, then environment.
+// Otherwise a healthy upgrade is rolled back.
+func TestParseLiveUnit_BindAddress(t *testing.T) {
+	const env = "Environment=RUNE_SERVER_GRPC_ADDRESS=0.0.0.0:9001 OTHER=x\n"
+	const flag = "ExecStart={ path=/x ; argv[]=/x --grpc-addr 127.0.0.1:9999 }\n"
+	for out, want := range map[string]string{
+		flag:                                  "127.0.0.1:9999",
+		env:                                   "0.0.0.0:9001",
+		env + flag:                            "127.0.0.1:9999", // whatever order systemctl prints them in
+		flag + env:                            "127.0.0.1:9999",
+		"ExecStart={ path=/x ; argv[]=/x }\n": "",
 	} {
-		vals = defaultUnitOptionsForTest()
-		if _, _, addr = ParseUnitShow(out, &vals); addr != "127.0.0.1:9999" {
-			t.Fatalf("flag must outrank env regardless of order: %q", addr)
+		if got := ParseLiveUnit(out).GRPCAddr; got != want {
+			t.Errorf("%q: got %q, want %q", out, got, want)
 		}
 	}
 }
@@ -282,14 +223,14 @@ func TestSanitizeServerDetail(t *testing.T) {
 
 // unitRefreshUnsafe normalises "--flag=value" to "--flag"; this parser must
 // agree, or the guard certifies a refresh whose render then drops the value.
-func TestParseUnitShow_InlineValues(t *testing.T) {
+func TestParseLiveUnit_InlineValues(t *testing.T) {
 	for _, out := range []string{
 		"ExecStart={ path=/x ; argv[]=/x --config=/etc/rune/rune.yaml --grpc-addr=:9443 }\n",
 		"ExecStart={ path=/x ; argv[]=/x -config=/etc/rune/rune.yaml -grpc-addr=:9443 }\n",
 		"ExecStart={ path=/x ; argv[]=/x --config /etc/rune/rune.yaml --grpc-addr :9443 }\n",
 	} {
-		vals := defaultUnitOptionsForTest()
-		_, cfg, addr := ParseUnitShow(out, &vals)
+		u := ParseLiveUnit(out)
+		cfg, addr := u.ConfigPath, u.GRPCAddr
 		if cfg != "/etc/rune/rune.yaml" {
 			t.Fatalf("config from %q = %q", out, cfg)
 		}
@@ -303,15 +244,13 @@ func TestParseUnitShow_InlineValues(t *testing.T) {
 // must match Go's flag package on which occurrence wins — the applier uses
 // the result to decide which runefile runed reads.
 func TestExecStartFlag_ValuesAndPrecedence(t *testing.T) {
-	vals := defaultUnitOptionsForTest()
 	// A bare value that happens to read like a flag name is not a flag.
-	_, cfg, _ := ParseUnitShow("ExecStart={ path=/x ; argv[]=/x --log-level config --dev-mode }\n", &vals)
+	cfg := ParseLiveUnit("ExecStart={ path=/x ; argv[]=/x --log-level config --dev-mode }\n").ConfigPath
 	if cfg != "" {
 		t.Fatalf("a dash-less token must not be taken for --config, got %q", cfg)
 	}
 	// Go's flag package takes the last occurrence; so must we.
-	vals = defaultUnitOptionsForTest()
-	_, cfg, _ = ParseUnitShow("ExecStart={ path=/x ; argv[]=/x --config /etc/a.toml --config /etc/b.toml }\n", &vals)
+	cfg = ParseLiveUnit("ExecStart={ path=/x ; argv[]=/x --config /etc/a.toml --config /etc/b.toml }\n").ConfigPath
 	if cfg != "/etc/b.toml" {
 		t.Fatalf("last occurrence must win, got %q", cfg)
 	}

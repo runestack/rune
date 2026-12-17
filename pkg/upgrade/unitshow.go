@@ -1,57 +1,118 @@
 package upgrade
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/runestack/rune/pkg/systemd"
 )
 
-// ParseUnitShow extracts User/Group and the runed binary path + --config
-// argument from `systemctl show runed -p User -p Group -p ExecStart`
-// output. systemctl's canonical output is the source of truth for the live
-// unit's values — parsing the unit file would miss drop-ins, and rendering
-// print-systemd with defaults would clobber a custom install, which is what
-// scripts/upgrade-server.sh --refresh-unit still does.
-//
-// ExecStart's show format is:
+const grpcAddrEnv = "RUNE_SERVER_GRPC_ADDRESS="
+
+// LiveUnit is what systemd says about the running runed.service. Its answer is
+// the source of truth: the unit file alone would miss drop-ins.
+type LiveUnit struct {
+	systemd.UnitOptions // User is empty if runed runs as root
+
+	// GRPCAddr is runed's bind address if a flag or Environment= sets it.
+	GRPCAddr string
+	// Ambient is the unit's AmbientCapabilities=.
+	Ambient string
+	// MainPID is the unit's main process, "0" if it isn't running.
+	MainPID string
+}
+
+// readLiveUnit asks systemd about runed.service.
+func readLiveUnit() (LiveUnit, error) {
+	out, err := exec.Command("systemctl", "show", runedUnit, "-p", "User", "-p", "Group", "-p", "ExecStart",
+		"-p", "Environment", "-p", "AmbientCapabilities", "-p", "MainPID").Output()
+	if err != nil {
+		return LiveUnit{}, fmt.Errorf("systemctl show %s: %w", runedUnit, err)
+	}
+	return ParseLiveUnit(string(out)), nil
+}
+
+// ParseLiveUnit parses `systemctl show` output. ExecStart's format is:
 //
 //	ExecStart={ path=/usr/local/bin/runed ; argv[]=/usr/local/bin/runed --config /etc/rune/runefile.toml ; ignore_errors=no ; ... }
-//
-// Returns the binary path, the --config path, and runed's bind address when
-// the unit pins one by flag or environment ("" when absent); fills
-// User/Group on vals when present.
-func ParseUnitShow(out string, vals *systemd.UnitOptions) (binPath, configPath, grpcAddr string) {
+func ParseLiveUnit(out string) LiveUnit {
+	var u LiveUnit
 	// Collected separately so precedence does not depend on the order
 	// systemctl happens to print the properties in.
 	var flagAddr, envAddr string
 	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "User="):
-			if v := strings.TrimPrefix(line, "User="); v != "" {
-				vals.User = v
-			}
-		case strings.HasPrefix(line, "Group="):
-			if v := strings.TrimPrefix(line, "Group="); v != "" {
-				vals.Group = v
-			}
-		case strings.HasPrefix(line, "ExecStart="):
-			binPath, configPath, flagAddr = parseExecStartShow(strings.TrimPrefix(line, "ExecStart="))
-		case strings.HasPrefix(line, "Environment="):
+		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch k {
+		case "User":
+			u.User = v
+		case "Group":
+			u.Group = v
+		case "AmbientCapabilities":
+			u.Ambient = v
+		case "MainPID":
+			u.MainPID = v
+		case "ExecStart":
+			u.BinaryPath, u.ConfigPath, flagAddr = parseExecStartShow(v)
+		case "Environment":
 			// runed resolves its bind address flag > env > runefile, so an
 			// Environment= (typically from a drop-in) outranks the file.
-			for _, kv := range strings.Fields(strings.TrimPrefix(line, "Environment=")) {
-				if v, ok := strings.CutPrefix(kv, "RUNE_SERVER_GRPC_ADDRESS="); ok {
-					envAddr = v
+			for _, kv := range strings.Fields(v) {
+				if a, ok := strings.CutPrefix(kv, grpcAddrEnv); ok {
+					envAddr = a
 				}
 			}
 		}
 	}
-	grpcAddr = flagAddr
-	if grpcAddr == "" {
-		grpcAddr = envAddr
+	u.GRPCAddr = flagAddr
+	if u.GRPCAddr == "" {
+		u.GRPCAddr = envAddr
 	}
-	return binPath, configPath, grpcAddr
+	return u
+}
+
+// Check refuses a host where an upgrade can't work, or can't be trusted to.
+func (u LiveUnit) Check() error {
+	if filepath.Base(u.BinaryPath) != "runed" {
+		return fmt.Errorf("%s starts %s, which isn't runed itself, so `rune upgrade` can't tell what to replace", runedUnit, u.BinaryPath)
+	}
+	// Replacing the binary loses its file capabilities, so what runed needs
+	// for ports below 1024 must come from the unit.
+	if u.User != "" && u.User != "root" && u.Ambient == "" {
+		return fmt.Errorf("%s runs runed as %s without AmbientCapabilities=, so after an upgrade it couldn't use ports below 1024", runedUnit, u.User)
+	}
+	if err := checkRootOwned(u.BinaryPath); err != nil {
+		return err
+	}
+	return checkRootOwned(ApplierPath)
+}
+
+// Runefile is the one runed loads: the unit's --config, else the first in its
+// working directory or /etc/rune.
+func (u LiveUnit) Runefile() (string, error) {
+	candidates := []string{u.ConfigPath}
+	if u.ConfigPath == "" {
+		candidates = nil
+		for _, dir := range []string{filepath.Join("/proc", u.MainPID, "cwd"), "/etc/rune"} {
+			for _, ext := range []string{"toml", "yaml", "yml"} {
+				candidates = append(candidates, filepath.Join(dir, "runefile."+ext))
+			}
+		}
+	}
+	var first error
+	for _, p := range candidates {
+		f, err := os.Open(p)
+		if err == nil {
+			_ = f.Close()
+			return p, nil
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	return "", fmt.Errorf("runed has no runefile it can read: %w", first)
 }
 
 // parseExecStartShow parses the `{ path=... ; argv[]=... ; ... }` body of

@@ -473,6 +473,41 @@ require_runed_up() {
   journalctl -u runed --no-pager -n 15 >&2 || true
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
 }
+
+# refuse_during_upgrade stops before `rune upgrade` and this script replace the
+# same files at the same time.
+refuse_during_upgrade() {
+  local unit
+  for unit in runed-upgrade.service runed-upgrade-resume.service; do
+    if [ "$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)" = activating ]; then
+      die "'rune upgrade' is working on this host right now. Wait for it to finish: journalctl -fu $unit"
+    fi
+  done
+}
+
+# install_upgrader <runed> <data dir> sets this host up for `rune upgrade`, or
+# takes that away again if this release can't do it. Call it once runed is up;
+# a problem here is no reason to fail.
+install_upgrader() {
+  # Left by an upgrade that this script has just replaced.
+  rm -rf "$2/upgrade" /var/lib/rune-upgrade/pending.json || true
+  # Searched for, not asked: an older runed takes an argument it doesn't know
+  # for none, and starts a second server.
+  if grep -qF rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b "$1"; then
+    if "$1" install-upgrader --staging "$2/upgrade"; then
+      log "This host is ready for 'rune upgrade'"
+    else
+      log "⚠️  'rune upgrade' won't work on this host until that is fixed and this script run again"
+    fi
+  elif [ -e /etc/systemd/system/runed-upgrade.path ]; then
+    systemctl disable --now runed-upgrade.path || true
+    systemctl disable runed-upgrade-resume.service || true
+    rm -f /etc/systemd/system/runed-upgrade.path /etc/systemd/system/runed-upgrade.service \
+      /etc/systemd/system/runed-upgrade-resume.service /usr/local/lib/rune/apply-upgrade
+    systemctl daemon-reload || true
+    log "This release has no 'rune upgrade'; removed its units"
+  fi
+}
 # <<< runed checks
 
 # write_runefile writes a default runefile if there is none: runed exits
@@ -587,7 +622,6 @@ UNIT
   # above; no drop-in override is needed.
 
 
-  install_upgrade_units
   systemctl daemon-reload
   set_file_caps /usr/local/bin/runed
   warn_if_no_vips
@@ -596,38 +630,6 @@ UNIT
   # old binary. require_runed_up reports a failed start.
   systemctl restart runed || true
   log "Systemd service installed and enabled"
-}
-
-# RUNE-321: in-band upgrade units + version floor, so upgrades after this
-# one can be `rune upgrade` instead of SSH. Rendered by the installed
-# binary — no second template to drift. Skipped on builds that predate it.
-install_upgrade_units() {
-  local bin=/usr/local/bin/runed staging="$DATA_DIR/upgrade" floor_version
-  if ! "$bin" print-systemd --upgrade-units --staging "$staging" </dev/null >/dev/null 2>&1; then
-    return
-  fi
-  # A build with no release version cannot seed a floor, and arming the
-  # units without one leaves the host downgrade-open until its first
-  # successful in-band upgrade seeds one.
-  floor_version="${RUNE_VERSION:-$("$bin" --version 2>/dev/null | grep -oE 'v[0-9][^ )]*' | head -1 || true)}"
-  if [ -z "$floor_version" ] && [ ! -f /etc/rune/version-floor ]; then
-    log "⚠️  this build reports no release version; skipping in-band upgrade units"
-    log "    (re-run with --version vX.Y.Z to enable 'rune upgrade')"
-    return
-  fi
-  "$bin" print-systemd --upgrade-units --staging "$staging" --binary "$bin" --config /etc/rune/runefile.toml > /etc/systemd/system/runed-upgrade.service
-  "$bin" print-systemd --upgrade-path-unit --staging "$staging" > /etc/systemd/system/runed-upgrade.path
-  systemctl daemon-reload
-  systemctl enable --now runed-upgrade.path 2>/dev/null || true
-  # Seed the downgrade floor. Without it the applier allows any version —
-  # so a source build with no tag and no existing floor gets no units at
-  # all (see the guard above).
-  if [ ! -f /etc/rune/version-floor ]; then
-    mkdir -p /etc/rune
-    printf '%s\n' "$floor_version" > /etc/rune/version-floor
-    log "Seeded version floor at /etc/rune/version-floor ($floor_version)"
-  fi
-  log "Installed in-band upgrade units (rune upgrade)"
 }
 
 verify_installation() {
@@ -673,6 +675,7 @@ main() {
 
   log "Starting Rune Complete Server Installation..."
   ensure_root
+  refuse_during_upgrade
   find_runefile # first: it can refuse, and must leave the host alone
   install_docker
   ensure_user
@@ -687,7 +690,8 @@ main() {
 
   install_systemd
   verify_installation
-  
+  install_upgrader /usr/local/bin/runed "$DATA_DIR"
+
   # Set up CLI access for primary users
   setup_cli_access
 

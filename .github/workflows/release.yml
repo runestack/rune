@@ -55,6 +55,11 @@ jobs:
           # `make ui` step rewrites the tracked placeholder dist/index.html,
           # which would otherwise make `git describe --dirty` stamp "-dirty".
           make build-all VERSION="${{ github.ref_name }}"
+          # `rune upgrade` reads the installed version from what Go records in
+          # the binary; flags such as -trimpath would drop it.
+          for arch in amd64 arm64; do
+            go version -m "bin/linux_$arch/runed" | grep -qF "pkg/version.Version=${{ github.ref_name }} "
+          done
           
           # Create dist directories and copy binaries
           mkdir -p dist/linux_amd64 dist/linux_arm64 dist/darwin_amd64 dist/darwin_arm64

@@ -177,7 +177,7 @@ message NetworkStatusResponse {
 }
 
 // UpgradeServerRequest asks the server to stage an upgrade of its own
-// binaries to a published release (RUNE-321). The server downloads the
+// binaries to a published release. The server downloads the
 // artifact itself from the pinned release host; a root systemd oneshot
 // applies it after independently re-verifying against the release's
 // checksums.
@@ -189,10 +189,6 @@ message UpgradeServerRequest {
   // server's os/arch. The stager enforces it so bad bytes fail early, but
   // the applier trusts only its own independent re-verification.
   string sha256 = 2;
-
-  // Explicit opt-in when the target is older than the running version.
-  // The root-owned version floor on the host still applies.
-  bool allow_downgrade = 3;
 }
 
 message UpgradeServerResponse {

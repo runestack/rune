@@ -51,8 +51,8 @@ With no version, upgrades to the newest release. The server is upgraded
 first and verified healthy before the CLI replaces its own binary, so a
 failed server upgrade does not leave a newer CLI against an older server.
 Passing a version older than the running one is a downgrade and asks for
-explicit confirmation; the server host additionally enforces a root-owned
-version floor.`,
+confirmation. On the server, root must also allow each downgrade once; if it
+hasn't, the command to run is printed.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target := ""
@@ -85,7 +85,6 @@ type upgradePlan struct {
 	doServer       bool // a server half will run
 	serverAtTarget bool
 	clientAtTarget bool
-	allowDowngrade bool
 }
 
 func runUpgrade(ctx context.Context, opts *upgradeOptions, target string) error {
@@ -177,13 +176,12 @@ func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
 	if (!plan.doServer || plan.serverAtTarget) && !plan.clientAtTarget {
 		// A downgrade that only touches the client (no server half, or
 		// the server already at target) deserves the same pause.
-		var ignored bool
-		if err := confirmDowngrade(version.Version, plan.target, opts.yes, &ignored); err != nil {
+		if err := confirmDowngrade(version.Version, plan.target, opts.yes); err != nil {
 			return err
 		}
 	}
 	if plan.doServer && !plan.serverAtTarget {
-		if err := confirmDowngrade(plan.server.GetVersion(), plan.target, opts.yes, &plan.allowDowngrade); err != nil {
+		if err := confirmDowngrade(plan.server.GetVersion(), plan.target, opts.yes); err != nil {
 			return err
 		}
 		fmt.Println("Ingress and service-to-service traffic pause while the server restarts —")
@@ -213,7 +211,7 @@ func executeUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client
 	var seq eventBaseline
 	switch {
 	case plan.doServer && !plan.serverAtTarget:
-		proceeded, skipped, staged, err := upgradeServer(ctx, api, plan.server, plan.checksums, plan.target, plan.allowDowngrade, opts)
+		proceeded, skipped, staged, err := upgradeServer(ctx, api, plan.server, plan.checksums, plan.target, opts)
 		if err != nil {
 			return err
 		}
@@ -276,7 +274,7 @@ func probeServerVersion() (*generated.GetServerVersionResponse, *client.Client) 
 // upgradeServer stages the upgrade over the RPC and watches the restart
 // window. Returns whether the server half actually ran (false = degraded
 // to client-only); a hard error aborts the command.
-func upgradeServer(ctx context.Context, api *client.Client, server *generated.GetServerVersionResponse, checksums upgrade.Checksums, target string, allowDowngrade bool, opts *upgradeOptions) (bool, *degradeSkipped, eventBaseline, error) {
+func upgradeServer(ctx context.Context, api *client.Client, server *generated.GetServerVersionResponse, checksums upgrade.Checksums, target string, opts *upgradeOptions) (bool, *degradeSkipped, eventBaseline, error) {
 	if server.GetOs() != "linux" {
 		proceed, _, skipped, hard := degrade(degradeSkipped{
 			reason: fmt.Sprintf("it runs %s/%s; servers self-upgrade on linux only", server.GetOs(), server.GetArch()),
@@ -294,9 +292,8 @@ func upgradeServer(ctx context.Context, api *client.Client, server *generated.Ge
 	rctx, cancel := api.ContextWithTimeout(upgradeStageTimeout)
 	defer cancel()
 	_, err = ac.UpgradeServer(rctx, &generated.UpgradeServerRequest{
-		Version:        target,
-		Sha256:         digest,
-		AllowDowngrade: allowDowngrade,
+		Version: target,
+		Sha256:  digest,
 	})
 	stagedUncertain := false
 	if err != nil {
@@ -371,6 +368,17 @@ func classifyStageError(err error, target string, opts *upgradeOptions) (proceed
 			}
 			return degrade(degradeSkipped{reason: why,
 				nextStep: "run this on the host once:\n" + sshOneLiner, actionable: true}, opts)
+		case upgrade.ReasonUnitsStopped:
+			return degrade(degradeSkipped{reason: "its upgrade helper is stopped",
+				nextStep: "run this on the host, then retry:\nsudo systemctl enable --now " + upgrade.UpgradePathUnit, actionable: true}, opts)
+		case upgrade.ReasonHost:
+			// Quoted as the server's words, not as a command to run.
+			_, detail, _ := strings.Cut(msg, ": ")
+			return degrade(degradeSkipped{reason: "the host isn't ready for it: " + detail,
+				nextStep: "this fixes most cases; run it on the host:\n" + sshOneLiner, actionable: true}, opts)
+		case upgrade.ReasonNeedsPermit:
+			return degrade(degradeSkipped{reason: "root must allow a downgrade on the host",
+				nextStep: "run this on the host, then retry. It works once, for this version:\n" + upgrade.PermitCommand(target), actionable: true}, opts)
 		default:
 			return false, false, nil, fmt.Errorf("server refused the upgrade: %s", msg)
 		}
@@ -489,7 +497,7 @@ func watchServerUpgrade(ctx context.Context, api *client.Client, fromVersion, ta
 }
 
 // earlyOutcome ends the wait as soon as this attempt's outcome is on the
-// record: a floor refusal or a verification failure lands as an event within
+// record: a refusal or a verification failure lands as an event within
 // seconds, and holding the full deadline to report it would be a long stare
 // at a known answer. Returns nil while the outcome is still open.
 func earlyOutcome(api *client.Client, since eventBaseline, poll int, fromVersion, target, lastVersion string, lastReady bool) error {
@@ -518,8 +526,7 @@ func reportUnitLeftUnchanged(api *client.Client, since eventBaseline) {
 	if note == "" {
 		return
 	}
-	fmt.Printf("\nnote: %s\n", note)
-	fmt.Println("      it will not pick up new unit directives until you reconcile it.")
+	fmt.Printf("\nnote: the server's upgrade needs a look: %s\n", note)
 }
 
 // watchRequiresReady mirrors the applier: a downgrade target may predate the
@@ -666,17 +673,16 @@ func upgradeClient(ctx context.Context, hc *http.Client, checksums upgrade.Check
 	return nil
 }
 
-func confirmDowngrade(from, target string, yes bool, allowDowngrade *bool) error {
+func confirmDowngrade(from, target string, yes bool) error {
 	cmp, err := upgrade.CompareVersions(target, from)
 	if err != nil {
 		// The server's version may be unparseable (a from-source build);
-		// treat as not-a-downgrade and let the host-side floor decide.
+		// treat as not-a-downgrade and let the host decide.
 		return nil
 	}
 	if cmp >= 0 {
 		return nil
 	}
-	*allowDowngrade = true
 	fmt.Printf("⚠️  %s is OLDER than the current %s — this is a downgrade.\n", target, from)
 	if yes {
 		return nil

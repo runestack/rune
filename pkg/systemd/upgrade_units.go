@@ -2,98 +2,85 @@ package systemd
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
-	"text/template"
 )
 
-// UpgradeUnitOptions parameterizes the RUNE-321 applier units. Like the
-// runed unit, these are rendered from the binary (`runed print-systemd
-// --upgrade-units` / `--upgrade-path-unit`) so installers and the applier
-// itself never carry a second, drift-prone copy — and the applier
-// re-renders them from each newly installed binary so they are not frozen
-// at bootstrap forever.
+// UpgradeUnitOptions parameterizes the units behind `rune upgrade`.
 type UpgradeUnitOptions struct {
-	// StagingDir is <data-dir>/upgrade — where runed stages and where the
-	// path unit watches for `ready`.
+	// StagingDir is <data-dir>/upgrade, where runed stages an upgrade.
 	StagingDir string
-
-	// BinaryPath is the installed runed the oneshot executes.
-	BinaryPath string
-
-	// ConfigPath is the runefile passed via --config; empty omits it.
-	ConfigPath string
+	// ApplierPath is root's own copy of runed. The units never start the
+	// installed runed: it may be a release that takes `apply-upgrade` for a
+	// stray argument and starts a second server, as root.
+	ApplierPath string
+	// PendingPath is the applier's record of an upgrade it hasn't finished.
+	PendingPath string
 }
 
-// Validate returns an error if required fields are empty.
-func (o UpgradeUnitOptions) Validate() error {
-	if strings.TrimSpace(o.StagingDir) == "" {
-		return fmt.Errorf("systemd: StagingDir must not be empty")
-	}
-	if strings.TrimSpace(o.BinaryPath) == "" {
-		return fmt.Errorf("systemd: BinaryPath must not be empty")
-	}
-	return nil
-}
+// unitSafePath is what fits in a unit file without quoting or escaping.
+var unitSafePath = regexp.MustCompile(`^/[A-Za-z0-9._/@:+-]*$`)
 
-// The service is a root oneshot: root is required to swap root-owned
-// binaries and restart runed, and keeping the privileged logic in one
-// short-lived unit is the point of the stage/apply split. It has no
-// [Install] section — only the path unit starts it.
+// RenderUpgradeUnits returns the units by file name:
 //
-// ConditionPathExists keeps the oneshot from running when no upgrade is
-// staged: the path unit also activates at boot, and a run with no trigger
-// would consume nothing and exit non-zero.
-const upgradeServiceTemplate = `[Unit]
-Description=Rune server upgrade applier
-After=network-online.target
-Wants=network-online.target
-ConditionPathExists={{.StagingDir}}/ready
+//   - runed-upgrade.path starts the service when an upgrade is staged
+//   - runed-upgrade.service applies it
+//   - runed-upgrade-resume.service finishes or undoes one that was cut short,
+//     at boot or right after the applier died
+func RenderUpgradeUnits(o UpgradeUnitOptions) (map[string]string, error) {
+	for _, p := range []string{o.StagingDir, o.ApplierPath, o.PendingPath} {
+		if !unitSafePath.MatchString(p) {
+			return nil, fmt.Errorf("systemd: %q can't be used in an upgrade unit", p)
+		}
+	}
+	r := strings.NewReplacer("{{staging}}", o.StagingDir, "{{applier}}", o.ApplierPath, "{{pending}}", o.PendingPath)
+	return map[string]string{
+		"runed-upgrade.path":           r.Replace(upgradePathTemplate),
+		"runed-upgrade.service":        r.Replace(upgradeServiceTemplate),
+		"runed-upgrade-resume.service": r.Replace(upgradeResumeTemplate),
+	}, nil
+}
 
-[Service]
-Type=oneshot
-# The applier can legitimately run for minutes when a freshly published
-# release makes it ride out CDN 504s. oneshot defaults to no start timeout;
-# pinned so a distro changing that default cannot kill an apply mid-swap.
-TimeoutStartSec=infinity
-ExecStart={{.BinaryPath}} apply-upgrade --staging {{.StagingDir}}{{if .ConfigPath}} --config {{.ConfigPath}}{{end}}
-`
-
-// The path unit re-activates the service whenever `ready` exists and the
-// service is inactive; the applier consumes `ready` as its first act so a
-// finished apply — success or failure — cannot refire.
+// The applier removes `ready` first thing, so a finished upgrade, good or bad,
+// can't start the service again.
 const upgradePathTemplate = `[Unit]
 Description=Watch for a staged Rune server upgrade
-After=network-online.target
 
 [Path]
-PathExists={{.StagingDir}}/ready
+PathExists={{staging}}/ready
 Unit=runed-upgrade.service
 
 [Install]
 WantedBy=multi-user.target
 `
 
-// RenderUpgradeService renders runed-upgrade.service.
-func RenderUpgradeService(opts UpgradeUnitOptions) (string, error) {
-	return renderUpgrade("runed-upgrade.service", upgradeServiceTemplate, opts)
-}
+const upgradeServiceTemplate = `[Unit]
+Description=Rune server upgrade
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists={{staging}}/ready
+OnFailure=runed-upgrade-resume.service
 
-// RenderUpgradePath renders runed-upgrade.path.
-func RenderUpgradePath(opts UpgradeUnitOptions) (string, error) {
-	return renderUpgrade("runed-upgrade.path", upgradePathTemplate, opts)
-}
+[Service]
+Type=oneshot
+# A fresh release can take minutes to reach every download server, and a timeout
+# would cut the upgrade short.
+TimeoutStartSec=infinity
+ExecStart={{applier}} --staging {{staging}}
+`
 
-func renderUpgrade(name, tmpl string, opts UpgradeUnitOptions) (string, error) {
-	if err := opts.Validate(); err != nil {
-		return "", err
-	}
-	t, err := template.New(name).Parse(tmpl)
-	if err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	if err := t.Execute(&b, opts); err != nil {
-		return "", err
-	}
-	return b.String(), nil
-}
+// After runed.service, which is what it checks. Not Before: it restarts runed,
+// and would wait for itself.
+const upgradeResumeTemplate = `[Unit]
+Description=Finish or undo an interrupted Rune server upgrade
+After=runed.service
+ConditionPathExists={{pending}}
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+ExecStart={{applier}} --staging {{staging}} --resume
+
+[Install]
+WantedBy=multi-user.target
+`

@@ -2551,7 +2551,7 @@ func (x *NetworkStatusResponse) GetCapacity() uint32 {
 }
 
 // UpgradeServerRequest asks the server to stage an upgrade of its own
-// binaries to a published release (RUNE-321). The server downloads the
+// binaries to a published release. The server downloads the
 // artifact itself from the pinned release host; a root systemd oneshot
 // applies it after independently re-verifying against the release's
 // checksums.
@@ -2562,12 +2562,9 @@ type UpgradeServerRequest struct {
 	// Advisory: the digest the CLI resolved from checksums.txt for this
 	// server's os/arch. The stager enforces it so bad bytes fail early, but
 	// the applier trusts only its own independent re-verification.
-	Sha256 string `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"`
-	// Explicit opt-in when the target is older than the running version.
-	// The root-owned version floor on the host still applies.
-	AllowDowngrade bool `protobuf:"varint,3,opt,name=allow_downgrade,json=allowDowngrade,proto3" json:"allow_downgrade,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	Sha256        string `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UpgradeServerRequest) Reset() {
@@ -2612,13 +2609,6 @@ func (x *UpgradeServerRequest) GetSha256() string {
 		return x.Sha256
 	}
 	return ""
-}
-
-func (x *UpgradeServerRequest) GetAllowDowngrade() bool {
-	if x != nil {
-		return x.AllowDowngrade
-	}
-	return false
 }
 
 type UpgradeServerResponse struct {
@@ -2839,11 +2829,10 @@ const file_pkg_api_proto_admin_proto_rawDesc = "" +
 	"\vallocations\x18\x02 \x03(\v2\x1b.rune.api.NetworkAllocationR\vallocations\x12$\n" +
 	"\x0efree_list_size\x18\x03 \x01(\rR\ffreeListSize\x12)\n" +
 	"\x10pending_releases\x18\x04 \x01(\rR\x0fpendingReleases\x12\x1a\n" +
-	"\bcapacity\x18\x05 \x01(\rR\bcapacity\"q\n" +
+	"\bcapacity\x18\x05 \x01(\rR\bcapacity\"H\n" +
 	"\x14UpgradeServerRequest\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x16\n" +
-	"\x06sha256\x18\x02 \x01(\tR\x06sha256\x12'\n" +
-	"\x0fallow_downgrade\x18\x03 \x01(\bR\x0eallowDowngrade\">\n" +
+	"\x06sha256\x18\x02 \x01(\tR\x06sha256\">\n" +
 	"\x15UpgradeServerResponse\x12%\n" +
 	"\x0estaged_version\x18\x01 \x01(\tR\rstagedVersion2\xc2\r\n" +
 	"\fAdminService\x12S\n" +

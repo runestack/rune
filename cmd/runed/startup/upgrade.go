@@ -11,7 +11,7 @@ import (
 	"github.com/runestack/rune/pkg/upgrade"
 )
 
-// newUpgradeStager builds the RUNE-321 stager. Constructed unconditionally
+// newUpgradeStager builds the upgrade stager. Constructed unconditionally
 // on linux — whether this deployment can actually self-upgrade (applier
 // units installed, path unit watching this data dir) is checked per
 // staging call, so a dev shell answers with a precise FailedPrecondition

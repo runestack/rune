@@ -10,45 +10,52 @@ import (
 	"os"
 
 	"github.com/runestack/rune/pkg/upgrade"
-	"github.com/runestack/rune/pkg/version"
 )
 
-// runApplyUpgrade is the root applier entry point (RUNE-321), executed by
-// the runed-upgrade oneshot when the path unit sees a staged `ready`
-// trigger. It must run as root: it swaps root-owned binaries and drives
-// systemd. Everything it reads from the staging dir is untrusted — see
-// pkg/upgrade.Applier.
-func runApplyUpgrade(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("apply-upgrade", flag.ContinueOnError)
+// runApplyUpgrade is what root's copy of runed does: apply the staged upgrade,
+// or with --resume, finish one that was cut short. Only systemd starts it.
+func runApplyUpgrade(args []string, stderr io.Writer) int {
+	var resume bool
+	return runUpgradeHelper("apply-upgrade", args, stderr,
+		func(fs *flag.FlagSet) {
+			fs.BoolVar(&resume, "resume", false, "Finish or undo an interrupted upgrade")
+		},
+		func(staging string) error {
+			a := upgrade.NewApplier(staging)
+			if resume {
+				return a.Resume(context.Background())
+			}
+			return a.Apply(context.Background())
+		})
+}
+
+// runInstallUpgrader handles `runed install-upgrader`, which the installers run
+// once so that this host can use `rune upgrade`.
+func runInstallUpgrader(args []string, stderr io.Writer) int {
+	return runUpgradeHelper("runed install-upgrader", args, stderr, nil, upgrade.InstallApplier)
+}
+
+func runUpgradeHelper(name string, args []string, stderr io.Writer, define func(*flag.FlagSet), run func(staging string) error) int {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var (
-		staging    = fs.String("staging", "", "Staging directory runed writes to (<data-dir>/upgrade)")
-		configPath = fs.String("config", "", "Runefile path, for the post-restart verify address (empty = defaults)")
-	)
+	staging := fs.String("staging", "", "Directory runed stages upgrades in: <data-dir>/upgrade")
+	if define != nil {
+		define(fs)
+	}
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *staging == "" {
-		fmt.Fprintln(stderr, "runed apply-upgrade: --staging is required")
+	if fs.NArg() > 0 || *staging == "" {
+		fmt.Fprintf(stderr, "%s: needs --staging, and no other arguments\n", name)
 		return 2
 	}
 	if os.Geteuid() != 0 {
-		fmt.Fprintln(stderr, "runed apply-upgrade: must run as root (it swaps root-owned binaries and restarts runed)")
+		fmt.Fprintf(stderr, "%s: must run as root\n", name)
 		return 1
 	}
-
-	a := &upgrade.Applier{
-		StagingDir: *staging,
-		ConfigPath: *configPath,
-		Runtime: upgrade.ApplierRuntime{
-			CurrentVersion: version.Version,
-			FloorPath:      upgrade.FloorPath,
-		},
-	}
-	if err := a.Apply(context.Background()); err != nil {
-		fmt.Fprintf(stderr, "runed apply-upgrade: %v\n", err)
+	if err := run(*staging); err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", name, err)
 		return 1
 	}
-	_ = stdout
 	return 0
 }

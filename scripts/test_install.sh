@@ -34,6 +34,11 @@ printf '#!/bin/sh\necho "ERR this build is broken" >&2; sleep 2; exit 1\n' > "$w
 chmod +x "$work/brokenbins/runed"
 release "$broken" "$work/brokenbins"
 rel=$work/rel/$version
+marker=$(sed -n "s/.*\(rune-upgrade-applier-[0-9a-f]*\).*/\1/p" "$here/upgrade-server.sh")
+older=v0.0.1-dev.899 # a release from before `rune upgrade`
+mkdir "$work/olderbins" && cp "$bins/rune" "$work/olderbins/"
+sed "s/$marker/${marker//[a-z]/x}/g" "$bins/runed" > "$work/olderbins/runed"; chmod +x "$work/olderbins/runed"
+release "$older" "$work/olderbins"
 # Docker lowers this inside containers, which hides a runed without
 # CAP_NET_BIND_SERVICE. Real hosts have 1024.
 sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
@@ -62,6 +67,8 @@ wipe() {
   systemctl disable --now runed >/dev/null 2>&1
   systemctl reset-failed runed 2>/dev/null
   rm -rf /etc/rune /var/lib/rune /etc/systemd/system/runed.service* /usr/local/bin/rune /usr/local/bin/runed /usr/local/bin/.rune*.bak
+  systemctl disable --now runed-upgrade.path runed-upgrade-resume.service >/dev/null 2>&1
+  rm -rf /etc/systemd/system/runed-upgrade* /usr/local/lib/rune /var/lib/rune-upgrade
   systemctl daemon-reload
 }
 run() { # run <script> [args...]; sets rc
@@ -86,6 +93,10 @@ change_owners() { # of the binaries and their backups
   for b in rune runed; do cp "$dest/$b" "$dest/.$b.bak"; done
   change_owner "$dest"/{rune,runed,.rune.bak,.runed.bak}
 }
+ready_for_upgrade() { # `rune upgrade` can work here, with the installed release
+  cmp -s /usr/local/lib/rune/apply-upgrade "$dest/runed" && roots /usr/local/lib/rune{,/apply-upgrade} &&
+    systemctl is-active --quiet runed-upgrade.path && systemctl is-enabled --quiet runed-upgrade.path runed-upgrade-resume.service
+}
 lints() { /usr/local/bin/rune lint "$1" > "$out" 2>&1; }
 stays_up() { # the same process for longer than RestartSec
   local before; before=$(pid)
@@ -109,6 +120,7 @@ check "role is worker" grep -q '^role = "worker"' "$runefile"
 check "root owns the binaries" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 check "runed can create service VIPs" has_net_admin
+check "the host is ready for rune upgrade" ready_for_upgrade
 
 echo "--- install-server.sh re-run keeps the runefile and restarts runed"
 echo '# operator edit' >> "$runefile"
@@ -304,6 +316,27 @@ check "exits zero" test "$rc" -eq 0
 check "root owns the binaries and backups" roots "$dest"/{rune,runed,.rune.bak,.runed.bak}
 check "installed the new build" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
 check "runed stays up" stays_up
+
+check "the host is ready for rune upgrade" ready_for_upgrade
+
+echo "--- upgrade-server.sh and rune upgrade don't work at the same time"
+mkdir -p /run/systemd/system/runed-upgrade.service.d
+printf '[Unit]\nConditionPathExists=\n[Service]\nExecStart=\nExecStart=/bin/sleep 600\n' > /run/systemd/system/runed-upgrade.service.d/busy.conf
+systemctl daemon-reload; systemctl start --no-block runed-upgrade.service; sleep 1
+before=$(pid); bin=$(sum /usr/local/bin/runed); run upgrade-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "says why" said "'rune upgrade' is working on this host"
+check "left runed running" test "$(pid)" = "$before"
+systemctl stop runed-upgrade.service; rm -r /run/systemd/system/runed-upgrade.service.d; systemctl daemon-reload
+
+echo "--- upgrade-server.sh to a release without rune upgrade, and back"
+mkdir -p /var/lib/rune-upgrade; echo '{}' > /var/lib/rune-upgrade/pending.json
+use=$older run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
+check "removed the units" test -z "$(ls -d /etc/systemd/system/runed-upgrade* /etc/systemd/system/*.wants/runed-upgrade* /usr/local/lib/rune/* 2>/dev/null)"
+check "dropped the unfinished upgrade" not test -e /var/lib/rune-upgrade/pending.json
+run upgrade-server.sh
+check "back: the host is ready for rune upgrade" ready_for_upgrade
 
 echo "--- upgrade-server.sh on a Terraform-style unit: env file, root, no --config"
 systemctl stop runed; echo 'RUNE_SERVER_GRPC_ADDRESS=:7999' > /etc/rune/runed.env

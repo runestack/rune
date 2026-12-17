@@ -43,14 +43,15 @@ die() { echo "[upgrade-server] ERROR: $*" >&2; exit 1; }
 
 usage() {
   cat <<USAGE
-Usage: $0 --version vX.Y.Z [--bin-dir DIR] [--skip-restart] [--skip-caps]
-           [--no-keep-backup] [--refresh-unit [--unit-path PATH]]
+Usage: $0 --version vX.Y.Z [--bin-dir DIR] [--data-dir DIR] [--skip-restart]
+           [--skip-caps] [--no-keep-backup] [--refresh-unit [--unit-path PATH]]
 
 Required:
   --version vX.Y.Z      GitHub release tag to upgrade to (e.g. v0.0.1-dev.43)
 
 Options:
   --bin-dir DIR         Where rune/runed are installed (default: /usr/local/bin)
+  --data-dir DIR        Where runed keeps its data (default: /var/lib/rune)
   --skip-restart        Replace the binaries but don't restart $SERVICE_NAME
                         (useful if you're scripting a maintenance window)
   --skip-caps           Don't set or remove cap_net_bind_service on runed.
@@ -84,6 +85,7 @@ Behaviour:
      gRPC port listening.
   6. On verification failure: restores the backup binaries and (if
      refreshed) the previous unit, then restarts.
+  7. Sets the host up for 'rune upgrade', if this release has it.
 
 Example:
   curl -fsSL https://rune.sh/upgrade-server.sh | bash -s -- --version v0.0.1-dev.43
@@ -304,42 +306,42 @@ require_runed_up() {
   journalctl -u runed --no-pager -n 15 >&2 || true
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
 }
-# <<< runed checks
 
-# RUNE-321: install/refresh the in-band upgrade units and seed the version
-# floor, so the next upgrade can be `rune upgrade` instead of this script.
-# Units are rendered by the NEW binary (no second template to drift); a
-# binary too old to render them skips with a note.
-#
-# Runs AFTER the upgrade is verified (and every step tolerates failure):
-# this is the break-glass path, and a unit-enable hiccup must never strand
-# the server stopped mid-script.
-install_upgrade_units() {
-  local bin="$BIN_DIR/runed" staging="$DATA_DIR/upgrade"
-  if ! "$bin" print-systemd --upgrade-units --staging "$staging" </dev/null >/dev/null 2>&1; then
-    log "This runed build predates in-band upgrades; disarming the upgrade units"
-    # Leaving them armed would point the path unit at a binary that does
-    # not know 'apply-upgrade' and would fall through to starting a second,
-    # root daemon.
-    systemctl disable --now runed-upgrade.path >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/runed-upgrade.path /etc/systemd/system/runed-upgrade.service
+# refuse_during_upgrade stops before `rune upgrade` and this script replace the
+# same files at the same time.
+refuse_during_upgrade() {
+  local unit
+  for unit in runed-upgrade.service runed-upgrade-resume.service; do
+    if [ "$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)" = activating ]; then
+      die "'rune upgrade' is working on this host right now. Wait for it to finish: journalctl -fu $unit"
+    fi
+  done
+}
+
+# install_upgrader <runed> <data dir> sets this host up for `rune upgrade`, or
+# takes that away again if this release can't do it. Call it once runed is up;
+# a problem here is no reason to fail.
+install_upgrader() {
+  # Left by an upgrade that this script has just replaced.
+  rm -rf "$2/upgrade" /var/lib/rune-upgrade/pending.json || true
+  # Searched for, not asked: an older runed takes an argument it doesn't know
+  # for none, and starts a second server.
+  if grep -qF rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b "$1"; then
+    if "$1" install-upgrader --staging "$2/upgrade"; then
+      log "This host is ready for 'rune upgrade'"
+    else
+      log "⚠️  'rune upgrade' won't work on this host until that is fixed and this script run again"
+    fi
+  elif [ -e /etc/systemd/system/runed-upgrade.path ]; then
+    systemctl disable --now runed-upgrade.path || true
+    systemctl disable runed-upgrade-resume.service || true
+    rm -f /etc/systemd/system/runed-upgrade.path /etc/systemd/system/runed-upgrade.service \
+      /etc/systemd/system/runed-upgrade-resume.service /usr/local/lib/rune/apply-upgrade
     systemctl daemon-reload || true
-    return
-  fi
-  # Clear any stale staged upgrade so enabling the path unit cannot fire
-  # the applier over an attempt this script just superseded.
-  rm -rf "$staging" 2>/dev/null || true
-  "$bin" print-systemd --upgrade-units --staging "$staging" --binary "$bin" --config "" > /etc/systemd/system/runed-upgrade.service || { log "⚠️  rendering upgrade units failed; skipping"; return; }
-  "$bin" print-systemd --upgrade-path-unit --staging "$staging" > /etc/systemd/system/runed-upgrade.path || { log "⚠️  rendering upgrade path unit failed; skipping"; return; }
-  systemctl daemon-reload || true
-  systemctl enable --now runed-upgrade.path || log "⚠️  could not enable runed-upgrade.path; enable it manually"
-  log "Installed upgrade units; future upgrades can use 'rune upgrade'"
-  if [ ! -f /etc/rune/version-floor ]; then
-    mkdir -p /etc/rune
-    printf '%s\n' "$RUNE_VERSION" > /etc/rune/version-floor
-    log "Seeded version floor at /etc/rune/version-floor ($RUNE_VERSION) — downgrades below it need a root edit"
+    log "This release has no 'rune upgrade'; removed its units"
   fi
 }
+# <<< runed checks
 
 # check_runefile refuses before anything changes: runed exits without a
 # runefile, so the new binary would only crash-loop.
@@ -534,6 +536,7 @@ main() {
   [ -n "$RUNE_VERSION" ] || die "--version is required (e.g. --version v0.0.1-dev.43)"
 
   ensure_root
+  refuse_during_upgrade
   check_runefile
 
   log "Upgrading Rune server to $RUNE_VERSION"
@@ -547,7 +550,7 @@ main() {
   warn_if_unit_missing_ambient
   start_service
   verify
-  install_upgrade_units
+  install_upgrader "$BIN_DIR/runed" "$DATA_DIR"
   cleanup_backups
 
   log "✅ Upgrade to $RUNE_VERSION complete"

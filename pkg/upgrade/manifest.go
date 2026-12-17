@@ -18,14 +18,7 @@ const (
 	manifestName   = "manifest.json"
 	tarballName    = "server.tar.gz"
 
-	// Workdir is the root-owned applier workspace. 0755 root:root: the
-	// service user cannot create or rename inside it, which is what makes
-	// the result file unforgeable, and world-readable is fine — the
-	// contents are public release binaries and the (public) result.
-	// It lives on tmpfs, so artifacts are deleted as soon as each step is
-	// done with them to bound RAM use.
-	Workdir    = "/run/runed-upgrade"
-	ResultName = "result.json"
+	resultName = "result.json"
 
 	// manifestMaxAge: an applier finding a manifest staged longer ago
 	// than this treats it as stale and consumes it as a no-op — a crash
@@ -44,9 +37,8 @@ func ReadyPath(dataDir string) string { return filepath.Join(StagingDir(dataDir)
 // identity is taken from the authenticated RPC context and recorded in the
 // event log instead — never trusted from disk.
 type Manifest struct {
-	Version        string    `json:"version"`
-	AllowDowngrade bool      `json:"allowDowngrade"`
-	StagedAt       time.Time `json:"stagedAt"`
+	Version  string    `json:"version"`
+	StagedAt time.Time `json:"stagedAt"`
 }
 
 // Stale reports whether the manifest is too old to act on.
@@ -54,7 +46,7 @@ func (m *Manifest) Stale(now time.Time) bool {
 	return now.Sub(m.StagedAt) > manifestMaxAge
 }
 
-// Result is the applier's terminal record, written to Workdir/ResultName on
+// Result is the applier's terminal record, written to workdir/resultName on
 // every apply — success included — so runed can emit the matching event
 // within seconds and the CLI can tell "rolled back" from "never fired".
 type Result struct {
@@ -68,25 +60,25 @@ type Result struct {
 
 // WriteResult writes the result file (root-owned, world-readable).
 func WriteResult(r Result) error {
-	if err := os.MkdirAll(Workdir, 0o755); err != nil {
+	if err := os.MkdirAll(workdir, 0o755); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(Workdir, "."+ResultName+".tmp")
+	tmp := filepath.Join(workdir, "."+resultName+".tmp")
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(Workdir, ResultName))
+	return os.Rename(tmp, filepath.Join(workdir, resultName))
 }
 
 // ReadResult loads the applier's result file. Callers that trust the
 // content for anything (event emission) must first check the file is
 // root-owned — see ResultOwnedByRoot.
 func ReadResult() (*Result, os.FileInfo, error) {
-	p := filepath.Join(Workdir, ResultName)
+	p := filepath.Join(workdir, resultName)
 	fi, err := os.Stat(p)
 	if err != nil {
 		return nil, nil, err

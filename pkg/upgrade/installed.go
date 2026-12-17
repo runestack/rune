@@ -1,0 +1,68 @@
+package upgrade
+
+import (
+	"bytes"
+	"debug/buildinfo"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// applierMarker tells a release that can apply upgrades from one that can't,
+// without running it: arming the upgrade units for a release that doesn't know
+// them would leave `rune upgrade` staging upgrades that nothing applies.
+//
+// It must never change. The shell installers search for the same bytes.
+const applierMarker = "rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b"
+
+// HasApplier reports whether the runed binary at path can apply upgrades.
+func HasApplier(path string) (bool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Contains(b, []byte(applierMarker)), nil
+}
+
+// versionFlag is how the release build stamps pkg/version.
+const versionFlag = "github.com/runestack/rune/pkg/version.Version="
+
+// InstalledVersion reads a binary's version from the build settings Go records
+// in it, without running it.
+func InstalledVersion(path string) (string, error) {
+	bi, err := buildinfo.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading the version of %s: %w", path, err)
+	}
+	for _, s := range bi.Settings {
+		if s.Key != "-ldflags" {
+			continue
+		}
+		for _, f := range strings.Fields(s.Value) {
+			if v, ok := strings.CutPrefix(strings.Trim(f, `"'`), versionFlag); ok && v != "" {
+				return v, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%s doesn't record a version", path)
+}
+
+// needsPermit reports whether going from installed to target takes a permit:
+// for an older version, and whenever the two can't be compared.
+func needsPermit(target, installed string) bool {
+	cmp, err := CompareVersions(target, installed)
+	return err != nil || cmp < 0
+}
+
+// whyPermit says why this upgrade takes a permit.
+func whyPermit(target, installed string) string {
+	if _, err := CompareVersions(target, installed); err != nil {
+		return fmt.Sprintf("the installed build doesn't say which version it is, so %s may be older", target)
+	}
+	return fmt.Sprintf("%s is older than the installed %s", target, installed)
+}
+
+// PermitCommand is what root runs to allow a downgrade to target.
+func PermitCommand(target string) string {
+	return fmt.Sprintf("echo %s | sudo tee %s", target, permitPath)
+}

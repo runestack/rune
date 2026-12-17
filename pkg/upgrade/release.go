@@ -1,7 +1,6 @@
-// Package upgrade implements RUNE-321: in-band upgrade of the Rune server
-// and CLI. The CLI resolves a release and verifies checksums; runed stages
-// its own upgrade as the unprivileged service user; a root systemd oneshot
-// (`runed apply-upgrade`) independently re-verifies and applies it.
+// Package upgrade implements `rune upgrade`, for the server and the CLI. The CLI
+// picks a release; runed downloads it as the unprivileged service user; root's
+// own copy of runed, started by systemd, verifies it again and applies it.
 //
 // The repository and download host are compile-time constants on purpose:
 // a configurable upgrade URL is an arbitrary-code-execution knob.

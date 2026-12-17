@@ -31,6 +31,13 @@ const (
 	ReasonNoSystemd    = "no-systemd"
 	ReasonUnitsMissing = "units-missing"
 	ReasonInProgress   = "upgrade-in-progress"
+	// ReasonUnitsStopped: the units are there, but nothing watches for a
+	// staged upgrade.
+	ReasonUnitsStopped = "units-stopped"
+	// ReasonHost: this host needs a one-time fix by root.
+	ReasonHost = "host-not-ready"
+	// ReasonNeedsPermit: root hasn't allowed this downgrade.
+	ReasonNeedsPermit = "downgrade-needs-permit"
 )
 
 // PreconditionError is a staging refusal with a machine-readable reason.
@@ -65,7 +72,8 @@ func PreconditionReason(msg string) string {
 const (
 	UpgradeServiceUnit = "runed-upgrade.service"
 	UpgradePathUnit    = "runed-upgrade.path"
-	unitDir            = "/etc/systemd/system"
+	UpgradeResumeUnit  = "runed-upgrade-resume.service"
+	runedUnit          = "runed.service"
 )
 
 // Stager stages a server upgrade as the unprivileged service user: it
@@ -79,8 +87,8 @@ type Stager struct {
 	Logger   log.Logger
 	HTTP     *http.Client
 
-	// UnitDir overrides /etc/systemd/system in tests.
-	UnitDir string
+	// readUnit is replaced in tests.
+	readUnit func() (LiveUnit, error)
 
 	// mu is the in-process half of single-flight; the flock below covers
 	// other processes. Both only cover stage→ready — the apply window is
@@ -93,7 +101,7 @@ type Stager struct {
 // the CLI resolved from checksums.txt; the stager enforces it so obviously
 // bad bytes fail minutes earlier than the applier's own independent
 // re-verification would catch them.
-func (s *Stager) Stage(ctx context.Context, version, sha256, requester string, allowDowngrade bool) error {
+func (s *Stager) Stage(ctx context.Context, version, sha256, requester string) error {
 	if runtime.GOOS != "linux" {
 		return &PreconditionError{Reason: ReasonNoSystemd, Detail: "server self-upgrade requires a linux systemd deployment"}
 	}
@@ -129,6 +137,9 @@ func (s *Stager) Stage(ctx context.Context, version, sha256, requester string, a
 
 	if v, ok := s.inFlight(staging); ok {
 		return &PreconditionError{Reason: ReasonInProgress, Detail: fmt.Sprintf("upgrade to %s is already in progress", v)}
+	}
+	if err := s.checkHost(version); err != nil {
+		return err
 	}
 
 	// Fresh staging dir per attempt: a partial tarball from a killed
@@ -167,7 +178,7 @@ func (s *Stager) Stage(ctx context.Context, version, sha256, requester string, a
 		return fmt.Errorf("%s: %w", asset, err)
 	}
 
-	m := Manifest{Version: version, AllowDowngrade: allowDowngrade, StagedAt: time.Now().UTC()}
+	m := Manifest{Version: version, StagedAt: time.Now().UTC()}
 	mb, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		_ = os.RemoveAll(staging)
@@ -195,17 +206,15 @@ func (s *Stager) Stage(ctx context.Context, version, sha256, requester string, a
 // after install would otherwise stage into a directory nothing watches — a
 // silent wedge.
 func (s *Stager) checkUnits() error {
-	dir := s.UnitDir
-	if dir == "" {
-		dir = unitDir
-	}
-	pathUnit := filepath.Join(dir, UpgradePathUnit)
+	pathUnit := filepath.Join(unitDir, UpgradePathUnit)
 	b, err := os.ReadFile(pathUnit)
 	if err != nil {
 		return &PreconditionError{Reason: ReasonUnitsMissing, Detail: fmt.Sprintf("%s not installed", pathUnit)}
 	}
-	if _, err := os.Stat(filepath.Join(dir, UpgradeServiceUnit)); err != nil {
-		return &PreconditionError{Reason: ReasonUnitsMissing, Detail: fmt.Sprintf("%s not installed", filepath.Join(dir, UpgradeServiceUnit))}
+	for _, unit := range []string{UpgradeServiceUnit, UpgradeResumeUnit} {
+		if _, err := os.Stat(filepath.Join(unitDir, unit)); err != nil {
+			return &PreconditionError{Reason: ReasonUnitsMissing, Detail: fmt.Sprintf("%s not installed", filepath.Join(unitDir, unit))}
+		}
 	}
 	want := ReadyPath(s.DataDir)
 	for _, line := range strings.Split(string(b), "\n") {
@@ -218,6 +227,51 @@ func (s *Stager) checkUnits() error {
 		}
 	}
 	return &PreconditionError{Reason: ReasonUnitsMissing, Detail: fmt.Sprintf("%s has no PathExists=", pathUnit)}
+}
+
+// checkHost refuses what the applier would refuse too, before a long download
+// that nothing would apply. The applier checks it all again: nothing that this
+// process says counts there.
+func (s *Stager) checkHost(target string) error {
+	if state := unitState(UpgradePathUnit); state != "active" {
+		return &PreconditionError{Reason: ReasonUnitsStopped, Detail: fmt.Sprintf("%s is %s, so nothing would apply the upgrade", UpgradePathUnit, state)}
+	}
+	read := s.readUnit
+	if read == nil {
+		read = readLiveUnit
+	}
+	unit, err := read()
+	if err != nil {
+		return err
+	}
+	if err := unit.Check(); err != nil {
+		return &PreconditionError{Reason: ReasonHost, Detail: err.Error()}
+	}
+	if _, err := unit.Runefile(); err != nil {
+		return &PreconditionError{Reason: ReasonHost, Detail: err.Error()}
+	}
+	installed, _ := InstalledVersion(unit.BinaryPath) // "" takes a permit
+	if !needsPermit(target, installed) {
+		return nil
+	}
+	// A permit that can't be read from here is for the applier to judge.
+	permit, err := os.ReadFile(permitPath)
+	if strings.TrimSpace(string(permit)) == target || os.IsPermission(err) {
+		return nil
+	}
+	return &PreconditionError{Reason: ReasonNeedsPermit, Detail: whyPermit(target, installed)}
+}
+
+// unitState is the unit's ActiveState, "unknown" if systemd doesn't say. A
+// variable only for tests.
+var unitState = func(unit string) string {
+	// An unprivileged read. Not is-active, which calls a running oneshot
+	// ("activating") not active.
+	out, err := exec.Command("systemctl", "show", "-p", "ActiveState", "--value", unit).Output() // #nosec G204 -- unit is a constant
+	if state := strings.TrimSpace(string(out)); err == nil && state != "" {
+		return state
+	}
+	return "unknown"
 }
 
 // inFlight reports an upgrade currently staged or applying.
@@ -233,12 +287,10 @@ func (s *Stager) inFlight(staging string) (string, bool) {
 		}
 		return strings.TrimSpace(string(b)), true
 	}
-	// `systemctl is-active` is an unprivileged read; exit 0 means active
-	// or activating. This is what guards the apply window — the flock
-	// cannot, because the apply restarts the flock holder.
-	if out, err := exec.Command("systemctl", "is-active", UpgradeServiceUnit).Output(); err == nil {
-		state := strings.TrimSpace(string(out))
-		if state == "active" || state == "activating" {
+	// This is what guards the apply window. The flock can't, because the
+	// applier restarts its holder.
+	for _, unit := range []string{UpgradeServiceUnit, UpgradeResumeUnit} {
+		if state := unitState(unit); state == "active" || state == "activating" {
 			return "(applying)", true
 		}
 	}
