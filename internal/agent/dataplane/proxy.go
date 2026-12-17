@@ -50,6 +50,8 @@ type ProxyManager struct {
 	fresh   freshFn
 	eval    policyEvalFn
 
+	withdrawals *withdrawals
+
 	mu        sync.Mutex
 	stopped   bool
 	listeners map[listenerKey]*listener
@@ -58,14 +60,15 @@ type ProxyManager struct {
 
 func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges, fresh freshFn, eval policyEvalFn) *ProxyManager {
 	return &ProxyManager{
-		cfg:       cfg,
-		cache:     cache,
-		metrics:   m,
-		gauges:    gauges,
-		fresh:     fresh,
-		eval:      eval,
-		listeners: make(map[listenerKey]*listener),
-		services:  make(map[string]*types.Service),
+		cfg:         cfg,
+		cache:       cache,
+		metrics:     m,
+		gauges:      gauges,
+		fresh:       fresh,
+		eval:        eval,
+		withdrawals: newWithdrawals(cache, cfg.DrainTimeout),
+		listeners:   make(map[listenerKey]*listener),
+		services:    make(map[string]*types.Service),
 	}
 }
 
@@ -247,6 +250,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		metrics:     pm.metrics,
 		fresh:       pm.fresh,
 		eval:        pm.eval,
+		withdrawals: pm.withdrawals,
 		localNode:   localNode,
 		drain:       pm.cfg.DrainTimeout,
 		stop:        make(chan struct{}),
@@ -333,6 +337,7 @@ type listener struct {
 	metrics     *Metrics
 	fresh       freshFn
 	eval        policyEvalFn
+	withdrawals *withdrawals
 	localNode   string
 	drain       time.Duration
 
@@ -488,6 +493,7 @@ func (l *listener) handleTCP(client net.Conn) {
 		return
 	}
 	defer upstream.Close()
+	defer l.withdrawals.track(l.serviceID, client, upstream, ep)()
 	stopCut := context.AfterFunc(l.cut, func() { reset(client, upstream) })
 	defer stopCut()
 

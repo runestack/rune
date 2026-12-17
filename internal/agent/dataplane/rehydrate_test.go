@@ -26,6 +26,9 @@ func TestHydrate_ForgetsDeletedEndpoints(t *testing.T) {
 	require.NoError(t, err)
 	_, ok := dp.cache.Get("gone")
 	require.True(t, ok)
+	for _, id := range []string{"gone", "kept", "empty"} {
+		defer dp.proxy.withdrawals.track(id, nil, nil, types.Endpoint{IP: "10.0.0.1"})()
+	}
 
 	require.NoError(t, pub.Delete(ctx, "gone"))
 	require.NoError(t, pub.Update(ctx, "empty", nil))
@@ -39,4 +42,12 @@ func TestHydrate_ForgetsDeletedEndpoints(t *testing.T) {
 	eps, ok := dp.cache.Get("empty")
 	assert.True(t, ok, "a service with no endpoints is still known")
 	assert.Empty(t, eps)
+
+	limited := map[string]bool{}
+	for id, conns := range dp.proxy.withdrawals.conns {
+		for c := range conns {
+			limited[id] = c.limited
+		}
+	}
+	assert.Equal(t, map[string]bool{"gone": true, "kept": false, "empty": true}, limited)
 }
