@@ -287,6 +287,23 @@ wait_for_runed() {
   return 1
 }
 
+# holder says who listens on port $2 ($1: t for TCP, u for UDP). Nothing if it's free.
+holder() {
+  ss -Hln"$1"p "sport = :$2" 2>/dev/null |
+    sed 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/; t; s/.*/another process/' | head -n 1 || true
+}
+
+# taken_port reads runed's errors. If the last one is about a port in use, it prints a sentence saying whose it is.
+taken_port() {
+  local proto port who
+  read -r proto port <<EOF
+$(tail -n 1 | sed -n 's/.*listen \([tu]\)[a-z0-9]* [^ ]*:\([0-9]*\): bind: address already in use.*/\1 \2/p')
+EOF
+  [ -n "$port" ] || return 0
+  who=$(holder "$proto" "$port")
+  echo " Port $port is already in use${who:+ by $who}."
+}
+
 # require_runed_up dies, showing why, unless runed comes up and stays up.
 require_runed_up() {
   PORT=""
@@ -298,10 +315,12 @@ require_runed_up() {
   # The errors first: runed logs dozens of shutdown lines after the one that
   # says why it is stopping.
   echo "--- runed's last errors" >&2
-  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 >&2 || true
+  local errors
+  errors=$(journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 || true)
+  echo "$errors" >&2
   echo "--- last journal lines (journalctl -u runed for more)" >&2
   journalctl -u runed --no-pager -n 15 >&2 || true
-  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
+  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
 }
 # <<< runed checks
 

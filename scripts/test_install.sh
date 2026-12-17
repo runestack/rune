@@ -149,12 +149,16 @@ check "exits non-zero" test "$rc" -ne 0
 check "prints the error" said "Failed to read runefile"
 check "does not claim success" not said "completed successfully"
 
-echo "--- install-server.sh --edge fails when port 80 is taken"
+echo "--- install-server.sh says who has a port that runed needs"
 wipe; python3 -c 'import signal, socket; s = socket.create_server(("", 80)); signal.pause()' & holder=$!
 sleep 1; run install-server.sh --edge
-kill "$holder"; wait "$holder" 2>/dev/null
 check "exits non-zero" test "$rc" -ne 0
-check "prints the error" said "listen tcp :80: bind: address already in use"
+check "names the process" said "port 80 is already in use by python3 (pid $holder)"
+check "installed nothing" not test -e /usr/local/bin/runed -o -e /etc/rune
+mkdir -p /etc/rune; printf 'data_dir = "/var/lib/rune"\n[node]\nrole = "edge"\n' > "$runefile"; run install-server.sh
+kill "$holder"; wait "$holder" 2>/dev/null
+check "exits non-zero, with an existing runefile" test "$rc" -ne 0
+check "names the process in the last line" eval 'tail -n 1 "$out" | grep -qF "Port 80 is already in use by python3 (pid $holder)."'
 
 echo "--- install-server.sh uses an existing runefile.yaml"
 wipe; mkdir -p /etc/rune
