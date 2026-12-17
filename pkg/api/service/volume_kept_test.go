@@ -107,7 +107,7 @@ func TestDeleteVolume_KeptMeanwhile(t *testing.T) {
 	for _, force := range []bool{false, true} {
 		svc, rec := keptVolumeFixture(t, types.ReclaimPolicyDelete, false)
 		rec.before = func() {
-			_, err := svc.repo.Keep(context.Background(), "ns", "data")
+			_, err := svc.repo.Keep(context.Background(), "ns", "data", false)
 			require.NoError(t, err)
 		}
 		_, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns", Force: force})

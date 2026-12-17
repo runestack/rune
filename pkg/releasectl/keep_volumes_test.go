@@ -527,7 +527,7 @@ func TestCast_LeavesAKeptVolumeItPrunes(t *testing.T) {
 	f := newKeptFixture(t)
 	_, err := f.cast("app", nil, f.service("db", 1), declaredVolume("shared"), declaredVolume("plain"))
 	require.NoError(t, err)
-	v, err := f.c.volumes.Keep(f.ctx, "default", "shared")
+	v, err := f.c.volumes.Keep(f.ctx, "default", "shared", false)
 	require.NoError(t, err)
 	note := []string{"kept since " + v.Kept.SinceText() + ", so it stays"}
 	spec := release.ReleaseSpec{Name: "app", Namespace: "default", Resources: []release.DesiredResource{{Ref: svcRef("default", "db")}}}
@@ -571,7 +571,7 @@ func TestEndKeep_OnlyWhileTheCastHoldsTheRelease(t *testing.T) {
 	f := newKeptFixture(t)
 	_, err := f.cast("app", nil, declaredVolume("shared"))
 	require.NoError(t, err)
-	_, err = f.c.volumes.Keep(f.ctx, "default", "shared")
+	_, err = f.c.volumes.Keep(f.ctx, "default", "shared", false)
 	require.NoError(t, err)
 	a := &applier{c: f.c, op: "old", stamp: types.OwnedBy{Release: "app", Namespace: "default"}}
 	plan := &release.Plan{Changes: []release.PlannedChange{{Ref: volRef("shared"), Action: release.ActionUpdate}}}
@@ -586,26 +586,36 @@ func TestEndKeep_OnlyWhileTheCastHoldsTheRelease(t *testing.T) {
 func TestKeep_SkipsWhatIsGone(t *testing.T) {
 	f := newKeptFixture(t)
 	f.made("data-db-0", "default/db")
-	kept, err := f.c.keep(f.ctx, []*types.Volume{declaredVolume("gone"), declaredVolume("data-db-0")})
+	kept, err := f.c.keep(f.ctx, []*types.Volume{declaredVolume("gone"), declaredVolume("data-db-0")}, false)
 	require.NoError(t, err)
 	require.Len(t, kept, 1)
 	require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0"))
 }
 
-// The cast marked it only for its own duration, and says that the template's
-// change is for new volumes.
+// A cast marks it only for its own safety, also if it fails and is repeated.
 func TestCast_LeavesThePolicyOfALeftover(t *testing.T) {
-	f := newKeptFixture(t)
-	v := declaredVolume("data-db-0")
-	v.OwnerService, v.ReclaimPolicy = "default/db", types.ReclaimPolicyRetain
-	require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", v.Name, v))
-	plan, err := f.cast("app", nil, f.service("db", 1))
-	require.NoError(t, err)
-	require.Equal(t, []string{"volume data: the claim template change applies only to replicas without a volume yet"}, notesOf(plan, svcRef("default", "db")))
-	require.Empty(t, f.marked("data-db-0"))
-	got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
-	require.NoError(t, err)
-	require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
+	for _, fails := range []bool{false, true} {
+		f := newKeptFixture(t)
+		v := declaredVolume("data-db-0")
+		v.OwnerService, v.ReclaimPolicy = "default/db", types.ReclaimPolicyRetain
+		require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", v.Name, v))
+		if fails {
+			f.orch.failed = "db"
+			_, err := f.cast("app", nil, f.service("db", 1))
+			require.Error(t, err)
+			require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0"))
+			f.orch.failed = ""
+		}
+		plan, err := f.cast("app", nil, f.service("db", 1))
+		require.NoError(t, err)
+		if !fails {
+			require.Equal(t, []string{"volume data: the claim template change applies only to replicas without a volume yet"}, notesOf(plan, svcRef("default", "db")))
+		}
+		require.Empty(t, f.marked("data-db-0"))
+		got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+		require.NoError(t, err)
+		require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
+	}
 }
 
 // A rollback takes back that this cast declared the volume, and then it would
@@ -631,7 +641,7 @@ func TestCast_EndsNoMarkOutsideThePlan(t *testing.T) {
 		v.Namespace = "prod"
 		vols = append(vols, deepCopy(v))
 		require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "prod", name, v))
-		_, err := f.c.volumes.Keep(f.ctx, "prod", name)
+		_, err := f.c.volumes.Keep(f.ctx, "prod", name, false)
 		require.NoError(t, err)
 	}
 	f.c.SetAdmission(authz.NewGate(castScoped{})) // only in default
@@ -652,7 +662,7 @@ func TestEndKeep_LeavesAServiceThatIsBeingDeleted(t *testing.T) {
 	f := newKeptFixture(t)
 	f.orch.Orchestrator.(*orchestrator.FakeOrchestrator).TombstoneOnDelete(true)
 	f.made("data-db-0", "default/db")
-	_, err := f.c.volumes.Keep(f.ctx, "default", "data-db-0")
+	_, err := f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
 	require.NoError(t, err)
 	f.orch.verifying = func() {
 		_, err := f.orch.Orchestrator.DeleteService(f.ctx, &types.DeletionRequest{Namespace: "default", Name: "db"})
@@ -683,7 +693,7 @@ func TestKeptMounts_GoesByTheVolumesThatExist(t *testing.T) {
 	f := newKeptFixture(t)
 	f.made("data-db-0", "default/db")
 	f.made("data-db-1", "default/db")
-	_, err := f.c.volumes.Keep(f.ctx, "default", "data-db-1")
+	_, err := f.c.volumes.Keep(f.ctx, "default", "data-db-1", false)
 	require.NoError(t, err)
 	svc := f.service("db", math.MaxInt32)
 	require.Equal(t, map[string][]types.OwnerRef{"k": {volRef("data-db-1")}}, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc, "gone": nil}))
@@ -693,4 +703,111 @@ func TestKeptMounts_GoesByTheVolumesThatExist(t *testing.T) {
 	require.Equal(t, map[string][]types.OwnerRef{"k": {volRef("shared")}}, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc}))
 	svc.Scale = 0
 	require.Empty(t, f.c.keptMounts(f.ctx, map[string]*types.Service{"k": svc}))
+}
+
+// It is part of that release, which the new service doesn't change.
+func TestCast_DoesNotMarkAVolumeOfAnotherRelease(t *testing.T) {
+	f := newKeptFixture(t)
+	f.made("data-db-0", "default/db")
+	_, err := f.cast("vols", func(s *release.ReleaseSpec) { s.Options.Adopt = true }, declaredVolume("data-db-0"))
+	require.NoError(t, err)
+	f.orch.failed = "db"
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.Error(t, err)
+	require.Empty(t, f.marked("data-db-0"))
+
+	// Nor is it one of app's to keep, though app's service made it.
+	kept, err := f.uninstall("app", true)
+	require.NoError(t, err)
+	require.Empty(t, kept)
+}
+
+// A volume that was declared for a while goes with the service again, unless a
+// release still declares it.
+func TestCast_GivesAVolumeBackToItsService(t *testing.T) {
+	made := func(f *keptFixture) bool {
+		t.Helper()
+		v, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+		require.NoError(t, err)
+		return v.MadeBy("default/db")
+	}
+	adopt := func(s *release.ReleaseSpec) { s.Options.Adopt = true }
+	claiming := func(f *keptFixture) *types.Service {
+		s := f.service("db", 1)
+		s.Volumes[0].ClaimTemplate, s.Volumes[0].Claim = nil, &types.VolumeClaim{Name: "data-db-0"}
+		return s
+	}
+
+	for name, first := range map[string]func(f *keptFixture) error{
+		"declared, then kept": func(f *keptFixture) error {
+			_, err := f.cast("app", adopt, claiming(f), declaredVolume("data-db-0"))
+			require.NoError(t, err)
+			_, err = f.uninstall("app", true)
+			return err
+		},
+		"kept, then declared by a cast that fails": func(f *keptFixture) error {
+			_, err := f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
+			require.NoError(t, err)
+			f.orch.failed = "db"
+			_, err = f.cast("app", adopt, claiming(f), declaredVolume("data-db-0"))
+			require.Error(t, err)
+			f.orch.failed = ""
+			return nil
+		},
+		"declared by a release that is forgotten": func(f *keptFixture) error {
+			_, err := f.cast("vols", adopt, declaredVolume("data-db-0"))
+			require.NoError(t, err)
+			return f.c.Uninstall(f.ctx, "default", "vols", UninstallOptions{KeepVolumes: true, Purge: true})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newKeptFixture(t)
+			f.made("data-db-0", "default/db")
+			require.NoError(t, first(f))
+			require.False(t, made(f))
+			require.NotEmpty(t, f.marked("data-db-0"))
+			_, err := f.cast("app", nil, f.service("db", 1))
+			require.NoError(t, err)
+			require.Empty(t, f.marked("data-db-0"))
+			require.True(t, made(f))
+		})
+	}
+
+	f := newKeptFixture(t)
+	f.made("data-db-0", "default/db")
+	_, err := f.cast("vols", adopt, declaredVolume("data-db-0"))
+	require.NoError(t, err)
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.NoError(t, err)
+	require.False(t, made(f), "vols still declares it")
+
+	// One that no service made, or that was detached, stays on its own.
+	f = newKeptFixture(t)
+	v := declaredVolume("data-db-0")
+	v.OwnedBy = &types.OwnedBy{Release: "gone", Namespace: "default"}
+	require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", v.Name, v))
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.NoError(t, err)
+	got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+	require.NoError(t, err)
+	require.NotNil(t, got.OwnedBy)
+}
+
+// A release that takes the volume at the same moment keeps it.
+func TestGiveBack_OnlyWhatItRead(t *testing.T) {
+	f := newKeptFixture(t)
+	f.made("data-db-0", "default/db")
+	v, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+	require.NoError(t, err)
+	v.OwnedBy = &types.OwnedBy{Release: "gone", Namespace: "default"}
+	var stored types.Volume
+	require.NoError(t, f.st.UpdateFunc(f.ctx, types.ResourceTypeVolume, "default", v.Name, &stored, func() error {
+		stored.OwnedBy, stored.UpdatedAt = &types.OwnedBy{Release: "new", Namespace: "default"}, time.Now()
+		return nil
+	}))
+	a := &applier{c: f.c}
+	require.ErrorContains(t, a.giveBack(f.ctx, v, f.service("db", 1)), "changed meanwhile")
+	got, err := f.c.volumes.Get(f.ctx, "default", "data-db-0")
+	require.NoError(t, err)
+	require.Equal(t, "new", got.OwnedBy.Release)
 }

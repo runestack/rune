@@ -216,25 +216,27 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 }
 
 // Keep marks the volume as kept on purpose, unless it is already, and returns it
-// as stored.
-func (r *VolumeRepo) Keep(ctx context.Context, namespace, name string) (*types.Volume, error) {
+// as stored. leftover is for VolumeKept.Leftover.
+func (r *VolumeRepo) Keep(ctx context.Context, namespace, name string, leftover bool) (*types.Volume, error) {
 	return r.change(ctx, namespace, name, func(stored *types.Volume) error {
 		if !stored.Keep(time.Now()) {
 			return store.ErrSkipUpdate
 		}
+		stored.Kept.Leftover = leftover
 		return nil
 	})
 }
 
-// EndKeep removes the mark of a kept volume. policy replaces the volume's own
-// unless it is nil.
+// EndKeep removes the mark of a kept volume. policy replaces the volume's own,
+// unless it is nil or the volume was only a leftover.
 func (r *VolumeRepo) EndKeep(ctx context.Context, namespace, name string, policy *types.ReclaimPolicy) error {
 	_, err := r.change(ctx, namespace, name, func(stored *types.Volume) error {
 		if stored.Kept == nil {
 			return store.ErrSkipUpdate
 		}
+		leftover := stored.Kept.Leftover
 		stored.EndKeep()
-		if policy != nil {
+		if policy != nil && !leftover {
 			stored.ReclaimPolicy = *policy
 		}
 		stored.UpdatedAt = time.Now()

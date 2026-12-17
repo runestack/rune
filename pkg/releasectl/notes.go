@@ -119,13 +119,15 @@ func nextRollNotes(stored, rendered *types.Service) []string {
 // name, so those volumes keep what they were created with, whatever the
 // template now says. stored is the service before this cast, or nil: a
 // template it already had was noted when it changed, and repeating that on
-// every later cast would bury the note.
+// every later cast would bury the note. Kept volumes do take the template's
+// policy, once a cast is deployed, so that is said for an old template too.
 func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []string {
 	var notes []string
 	for _, m := range svc.Volumes {
-		if m.ClaimTemplate == nil || sameClaimTemplate(stored, m) {
+		if m.ClaimTemplate == nil {
 			continue
 		}
+		unchanged := sameClaimTemplate(stored, m)
 		existing := claimTemplateVolumes(svc, m.Name, vols)
 		if len(existing) == 0 {
 			continue
@@ -140,7 +142,7 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 			// under its resolved name.
 			classDiffers := m.ClaimTemplate.StorageClassName != "" && v.StorageClassName != m.ClaimTemplate.StorageClassName
 			policyDiffers := cmp.Or(v.OwnReclaimPolicy(), types.ReclaimPolicyRetain) != cmp.Or(m.ClaimTemplate.ReclaimPolicy, types.ReclaimPolicyRetain)
-			if policyDiffers && v.Kept != nil {
+			if policyDiffers && v.Kept != nil && !v.Kept.Leftover {
 				policyDiffers, keptTakePolicy = false, true
 			}
 			if classDiffers || policyDiffers || v.AccessMode != m.ClaimTemplate.AccessMode ||
@@ -150,6 +152,7 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 		}
 		sort.Strings(sizes)
 		switch {
+		case unchanged:
 		case len(sizes) > 0:
 			notes = append(notes, fmt.Sprintf(
 				"volume %s: existing volumes stay %s; only replicas without a volume yet get %s",

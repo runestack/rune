@@ -239,9 +239,8 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 	for i := range vols {
 		v := &vols[i]
 		_, claimed := instanceNames[v.BoundClaim]
-		owned := v.MadeBy(owner)
-		if claimed || owned {
-			r.cleanupServiceVolume(ctx, v, owned, keep, others, &pass)
+		if claimed || v.OwnerService == owner {
+			r.cleanupServiceVolume(ctx, v, v.MadeBy(owner), keep, others, &pass)
 		}
 	}
 
@@ -315,8 +314,8 @@ func (r *Reconciler) cleanupServiceVolume(ctx context.Context, v *types.Volume, 
 		return
 	}
 
-	// Delete owned (claimTemplate) volume rows. Operator-managed
-	// `claim:` volumes (no OwnerService match) are retained.
+	// Delete owned (claimTemplate) volume rows. `claim:` volumes, and those a
+	// release declares, are retained.
 	if !owned {
 		return
 	}

@@ -87,10 +87,10 @@ func (c *Controller) addStamped(ctx context.Context, rel *types.Release, makers,
 }
 
 // keep marks vols as kept on purpose, and returns those that still exist.
-func (c *Controller) keep(ctx context.Context, vols []*types.Volume) ([]*types.Volume, error) {
+func (c *Controller) keep(ctx context.Context, vols []*types.Volume, leftover bool) ([]*types.Volume, error) {
 	var out []*types.Volume
 	for _, v := range vols {
-		stored, err := c.volumes.Keep(ctx, v.Namespace, v.Name)
+		stored, err := c.volumes.Keep(ctx, v.Namespace, v.Name, leftover)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}
@@ -117,15 +117,10 @@ func (a *applier) keepLeftovers(ctx context.Context, svc *types.Service) error {
 	if err != nil {
 		return err
 	}
-	vols, err = a.c.keep(ctx, slices.DeleteFunc(vols, func(v *types.Volume) bool {
-		return v.Kept != nil || v.OwnerService != svc.Namespace+"/"+svc.Name
-	}))
-	if a.leftovers == nil {
-		a.leftovers = map[string]bool{}
-	}
-	for _, v := range vols {
-		a.leftovers[v.String()] = true
-	}
+	_, err = a.c.keep(ctx, slices.DeleteFunc(vols, func(v *types.Volume) bool {
+		others := v.OwnedBy != nil && !v.OwnedBy.IsRelease(a.stamp.Release, a.stamp.Namespace)
+		return others || v.OwnerService != svc.Namespace+"/"+svc.Name
+	}), true)
 	return err
 }
 
@@ -174,16 +169,40 @@ func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef) erro
 	var errs []error
 	for _, v := range vols {
 		tmpl := svc.TemplateFor(v.Name)
-		if v.Kept == nil || tmpl == nil {
+		if tmpl == nil {
 			continue
 		}
-		policy := &tmpl.ReclaimPolicy
-		if a.leftovers[v.String()] {
-			policy = nil // kept only for this cast, so it stays as it was
+		err := a.giveBack(ctx, v, svc)
+		if err == nil && v.Kept != nil {
+			err = a.endKeepOf(ctx, v.Namespace, v.Name, &tmpl.ReclaimPolicy)
 		}
-		errs = append(errs, a.endKeepOf(ctx, v.Namespace, v.Name, policy))
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// giveBack lets v go with svc again, which made it and has it from a
+// claimTemplate, once no release declares it any more. Otherwise nothing would
+// ever delete it.
+func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Service) error {
+	if v.OwnedBy == nil || v.OwnerService != svc.Namespace+"/"+svc.Name {
+		return nil
+	}
+	rel, err := a.c.releases.GetByName(ctx, v.OwnedBy.Namespace, v.OwnedBy.Release)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if err == nil && slices.Contains(rel.Owns, types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}) {
+		return nil
+	}
+	next := deepCopy(v)
+	next.OwnedBy = nil
+	return a.c.volumes.UpdateIf(ctx, next, func(cur *types.Volume) error {
+		if !cur.UpdatedAt.Equal(v.UpdatedAt) {
+			return fmt.Errorf("volume %s changed meanwhile", v)
+		}
+		return nil
+	})
 }
 
 func (a *applier) endKeepOf(ctx context.Context, namespace, name string, policy *types.ReclaimPolicy) error {

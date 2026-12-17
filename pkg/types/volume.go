@@ -187,6 +187,11 @@ type VolumeKept struct {
 	// With it, Volume.ReclaimPolicy is retain, for versions that don't know the
 	// mark.
 	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
+
+	// Leftover says that a cast set the mark, to protect what an earlier service
+	// of the same name left behind. The volume's own policy then stays, whatever
+	// the claimTemplate says.
+	Leftover bool `json:"leftover,omitempty" yaml:"leftover,omitempty"`
 }
 
 // SinceText is Since as messages give it.
@@ -742,7 +747,7 @@ func CarryVolumeKept(stored, v *Volume) {
 	}
 	v.Kept, v.ReclaimPolicy = nil, policy
 	if stored.Kept != nil {
-		v.Kept = &VolumeKept{Since: stored.Kept.Since, ReclaimPolicy: policy}
+		v.Kept = &VolumeKept{Since: stored.Kept.Since, ReclaimPolicy: policy, Leftover: stored.Kept.Leftover}
 		v.ReclaimPolicy = ReclaimPolicyRetain
 	}
 }

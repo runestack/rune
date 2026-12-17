@@ -191,10 +191,10 @@ default (Decision D4) so the release stays visible in 'release list --all' and
 can be reinstalled or rolled back.
 
   --keep-volumes  keep all of the release's volumes with their data, whatever
-                  their reclaimPolicy. They stay until a cast that uses them
-                  is deployed, or 'rune volume delete'. A service that only
-                  claims a volume doesn't count. If a delete was interrupted,
-                  repeat it with this flag to keep what is left
+                  their reclaimPolicy. They stay until a cast with them, or
+                  with the service that made them, is deployed, or until
+                  'rune volume delete'. If a delete was interrupted, repeat it
+                  with this flag to keep what is left
   --purge         remove the release record entirely (forget it)
 
 Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
@@ -243,7 +243,7 @@ func printKeptVolumes(w io.Writer, kept []*types.Volume, marked bool) {
 		}
 		return
 	}
-	fmt.Fprintln(w, "These volumes are kept, with their data, until a cast that uses them is deployed or you delete them with 'rune volume delete':")
+	fmt.Fprintln(w, "These volumes are kept, with their data, until a cast with them, or with the service that made them, is deployed or you delete them with 'rune volume delete':")
 	for _, v := range kept {
 		fmt.Fprintf(w, "  - %s (kept since %s)\n", v, v.Kept.SinceText())
 	}

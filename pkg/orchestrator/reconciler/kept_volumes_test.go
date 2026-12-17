@@ -156,11 +156,13 @@ func TestCleanupServiceVolumesLeavesDeclaredOnes(t *testing.T) {
 		ts := store.NewTestStore()
 		vol := ownedVolume("data-db-0")
 		vol.OwnedBy = &types.OwnedBy{Release: "app", Namespace: "default"}
+		vol.BoundNode, vol.BoundClaim = "node-a", "default/db-0"
 		require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", vol.Name, vol))
 		r := &Reconciler{logger: log.NewLogger(), store: ts}
 		require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "db", Namespace: "default"}, keep))
 		var got types.Volume
 		require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", vol.Name, &got))
 		assert.Nil(t, got.Kept)
+		assert.Empty(t, got.BoundNode+got.BoundClaim, "its instances are gone")
 	}
 }

@@ -200,7 +200,7 @@ func (c *Controller) keepForUninstall(ctx context.Context, rel *types.Release, o
 		if err := c.admission.AdmitReleaseChanges(ctx, prunes); err != nil {
 			return nil, err
 		}
-		vols, err = c.keep(ctx, vols)
+		vols, err = c.keep(ctx, vols, false)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", types.ErrVolumesNotKept, err)

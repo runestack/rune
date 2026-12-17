@@ -127,6 +127,28 @@ func TestClaimTemplateNotes(t *testing.T) {
 			want: []string{"volume data: volumes that were kept get its reclaimPolicy, delete"},
 		},
 		{
+			name: "also from an earlier cast, that may have failed",
+			stored: func(s *types.Service) {
+				s.Volumes[0].ClaimTemplate.ReclaimPolicy, s.Volumes[0].ClaimTemplate.Size = types.ReclaimPolicyDelete, "20Gi"
+			},
+			mut: func(s *types.Service) {
+				s.Volumes[0].ClaimTemplate.ReclaimPolicy, s.Volumes[0].ClaimTemplate.Size = types.ReclaimPolicyDelete, "20Gi"
+			},
+			vols: []*types.Volume{func() *types.Volume { v := claimVolume("data-web-0", "10Gi"); v.Keep(time.Now()); return v }()},
+			want: []string{"volume data: volumes that were kept get its reclaimPolicy, delete"},
+		},
+		{
+			name: "a leftover doesn't take the template's policy",
+			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.ReclaimPolicy = types.ReclaimPolicyDelete },
+			vols: []*types.Volume{func() *types.Volume {
+				v := claimVolume("data-web-0", "10Gi")
+				v.Keep(time.Now())
+				v.Kept.Leftover = true
+				return v
+			}()},
+			want: []string{"volume data: the claim template change applies only to replicas without a volume yet"},
+		},
+		{
 			name: "another service's or another mount's volumes",
 			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.Size = "20Gi" },
 			vols: []*types.Volume{

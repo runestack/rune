@@ -20,13 +20,13 @@ func TestVolumeRepo_Keep(t *testing.T) {
 		return v
 	}
 
-	kept, err := r.Keep(ctx, "default", "data")
+	kept, err := r.Keep(ctx, "default", "data", false)
 	require.NoError(t, err)
 	require.NotNil(t, kept.Kept)
 	first := get()
 	require.Equal(t, types.ReclaimPolicyRetain, first.ReclaimPolicy)
 	require.Equal(t, types.ReclaimPolicyDelete, first.Kept.ReclaimPolicy)
-	again, err := r.Keep(ctx, "default", "data")
+	again, err := r.Keep(ctx, "default", "data", false)
 	require.NoError(t, err)
 	require.True(t, again.Kept.Since.Equal(first.Kept.Since))
 
@@ -47,16 +47,23 @@ func TestVolumeRepo_Keep(t *testing.T) {
 	require.Equal(t, types.ReclaimPolicyDelete, get().ReclaimPolicy)
 	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
 	require.Equal(t, types.ReclaimPolicyDelete, get().ReclaimPolicy, "only a kept volume takes the policy")
-	_, err = r.Keep(ctx, "default", "data")
+	_, err = r.Keep(ctx, "default", "data", false)
 	require.NoError(t, err)
 	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
 	require.Equal(t, types.ReclaimPolicyRetain, get().ReclaimPolicy)
-	_, err = r.Keep(ctx, "default", "data")
+	_, err = r.Keep(ctx, "default", "data", false)
 	require.NoError(t, err)
 	require.NoError(t, r.EndKeep(ctx, "default", "data", new(types.ReclaimPolicy)))
 	require.Empty(t, get().ReclaimPolicy)
 
-	_, err = r.Keep(ctx, "default", "none")
+	// What a cast only protected for its own sake stays as it was.
+	left, err := r.Keep(ctx, "default", "data", true)
+	require.NoError(t, err)
+	require.True(t, left.Kept.Leftover)
+	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
+	require.Empty(t, get().ReclaimPolicy)
+
+	_, err = r.Keep(ctx, "default", "none", false)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	require.ErrorIs(t, r.EndKeep(ctx, "default", "none", nil), store.ErrNotFound)
 }

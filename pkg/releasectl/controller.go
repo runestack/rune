@@ -456,9 +456,6 @@ type applier struct {
 	// after its teardown finishes. Nil admits nothing extra.
 	admitCtx context.Context
 
-	// leftovers are the volumes that keepLeftovers marked, by namespace/name.
-	leftovers map[string]bool
-
 	// pre holds the pre-image of every resource this cast has touched, keyed
 	// by OwnerRef.Key(), captured on the read-before-write each Apply/Prune
 	// already performs. Existed=false records "was absent". Atomic rollback
@@ -1187,7 +1184,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		// A delete-policy volume's storage went with its record, so a
 		// recreated record would point at nothing. Report it instead.
 		if pi.Volume.OwnReclaimPolicy() == types.ReclaimPolicyDelete {
-			return fmt.Errorf("volume %s was pruned with reclaimPolicy: delete, so its storage is gone; "+
+			return fmt.Errorf("volume %s was deleted with reclaimPolicy: delete, so its storage is gone, unless that was abandoned; "+
 				"not recreating an empty record", ref.Key())
 		}
 		return a.c.volumes.Create(ctx, pi.Volume)
