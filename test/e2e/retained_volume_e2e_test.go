@@ -6,6 +6,7 @@ package e2e
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ func TestRetainedVolume_IsNotInitializedAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			harness.RequireDocker(t)
 			root := t.TempDir()
+			removeContainersOf(t, root)
 			ctx := harness.New(t, harness.WithRunefileExtra(fmt.Sprintf(
 				"[storage]\npreserveOnDelete = %v\n[storage.drivers.local]\nlocalVolumeRoot = %q\nsnapshotRoot = %q\n",
 				name == "preserveOnDelete", root, t.TempDir())))
@@ -70,6 +72,7 @@ func TestRetainedVolume_IsInitializedAfterAFailedFirstCast(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			harness.RequireDocker(t)
 			root := t.TempDir()
+			removeContainersOf(t, root)
 			ctx := harness.New(t, harness.WithRunefileExtra(fmt.Sprintf(
 				"[storage.drivers.local]\nlocalVolumeRoot = %q\nsnapshotRoot = %q\n", root, t.TempDir())))
 			cast := func(script string) harness.Result {
@@ -91,6 +94,28 @@ func TestRetainedVolume_IsInitializedAfterAFailedFirstCast(t *testing.T) {
 			}
 		})
 	}
+}
+
+// removeContainersOf removes the containers with a mount in root when the test
+// ends. They outlive the server. Call it before the server is started, so that
+// the server is gone by then and can't replace them.
+func removeContainersOf(t *testing.T, root string) {
+	t.Cleanup(func() {
+		out, err := exec.Command("docker", "ps", "-a", "--filter", "label=rune.managed=true",
+			"--format", `{{.Names}}`).Output()
+		if err != nil {
+			t.Errorf("list containers: %v", err)
+		}
+		for _, name := range strings.Fields(string(out)) {
+			mounts, err := exec.Command("docker", "inspect", "--format", `{{range .Mounts}}{{println .Source}}{{end}}`, name).Output()
+			if err != nil || !strings.Contains(string(mounts), root+"/") {
+				continue // gone by now, or not ours
+			}
+			if out, err := exec.Command("docker", "rm", "-f", name).CombinedOutput(); err != nil {
+				t.Errorf("remove container %s: %v: %s", name, err, out)
+			}
+		}
+	})
 }
 
 const claimTemplate = `claimTemplate:
