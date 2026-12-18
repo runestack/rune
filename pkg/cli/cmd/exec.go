@@ -227,10 +227,14 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 		return fmt.Errorf("failed to initialize exec session: %w", err)
 	}
 
-	// Set up signal handling for graceful shutdown
+	// Set up signal handling for graceful shutdown: forward local interrupts
+	// to the remote process so Ctrl-C and SIGTERM end the command.
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigChan)
+	sessionDone := make(chan struct{})
+	defer close(sessionDone)
+	go relayExecSignals(sigChan, sessionDone, session.SendSignal)
 
 	// Run the session
 	var sessionErr error
@@ -253,6 +257,34 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 		cmd.SilenceErrors, cmd.SilenceUsage = true, true
 	}
 	return sessionErr
+}
+
+// relayExecSignals forwards local SIGINT/SIGTERM to the remote process until
+// the exec session ends.
+func relayExecSignals(sigChan <-chan os.Signal, done <-chan struct{}, send func(string) error) {
+	for {
+		select {
+		case sig, ok := <-sigChan:
+			if !ok || sig == nil {
+				return
+			}
+			_ = send(execSignalName(sig))
+		case <-done:
+			return
+		}
+	}
+}
+
+// execSignalName maps a local signal to the name the exec service expects.
+func execSignalName(sig os.Signal) string {
+	switch sig {
+	case syscall.SIGINT:
+		return "SIGINT"
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	default:
+		return sig.String()
+	}
 }
 
 func initializeExecSession(session *client.ExecSession, resolvedTarget *resolvedResourceTarget, execOptions *client.ExecOptions) error {
