@@ -291,8 +291,59 @@ func (s *ExecSession) RunInteractive() error {
 	return err
 }
 
-// RunNonInteractive runs a non-interactive exec session.
+// RunNonInteractive runs a non-interactive exec session. When stdin is not a
+// terminal (a pipe, a file or /dev/null), its contents are forwarded to the
+// remote process and the send side is closed at EOF so reads finish.
 func (s *ExecSession) RunNonInteractive() error {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		go s.forwardStdin(os.Stdin)
+	}
+	return s.runNonInteractive()
+}
+
+// forwardStdin copies r to the remote process as stdin frames and closes the
+// send side when the input ends, so commands that read stdin see EOF.
+func (s *ExecSession) forwardStdin(r io.Reader) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			req := &generated.ExecRequest{
+				Request: &generated.ExecRequest_Stdin{
+					Stdin: buf[:n],
+				},
+			}
+			if sendErr := s.stream.Send(req); sendErr != nil {
+				return
+			}
+		}
+		if err != nil {
+			if err != io.EOF {
+				s.logger.Debug("stdin read error", log.Err(err))
+			}
+			if closeErr := s.stream.CloseSend(); closeErr != nil && !errors.Is(closeErr, io.EOF) {
+				s.logger.Debug("CLIENT: Error closing stdin stream", log.Err(closeErr))
+			}
+			return
+		}
+	}
+}
+
+// SendSignal asks the server to deliver a signal to the remote process.
+func (s *ExecSession) SendSignal(name string) error {
+	req := &generated.ExecRequest{
+		Request: &generated.ExecRequest_Signal{
+			Signal: &generated.Signal{Name: name},
+		},
+	}
+	if err := s.stream.Send(req); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("failed to send signal %s: %w", name, err)
+	}
+	return nil
+}
+
+// runNonInteractive receives responses until the session reports an exit.
+func (s *ExecSession) runNonInteractive() error {
 	// Handle responses
 	for {
 		resp, err := s.stream.Recv()
