@@ -103,21 +103,32 @@ func (c *ReleaseClient) ListReleases(namespace string, includeUninstalled bool) 
 
 // GetRelease retrieves a single release by name.
 func (c *ReleaseClient) GetRelease(namespace, name string) (*types.Release, error) {
-	req := &generated.GetReleaseRequest{Name: name, Namespace: namespace}
+	rel, _, err := c.getRelease(&generated.GetReleaseRequest{Name: name, Namespace: namespace})
+	return rel, err
+}
+
+// GetReleaseWithStrays also returns the resources that are marked as the
+// release's own, but that no cast or delete of it will touch.
+func (c *ReleaseClient) GetReleaseWithStrays(namespace, name string) (*types.Release, []types.OwnerRef, error) {
+	return c.getRelease(&generated.GetReleaseRequest{Name: name, Namespace: namespace, Strays: true})
+}
+
+func (c *ReleaseClient) getRelease(req *generated.GetReleaseRequest) (*types.Release, []types.OwnerRef, error) {
 	ctx, cancel := c.client.Context()
 	defer cancel()
 	resp, err := c.svc.GetRelease(ctx, req)
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("release %w: %s/%s", ErrNotFound, namespace, name)
+			return nil, nil, fmt.Errorf("release %w: %s/%s", ErrNotFound, req.Namespace, req.Name)
 		}
-		return nil, convertGRPCError("get release", err)
+		return nil, nil, convertGRPCError("get release", err)
 	}
 	if resp.Status != nil && resp.Status.Code != int32(codes.OK) {
-		return nil, fmt.Errorf("API error: %s", resp.Status.Message)
+		return nil, nil, fmt.Errorf("API error: %s", resp.Status.Message)
 	}
-	return protoToRelease(resp.Release)
+	rel, err := protoToRelease(resp.Release)
+	return rel, protoToOwnerRefs(resp.Strays), err
 }
 
 // History returns the revision log of a release, newest first.
@@ -565,6 +576,14 @@ func ownerRefsToProto(refs []types.OwnerRef) []*generated.OwnerRef {
 	return out
 }
 
+func protoToOwnerRefs(refs []*generated.OwnerRef) []types.OwnerRef {
+	var out []types.OwnerRef
+	for _, r := range refs {
+		out = append(out, protoToOwnerRef(r))
+	}
+	return out
+}
+
 func protoToOwnerRef(p *generated.OwnerRef) types.OwnerRef {
 	return types.OwnerRef{
 		ResourceType: types.ResourceType(p.GetResourceType()),
@@ -597,9 +616,7 @@ func protoToPlan(p *generated.Plan) *Plan {
 			pc.Namespace = ref.GetNamespace()
 			pc.Name = ref.GetName()
 		}
-		for _, v := range ch.GetEndsKeep() {
-			pc.EndsKeep = append(pc.EndsKeep, protoToOwnerRef(v))
-		}
+		pc.EndsKeep = protoToOwnerRefs(ch.GetEndsKeep())
 		out.Changes = append(out.Changes, pc)
 	}
 	return out

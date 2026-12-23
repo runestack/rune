@@ -308,7 +308,11 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 			plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: state.MadeBy, Retain: policy == types.ReclaimPolicyRetain})
 			continue
 		}
-		plan.Changes = append(plan.Changes, PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, desired, opts)})
+		prune := PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, desired, opts)}
+		if slices.Contains(current.PendingPrune, ref) {
+			prune.Notes = []string{"left over from an earlier cast that didn't finish"}
+		}
+		plan.Changes = append(plan.Changes, prune)
 	}
 
 	return plan, nil

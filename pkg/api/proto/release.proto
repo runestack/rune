@@ -190,6 +190,7 @@ message ListReleasesResponse {
 message GetReleaseRequest {
   string name = 1;
   string namespace = 2;
+  bool strays = 3; // also look for ReleaseResponse.strays
 }
 
 message ReleaseResponse {
@@ -198,6 +199,9 @@ message ReleaseResponse {
   // GetRelease sets it if this server's DeleteRelease can keep all volumes.
   // Others destroy those that services made from a claimTemplate.
   bool can_keep_volumes = 3;
+  // GetRelease lists them if asked: resources that carry this release's name as
+  // their owner, but that no cast or delete of it will touch.
+  repeated OwnerRef strays = 4;
 }
 
 message HistoryRequest {

@@ -1239,6 +1239,7 @@ type GetReleaseRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Namespace     string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Strays        bool                   `protobuf:"varint,3,opt,name=strays,proto3" json:"strays,omitempty"` // also look for ReleaseResponse.strays
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1287,6 +1288,13 @@ func (x *GetReleaseRequest) GetNamespace() string {
 	return ""
 }
 
+func (x *GetReleaseRequest) GetStrays() bool {
+	if x != nil {
+		return x.Strays
+	}
+	return false
+}
+
 type ReleaseResponse struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Release *Release               `protobuf:"bytes,1,opt,name=release,proto3" json:"release,omitempty"`
@@ -1294,8 +1302,11 @@ type ReleaseResponse struct {
 	// GetRelease sets it if this server's DeleteRelease can keep all volumes.
 	// Others destroy those that services made from a claimTemplate.
 	CanKeepVolumes bool `protobuf:"varint,3,opt,name=can_keep_volumes,json=canKeepVolumes,proto3" json:"can_keep_volumes,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// GetRelease lists them if asked: resources that carry this release's name as
+	// their owner, but that no cast or delete of it will touch.
+	Strays        []*OwnerRef `protobuf:"bytes,4,rep,name=strays,proto3" json:"strays,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReleaseResponse) Reset() {
@@ -1347,6 +1358,13 @@ func (x *ReleaseResponse) GetCanKeepVolumes() bool {
 		return x.CanKeepVolumes
 	}
 	return false
+}
+
+func (x *ReleaseResponse) GetStrays() []*OwnerRef {
+	if x != nil {
+		return x.Strays
+	}
+	return nil
 }
 
 type HistoryRequest struct {
@@ -1965,14 +1983,16 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x13include_uninstalled\x18\x02 \x01(\bR\x12includeUninstalled\"o\n" +
 	"\x14ListReleasesResponse\x12-\n" +
 	"\breleases\x18\x01 \x03(\v2\x11.rune.api.ReleaseR\breleases\x12(\n" +
-	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"E\n" +
+	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"]\n" +
 	"\x11GetReleaseRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
-	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"\x92\x01\n" +
+	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x16\n" +
+	"\x06strays\x18\x03 \x01(\bR\x06strays\"\xbe\x01\n" +
 	"\x0fReleaseResponse\x12+\n" +
 	"\arelease\x18\x01 \x01(\v2\x11.rune.api.ReleaseR\arelease\x12(\n" +
 	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x12(\n" +
-	"\x10can_keep_volumes\x18\x03 \x01(\bR\x0ecanKeepVolumes\"B\n" +
+	"\x10can_keep_volumes\x18\x03 \x01(\bR\x0ecanKeepVolumes\x12*\n" +
+	"\x06strays\x18\x04 \x03(\v2\x12.rune.api.OwnerRefR\x06strays\"B\n" +
 	"\x0eHistoryRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"l\n" +
@@ -2108,31 +2128,32 @@ var file_pkg_api_proto_release_proto_depIdxs = []int32{
 	31, // 31: rune.api.ListReleasesResponse.status:type_name -> rune.api.Status
 	4,  // 32: rune.api.ReleaseResponse.release:type_name -> rune.api.Release
 	31, // 33: rune.api.ReleaseResponse.status:type_name -> rune.api.Status
-	4,  // 34: rune.api.HistoryResponse.revisions:type_name -> rune.api.Release
-	31, // 35: rune.api.HistoryResponse.status:type_name -> rune.api.Status
-	22, // 36: rune.api.DeleteReleaseResponse.kept_volumes:type_name -> rune.api.KeptVolume
-	31, // 37: rune.api.RevealReleaseValuesResponse.status:type_name -> rune.api.Status
-	10, // 38: rune.api.ReleaseService.Cast:input_type -> rune.api.CastRequest
-	12, // 39: rune.api.ReleaseService.Plan:input_type -> rune.api.PlanRequest
-	14, // 40: rune.api.ReleaseService.ListReleases:input_type -> rune.api.ListReleasesRequest
-	16, // 41: rune.api.ReleaseService.GetRelease:input_type -> rune.api.GetReleaseRequest
-	18, // 42: rune.api.ReleaseService.History:input_type -> rune.api.HistoryRequest
-	20, // 43: rune.api.ReleaseService.DeleteRelease:input_type -> rune.api.DeleteReleaseRequest
-	25, // 44: rune.api.ReleaseService.Rollback:input_type -> rune.api.RollbackReleaseRequest
-	23, // 45: rune.api.ReleaseService.RevealReleaseValues:input_type -> rune.api.RevealReleaseValuesRequest
-	11, // 46: rune.api.ReleaseService.Cast:output_type -> rune.api.CastResponse
-	13, // 47: rune.api.ReleaseService.Plan:output_type -> rune.api.PlanResponse
-	15, // 48: rune.api.ReleaseService.ListReleases:output_type -> rune.api.ListReleasesResponse
-	17, // 49: rune.api.ReleaseService.GetRelease:output_type -> rune.api.ReleaseResponse
-	19, // 50: rune.api.ReleaseService.History:output_type -> rune.api.HistoryResponse
-	21, // 51: rune.api.ReleaseService.DeleteRelease:output_type -> rune.api.DeleteReleaseResponse
-	17, // 52: rune.api.ReleaseService.Rollback:output_type -> rune.api.ReleaseResponse
-	24, // 53: rune.api.ReleaseService.RevealReleaseValues:output_type -> rune.api.RevealReleaseValuesResponse
-	46, // [46:54] is the sub-list for method output_type
-	38, // [38:46] is the sub-list for method input_type
-	38, // [38:38] is the sub-list for extension type_name
-	38, // [38:38] is the sub-list for extension extendee
-	0,  // [0:38] is the sub-list for field type_name
+	1,  // 34: rune.api.ReleaseResponse.strays:type_name -> rune.api.OwnerRef
+	4,  // 35: rune.api.HistoryResponse.revisions:type_name -> rune.api.Release
+	31, // 36: rune.api.HistoryResponse.status:type_name -> rune.api.Status
+	22, // 37: rune.api.DeleteReleaseResponse.kept_volumes:type_name -> rune.api.KeptVolume
+	31, // 38: rune.api.RevealReleaseValuesResponse.status:type_name -> rune.api.Status
+	10, // 39: rune.api.ReleaseService.Cast:input_type -> rune.api.CastRequest
+	12, // 40: rune.api.ReleaseService.Plan:input_type -> rune.api.PlanRequest
+	14, // 41: rune.api.ReleaseService.ListReleases:input_type -> rune.api.ListReleasesRequest
+	16, // 42: rune.api.ReleaseService.GetRelease:input_type -> rune.api.GetReleaseRequest
+	18, // 43: rune.api.ReleaseService.History:input_type -> rune.api.HistoryRequest
+	20, // 44: rune.api.ReleaseService.DeleteRelease:input_type -> rune.api.DeleteReleaseRequest
+	25, // 45: rune.api.ReleaseService.Rollback:input_type -> rune.api.RollbackReleaseRequest
+	23, // 46: rune.api.ReleaseService.RevealReleaseValues:input_type -> rune.api.RevealReleaseValuesRequest
+	11, // 47: rune.api.ReleaseService.Cast:output_type -> rune.api.CastResponse
+	13, // 48: rune.api.ReleaseService.Plan:output_type -> rune.api.PlanResponse
+	15, // 49: rune.api.ReleaseService.ListReleases:output_type -> rune.api.ListReleasesResponse
+	17, // 50: rune.api.ReleaseService.GetRelease:output_type -> rune.api.ReleaseResponse
+	19, // 51: rune.api.ReleaseService.History:output_type -> rune.api.HistoryResponse
+	21, // 52: rune.api.ReleaseService.DeleteRelease:output_type -> rune.api.DeleteReleaseResponse
+	17, // 53: rune.api.ReleaseService.Rollback:output_type -> rune.api.ReleaseResponse
+	24, // 54: rune.api.ReleaseService.RevealReleaseValues:output_type -> rune.api.RevealReleaseValuesResponse
+	47, // [47:55] is the sub-list for method output_type
+	39, // [39:47] is the sub-list for method input_type
+	39, // [39:39] is the sub-list for extension type_name
+	39, // [39:39] is the sub-list for extension extendee
+	0,  // [0:39] is the sub-list for field type_name
 }
 
 func init() { file_pkg_api_proto_release_proto_init() }

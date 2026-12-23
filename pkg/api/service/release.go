@@ -137,9 +137,19 @@ func (s *ReleaseService) GetRelease(ctx context.Context, req *generated.GetRelea
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "get release: %v", err)
 	}
-	return &generated.ReleaseResponse{
+	resp := &generated.ReleaseResponse{
 		Release: toProtoRelease(rel), Status: &generated.Status{Code: int32(codes.OK)}, CanKeepVolumes: true,
-	}, nil
+	}
+	if req.GetStrays() {
+		strays, err := s.ctl.Strays(ctx, rel)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "look for strays: %v", err)
+		}
+		for _, ref := range strays {
+			resp.Strays = append(resp.Strays, toProtoOwnerRef(ref))
+		}
+	}
+	return resp, nil
 }
 
 // History returns the revision log of a release, newest first.

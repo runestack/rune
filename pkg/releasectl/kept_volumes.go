@@ -252,7 +252,7 @@ func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Serv
 		// with the volume, which its record doesn't list then.
 		settled := rel.Status == types.ReleaseStatusDeployed || rel.Status == types.ReleaseStatusUninstalled ||
 			rel.Name == a.stamp.Release && rel.Namespace == a.stamp.Namespace // it is a's to settle
-		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Owns, refOf(v))) {
+		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Cleanup(), refOf(v))) {
 			return false, nil
 		}
 	}
@@ -290,7 +290,7 @@ func (a *applier) endKeepOf(ctx context.Context, ref types.OwnerRef, asked map[t
 // Otherwise nothing would delete them.
 func (a *applier) giveBackDropped(ctx context.Context, rel *types.Release) error {
 	var errs []error
-	for _, ref := range rel.Owns {
+	for _, ref := range rel.Cleanup() {
 		if ref.ResourceType != types.ResourceTypeService {
 			continue
 		}
