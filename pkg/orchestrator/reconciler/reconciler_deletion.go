@@ -229,6 +229,7 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 	var deleteErrs []error
 	var inUse []string
 	unbound, deleted := 0, 0
+	mayDelete := false
 	for i := range vols {
 		v := &vols[i]
 		_, claimed := instanceNames[v.BoundClaim]
@@ -273,6 +274,15 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		if !owned {
 			continue
 		}
+		if !mayDelete {
+			var err error
+			if mayDelete, err = r.beginDeletingVolumes(ctx, service); err != nil {
+				return err
+			}
+			if !mayDelete {
+				return nil
+			}
+		}
 		if err := r.store.Delete(ctx, types.ResourceTypeVolume, v.Namespace, v.Name); err != nil {
 			deleteErrs = append(deleteErrs, fmt.Errorf("delete owned volume %s: %w", v.Name, err))
 			continue
@@ -301,6 +311,27 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		return fmt.Errorf("owned volume cleanup incomplete for %s: %w", owner, errors.Join(deleteErrs...))
 	}
 	return nil
+}
+
+// beginDeletingVolumes records on the service that its volumes are being
+// deleted. It returns false if they must not be: a release rollback can lift
+// the teardown up to this write, and relies on the volumes being there.
+func (r *Reconciler) beginDeletingVolumes(ctx context.Context, service *types.Service) (bool, error) {
+	var fresh types.Service
+	ok := false
+	err := r.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
+		md := fresh.Metadata
+		ok = md != nil && md.DeletionTimestamp != nil && len(md.Finalizers) > 0 && md.Finalizers[0] == types.FinalizerTypeVolumeCleanup
+		if !ok || md.DeletingVolumes {
+			return store.ErrSkipUpdate
+		}
+		md.DeletingVolumes = true
+		return nil
+	}, store.WithOrchestrator())
+	if err != nil {
+		return false, fmt.Errorf("record that the volumes of %s/%s are being deleted: %w", service.Namespace, service.Name, err)
+	}
+	return ok, nil
 }
 
 // releaseVolumeBinding clears v's binding on the record as stored, only if
