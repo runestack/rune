@@ -59,6 +59,10 @@ type BackendOptions struct {
 	// Defaults to 5 minutes.
 	RetentionInterval time.Duration
 
+	// AwaitWrite, if set, is asked before every write. It can refuse it, or
+	// wait until there is room.
+	AwaitWrite func(ctx context.Context) error
+
 	// Logger is the structured logger to use. Defaults to the global
 	// "orderedlog" logger.
 	Logger log.Logger
@@ -257,6 +261,16 @@ func (b *BadgerBackend) Register(opType string, applier Applier, unmarshal OpUnm
 
 // Propose serializes op, applies it inside a Badger txn, persists the
 // resulting Event, and publishes it.
+// AwaitWrite returns once there is room to write, or the refusal. Callers
+// that serialize their proposals with a lock of their own call it before
+// taking that lock.
+func (b *BadgerBackend) AwaitWrite(ctx context.Context) error {
+	if b.opts.AwaitWrite == nil {
+		return nil
+	}
+	return b.opts.AwaitWrite(ctx)
+}
+
 func (b *BadgerBackend) Propose(ctx context.Context, op Op) (uint64, error) {
 	if b.closed.Load() {
 		return 0, ErrClosed
@@ -284,13 +298,17 @@ func (b *BadgerBackend) Propose(ctx context.Context, op Op) (uint64, error) {
 		return 0, err
 	}
 
+	// Before the lock: a proposal that waits must not hold up the others.
+	if err := b.AwaitWrite(ctx); err != nil {
+		return 0, err
+	}
+
 	b.proposeMu.Lock()
 	defer b.proposeMu.Unlock()
 
 	if b.closed.Load() {
 		return 0, ErrClosed
 	}
-
 	nextSeq := b.lastSeq.Load() + 1
 
 	var (
