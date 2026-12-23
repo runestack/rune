@@ -343,9 +343,9 @@ require_runed_up() {
 # changed stays as it is; systemd adds its groups to the unit's.
 ensure_disk_group() {
   local user groups
-  user=$(systemctl show -p User --value runed 2>/dev/null)
+  user=$(systemctl show -p User runed 2>/dev/null | cut -d= -f2)
   case "$user" in "" | root) return 0 ;; esac
-  groups=$(systemctl show -p SupplementaryGroups --value runed 2>/dev/null)
+  groups=$(systemctl show -p SupplementaryGroups runed 2>/dev/null | cut -d= -f2)
   case " $groups " in *" disk "*) return 0 ;; esac
   getent group disk >/dev/null || return 0
   mkdir -p /etc/systemd/system/runed.service.d

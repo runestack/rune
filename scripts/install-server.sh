@@ -513,9 +513,9 @@ require_runed_up() {
 # changed stays as it is; systemd adds its groups to the unit's.
 ensure_disk_group() {
   local user groups
-  user=$(systemctl show -p User --value runed 2>/dev/null)
+  user=$(systemctl show -p User runed 2>/dev/null | cut -d= -f2)
   case "$user" in "" | root) return 0 ;; esac
-  groups=$(systemctl show -p SupplementaryGroups --value runed 2>/dev/null)
+  groups=$(systemctl show -p SupplementaryGroups runed 2>/dev/null | cut -d= -f2)
   case " $groups " in *" disk "*) return 0 ;; esac
   getent group disk >/dev/null || return 0
   mkdir -p /etc/systemd/system/runed.service.d
@@ -596,9 +596,12 @@ warn_if_no_vips() {
 
 # ours_without_caps: the unit is, byte for byte, one an installer wrote before
 # it granted capabilities. runed can't run under those, so they are replaced;
-# one that someone edited, or changed with a drop-in, is not.
+# one that someone edited, or changed with a drop-in, is not. The disk group's
+# drop-in is the scripts' own, and the new unit has the group too.
 ours_without_caps() {
-  [ -z "$(systemctl show -p DropInPaths runed | cut -d= -f2)" ] || return 1
+  local dropins
+  dropins=$(systemctl show -p DropInPaths runed | cut -d= -f2 | sed 's#/etc/systemd/system/runed.service.d/disk.conf##')
+  [ -z "${dropins// /}" ] || return 1
   case "$(sha256sum "$1" | cut -c 1-12)" in
     410380b78b02) ;; # from install.sh
     c040e05fa768) ;; # from install-server.sh

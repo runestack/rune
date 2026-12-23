@@ -276,9 +276,12 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 UNIT
 cp "$work/old.service" /etc/systemd/system/runed.service
+mkdir -p /etc/systemd/system/runed.service.d # as upgrade-server.sh leaves it
+printf '[Service]\nSupplementaryGroups=disk\n' > /etc/systemd/system/runed.service.d/disk.conf; systemctl daemon-reload
 run install.sh
 check "exits zero" test "$rc" -eq 0
 check "runed can create service VIPs" has_net_admin
+rm -r /etc/systemd/system/runed.service.d; systemctl daemon-reload
 
 echo "--- install-server.sh keeps that old unit if a drop-in made it work"
 cp "$work/old.service" /etc/systemd/system/runed.service; mkdir -p /etc/systemd/system/runed.service.d
@@ -522,7 +525,7 @@ cp "$bins/dovolume.test" "$work/" && chmod 0755 "$work" "$work/dovolume.test"
 mkdir -p "$work/mnt" && chown rune:rune "$work/mnt"
 truncate -s 64M "$work/disk.img"; disk=$(losetup -f --show "$work/disk.img")
 chown root:disk "$disk"; chmod 0660 "$disk"
-check "without the disk group it can't" not mounts_disk docker
+check "without the disk group it can't open the disk" eval 'not mounts_disk docker && said "Permission denied"'
 check "with the unit's groups it can" mounts_disk "$(systemctl show -p SupplementaryGroups --value runed)"
 losetup -d "$disk"
 
