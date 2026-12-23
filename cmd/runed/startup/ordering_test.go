@@ -99,7 +99,9 @@ func TestNodeWiring_IsCompleteBeforeTheAgentStarts(t *testing.T) {
 
 // Start order. Containers are already being created when the agent starts, so
 // DNS must not wait behind the volumes, which are mounted one after another.
-// Ingress reads the dataplane's cache.
+// Ingress reads the dataplane's cache. It also stops first, so its requests
+// still waiting for an answer finish before the dataplane cuts idle
+// connections.
 func TestSubsystemOrder(t *testing.T) {
 	var got []string
 	for _, register := range subsystems {

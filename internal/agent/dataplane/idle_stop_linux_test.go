@@ -1,0 +1,124 @@
+//go:build linux
+
+package dataplane
+
+import (
+	"net"
+	"testing"
+	"time"
+)
+
+func shortIdleAtStop(t *testing.T, d time.Duration) {
+	old := idleAtStop
+	idleAtStop = d
+	t.Cleanup(func() { idleAtStop = old })
+}
+
+// keepTalking sends a byte and reads it back every few milliseconds until
+// stop closes, and reports the first failure.
+func keepTalking(conn net.Conn, stop <-chan struct{}) <-chan error {
+	failed := make(chan error, 1)
+	go func() {
+		defer close(failed)
+		buf := make([]byte, 1)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := conn.Write(buf); err != nil {
+				failed <- err
+				return
+			}
+			if _, err := conn.Read(buf); err != nil {
+				failed <- err
+				return
+			}
+		}
+	}()
+	return failed
+}
+
+// A connection kept idle in a pool must not hold up the stop; one carrying
+// data gets the whole drain.
+func TestStop_ClosesIdleConnectionsOnly(t *testing.T) {
+	shortIdleAtStop(t, 300*time.Millisecond)
+	dp, host, idle := startWithOpenConnection(t)
+	busy := dialPort(t, dp.proxy.Snapshot()[0].Port)
+	ping(t, busy)
+	quiet := make(chan struct{})
+	failed := keepTalking(busy, quiet)
+
+	stopped := stopWithin(dp, 10*time.Second)
+	wantReset(t, "idle", idle)
+	time.Sleep(3 * idleAtStop)
+	close(quiet)
+	if err := <-failed; err != nil {
+		t.Fatalf("the busy connection was cut: %v", err)
+	}
+	select {
+	case <-stopped:
+		t.Fatal("stopped while a connection was carrying data")
+	default:
+	}
+	_ = busy.Close()
+	wantStopped(t, stopped, host)
+}
+
+// A download carries data one way only, and its client may stop reading for a
+// while. Both keep the whole drain.
+func TestStop_KeepsDownloads(t *testing.T) {
+	for name, slowReader := range map[string]bool{"the client sends nothing": false, "the client stopped reading": true} {
+		t.Run(name, func(t *testing.T) {
+			shortIdleAtStop(t, 300*time.Millisecond)
+			target, upstreams := startUpstream(t)
+			dp, svc := startDraining(t, target, 10*time.Second)
+			client := dialPort(t, svc.Ports[0].Port)
+			if slowReader {
+				_ = client.(*net.TCPConn).SetReadBuffer(4096)
+			}
+			up := <-upstreams
+			go func() {
+				for {
+					if _, err := up.Write(make([]byte, 1024)); err != nil {
+						return
+					}
+					if !slowReader {
+						time.Sleep(20 * time.Millisecond)
+					}
+				}
+			}()
+			time.Sleep(3 * idleAtStop) // the client sends nothing all along
+			stopped := stopWithin(dp, 10*time.Second)
+			time.Sleep(3 * idleAtStop)
+			select {
+			case <-stopped:
+				t.Fatal("stopped in the middle of a download")
+			default:
+			}
+			if !slowReader {
+				_ = client.SetReadDeadline(time.Now().Add(time.Second))
+				if _, err := client.Read(make([]byte, 1024)); err != nil {
+					t.Fatalf("the download was cut: %v", err)
+				}
+			}
+			_ = client.Close()
+			_ = up.Close()
+			<-stopped
+		})
+	}
+}
+
+// Removing a service waits for its idle connections as before: they may
+// still be used.
+func TestDrain_KeepsIdleConnections(t *testing.T) {
+	shortIdleAtStop(t, 100*time.Millisecond)
+	dp, svc := startDraining(t, startEcho(t).Port, 5*time.Second)
+	conn := dialPort(t, svc.Ports[0].Port)
+	ping(t, conn)
+	dp.UnregisterService(svc.ID)
+	time.Sleep(5 * idleAtStop)
+	ping(t, conn)
+}

@@ -59,6 +59,10 @@ type ProxyManager struct {
 	cut    context.Context // parent of each listener's cut
 	cutAll context.CancelFunc
 
+	// stopping is cancelled when runed stops.
+	stopping  context.Context
+	beginStop context.CancelFunc
+
 	handoffs handoffs
 }
 
@@ -74,6 +78,7 @@ func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges
 		services:  make(map[string]*types.Service),
 	}
 	pm.cut, pm.cutAll = context.WithCancel(context.Background())
+	pm.stopping, pm.beginStop = context.WithCancel(context.Background())
 	return pm
 }
 
@@ -202,6 +207,7 @@ func (pm *ProxyManager) Shutdown(ctx context.Context) {
 	all := pm.listeners
 	pm.listeners = map[listenerKey]*listener{}
 	pm.mu.Unlock()
+	pm.beginStop()
 
 	deadline := pm.cfg.DrainTimeout
 	if d, ok := ctx.Deadline(); ok {
@@ -300,6 +306,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		stop:        make(chan struct{}),
 	}
 	l.cut, l.cutOpen = context.WithCancel(pm.cut)
+	l.stopping = pm.stopping
 	l.dial.Store(dialSpecOf(svc, p))
 	if proto == "udp" {
 		pc, err := net.ListenPacket("udp", addr)
@@ -401,6 +408,8 @@ type listener struct {
 	// still open.
 	cut     context.Context
 	cutOpen context.CancelFunc
+
+	stopping context.Context // runed is stopping
 
 	active int64 // active connections (atomic)
 	// wg counts the accept loop too, so shutdown can't miss a connection it
@@ -548,9 +557,36 @@ func (l *listener) handleTCP(client net.Conn) {
 	defer upstream.Close()
 	stopCut := context.AfterFunc(l.cut, func() { reset(client, upstream) })
 	defer stopCut()
+	ended := make(chan struct{})
+	defer close(ended)
+	stopIdle := context.AfterFunc(l.stopping, func() { closeWhenIdle(ended, client, upstream) })
+	defer stopIdle()
 
 	l.metrics.incTotal(l.service, "tcp", "ok")
 	pipe(l.cut, client, upstream)
+}
+
+// idleAtStop is how long a connection may carry nothing once runed stops. An
+// idle connection, such as one kept in a pool, would otherwise hold up the
+// stop for the whole drain, and every service is unreachable meanwhile. A
+// request waiting this long for its answer is cut too.
+var idleAtStop = 2 * time.Second
+
+// closeWhenIdle resets a and b once neither has carried data for idleAtStop.
+func closeWhenIdle(ended <-chan struct{}, a, b net.Conn) {
+	tick := time.NewTicker(idleAtStop / 8)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ended:
+			return
+		case <-tick.C:
+		}
+		if idleFor(a) >= idleAtStop && idleFor(b) >= idleAtStop {
+			reset(a, b)
+			return
+		}
+	}
 }
 
 // deniedBy names the service whose policy produced res — the source
