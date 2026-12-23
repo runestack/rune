@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 
+	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
@@ -26,6 +27,30 @@ func SeedBuiltinNamespaces(ctx context.Context, st store.Store) error {
 		}
 	}
 	return nil
+}
+
+// WarnLegacyAllScopedPolicies logs a warning for each policy that still has a
+// rule scoped to the literal namespace "all". Such a grant now matches nothing
+// — the store reads "all" as every namespace, and an every-namespace request is
+// authorized only by a server-wide "*"/"" rule — so it is inert until rewritten
+// as "*" (every namespace) or a real namespace name. New policies with an "all"
+// scope are refused at write time; this catches ones stored before that.
+func WarnLegacyAllScopedPolicies(ctx context.Context, st store.Store, logger log.Logger) {
+	pr := repos.NewPolicyRepo(st)
+	policies, err := pr.List(ctx)
+	if err != nil {
+		logger.Warn("Could not scan policies for \"all\"-scoped rules", log.Err(err))
+		return
+	}
+	for i := range policies {
+		for _, rule := range policies[i].Rules {
+			if rule.Namespace == "all" {
+				logger.Warn("Policy has a rule scoped to namespace \"all\", which no longer grants anything; rewrite it as \"*\" for every namespace, or a real namespace name",
+					log.Str("policy", policies[i].Name))
+				break
+			}
+		}
+	}
 }
 
 // SeedBuiltinPolicies ensures the built-in policies exist (idempotent).

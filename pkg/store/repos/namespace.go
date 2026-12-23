@@ -139,9 +139,12 @@ func (r *NamespaceRepo) validateNamespaceName(name string) error {
 	return utils.ValidateDNS1123Name(name)
 }
 
-// isReservedNamespace checks if the namespace name is reserved
+// isReservedNamespace checks if the namespace name is reserved. "all" and "*"
+// are reserved because the store reads them as "every namespace"
+// (store.IsAllNamespaces): a real namespace by either name could never be
+// addressed on its own, and a grant scoped to it would span the whole store.
 func (r *NamespaceRepo) isReservedNamespace(name string) bool {
-	reserved := []string{"system", "default"}
+	reserved := []string{"system", "default", "all", "*"}
 	for _, reservedName := range reserved {
 		if name == reservedName {
 			return true

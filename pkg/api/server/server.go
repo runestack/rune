@@ -167,6 +167,10 @@ func (s *APIServer) Prepare() error {
 		return err
 	}
 
+	// Warn about any pre-existing policy still scoped to the literal namespace
+	// "all", which no longer grants anything.
+	WarnLegacyAllScopedPolicies(context.Background(), s.store, s.logger)
+
 	// Initialize the runner manager
 	if err := s.runnerManager.Initialize(); err != nil {
 		s.logger.Warn("Error initializing runners", log.Err(err))
