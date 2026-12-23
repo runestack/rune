@@ -22,7 +22,7 @@ func (d *managedDriver) Usage(ctx context.Context, opctx driver.OpContext, handl
 	}
 	used, err := duDir(ctx, dir)
 	if uid, ok := foreignOwner(err); ok {
-		err = fmt.Errorf("runed may not read all files of volume %s, as they belong to another user (uid %d): %w", volumeName(opctx, dir), uid, err)
+		err = fmt.Errorf("runed can't read all files of volume %s, as they belong to another user (uid %d): %w", volumeName(opctx, dir), uid, err)
 	}
 	return used, 0, err
 }
@@ -40,7 +40,7 @@ func (d *hostDriver) Usage(ctx context.Context, opctx driver.OpContext, handle d
 	}
 	used, err := duDir(ctx, dir)
 	if uid, ok := foreignOwner(err); ok {
-		err = fmt.Errorf("runed may not read all files of volume %s, as they belong to another user (uid %d): %w", volumeName(opctx, dir), uid, err)
+		err = fmt.Errorf("runed can't read all files of volume %s, as they belong to another user (uid %d): %w", volumeName(opctx, dir), uid, err)
 	}
 	return used, 0, err
 }

@@ -7,6 +7,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/runestack/rune/pkg/storage/driver"
 )
 
 // runedUID is replaced in tests, which can't change the owner of a file.
@@ -29,24 +31,31 @@ func foreignOwner(err error) (uid int, ok bool) {
 	return uid, ok && uid != runedUID()
 }
 
-// snapshotError says what to do if runed may not read the volume's files.
+// snapshotError says what to do if runed can't read the volume's files.
 func snapshotError(volume string, err error) error {
 	uid, ok := foreignOwner(err)
 	if !ok {
 		return err
 	}
-	return fmt.Errorf("runed may not read all files of volume %s, as they belong to another user (uid %d). "+
+	return fmt.Errorf("runed can't read all files of volume %s, as they belong to another user (uid %d). "+
 		"Back up a database with its own dump instead, such as pg_dump. See %s: %w", volume, uid, snapshotDocs, err)
 }
 
-// deleteError says that dir still has the volume's files.
-func deleteError(volume, dir string, err error) error {
-	why := ""
+// deleteError says that dir still has the volume's files. A new volume with the
+// same name uses the same directory, so deleting it by hand is only safe while
+// there is none.
+func deleteError(opctx driver.OpContext, dir string, err error) error {
+	why, there := "", "there is a volume with this name"
 	if uid, ok := foreignOwner(err); ok {
-		why = fmt.Sprintf(" runed may not delete them, as they belong to another user (uid %d).", uid)
+		why = fmt.Sprintf(" runed can't delete them, as they belong to another user (uid %d).", uid)
+	}
+	if v := opctx.Volume; v != nil {
+		there = fmt.Sprintf("`rune get volume %s -n %s` finds a volume", v.Name, v.Namespace)
 	}
 	return fmt.Errorf("files of the deleted volume %s are still in %s.%s "+
-		"Delete them yourself, or a new volume with this name will have them: %w", volume, dir, why, err)
+		"If %s, leave the directory alone: that volume uses it now. "+
+		"Otherwise delete it yourself, or a new volume with this name will have the files: %w",
+		volumeName(opctx, dir), dir, why, there, err)
 }
 
 // owners collects who the files of a volume belong to.

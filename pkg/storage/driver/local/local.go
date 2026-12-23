@@ -230,7 +230,7 @@ func (d *managedDriver) Delete(ctx context.Context, opctx driver.OpContext, hand
 		return fmt.Errorf("local: refusing to delete: %w", err)
 	}
 	if err := os.RemoveAll(abs); err != nil {
-		return fmt.Errorf("local: %w", deleteError(volumeName(opctx, abs), abs, err))
+		return fmt.Errorf("local: %w", deleteError(opctx, abs, err))
 	}
 	if opctx.Volume != nil {
 		_ = os.RemoveAll(filepath.Join(filepath.Dir(abs), restoresDir, filepath.Base(abs)))

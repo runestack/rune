@@ -60,7 +60,7 @@ func TestForeignFiles_CannotBeRead(t *testing.T) {
 	require.ErrorContains(t, err, "another user")
 	require.Zero(t, used)
 	err = d.Delete(ctx, opctx, handle)
-	for _, want := range []string{"volume shop/pg are still in " + string(handle), "another user", "a new volume with this name"} {
+	for _, want := range []string{"volume shop/pg are still in " + string(handle), "another user", "If `rune get volume pg -n shop` finds a volume, leave the directory alone", "a new volume with this name"} {
 		require.ErrorContains(t, err, want)
 	}
 
@@ -124,4 +124,17 @@ func TestUsage_SkipsLostAndFound(t *testing.T) {
 	used, err := duDir(context.Background(), string(handle))
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), used)
+}
+
+func TestOwners_OfASingleFile(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can change the owner")
+	}
+	src := t.TempDir()
+	file := filepath.Join(src, "sub", "file")
+	mustWrite(t, file, 1)
+	require.NoError(t, os.Chown(file, 70, 70))
+	from, err := copyTree(src, filepath.Join(t.TempDir(), "copy"))
+	require.NoError(t, err)
+	require.Equal(t, owners{0: true, 70: true}, from)
 }

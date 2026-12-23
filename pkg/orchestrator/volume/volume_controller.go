@@ -753,7 +753,8 @@ func (c *volumeController) reclaim(ctx context.Context, vol *types.Volume) error
 	if err := d.Delete(ctx, opctx, driver.VolumeHandle(vol.Handle)); err != nil {
 		// The volume has no record any more that could say so.
 		c.emit(types.EventLevelError, vol, "StorageLeftBehind",
-			"the volume is deleted, but its storage is still there: "+vol.Handle+". runed's log says why")
+			"the volume is deleted, but its storage is still there: "+vol.Handle+". runed's log says why. "+
+				"Don't delete it by hand if there is a volume with this name again, which may use it")
 		return fmt.Errorf("reclaim: driver Delete: %w", err)
 	}
 	c.logger.Info("Reclaimed volume",
