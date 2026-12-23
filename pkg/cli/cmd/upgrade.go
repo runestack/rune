@@ -207,16 +207,13 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, 
 // checkDecided finds out whether a server that already answers as the target is
 // there to stay.
 func (p *upgradePlan) checkDecided(api *client.Client) error {
-	if !reportsOutcome(p.target) {
-		// Such a server records no upgrades: whether it is ready is all there is.
-		p.undecided = p.server.Ready != nil && !p.server.GetReady()
-		if p.undecided {
-			p.since, _ = eventSeqBaseline(api)
-		}
-		return nil
-	}
 	events, err := nodeEvents(api)
 	if err != nil {
+		if code := status.Code(err); !reportsOutcome(p.target) && (code == codes.Unimplemented || code == codes.NotFound) {
+			// Too old to name its node, and no host watches such a release.
+			p.undecided = p.server.Ready != nil && !p.server.GetReady()
+			return nil
+		}
 		return cantTellError{target: p.target, why: whyNoEvents(err)}
 	}
 	staged, age := unfinishedUpgrade(events)
@@ -316,7 +313,7 @@ func executeUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client
 	skipped := ""
 	switch {
 	case plan.serverUnknown != nil:
-		fmt.Printf("  server: %v\n", plan.serverUnknown)
+		fmt.Printf("  server: answers as %s, but whether the host keeps it can't be told\n", plan.target)
 	case plan.undecided:
 		fmt.Printf("  server: answers as %s, but that isn't final yet; waiting\n", plan.target)
 		if err := watchServerUpgrade(ctx, api, "", plan.target, plan.since); err != nil {
@@ -354,7 +351,7 @@ func (p *upgradePlan) lastWord(skipped string) error {
 	var unknown cantTellError
 	if errors.As(p.serverUnknown, &unknown) {
 		// Not zero, so a script doesn't take the server as done.
-		return fmt.Errorf("the CLI is on %s now; whether the host keeps it on the server can't be told: %s", p.target, unknown.why)
+		return fmt.Errorf("the CLI is on %s now. The server is on it too, but its upgrade can still be rolled back: %s", p.target, unknown.why)
 	}
 	if skipped != "" {
 		// Not a failure: nothing here is for this user to fix.
@@ -406,7 +403,7 @@ func upgradeServer(ctx context.Context, api *client.Client, server *generated.Ge
 	switch status.Code(err) {
 	case codes.OK:
 	case codes.PermissionDenied:
-		return "this token can't read the server's events, which tell whether the host keeps an upgrade", nil
+		return "this token can't read the server's events, which tell whether the host keeps an upgrade; an admin token can", nil
 	case codes.Unimplemented, codes.Unauthenticated:
 		return classifyStageError(err, target)
 	default:

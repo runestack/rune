@@ -113,7 +113,7 @@ type fakeServer struct {
 	events         []*generated.Event // instead of event
 	noEvents       bool               // ListEvents fails
 	noAfterSeq     bool               // an older server: the newest events, no LastSeq
-	noNode         bool               // describing the node fails
+	noNode         codes.Code         // describing the node fails so
 	noNodeID       bool               // the node is described without its ID
 	noNodeEvents   codes.Code         // listing the node's events fails so
 	noLatest       codes.Code         // listing the newest events fails so
@@ -123,7 +123,10 @@ type fakeServer struct {
 const fakeNode = "node-1"
 
 func (f *fakeServer) Describe(_ context.Context, req *generated.DescribeRequest) (*generated.DescribeResponse, error) {
-	if f.noNode || req.GetKind() != "node" || req.GetName() != "local" {
+	if f.noNode != codes.OK {
+		return nil, status.Error(f.noNode, "no node")
+	}
+	if req.GetKind() != "node" || req.GetName() != "local" {
 		return nil, status.Error(codes.NotFound, "no such node")
 	}
 	id := []*generated.DescribeKV{{Key: "ID", Value: fakeNode}, {Key: "Address", Value: "10.0.0.1"}}
@@ -468,7 +471,7 @@ func TestUpgrade_JoinFindsTheStaging(t *testing.T) {
 	}
 
 	again := "try again in a few minutes"
-	cantTell(t, "the node can't be named", []*generated.Event{joinStaging(7)}, fakeServer{noNode: true}, again)
+	cantTell(t, "the node can't be named", []*generated.Event{joinStaging(7)}, fakeServer{noNode: codes.Unavailable}, again)
 	cantTell(t, "the node has no ID", []*generated.Event{joinStaging(7)}, fakeServer{noNodeID: true}, "can't list its node's events")
 	cantTell(t, "the node's events can't be read", []*generated.Event{joinStaging(7)}, fakeServer{noNodeEvents: codes.Unavailable}, again)
 	cantTell(t, "the token may not read events", []*generated.Event{joinStaging(7)}, fakeServer{noNodeEvents: codes.PermissionDenied}, "an admin token can")
@@ -480,27 +483,50 @@ func TestUpgrade_JoinFindsTheStaging(t *testing.T) {
 	}
 }
 
-// A release up to the last that records no upgrades is judged by whether it is
-// ready, without its events; the next one by them.
+// A silent release is joined like any other while the host watches it, and
+// only one too old to name its node goes by readiness alone.
 func TestCheckDecided_SilentReleases(t *testing.T) {
-	yes, no := true, false
-	api, _ := (&fakeServer{noNode: true, noEvents: true}).start(t)
+	staged := func(target string) []*generated.Event {
+		return []*generated.Event{{Seq: 7, Reason: "UpgradeStaged", LastSeen: joinAt(time.Minute),
+			Message: "Server upgrade to " + target + " staged by admin; applying now (the server will restart)"}}
+	}
 	for _, c := range []struct {
-		target    string
-		ready     *bool
-		undecided bool
-		cantTell  bool
+		name, target string
+		f            fakeServer
+		undecided    bool
+		cantTell     bool
 	}{
-		{lastSilentRelease, &yes, false, false},
-		{lastSilentRelease, &no, true, false},
-		{"v0.0.1-dev.146", nil, false, false},
-		{"v0.0.1-dev.154", &yes, false, true},
+		{"just downgraded to the last silent", lastSilentRelease, fakeServer{events: staged(lastSilentRelease)}, true, false},
+		{"just upgraded to the first reporting", "v0.0.1-dev.154", fakeServer{events: staged("v0.0.1-dev.154")}, true, false},
+		{"the last silent, calm", lastSilentRelease, fakeServer{events: []*generated.Event{}}, false, false},
+		{"too old to name its node", "v0.0.1-dev.146", fakeServer{noNode: codes.Unimplemented}, false, false},
+		{"the last silent, without the node", lastSilentRelease, fakeServer{noNode: codes.NotFound}, false, false},
+		{"the last silent, events unreadable", lastSilentRelease, fakeServer{noNodeEvents: codes.Unavailable}, false, true},
+		{"the first reporting, too old to name its node", "v0.0.1-dev.154", fakeServer{noNode: codes.Unimplemented}, false, true},
 	} {
-		p := upgradePlan{target: c.target, server: &generated.GetServerVersionResponse{Version: c.target, Ready: c.ready}}
+		api, _ := c.f.start(t)
+		p := upgradePlan{target: c.target, server: &generated.GetServerVersionResponse{Version: c.target}}
 		err := p.checkDecided(api)
 		var unknown cantTellError
 		if p.undecided != c.undecided || errors.As(err, &unknown) != c.cantTell || (err != nil && !c.cantTell) {
-			t.Errorf("%s: undecided %v, %v", c.target, p.undecided, err)
+			t.Errorf("%s: undecided %v, %v", c.name, p.undecided, err)
+		}
+	}
+	// A joined downgrade to it ends once it stayed up, as it reports nothing.
+	yes := true
+	server := &fakeServer{version: lastSilentRelease, ready: &yes, events: staged(lastSilentRelease)}
+	api, _ := server.start(t)
+	p := upgradePlan{target: lastSilentRelease, server: &generated.GetServerVersionResponse{Version: lastSilentRelease}}
+	if err := p.checkDecided(api); err != nil || !p.undecided {
+		t.Fatalf("not joined: %v %v", p.undecided, err)
+	}
+	for _, c := range []struct {
+		up   time.Duration
+		done bool
+	}{{time.Minute, false}, {upgradeSettled + time.Second, true}} {
+		w := serverWatch{api: api, from: "", target: lastSilentRelease, version: lastSilentRelease, since: p.since, goodSince: time.Now().Add(-c.up), cameUp: true}
+		if done, err := w.poll(t.Context(), true); done != c.done || err != nil {
+			t.Fatalf("up for %s: %v %v", c.up, done, err)
 		}
 	}
 }
@@ -536,7 +562,7 @@ func TestUpgradeServer_EventsUnreadable(t *testing.T) {
 		skipped, hard string
 	}{
 		{codes.Unavailable, "", "nothing was staged. Try again"},
-		{codes.PermissionDenied, "can't read the server's events", ""},
+		{codes.PermissionDenied, "an admin token can", ""},
 		{codes.Unimplemented, "", "too old to upgrade itself"},
 	} {
 		api, _ := (&fakeServer{noLatest: c.code}).start(t)
