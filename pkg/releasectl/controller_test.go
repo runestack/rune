@@ -369,3 +369,88 @@ func TestCast_NonAtomic_LeavesPartialState(t *testing.T) {
 		t.Errorf("secret should remain without --atomic: %v", err)
 	}
 }
+
+// A failed atomic cast must always be able to roll back — even when a service in
+// the release carries a networkPolicy that today's validation would refuse on a
+// fresh cast. The rollback restores the stored objects on the server; it does
+// not re-read or re-validate a castfile, so stricter rules cannot strand an
+// operator mid-upgrade. Payload validation runs only at the API boundary
+// (ValidatePayloads), which is not on this path.
+func TestCast_Atomic_RollbackRestoresStoredStateDespiteStricterRules(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+
+	sref := svcRef("default", "web")
+	scrref := secretRef("default", "creds")
+
+	// A peer mixing cidr with an identity selector — refused today. Assert the
+	// precondition so this test fails loudly if that rule is ever relaxed.
+	badNP := &types.ServiceNetworkPolicy{
+		Egress: []types.EgressRule{{To: []types.NetworkPolicyPeer{{Service: "db", CIDR: "10.0.0.0/8"}}}},
+	}
+	if err := badNP.Validate(); err == nil {
+		t.Fatal("precondition: this networkPolicy should fail Validate()")
+	}
+	webPayload := map[string]*types.Service{
+		sref.Key(): {Name: "web", Namespace: "default", NetworkPolicy: badNP},
+	}
+
+	// Revision 1: web (with the now-invalid NP) and a secret. The controller
+	// applies typed payloads without running ValidatePayloads, so revision 1 is
+	// stored just as an older build would have stored it.
+	v1 := Payloads{
+		Services: webPayload,
+		Secrets: map[string]*types.Secret{
+			scrref.Key(): {Name: "creds", Namespace: "default", Type: "static",
+				Data: map[string]string{"password": "v1-value"}},
+		},
+	}
+	if _, _, err := c.Cast(ctx, release.ReleaseSpec{
+		Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}},
+	}, v1); err != nil {
+		t.Fatalf("cast v1: %v", err)
+	}
+
+	// Revision 2 (atomic): update the secret and keep web, then fail on a second
+	// service whose payload is missing. The secret update lands first (secrets
+	// apply before services), then the missing service fails → atomic rollback.
+	goneRef := svcRef("default", "gone")
+	v2 := Payloads{
+		Services: webPayload,
+		Secrets: map[string]*types.Secret{
+			scrref.Key(): {Name: "creds", Namespace: "default", Type: "static",
+				Data: map[string]string{"password": "v2-value"}},
+		},
+	}
+	rel, _, err := c.Cast(ctx, release.ReleaseSpec{
+		Name: "app", Namespace: "default", Atomic: true,
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}, {Ref: goneRef}},
+	}, v2)
+	if err == nil {
+		t.Fatal("expected cast v2 to fail (missing service payload)")
+	}
+	if rel == nil || rel.Status != types.ReleaseStatusFailed {
+		t.Fatalf("want failed release record, got %+v", rel)
+	}
+
+	// The secret is back at revision 1 — the rollback restored stored state.
+	got, err := c.secrets.Get(ctx, "default", "creds")
+	if err != nil {
+		t.Fatalf("secret should exist after rollback: %v", err)
+	}
+	if got.Data["password"] != "v1-value" {
+		t.Errorf("secret: want restored %q, got %q", "v1-value", got.Data["password"])
+	}
+
+	// web and its invalid-by-new-rules networkPolicy survive intact: restoring
+	// stored state never put the spec back through validation.
+	web, err := c.orch.GetService(ctx, "default", "web")
+	if err != nil {
+		t.Fatalf("web should still exist after rollback: %v", err)
+	}
+	if web.NetworkPolicy == nil || len(web.NetworkPolicy.Egress) != 1 ||
+		web.NetworkPolicy.Egress[0].To[0].CIDR == "" {
+		t.Errorf("web lost its stored networkPolicy through rollback: %+v", web.NetworkPolicy)
+	}
+}

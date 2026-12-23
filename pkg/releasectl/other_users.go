@@ -147,7 +147,7 @@ func (a *applier) keepIfNeeded(ctx context.Context, ref types.OwnerRef) (bool, e
 	if user == "" {
 		return false, nil
 	}
-	if v, err = a.c.volumes.Keep(ctx, ref.Namespace, ref.Name, true); err != nil {
+	if v, err = a.c.volumes.KeepNeeded(ctx, ref.Namespace, ref.Name); err != nil {
 		return false, err
 	}
 	a.spared = append(a.spared, v)

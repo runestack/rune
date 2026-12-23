@@ -93,7 +93,7 @@ examples/rune-demo-app/
 # Build and deploy
 cd examples/rune-demo-app
 docker build -t rune-demo-app:latest .
-rune cast service.yaml
+rune cast service.yaml -n demo --create-namespace
 
 # Run automated tests
 ./test-demo.sh

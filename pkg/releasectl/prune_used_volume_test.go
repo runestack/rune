@@ -347,6 +347,7 @@ func TestCast_KeepsAVolumeThatIsNeededMeanwhile(t *testing.T) {
 	require.Nil(t, f.volume("unused"))
 	require.Equal(t, []string{"shared"}, f.marked("shared"))
 	require.True(t, f.volume("shared").Kept.Leftover)
+	require.Contains(t, f.volume("shared").Kept.Why(), "as another service needed it")
 	require.Contains(t, notesOf(plan, volRef("shared")), "service default/web needs it")
 }
 

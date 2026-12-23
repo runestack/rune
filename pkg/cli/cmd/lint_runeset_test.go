@@ -90,6 +90,34 @@ func TestLintRuneset_ReportsEveryCast(t *testing.T) {
 	require.Empty(t, got["casts/nullvalue.yml"])
 }
 
+func TestLintRuneset_Duplicates(t *testing.T) {
+	configmap := func(name, namespace string) string {
+		return "configmap:\n  name: " + name + "\n  namespace: " + namespace + "\n  data: {a: b}\n"
+	}
+	dir := t.TempDir()
+	files := writeTree(t, dir, map[string]string{
+		"runeset.yaml":     "name: app\nversion: 1.0.0\nnamespace: prod\n",
+		"casts/a.yaml":     "configmap:\n  name: c\n  data: {a: b}\n",
+		"casts/b.yaml":     configmap("c", "staging"),
+		"casts/c.yaml":     configmap("c", "prod"),
+		"casts/d.yaml":     configmap("d", "prod"),
+		"casts/e.yaml":     configmap("e", "prod") + "---\n" + configmap("e", "prod"),
+		"casts/other.yaml": "secret:\n  name: c\n  data: {a: b}\n",
+	})
+	// Twice, as the second run must not remember the first.
+	for range 2 {
+		got := lintAll(t, dir, files, &castOptions{})
+		for cast, errs := range got {
+			if cast != "casts/c.yaml" && cast != "casts/e.yaml" {
+				require.Empty(t, errs, cast)
+			}
+		}
+		require.Len(t, got["casts/c.yaml"], 1)
+		require.Contains(t, got["casts/c.yaml"][0], "configmap c is there twice in namespace prod")
+		require.Len(t, got["casts/e.yaml"], 1)
+	}
+}
+
 func TestLintRuneset_CantBeRendered(t *testing.T) {
 	for name, tc := range map[string]struct {
 		tree map[string]string

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -157,11 +158,16 @@ type Subsystem struct {
 	// evaluation needs: how egress rules address the service, and the
 	// names its spec gives each port.
 	svcMeta map[string]serviceMeta
-	// policyByName indexes compiled policies by namespace/name so the
-	// egress path can find the *source* service's policy from a
-	// LocalInstances identity, which carries name+namespace only.
-	policyByName   map[types.NamespacedName]*policy.Compiled
+	// serviceByName maps a namespace/name to the ID of the service that
+	// holds it, so the egress path can find the *source* service's policy
+	// from a LocalInstances identity, which carries name+namespace only.
+	serviceByName map[types.NamespacedName]string
+	// retired holds the deleted services whose policy still covers their
+	// running instances. The value is whether the orchestrator has finished
+	// its instance cleanup.
+	retired        map[string]bool
 	localInstances *policy.LocalInstancesTable
+	outside        func(src net.IP) (bool, error) // see nodeNetworks
 
 	mu      sync.Mutex
 	started bool
@@ -223,10 +229,12 @@ func New(cfg Config) (*Subsystem, error) {
 		readyCh:        make(chan struct{}),
 		policies:       make(map[string]*policy.Compiled),
 		svcMeta:        make(map[string]serviceMeta),
-		policyByName:   make(map[types.NamespacedName]*policy.Compiled),
+		serviceByName:  make(map[types.NamespacedName]string),
+		retired:        make(map[string]bool),
 		localInstances: policy.NewLocalInstancesTable(nodeID),
-		vipHost:        newLocalVIPHost(),
+		vipHost:        newLocalVIPHost(cfg.ServiceRange),
 		svcRegistered:  make(map[string]string),
+		outside:        newNodeNetworks().outside,
 	}
 	s.proxy = newProxyManager(cfg, cache, m, gauges, s.fresh, s.evaluatePolicy)
 	return s, nil
@@ -274,24 +282,31 @@ func (s *Subsystem) syncPolicy(svc *types.Service) {
 	}
 	compiled := policy.Compile(svc)
 	meta := metaOf(svc)
-	s.policyMu.Lock()
-	// A rename frees the old namespace/name slot.
-	if prev, ok := s.svcMeta[svc.ID]; ok && prev.ident != meta.ident {
-		delete(s.policyByName, prev.ident)
-	}
-	s.svcMeta[svc.ID] = meta
-	if compiled == nil {
-		delete(s.policies, svc.ID)
-		delete(s.policyByName, meta.ident)
-	} else {
-		s.policies[svc.ID] = compiled
-		s.policyByName[meta.ident] = compiled
-	}
-	s.policyMu.Unlock()
-
 	rules := 0
 	if compiled != nil {
 		rules = compiled.IngressRuleCount() + compiled.EgressRuleCount()
+	}
+
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	// A rename frees the old namespace/name slot.
+	if prev, ok := s.svcMeta[svc.ID]; ok && prev.ident != meta.ident {
+		s.freeNameLocked(svc.ID)
+	}
+	// A retired service waits for its name to have no instances, which a
+	// replacement's own instances would prevent.
+	if holder := s.serviceByName[meta.ident]; holder != svc.ID {
+		if _, retired := s.retired[holder]; retired {
+			s.dropPolicyLocked(holder)
+		}
+	}
+	delete(s.retired, svc.ID) // a rollback can undo a delete
+	s.serviceByName[meta.ident] = svc.ID
+	s.svcMeta[svc.ID] = meta
+	if compiled == nil {
+		delete(s.policies, svc.ID)
+	} else {
+		s.policies[svc.ID] = compiled
 	}
 	s.gauges.register(svc.ID, meta.ident, rules)
 }
@@ -311,30 +326,79 @@ func (s *Subsystem) TakeConn(conn net.Conn) bool {
 }
 
 // UnregisterService closes listeners for serviceID. Connections drain
-// for up to DrainTimeout. Idempotent.
+// in the background for up to DrainTimeout. Idempotent.
 //
 // It deliberately does NOT drop policy state. This is also called
 // mid-reconcile when a service's VIP changes, and dropping the
 // service's egress rules there would leave its *running* instances
 // unpoliced across two netlink round-trips and a socket rebind.
-// Policy is dropped only when the service itself goes away —
-// see dropPolicy.
+// Policy outlives the listeners when the service is deleted too — see
+// retirePolicy.
 func (s *Subsystem) UnregisterService(serviceID string) {
-	s.proxy.Unregister(serviceID)
+	s.proxy.Unregister(serviceID, func() {})
+}
+
+// retirePolicy keeps a deleted service's policy until its instances are
+// gone: they run through the drain window, and can still dial out.
+//
+// Gone means both that the orchestrator finished its instance cleanup and
+// that LocalInstances lists none. Cleanup also finishes when a container
+// fails to stop, and the table can briefly miss a running container.
+func (s *Subsystem) retirePolicy(svc *types.Service) {
+	if svc == nil || svc.ID == "" {
+		return
+	}
+	cleaned := svc.Metadata == nil || !slices.Contains(svc.Metadata.Finalizers, types.FinalizerTypeInstanceCleanup)
+	ident := metaOf(svc).ident
+
+	s.policyMu.RLock()
+	holder, held := s.serviceByName[ident]
+	s.policyMu.RUnlock()
+	if held && holder != svc.ID { // replaced
+		s.dropPolicy(svc.ID)
+		return
+	}
+
+	s.syncPolicy(svc) // not known yet if the agent started mid-teardown
+	s.policyMu.Lock()
+	s.retired[svc.ID] = cleaned
+	s.policyMu.Unlock()
+	s.releaseRetiredPolicies()
+}
+
+// releaseRetiredPolicies drops the policy of every retired service whose
+// instances are gone.
+func (s *Subsystem) releaseRetiredPolicies() {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	for id, cleaned := range s.retired {
+		if cleaned && !s.localInstances.HasService(s.svcMeta[id].ident) {
+			s.dropPolicyLocked(id)
+		}
+	}
 }
 
 // dropPolicy removes all policy state for serviceID, and its gauges.
-// Called when the service is deleted, not when its listeners are merely
-// rebuilt.
 func (s *Subsystem) dropPolicy(serviceID string) {
 	s.policyMu.Lock()
-	if meta, ok := s.svcMeta[serviceID]; ok {
-		delete(s.policyByName, meta.ident)
-		delete(s.svcMeta, serviceID)
-	}
+	defer s.policyMu.Unlock()
+	s.dropPolicyLocked(serviceID)
+}
+
+func (s *Subsystem) dropPolicyLocked(serviceID string) {
+	s.freeNameLocked(serviceID)
+	delete(s.svcMeta, serviceID)
 	delete(s.policies, serviceID)
-	s.policyMu.Unlock()
+	delete(s.retired, serviceID)
 	s.gauges.release(serviceID)
+}
+
+// freeNameLocked gives up serviceID's name, unless another service has
+// taken it.
+func (s *Subsystem) freeNameLocked(serviceID string) {
+	if ident := s.svcMeta[serviceID].ident; s.serviceByName[ident] == serviceID {
+		delete(s.serviceByName, ident)
+	}
 }
 
 // LocalInstances returns the agent's IP -> identity table for
@@ -373,6 +437,32 @@ func metaOf(svc *types.Service) serviceMeta {
 	return m
 }
 
+// sourcePolicy returns the policy of the service a local container belongs
+// to. exists is false if there is no such service: a container that failed to
+// stop can outlive its service, and has no policy left to hold it back.
+func (s *Subsystem) sourcePolicy(src types.NamespacedName) (compiled *policy.Compiled, exists bool) {
+	s.policyMu.RLock()
+	id, known := s.serviceByName[src]
+	compiled = s.policies[id]
+	s.policyMu.RUnlock()
+	// Containers from before these labels existed can't be matched.
+	if known || s.cfg.Store == nil || src.Namespace == "" || src.Name == "" {
+		return compiled, true
+	}
+	// A service can be new enough that its event hasn't arrived yet.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var svc types.Service
+	if err := s.cfg.Store.Get(ctx, types.ResourceTypeService, src.Namespace, src.Name, &svc); err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			s.log.Warn("Failed to look up the service a connection came from; refusing the connection",
+				log.Str("namespace", src.Namespace), log.Str("service", src.Name), log.Err(err))
+		}
+		return nil, false
+	}
+	return policy.Compile(&svc), true
+}
+
 // evaluatePolicy is the closure handed to the proxy manager. It
 // resolves the source IP to identity via the LocalInstances table,
 // checks the *source* service's egress policy against the dial target
@@ -389,14 +479,21 @@ func (s *Subsystem) evaluatePolicy(serviceID string, srcIP, dstIP net.IP, port i
 	s.policyMu.RLock()
 	dstPolicy := s.policies[serviceID]
 	dst := s.svcMeta[serviceID]
+	s.policyMu.RUnlock()
 	var srcPolicy *policy.Compiled
 	if peer.SameNode && peer.Identity != nil {
-		srcPolicy = s.policyByName[types.NamespacedName{
-			Namespace: peer.Identity.Namespace,
-			Name:      peer.Identity.Service,
-		}]
+		src := types.NamespacedName{Namespace: peer.Identity.Namespace, Name: peer.Identity.Service}
+		var exists bool
+		if srcPolicy, exists = s.sourcePolicy(src); !exists {
+			return policy.Result{
+				Decision:    policy.DecisionDeny,
+				Reason:      policy.ReasonDeniedSourceGone,
+				MatchedRule: -1,
+				Direction:   policy.DirectionEgress,
+				PolicyOwner: src,
+			}
+		}
 	}
-	s.policyMu.RUnlock()
 
 	if peer.Identity == nil || !peer.SameNode {
 		// No identity means no egress rules are applied at all — this
@@ -427,7 +524,24 @@ func (s *Subsystem) evaluatePolicy(serviceID string, srcIP, dstIP net.IP, port i
 			return res
 		}
 	}
-	return dstPolicy.EvaluateIngress(peer, port, proto)
+	res := dstPolicy.EvaluateIngress(peer, port, proto)
+	if res.Decision != policy.DecisionNoPolicy || peer.Identity != nil {
+		return res
+	}
+	// A service takes callers on other machines only if its policy says so:
+	// anyone on the node's network can send packets for a service address to
+	// the node.
+	denied := policy.Result{Decision: policy.DecisionDeny, MatchedRule: -1, Direction: policy.DirectionIngress}
+	outside, err := s.outside(srcIP)
+	switch {
+	case err != nil:
+		denied.Reason, denied.Err = policy.ReasonDeniedOriginUnknown, err
+	case outside:
+		denied.Reason = policy.ReasonDeniedOutsideNode
+	default:
+		return res
+	}
+	return denied
 }
 
 // PolicyFor returns the compiled policy for serviceID for diagnostics.
@@ -460,13 +574,22 @@ func (s *Subsystem) Start(ctx context.Context) error {
 
 	close(s.readyCh)
 
-	if s.cfg.Store != nil {
-		if err := s.reconcileServicesFromStore(ctx); err != nil {
-			s.log.Warn("Dataplane initial service reconcile had errors", log.Err(err))
+	// Before any VIP is on the node: containers may be dialing them already.
+	if s.cfg.Mode != ModeDev {
+		if err := s.vipHost.holdRange(); err != nil {
+			s.log.Error("Failed to keep connections to service addresses on this node; network policy can miss containers that dial while runed is down", log.Err(err))
 		}
+	}
+
+	if s.cfg.Store != nil {
+		// Watch before listing. A teardown that finished in between would
+		// otherwise leave its service's policy registered for good.
 		watchCh, werr := s.cfg.Store.Watch(runCtx, types.ResourceTypeService, "")
 		if werr != nil {
 			return fmt.Errorf("dataplane: service watch: %w", werr)
+		}
+		if err := s.reconcileServicesFromStore(ctx); err != nil {
+			s.log.Warn("Dataplane initial service reconcile had errors", log.Err(err))
 		}
 		s.svcWg.Add(1)
 		go s.runServiceWatch(runCtx, watchCh)
@@ -696,6 +819,7 @@ func (s *Subsystem) applyLocalInstancesMutation(m orderedlog.Mutation) {
 			log.Int("count", len(li.Instances)),
 		)
 	}
+	s.releaseRetiredPolicies()
 }
 
 // fresh reports whether the dataplane has received a watch event

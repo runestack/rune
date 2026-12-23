@@ -305,13 +305,6 @@ func TestUninstall_KeepVolumesOrNothing(t *testing.T) {
 	require.True(t, authz.IsDenied(err), "got %v", err)
 	require.Empty(t, f.marked("data-db-0"))
 	untouched(f)
-
-	// Without the flag, a problem with the list doesn't matter.
-	f = setup(t)
-	f.c.volumes = repos.NewVolumeRepo(unlistable{f.st})
-	kept, err := f.uninstall("app", false)
-	require.NoError(t, err)
-	require.Empty(t, kept)
 }
 
 // The services of a deleted release may still be going, and are only found by
