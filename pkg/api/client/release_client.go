@@ -498,6 +498,33 @@ func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge
 	return protoToKeptVolumes(resp.GetKeptVolumes()), marked, nil
 }
 
+// CancelledCast is a cast that CancelRelease stopped.
+type CancelledCast struct {
+	Revision   int
+	RolledBack bool // all of its changes were undone
+	Unrecorded bool // it had changed nothing yet, not even the release
+}
+
+// CancelRelease stops the cast of a release that is in progress, or only the one
+// of revision if that isn't 0, and waits until it has cleaned up.
+func (c *ReleaseClient) CancelRelease(namespace, name string, revision int, timeout time.Duration) (*CancelledCast, error) {
+	req := &generated.CancelReleaseRequest{Name: name, Namespace: namespace, Revision: int32(revision)} //nolint:gosec // revision bounded by caller
+	ctx, cancel := c.client.ContextWithTimeout(timeout)
+	defer cancel()
+	resp, err := c.svc.CancelRelease(ctx, req)
+	switch status.Code(err) {
+	case codes.OK:
+		return &CancelledCast{Revision: int(resp.GetRevision()), RolledBack: resp.GetRolledBack(), Unrecorded: resp.GetUnrecorded()}, nil
+	case codes.FailedPrecondition:
+		return nil, errors.New(status.Convert(err).Message())
+	case codes.Unimplemented:
+		return nil, errors.New("the server is too old to cancel a cast; update it first")
+	case codes.DeadlineExceeded:
+		return nil, fmt.Errorf("the cast was still stopping after %s; `rune release status %s -n %s` shows when it has", timeout, name, namespace)
+	}
+	return nil, convertGRPCError("cancel release", err)
+}
+
 // Rollback rolls a release forward to a prior revision. The server currently
 // returns Unimplemented (the re-render path lands with the cast PR).
 func (c *ReleaseClient) Rollback(namespace, name string, revision int) (*types.Release, error) {

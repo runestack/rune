@@ -108,6 +108,7 @@ func TestDiskUnaryInterceptor(t *testing.T) {
 		plenty, nearly, full bool
 	}{
 		{"ReleaseService/Cast", nil, true, false, false},
+		{"ReleaseService/CancelRelease", nil, true, true, true},
 		{"SomeService/NotListed", nil, true, false, false},
 		{"ServiceService/DeleteService", nil, true, true, false},
 		{"ReleaseService/ListReleases", nil, true, true, true},

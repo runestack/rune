@@ -255,6 +255,15 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	return &PreparedCast{Release: rel, Plan: plan, Execute: exec.run}, nil
 }
 
+// ErrCancelled is the cause to cancel a cast's context with when someone asked
+// for it. The cast then fails with it.
+var ErrCancelled = errors.New("cancelled by `rune release cancel`")
+
+func cancelled(ctx context.Context) bool { return errors.Is(context.Cause(ctx), ErrCancelled) }
+
+// ErrRollbackIncomplete is a failed atomic cast that left some of its changes.
+var ErrRollbackIncomplete = errors.New("atomic rollback incomplete")
+
 // execution is a prepared cast's apply → verify → prune-last run.
 type execution struct {
 	spec    ReleaseSpec
@@ -274,6 +283,9 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 
 	// Apply create/update/adopt/reference in dependency order.
 	for _, change := range e.applies {
+		if cancelled(ctx) {
+			return e.fail(ctx, applier, done, ErrCancelled)
+		}
 		done = append(done, change)
 		if err := applier.Apply(ctx, change); err != nil {
 			return e.fail(ctx, applier, done, err)
@@ -285,6 +297,9 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 	}
 	// Prune last (never reached on a failed apply/verify).
 	for _, change := range e.prunes {
+		if cancelled(ctx) {
+			return e.fail(ctx, applier, done, ErrCancelled)
+		}
 		done = append(done, change)
 		if err := applier.Prune(ctx, change.Ref); err != nil {
 			return e.fail(ctx, applier, done, err)
@@ -305,6 +320,9 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 const CleanupTimeout = 2 * time.Minute
 
 func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedChange, cause error) (*types.Release, error) {
+	if cancelled(ctx) {
+		cause = ErrCancelled // cause only says which step noticed it
+	}
 	end := time.Now().Add(CleanupTimeout)
 	if d, ok := ctx.Deadline(); ok {
 		end = d.Add(CleanupTimeout)
@@ -314,7 +332,7 @@ func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedCha
 	if e.spec.Atomic {
 		if rerr := revertChanges(ctx, applier, done); rerr != nil {
 			cause = errors.Join(cause,
-				fmt.Errorf("atomic rollback incomplete: %w", rerr))
+				fmt.Errorf("%w: %w", ErrRollbackIncomplete, rerr))
 		} else {
 			// Live state is back to the previous revision's; make the
 			// failed record's owned set reflect that reality.
