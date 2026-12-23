@@ -29,6 +29,7 @@ type renderedRelease struct {
 	manifest  types.RunesetManifest
 	values    map[string]interface{}
 	digest    string
+	rollback  bool // brings back a revision that was accepted before
 
 	resources []release.DesiredResource
 	payloads  castPayloads
@@ -83,7 +84,11 @@ func (r *renderedRelease) lint() error {
 		// Services carry a richer schema; reuse the same Validate the server runs
 		// at create time so we fail fast on it too.
 		if s.Name != "" {
-			if err := s.Validate(); err != nil {
+			validate := s.Validate
+			if r.rollback {
+				validate = s.ValidateRestored
+			}
+			if err := validate(); err != nil {
 				errs = append(errs, fmt.Sprintf("service %q: %v", s.Name, err))
 			}
 		}
@@ -215,6 +220,7 @@ func renderRunesetRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease
 // renderRunesetValues is renderRunesetRelease with the merged values already
 // known; nil merges them from the runeset and opts.
 func renderRunesetValues(rc *resolvedCast, opts *castOptions, values map[string]interface{}) (*renderedRelease, error) {
+	rollback := values != nil // a revision's recorded ones
 	root := rc.runesetRoot
 	mf, err := types.ParseRunesetManifest(filepath.Join(root, "runeset.yaml"))
 	if err != nil {
@@ -248,6 +254,7 @@ func renderRunesetValues(rc *resolvedCast, opts *castOptions, values map[string]
 		manifest:  mf,
 		values:    values,
 		payloads:  newCastPayloads(),
+		rollback:  rollback,
 	}
 	names := make([]string, len(castFiles))
 	for i := range castFiles {
@@ -310,6 +317,9 @@ func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []strin
 		}
 		if override {
 			cf.SetNamespace(out.namespace)
+		}
+		if out.rollback {
+			cf.SetRestored()
 		}
 		if errs := cf.Lint(); len(errs) > 0 {
 			for _, le := range errs {

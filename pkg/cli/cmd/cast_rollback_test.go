@@ -426,3 +426,25 @@ func TestApproveRollback_Moves(t *testing.T) {
 	require.NoError(t, approveRollback(io.Discard, "app", "default", plan("update"), nil, &castOptions{yes: true}, false),
 		"the release has it in both now, so only one goes")
 }
+
+// It was accepted once, and Docker does start a container with such a name.
+func TestRenderRevision_KeepsAnUnusableEnvName(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(root+"/casts", 0o755))
+	require.NoError(t, os.WriteFile(root+"/runeset.yaml", []byte("name: app\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(root+"/casts/web.yaml", []byte("service:\n  name: web\n  image: i\n  scale: 1\n  env:\n    \"A=B\": x\n"), 0o600))
+	archive := t.TempDir() + "/app.runeset.tgz"
+	require.NoError(t, tarGzDir(root, archive))
+
+	opts := &castOptions{releaseName: "app"}
+	opts.namespace = "default"
+	rc, err := resolvePackageArchive(archive, opts)
+	require.NoError(t, err)
+	defer rc.cleanup()
+	_, err = renderRunesetRelease(rc, opts)
+	require.ErrorContains(t, err, `contains "="`, "a cast refuses it")
+
+	rendered, err := renderRunesetValues(rc, opts, map[string]interface{}{})
+	require.NoError(t, err)
+	require.NoError(t, rendered.lint())
+}

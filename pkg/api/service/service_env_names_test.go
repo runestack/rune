@@ -8,6 +8,7 @@ import (
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/releasectl"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -69,4 +70,20 @@ func TestServiceEnvNames(t *testing.T) {
 		_, err = s.UpdateService(ctx, &generated.UpdateServiceRequest{Service: named()})
 		require.NoError(t, err)
 	})
+}
+
+func TestCast_RollbackKeepsAnUnusableEnvName(t *testing.T) {
+	ctx := context.Background()
+	st, fake := store.NewTestStore(), orchestrator.NewFakeOrchestrator()
+	s := NewReleaseService(releasectl.NewController(fake, st, log.NewTestLogger()), st, log.NewTestLogger())
+	req := webCastRequest(t, true)
+	req.Spec.Payloads.Services["service/default/web"] = servicePayload(t,
+		&types.Service{Name: "web", Namespace: "default", Image: "nginx:1", Env: map[string]string{"A=B": "hunter2value"}})
+
+	_, err := s.Cast(ctx, req)
+	require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+	assert.NotContains(t, err.Error(), "hunter2value")
+	req.Spec.RollbackOf = 1
+	_, err = s.Cast(ctx, req)
+	require.NoError(t, err)
 }

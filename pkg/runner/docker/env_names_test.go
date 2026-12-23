@@ -1,8 +1,11 @@
 package docker
 
 import (
+	"context"
 	"testing"
 
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/runner"
 	runetypes "github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,4 +40,14 @@ func TestContainerConfig_KeepsNameWithEqualsInside(t *testing.T) {
 	cfg, _, err := makeInitTestRunner().instanceToContainerConfig(inst)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"A=B=c"}, cfg.Env)
+}
+
+func TestExec_RefusesNamesDockerRefuses(t *testing.T) {
+	for _, name := range []string{"", "=A", "A\x00B"} {
+		// The client expects no call.
+		_, err := NewDockerExecStream(context.Background(), new(MockDockerClient), "c", "i",
+			runner.ExecOptions{Command: []string{"true"}, Env: map[string]string{name: "hunter2value"}}, log.NewTestLogger())
+		require.ErrorContains(t, err, "env: a variable", "%q", name)
+		assert.NotContains(t, err.Error(), "hunter2value")
+	}
 }

@@ -120,6 +120,8 @@ type ServiceSpec struct {
 
 	// rawNode holds the original YAML mapping node for structural validation
 	rawNode *yaml.Node `json:"-" yaml:"-"`
+	// restored is set for a rollback, see Service.ValidateRestored
+	restored bool `json:"-" yaml:"-"`
 }
 
 // EnvFromSourceSpec defines an import source for environment variables
@@ -319,7 +321,7 @@ func (s *ServiceSpec) Validate() error {
 		s.validatePorts,
 		s.validateHealth,
 		s.validateEnvFrom,
-		func() error { return validateEnvNames(s.Env, s.InitSteps) },
+		s.validateEnvNames,
 		s.validateNetworkPolicy,
 		s.validateAutoscale,
 		s.validateDependencies,
@@ -677,8 +679,8 @@ func (s *ServiceSpec) validateStructureFromNode() error {
 				errors = append(errors, fmt.Sprintf("unknown field '%s' in service specification at line %d", fieldKey.Value, fieldKey.Line))
 				continue
 			}
-			if fieldKey.Value == "env" {
-				collectEnvNameErrors("", fieldVal, &errors)
+			if !s.restored {
+				collectServiceEnvNameErrors(fieldKey.Value, fieldVal, &errors)
 			}
 			if fieldKey.Value == "health" && fieldVal.Kind == yaml.MappingNode {
 				collectServiceHealthErrors(fieldVal, validHealthFields, validProbeFields, &errors)
@@ -1119,9 +1121,6 @@ func collectInitStepsErrors(stepsNode *yaml.Node, errors *[]string) {
 			if !validInitStepFields[key.Value] {
 				*errors = append(*errors, fmt.Sprintf("unknown field '%s' in %s at line %d", key.Value, ctx, key.Line))
 				continue
-			}
-			if key.Value == "env" {
-				collectEnvNameErrors(ctx+": ", val, errors)
 			}
 			if key.Value == "securityContext" && val.Kind == yaml.MappingNode {
 				collectSecurityContextErrors(ctx+".securityContext", val, errors)

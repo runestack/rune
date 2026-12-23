@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1321,4 +1322,21 @@ func TestRestartService_RearmsAnInstanceWithoutAContainer(t *testing.T) {
 	assert.Equal(t, "left-behind", got.ContainerID, "the retry has to remove it")
 	require.NoError(t, testStore.Get(ctx, types.ResourceTypeInstance, service.Namespace, "running-id", &got))
 	assert.Equal(t, types.InstanceStatusRunning, got.Status, "one with a container is replaced as usual")
+}
+
+// Stored before such names were refused.
+func TestStoredServiceWithAnUnusableEnvNameStaysManageable(t *testing.T) {
+	ctx, st, _, _, controller := setupTestServiceController(t)
+	for _, name := range []string{"", "A=B"} {
+		svc := createTestService(ctx, t, st, "web-"+strconv.Itoa(len(name)))
+		require.NoError(t, st.UpdateFunc(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc, func() error {
+			svc.Env = map[string]string{name: "x"}
+			return nil
+		}))
+		_, _, err := controller.RestartService(ctx, svc.Namespace, svc.Name)
+		require.NoError(t, err)
+		require.NoError(t, controller.StopService(ctx, svc.Namespace, svc.Name))
+		_, err = controller.DeleteService(ctx, &types.DeletionRequest{Namespace: svc.Namespace, Name: svc.Name})
+		require.NoError(t, err)
+	}
 }

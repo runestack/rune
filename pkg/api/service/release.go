@@ -62,7 +62,7 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid payloads: %v", err)
 	}
-	if err := releasectl.ValidatePayloads(payloads); err != nil {
+	if err := releasectl.ValidatePayloads(payloads, spec.RollbackOf > 0); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 

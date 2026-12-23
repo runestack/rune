@@ -83,3 +83,41 @@ func TestQuoteEnvName(t *testing.T) {
 	assert.Equal(t, `""`, QuoteEnvName(""))
 	assert.NotContains(t, QuoteEnvName("PASSWORD="+envValueMarker), "PASSWORD")
 }
+
+// A rollback brings back what was accepted before.
+func TestValidateRestored_AcceptsBadEnvNames(t *testing.T) {
+	cast := []byte(`service:
+  name: web
+  image: i
+  scale: 1
+  env:
+    ~: x
+    "A=B": x
+  initSteps:
+    - name: prepare
+      image: i
+      command: "true"
+      runIf: {type: always}
+      env: {"": x}
+`)
+	cf, err := ParseCastFileFromBytes(cast, "default")
+	require.NoError(t, err)
+	require.NotEmpty(t, cf.Lint())
+	cf.SetRestored()
+	require.Empty(t, cf.Lint())
+	services, err := cf.GetServices()
+	require.NoError(t, err)
+	require.Error(t, services[0].Validate())
+	require.NoError(t, services[0].ValidateRestored())
+
+	require.Contains(t, services[0].InitSteps[0].Env, "", "it only checks")
+
+	services[0].Image = ""
+	require.Error(t, services[0].ValidateRestored(), "the rest is still checked")
+}
+
+func TestCheckEnvNames_ReportsTheFirstByName(t *testing.T) {
+	for range 20 {
+		require.ErrorContains(t, validateEnvNames(map[string]string{"B=": "", "A\x00": "", "OK": ""}, nil), "NUL")
+	}
+}

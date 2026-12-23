@@ -40,6 +40,22 @@ func QuoteEnvName(name string) string {
 	return strconv.Quote(name)
 }
 
+// collectServiceEnvNameErrors runs collectEnvNameErrors on one field of a service.
+func collectServiceEnvNameErrors(field string, value *yaml.Node, errors *[]string) {
+	switch {
+	case field == "env":
+		collectEnvNameErrors("", value, errors)
+	case field == "initSteps" && value.Kind == yaml.SequenceNode:
+		for i, step := range value.Content {
+			for j := 0; step.Kind == yaml.MappingNode && j+1 < len(step.Content); j += 2 {
+				if step.Content[j].Value == "env" {
+					collectEnvNameErrors(fmt.Sprintf("initSteps[%d]: ", i), step.Content[j+1], errors)
+				}
+			}
+		}
+	}
+}
+
 // collectEnvNameErrors checks names as written. Decoding drops a null name, and
 // only here is the line known.
 func collectEnvNameErrors(where string, env *yaml.Node, errors *[]string) {
@@ -56,6 +72,25 @@ func collectEnvNameErrors(where string, env *yaml.Node, errors *[]string) {
 			*errors = append(*errors, fmt.Sprintf("%senv at line %d: %s", where, key.Line, problem))
 		}
 	}
+}
+
+// ValidateRestored is Validate for a service that was accepted before: it may
+// have variable names that are refused now, and some of those work.
+func (s *Service) ValidateRestored() error {
+	rest := *s
+	rest.Env = nil
+	rest.InitSteps = slices.Clone(s.InitSteps)
+	for i := range rest.InitSteps {
+		rest.InitSteps[i].Env = nil
+	}
+	return rest.Validate()
+}
+
+func (s *ServiceSpec) validateEnvNames() error {
+	if s.restored {
+		return nil
+	}
+	return validateEnvNames(s.Env, s.InitSteps)
 }
 
 func validateEnvNames(env map[string]string, steps []InitStep) error {
