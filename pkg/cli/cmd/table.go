@@ -70,6 +70,19 @@ func (t *ResourceTable) SetStripAnsiFunc(fn func(string) string) {
 	t.stripAnsiFunc = fn
 }
 
+// externalURL is the address that the ingress serves the service at, or "" if it
+// isn't exposed. It is https if TLS is configured.
+func externalURL(service *types.Service) string {
+	if service.Expose == nil || service.Expose.Host == "" {
+		return ""
+	}
+	scheme := "http"
+	if service.Expose.TLS != nil {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s%s", scheme, service.Expose.Host, service.Expose.Path)
+}
+
 // RenderServices renders a table of services
 func (t *ResourceTable) RenderServices(services []*types.Service) error {
 	if len(services) == 0 {
@@ -120,18 +133,12 @@ func (t *ResourceTable) RenderServices(services []*types.Service) error {
 			reason = "-"
 		}
 
-		// External endpoint (best-effort).
-		// With the ingress controller, the canonical external URL is
-		// https://{Expose.Host}{Expose.Path}. We don't know the scheme
-		// for sure (could be http if no TLS), so default to https when
-		// TLS is configured and http otherwise.
-		external := "-"
-		if service.Expose != nil && service.Expose.Host != "" {
-			scheme := "http"
-			if service.Expose.TLS != nil {
-				scheme = "https"
-			}
-			external = fmt.Sprintf("%s://%s%s", scheme, service.Expose.Host, service.Expose.Path)
+		external := externalURL(service)
+		switch {
+		case external == "":
+			external = "-"
+		case service.ExposeUnserved:
+			external = "not served"
 		}
 
 		// Calculate age

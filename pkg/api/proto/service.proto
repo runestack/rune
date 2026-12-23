@@ -151,6 +151,10 @@ message Service {
   // NetworkPolicy is the service-to-service ingress/egress allow policy
   // declared in the service spec.
   ServiceNetworkPolicy network_policy = 32;
+
+  // The service has an expose block, but no node has the edge role to serve
+  // it. Read-only on the wire.
+  bool expose_unserved = 37;
 }
 
 // ServiceDiscovery is persisted cluster discovery state for a service.

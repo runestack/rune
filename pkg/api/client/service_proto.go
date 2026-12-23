@@ -769,6 +769,7 @@ func ProtoToService(proto *generated.Service) (*types.Service, error) {
 		service.NetworkPolicy = networkPolicyFromProto(proto.NetworkPolicy)
 	}
 
+	service.ExposeUnserved = proto.ExposeUnserved
 	if len(proto.Instances) > 0 {
 		service.Instances = make([]types.Instance, 0, len(proto.Instances))
 		for _, pi := range proto.Instances {

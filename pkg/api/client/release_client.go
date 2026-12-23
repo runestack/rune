@@ -72,6 +72,8 @@ type Plan struct {
 	// CreatedAt is when that release was created.
 	CreatedAt time.Time
 	Changes   []PlannedChange
+	// NoIngress says that nothing serves the addresses in expose.
+	NoIngress bool
 }
 
 // ListReleases lists releases. namespace="" lists across all namespaces.
@@ -297,7 +299,11 @@ func (c *ReleaseClient) PlanSpec(spec release.ReleaseSpec) (*Plan, error) {
 	if resp.Status != nil && resp.Status.Code != int32(codes.OK) {
 		return nil, fmt.Errorf("API error: %s", resp.Status.Message)
 	}
-	return protoToPlan(resp.Plan), nil
+	plan := protoToPlan(resp.Plan)
+	if plan != nil {
+		plan.NoIngress = resp.NoIngress
+	}
+	return plan, nil
 }
 
 // classifyCastError maps a Cast gRPC error to a stable client error. The server

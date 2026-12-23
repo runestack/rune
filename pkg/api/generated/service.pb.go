@@ -231,8 +231,11 @@ type Service struct {
 	// NetworkPolicy is the service-to-service ingress/egress allow policy
 	// declared in the service spec.
 	NetworkPolicy *ServiceNetworkPolicy `protobuf:"bytes,32,opt,name=network_policy,json=networkPolicy,proto3" json:"network_policy,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// The service has an expose block, but no node has the edge role to serve
+	// it. Read-only on the wire.
+	ExposeUnserved bool `protobuf:"varint,37,opt,name=expose_unserved,json=exposeUnserved,proto3" json:"expose_unserved,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Service) Reset() {
@@ -515,6 +518,13 @@ func (x *Service) GetNetworkPolicy() *ServiceNetworkPolicy {
 		return x.NetworkPolicy
 	}
 	return nil
+}
+
+func (x *Service) GetExposeUnserved() bool {
+	if x != nil {
+		return x.ExposeUnserved
+	}
+	return false
 }
 
 // ServiceDiscovery is persisted cluster discovery state for a service.
@@ -3886,7 +3896,7 @@ var File_pkg_api_proto_service_proto protoreflect.FileDescriptor
 
 const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\n" +
-	"\x1bpkg/api/proto/service.proto\x12\brune.api\x1a\x1apkg/api/proto/common.proto\x1a\x1cpkg/api/proto/instance.proto\"\xf4\r\n" +
+	"\x1bpkg/api/proto/service.proto\x12\brune.api\x1a\x1apkg/api/proto/common.proto\x1a\x1cpkg/api/proto/instance.proto\"\x9d\x0e\n" +
 	"\aService\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
@@ -3926,7 +3936,8 @@ const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\tinstances\x18\x1d \x03(\v2\x12.rune.api.InstanceR\tinstances\x128\n" +
 	"\tdiscovery\x18\x1e \x01(\v2\x1a.rune.api.ServiceDiscoveryR\tdiscovery\x12>\n" +
 	"\fingress_cert\x18\x1f \x01(\v2\x1b.rune.api.IngressCertStatusR\vingressCert\x12E\n" +
-	"\x0enetwork_policy\x18  \x01(\v2\x1e.rune.api.ServiceNetworkPolicyR\rnetworkPolicy\x1a9\n" +
+	"\x0enetwork_policy\x18  \x01(\v2\x1e.rune.api.ServiceNetworkPolicyR\rnetworkPolicy\x12'\n" +
+	"\x0fexpose_unserved\x18% \x01(\bR\x0eexposeUnserved\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a6\n" +

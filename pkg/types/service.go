@@ -150,6 +150,10 @@ type Service struct {
 	// field independently of cast; cast does not block on issuance.
 	IngressCert *IngressCertStatus `json:"ingressCert,omitempty" yaml:"ingressCert,omitempty"`
 
+	// ExposeUnserved is set by the client if the server says that nothing
+	// serves Expose. It is about the server, so it is never stored.
+	ExposeUnserved bool `json:"-" yaml:"-"`
+
 	// Instances of this service currently running
 	Instances []Instance `json:"instances,omitempty" yaml:"instances,omitempty"`
 

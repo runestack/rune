@@ -40,7 +40,12 @@ type DescribeService struct {
 	store    store.Store
 	eventLog events.EventLog
 	logger   log.Logger
+
+	noIngress bool
 }
+
+// SetNoIngress says that no node has the edge role.
+func (s *DescribeService) SetNoIngress(v bool) { s.noIngress = v }
 
 // NewDescribeService constructs a DescribeService over the given store.
 // eventLog is optional (nil-safe): when set, describe folds the most
@@ -297,7 +302,7 @@ func (s *DescribeService) describeService(ctx context.Context, ns, name string) 
 		})
 	}
 
-	if sec := serviceDiscoverySection(&svc); sec != nil {
+	if sec := serviceDiscoverySection(&svc, s.noIngress); sec != nil {
 		res.Sections = append(res.Sections, sec)
 	}
 
@@ -317,7 +322,7 @@ func (s *DescribeService) describeService(ctx context.Context, ns, name string) 
 //
 // Returns nil when there's nothing useful to show, so headless/degenerate
 // services don't get an empty block.
-func serviceDiscoverySection(svc *types.Service) *generated.DescribeSection {
+func serviceDiscoverySection(svc *types.Service, noIngress bool) *generated.DescribeSection {
 	vip := ""
 	mode := ""
 	if svc.Discovery != nil {
@@ -361,7 +366,11 @@ func serviceDiscoverySection(svc *types.Service) *generated.DescribeSection {
 	}
 
 	if exposed {
-		lines = append(lines, fmt.Sprintf("%-13s %s", "External:", serviceExternalEndpoint(svc)))
+		external := serviceExternalEndpoint(svc)
+		if noIngress {
+			external += "  (not served: no node has the edge role)"
+		}
+		lines = append(lines, fmt.Sprintf("%-13s %s", "External:", external))
 	}
 
 	return &generated.DescribeSection{Title: "Discovery", Lines: lines}

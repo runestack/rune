@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -59,6 +60,16 @@ var subsystems = []func(*boot, *controlPlane, *agent.Agent, *node) error{
 	registerIngress,
 }
 
+// nodeLabels are the labels of this node, with the role that runed was given.
+func nodeLabels(identity agent.Identity, role string) map[string]string {
+	labels := map[string]string{}
+	maps.Copy(labels, identity.Labels)
+	if role != "" {
+		labels[types.LabelNodeRole] = role
+	}
+	return labels
+}
+
 // mustBuildNode builds the per-node agent and its subsystems. None of them is
 // started yet, but what containers need from the node is already known (see
 // nodeWiring).
@@ -66,12 +77,8 @@ var subsystems = []func(*boot, *controlPlane, *agent.Agent, *node) error{
 // On single-node, the agent runs in-process and shares the control plane's
 // Badger DB via the in-process OrderedLog backend.
 func mustBuildNode(b *boot, cp *controlPlane) *node {
-	extraLabels := map[string]string{}
-	if b.flags.NodeRole != "" {
-		extraLabels[types.LabelNodeRole] = b.flags.NodeRole
-	}
 	n := &node{}
-	agentInst, err := newAgent(b.logger, cp.olog, b.identity, b.flags.DevMode, extraLabels, func(a *agent.Agent) error {
+	agentInst, err := newAgent(b.logger, cp.olog, b.identity, b.flags.DevMode, nodeLabels(b.identity, b.flags.NodeRole), func(a *agent.Agent) error {
 		for _, register := range subsystems {
 			if err := register(b, cp, a, n); err != nil {
 				return err

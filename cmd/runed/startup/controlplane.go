@@ -18,6 +18,7 @@ import (
 	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/orderedlog"
+	"github.com/runestack/rune/pkg/types"
 	watchsvc "github.com/runestack/rune/pkg/watch"
 	"google.golang.org/grpc"
 )
@@ -118,6 +119,9 @@ func mustPrepareControlPlane(b *boot, cp *controlPlane) *controlPlane {
 	}
 
 	serverOpts := buildServerOptions(b.flags.GRPCAddr, b.flags.HTTPAddr, stateStore, appCfg, logger, b.identity.NodeID, vipAllocator, vipAllocator, eventLog, observeStore, watchRegistrar)
+	if !types.IsEdgeNode(nodeLabels(b.identity, b.flags.NodeRole)) {
+		serverOpts = append(serverOpts, server.WithNoIngress())
+	}
 	var tlsCfg config.TLS
 	if appCfg != nil {
 		tlsCfg = appCfg.Server.TLS
