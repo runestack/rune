@@ -80,18 +80,24 @@ func (d *device) canOpen(st *unix.Stat_t) bool {
 	if err == nil || errors.Is(err, unix.EACCES) {
 		return err == nil
 	}
-	euid := os.Geteuid()
-	if euid == 0 {
+	groups, _ := os.Getgroups()
+	return modeAllows(st.Mode, st.Uid, st.Gid, os.Geteuid(), append(groups, os.Getegid()))
+}
+
+// modeAllows reports whether a node's mode lets uid, in groups, read and
+// write it. As in the kernel, only the owner's bits count for the owner.
+func modeAllows(mode, owner, group uint32, uid int, groups []int) bool {
+	if uid == 0 {
 		return true
 	}
 	rw := uint32(0o6)
-	switch groups, _ := os.Getgroups(); {
-	case int(st.Uid) == euid:
+	switch {
+	case int(owner) == uid:
 		rw <<= 6
-	case int(st.Gid) == os.Getegid() || slices.Contains(groups, int(st.Gid)):
+	case slices.Contains(groups, int(group)):
 		rw <<= 3
 	}
-	return st.Mode&rw == rw
+	return mode&rw == rw
 }
 
 // release gives the device back to its owner, unless udev has done so already,

@@ -20,7 +20,7 @@ func Stack(path string) ([]Dev, error) {
 		return nil, fmt.Errorf("mountinfo: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	return parseStack(f, path)
+	return parseStack(f, path, btrfsMembers)
 }
 
 // MountPoints returns every path dev is mounted at in this mount
@@ -34,12 +34,12 @@ func MountPoints(dev Dev) ([]string, error) {
 	return parseMountPoints(f, dev, btrfsMembers)
 }
 
-// btrfsMembers returns the devices of the btrfs file system that source
-// belongs to. The kernel lists a mounted one's devices in sysfs.
-func btrfsMembers(source string) []Dev {
+// btrfsMembers returns the device a btrfs file system was mounted from and
+// all of its devices, which the kernel lists in sysfs for a mounted one.
+func btrfsMembers(source string) (Dev, []Dev) {
 	src, err := DeviceOf(source)
 	if err != nil {
-		return nil
+		return Dev{}, nil
 	}
 	fss, _ := filepath.Glob("/sys/fs/btrfs/*/devices")
 	for _, fs := range fss {
@@ -56,10 +56,10 @@ func btrfsMembers(source string) []Dev {
 			}
 		}
 		if slices.Contains(devs, src) {
-			return devs
+			return src, devs
 		}
 	}
-	return []Dev{src}
+	return src, []Dev{src}
 }
 
 // MountedAt reports whether dev is the visible mount at target. It errs

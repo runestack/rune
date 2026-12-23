@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
 )
 
@@ -59,5 +60,27 @@ func TestDevice_OwnerSetBack(t *testing.T) {
 	setBack(0)
 	if err := EnsureFormatted(context.Background(), "test", dev, "ext4"); err != nil || formats != 1 {
 		t.Fatalf("formatted %d times: %v", formats, err)
+	}
+}
+
+func TestModeAllows(t *testing.T) {
+	cases := []struct {
+		name         string
+		mode         uint32
+		owner, group uint32
+		uid          int
+		groups       []int
+		want         bool
+	}{
+		{"root", 0o000, 0, 6, 0, nil, true},
+		{"owner", 0o600, 1000, 6, 1000, nil, true},
+		{"in the group", 0o660, 0, 6, 1000, []int{6}, true},
+		{"not in the group", 0o660, 0, 6, 1000, []int{1000}, false},
+		{"group may read only", 0o640, 0, 6, 1000, []int{6}, false},
+		{"owner's bits alone count for the owner", 0o060, 1000, 6, 1000, []int{6}, false},
+		{"others", 0o666, 0, 6, 1000, nil, true},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, modeAllows(c.mode, c.owner, c.group, c.uid, c.groups), c.name)
 	}
 }

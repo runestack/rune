@@ -35,11 +35,27 @@ type entry struct {
 	dev            Dev
 	mountPoint     string
 	fsType, source string
+	members        []Dev // of a btrfs file system; dev is then the one it was mounted from
+}
+
+// btrfsDevs returns the device a btrfs file system was mounted from and all of
+// its devices, or nothing when source isn't a device.
+type btrfsDevs func(source string) (Dev, []Dev)
+
+// resolve gives a btrfs mount, which shows an anonymous device number, the
+// device it was mounted from, so that every lookup here sees the same disk.
+func (e *entry) resolve(btrfs btrfsDevs) {
+	if e.fsType != "btrfs" {
+		return
+	}
+	if src, members := btrfs(e.source); len(members) > 0 {
+		e.dev, e.members = src, members
+	}
 }
 
 // parseStack reads mountinfo-format text and returns the devices mounted
 // exactly at path, bottom of the stack first.
-func parseStack(r io.Reader, path string) ([]Dev, error) {
+func parseStack(r io.Reader, path string, btrfs btrfsDevs) ([]Dev, error) {
 	// mountinfo records resolved paths.
 	if p, err := filepath.EvalSymlinks(path); err == nil {
 		path = p
@@ -54,6 +70,7 @@ func parseStack(r io.Reader, path string) ([]Dev, error) {
 			return nil, err
 		}
 		if e.mountPoint == path {
+			e.resolve(btrfs)
 			at = append(at, e)
 		}
 	}
@@ -64,9 +81,8 @@ func parseStack(r io.Reader, path string) ([]Dev, error) {
 }
 
 // parseMountPoints reads mountinfo-format text and returns every path
-// dev is mounted at. A btrfs mount shows an anonymous device number, so for
-// one, members lists the devices of the file system mounted from source.
-func parseMountPoints(r io.Reader, dev Dev, members func(source string) []Dev) ([]string, error) {
+// dev is mounted at, any device of a btrfs file system counting.
+func parseMountPoints(r io.Reader, dev Dev, btrfs btrfsDevs) ([]string, error) {
 	var out []string
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -75,7 +91,8 @@ func parseMountPoints(r io.Reader, dev Dev, members func(source string) []Dev) (
 		if err != nil {
 			return nil, err
 		}
-		if e.dev == dev || (e.fsType == "btrfs" && slices.Contains(members(e.source), dev)) {
+		e.resolve(btrfs)
+		if e.dev == dev || slices.Contains(e.members, dev) {
 			out = append(out, e.mountPoint)
 		}
 	}

@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"github.com/runestack/rune/pkg/storage/mountinfo"
 )
 
 // Runs the real blkid and mkfs against loop devices, pinning the exit
@@ -129,7 +131,7 @@ func TestLinux_CheckUnused(t *testing.T) {
 }
 
 // A btrfs mount shows an anonymous device number, yet a mounted btrfs disk is
-// known to be mounted, and so is never formatted.
+// known to be mounted, as each of its devices, and is never formatted.
 func TestLinux_MountedBtrfs(t *testing.T) {
 	requireLoop(t)
 	if _, err := exec.LookPath("mkfs.btrfs"); err != nil {
@@ -139,27 +141,21 @@ func TestLinux_MountedBtrfs(t *testing.T) {
 		t.Skip("needs mkfs.btrfs")
 	}
 	dev, _ := loopSized(t, 128<<20) // btrfs's smallest
-	run(t, "mkfs.btrfs", "-q", "-f", dev)
+	second, _ := loopSized(t, 128<<20)
+	run(t, "mkfs.btrfs", "-q", "-f", "-d", "single", "-m", "single", dev, second)
 	mnt := t.TempDir()
-	run(t, "mount", dev, mnt)
+	run(t, "mount", "-o", "device="+second, dev, mnt)
 	t.Cleanup(func() { _ = exec.Command("umount", mnt).Run() })
-	mounted, err := mountedOrHeld(dev)
-	require.NoError(t, err)
-	assert.True(t, mounted)
-	require.NoError(t, EnsureFormatted(context.Background(), "test", dev, "ext4"))
-	assert.Equal(t, "btrfs", run(t, "blkid", "-p", "-s", "TYPE", "-o", "value", dev))
-}
 
-// A refusal is passed on as it is when runed didn't take the device over:
-// nothing set its owner back.
-func TestLinux_RefusalWithoutTakeover(t *testing.T) {
-	requireLoop(t)
-	dev, _ := loopImage(t)
-	calls := 0
-	err := withDevice(dev, func() error { calls++; return fmt.Errorf("open %s: %w", dev, os.ErrPermission) })
-	require.Error(t, err)
-	assert.Equal(t, 1, calls)
-	assert.NotContains(t, err.Error(), "changed back")
+	for _, d := range []string{dev, second} {
+		mounted, err := mountedOrHeld(d)
+		require.NoError(t, err, d)
+		assert.True(t, mounted, "%s is a device of the mounted file system", d)
+		require.NoError(t, EnsureFormatted(context.Background(), "test", d, "ext4"))
+	}
+	top, err := mountinfo.MountedAt(mnt, dev)
+	require.NoError(t, err)
+	assert.True(t, top, "the visible mount is the disk it was mounted from")
 }
 
 // As runed runs, not root and not in the device's group, with CAP_CHOWN: the
@@ -172,6 +168,30 @@ func TestLinux_FormatsAsRunedAndGivesTheDiskBack(t *testing.T) {
 	var before unix.Stat_t
 	require.NoError(t, unix.Stat(dev, &before))
 
+	asRuned(t, "format", dev)
+
+	assert.Equal(t, "ext4", run(t, "blkid", "-p", "-s", "TYPE", "-o", "value", dev))
+	var after unix.Stat_t
+	require.NoError(t, unix.Stat(dev, &after))
+	assert.Equal(t, [3]uint32{before.Uid, before.Gid, before.Mode}, [3]uint32{after.Uid, after.Gid, after.Mode}, "owner, group and mode as before")
+}
+
+// When runed may open the device already, as in its group, it doesn't take it
+// over, so a refusal is passed on as it is: nothing set an owner back.
+func TestLinux_RefusalWithoutTakeover(t *testing.T) {
+	requireLoop(t)
+	dev, _ := loopImage(t)
+	require.NoError(t, os.Chown(dev, 0, 65534))
+	require.NoError(t, os.Chmod(dev, 0o660))
+	asRuned(t, "refusal", dev)
+	var st unix.Stat_t
+	require.NoError(t, unix.Stat(dev, &st))
+	assert.Equal(t, uint32(0), st.Uid, "not taken over")
+}
+
+// asRuned runs TestLinux_AsRunedHelper as uid and gid 65534 with CAP_CHOWN.
+func asRuned(t *testing.T, what, dev string) {
+	t.Helper()
 	// The test binary sits in a directory only root can enter.
 	self, err := os.Executable()
 	require.NoError(t, err)
@@ -182,32 +202,38 @@ func TestLinux_FormatsAsRunedAndGivesTheDiskBack(t *testing.T) {
 	bin := filepath.Join(dir, "blockfs.test")
 	run(t, "cp", self, bin)
 
-	cmd := exec.Command(bin, "-test.run=^TestLinux_AsRunedHelper$", "-test.count=1")
+	cmd := exec.Command(bin, "-test.run=^TestLinux_AsRunedHelper$", "-test.count=1", "-test.v")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "BLOCKFS_AS_RUNED_DEV="+dev)
+	cmd.Env = append(os.Environ(), "BLOCKFS_AS_RUNED="+what, "BLOCKFS_AS_RUNED_DEV="+dev)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential:  &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}},
 		AmbientCaps: []uintptr{unix.CAP_CHOWN},
 	}
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
-	assert.Contains(t, string(out), "PASS")
-
-	assert.Equal(t, "ext4", run(t, "blkid", "-p", "-s", "TYPE", "-o", "value", dev))
-	var after unix.Stat_t
-	require.NoError(t, unix.Stat(dev, &after))
-	assert.Equal(t, [3]uint32{before.Uid, before.Gid, before.Mode}, [3]uint32{after.Uid, after.Gid, after.Mode}, "owner, group and mode as before")
+	require.Contains(t, string(out), "--- PASS: TestLinux_AsRunedHelper")
 }
 
-// Runs in the process TestLinux_FormatsAsRunedAndGivesTheDiskBack starts.
+// Runs in the process asRuned starts.
 func TestLinux_AsRunedHelper(t *testing.T) {
 	dev := os.Getenv("BLOCKFS_AS_RUNED_DEV")
 	if dev == "" {
-		t.Skip("started by TestLinux_FormatsAsRunedAndGivesTheDiskBack")
+		t.Skip("started by asRuned")
 	}
 	require.NotEqual(t, 0, os.Geteuid())
-	require.Error(t, unix.Access(dev, unix.R_OK|unix.W_OK), "the disk isn't open to this user to begin with")
-	require.NoError(t, EnsureFormatted(context.Background(), "test", dev, "ext4"))
+	switch os.Getenv("BLOCKFS_AS_RUNED") {
+	case "format":
+		require.Error(t, unix.Access(dev, unix.R_OK|unix.W_OK), "the disk isn't open to this user to begin with")
+		require.NoError(t, EnsureFormatted(context.Background(), "test", dev, "ext4"))
+	case "refusal":
+		calls := 0
+		err := withDevice(dev, func() error { calls++; return fmt.Errorf("open %s: %w", dev, os.ErrPermission) })
+		require.ErrorIs(t, err, os.ErrPermission)
+		assert.Equal(t, 1, calls, "not retried")
+		assert.NotContains(t, err.Error(), "changed back")
+	default:
+		t.Fatal("unknown case")
+	}
 }
 
 // partitionedLoop attaches an image with one partition. Without udev, as in a
