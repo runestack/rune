@@ -1752,11 +1752,14 @@ func (x *GetSnapshotRequest) GetNamespace() string {
 }
 
 type DeleteSnapshotRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Namespace     string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Name      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Namespace string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	// Deletes only the record. Servers whose SnapshotResponse lacks
+	// can_abandon_storage ignore it.
+	AbandonStorage bool `protobuf:"varint,3,opt,name=abandon_storage,json=abandonStorage,proto3" json:"abandon_storage,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *DeleteSnapshotRequest) Reset() {
@@ -1801,6 +1804,13 @@ func (x *DeleteSnapshotRequest) GetNamespace() string {
 		return x.Namespace
 	}
 	return ""
+}
+
+func (x *DeleteSnapshotRequest) GetAbandonStorage() bool {
+	if x != nil {
+		return x.AbandonStorage
+	}
+	return false
 }
 
 type ListSnapshotsRequest struct {
@@ -1864,11 +1874,13 @@ func (x *ListSnapshotsRequest) GetPaging() *PagingParams {
 }
 
 type SnapshotResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Snapshot      *Snapshot              `protobuf:"bytes,1,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
-	Status        *Status                `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Snapshot *Snapshot              `protobuf:"bytes,1,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	Status   *Status                `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// GetSnapshot sets it if this server knows DeleteSnapshotRequest.abandon_storage.
+	CanAbandonStorage bool `protobuf:"varint,3,opt,name=can_abandon_storage,json=canAbandonStorage,proto3" json:"can_abandon_storage,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *SnapshotResponse) Reset() {
@@ -1913,6 +1925,13 @@ func (x *SnapshotResponse) GetStatus() *Status {
 		return x.Status
 	}
 	return nil
+}
+
+func (x *SnapshotResponse) GetCanAbandonStorage() bool {
+	if x != nil {
+		return x.CanAbandonStorage
+	}
+	return false
 }
 
 type ListSnapshotsResponse struct {
@@ -2230,20 +2249,22 @@ const file_pkg_api_proto_storage_proto_rawDesc = "" +
 	"\x10ensure_namespace\x18\x02 \x01(\bR\x0fensureNamespace\"F\n" +
 	"\x12GetSnapshotRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
-	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"I\n" +
+	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"r\n" +
 	"\x15DeleteSnapshotRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
-	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"\x80\x02\n" +
+	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12'\n" +
+	"\x0fabandon_storage\x18\x03 \x01(\bR\x0eabandonStorage\"\x80\x02\n" +
 	"\x14ListSnapshotsRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12X\n" +
 	"\x0elabel_selector\x18\x02 \x03(\v21.rune.api.ListSnapshotsRequest.LabelSelectorEntryR\rlabelSelector\x12.\n" +
 	"\x06paging\x18\x03 \x01(\v2\x16.rune.api.PagingParamsR\x06paging\x1a@\n" +
 	"\x12LabelSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"l\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9c\x01\n" +
 	"\x10SnapshotResponse\x12.\n" +
 	"\bsnapshot\x18\x01 \x01(\v2\x12.rune.api.SnapshotR\bsnapshot\x12(\n" +
-	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"s\n" +
+	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x12.\n" +
+	"\x13can_abandon_storage\x18\x03 \x01(\bR\x11canAbandonStorage\"s\n" +
 	"\x15ListSnapshotsResponse\x120\n" +
 	"\tsnapshots\x18\x01 \x03(\v2\x12.rune.api.SnapshotR\tsnapshots\x12(\n" +
 	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"\xf0\x02\n" +

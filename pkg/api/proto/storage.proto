@@ -275,6 +275,9 @@ message GetSnapshotRequest {
 message DeleteSnapshotRequest {
   string name = 1;
   string namespace = 2;
+  // Deletes only the record. Servers whose SnapshotResponse lacks
+  // can_abandon_storage ignore it.
+  bool abandon_storage = 3;
 }
 
 message ListSnapshotsRequest {
@@ -286,6 +289,8 @@ message ListSnapshotsRequest {
 message SnapshotResponse {
   Snapshot snapshot = 1;
   Status status = 2;
+  // GetSnapshot sets it if this server knows DeleteSnapshotRequest.abandon_storage.
+  bool can_abandon_storage = 3;
 }
 
 message ListSnapshotsResponse {
