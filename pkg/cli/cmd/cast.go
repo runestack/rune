@@ -217,16 +217,29 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	// Decided here, but shown after the plan.
 	refused := castRefusal(plan, opts, rc.releaseName)
+	warnings := append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...)
+	if opts.namespaceGiven {
+		usual := releaseNamespace("")
+		if second := secondCopyWarning(rcl, rc.releaseName, opts.namespace, usual, rendered, func() (*renderedRelease, error) {
+			withoutN := *opts
+			withoutN.namespace, withoutN.namespaceGiven, withoutN.overrideNamespace = usual, false, false
+			return renderResolvedCast(rc, &withoutN)
+		}); second != "" {
+			warnings = append([]string{second}, warnings...)
+		}
+	}
 
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).
 	if opts.dryRun {
 		if opts.outputJSON {
-			return writeDryRunJSON(buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil), refused)
+			out := buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)
+			out.Warnings = warnings
+			return writeDryRunJSON(out, refused)
 		}
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
-		printUpdateWarnings(os.Stdout, append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...))
+		printUpdateWarnings(os.Stdout, warnings)
 		if refused != nil {
 			return refused
 		}
@@ -241,7 +254,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		fmt.Println()
 		// Under the plan and above the confirm prompt: the last place an
 		// operator is still deciding.
-		printUpdateWarnings(os.Stdout, append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...))
+		printUpdateWarnings(os.Stdout, warnings)
 	}
 	if refused != nil {
 		return refused
@@ -302,7 +315,9 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	// 8) Emit result.
 	if opts.outputJSON {
-		return writeCastJSON(buildCastJSON(rc.releaseName, rendered.namespace, false, plan, releaseToResult(rel)))
+		out := buildCastJSON(rc.releaseName, rendered.namespace, false, plan, releaseToResult(rel))
+		out.Warnings = warnings
+		return writeCastJSON(out)
 	}
 	printCastReleaseSummary(rel, startTime, opts)
 	printPlanNotes(os.Stdout, withoutNotes(plan, shown))
