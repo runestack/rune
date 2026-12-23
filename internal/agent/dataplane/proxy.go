@@ -61,6 +61,12 @@ type ProxyManager struct {
 	cut    context.Context // parent of each listener's cut
 	cutAll context.CancelFunc
 
+	// stopping is cancelled when runed stops.
+	stopping  context.Context
+	beginStop context.CancelFunc
+	// idleAtStop is how long a connection may carry nothing once runed stops.
+	idleAtStop time.Duration
+
 	handoffs handoffs
 
 	listenersOpened atomic.Uint64
@@ -76,6 +82,8 @@ func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges
 		eval:      eval,
 		listeners: make(map[listenerKey]*listener),
 		services:  make(map[string]*types.Service),
+
+		idleAtStop: defaultIdleAtStop,
 	}
 	pm.withdrawals = newWithdrawals(cache, func(serviceID string) time.Duration {
 		pm.mu.Lock()
@@ -83,6 +91,7 @@ func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges
 		return max(pm.services[serviceID].DrainWindow(), minStandstill)
 	})
 	pm.cut, pm.cutAll = context.WithCancel(context.Background())
+	pm.stopping, pm.beginStop = context.WithCancel(context.Background())
 	return pm
 }
 
@@ -211,6 +220,7 @@ func (pm *ProxyManager) Shutdown(ctx context.Context) {
 	all := pm.listeners
 	pm.listeners = map[listenerKey]*listener{}
 	pm.mu.Unlock()
+	pm.beginStop()
 
 	deadline := pm.cfg.DrainTimeout
 	if d, ok := ctx.Deadline(); ok {
@@ -311,6 +321,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		stop:        make(chan struct{}),
 	}
 	l.cut, l.cutOpen = context.WithCancel(pm.cut)
+	l.stopping, l.idleAtStop = pm.stopping, pm.idleAtStop
 	l.dial.Store(dialSpecOf(svc, p))
 	if proto == "udp" {
 		pc, err := net.ListenPacket("udp", addr)
@@ -416,6 +427,9 @@ type listener struct {
 	// still open.
 	cut     context.Context
 	cutOpen context.CancelFunc
+
+	stopping   context.Context // runed is stopping
+	idleAtStop time.Duration
 
 	active int64 // active connections (atomic)
 	// wg counts the accept loop too, so shutdown can't miss a connection it
@@ -539,9 +553,45 @@ func (l *listener) handleTCP(client net.Conn) {
 	defer l.withdrawals.track(l.serviceID, ep, client, upstream)()
 	stopCut := context.AfterFunc(l.cut, func() { reset(client, upstream) })
 	defer stopCut()
+	ended := make(chan struct{})
+	defer close(ended)
+	var clientSpokeLast atomic.Bool
+	stopIdle := context.AfterFunc(l.stopping, func() {
+		closeWhenIdle(l.idleAtStop, ended, clientSpokeLast.Load, func() { reset(client, upstream) }, client, upstream)
+	})
+	defer stopIdle()
 
 	l.metrics.incTotal(l.service, "tcp", "ok")
-	pipe(l.cut, client, upstream)
+	pipe(l.cut, client, upstream, &clientSpokeLast)
+}
+
+// defaultIdleAtStop is how long a connection may carry nothing once runed
+// stops. An idle connection, such as one kept in a pool, would otherwise hold
+// up the stop for the whole drain, and every service is unreachable meanwhile.
+var defaultIdleAtStop = 4 * time.Second
+
+// closeWhenIdle calls end once none of conns has carried data for limit,
+// unless the client spoke last: then it is probably waiting for an answer,
+// such as a slow query's, and gets the whole drain. It returns soon after
+// ended closes; until then it touches only conns.
+func closeWhenIdle(limit time.Duration, ended <-chan struct{}, clientSpokeLast func() bool, end func(), conns ...net.Conn) {
+	tick := time.NewTicker(limit / 8)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ended:
+			return
+		case <-tick.C:
+		}
+		idle := !clientSpokeLast()
+		for _, c := range conns {
+			idle = idle && idleFor(c) >= limit
+		}
+		if idle {
+			end()
+			return
+		}
+	}
 }
 
 // admit reports whether a connection from src to dst may go on, recording

@@ -82,7 +82,7 @@ func confirmDeleteKept(v *types.Volume, yes bool, in io.Reader, terminal bool) (
 		return true, nil
 	}
 	if !terminal {
-		return false, fmt.Errorf("nothing was deleted. To confirm without a terminal, run 'rune volume delete %s -n %s --yes'", v.Name, v.Namespace)
+		return false, errors.New("nothing was deleted. Without a terminal, pass --yes to confirm")
 	}
 	fmt.Print("Delete it? (y/N): ")
 	line, err := readLine(in)

@@ -451,7 +451,7 @@ func TestReconcile_ARestartDoesNotJoinATeardown(t *testing.T) {
 	ic := r.instanceController.(*instancectl.Controller)
 	sr.StopFunc = func(context.Context, *types.Instance, time.Duration) error {
 		sr.StopFunc = nil
-		return ic.RestartInstance(ctx, inst, instancectl.RestartReasonManual)
+		return ic.RestartInstance(ctx, inst, instancectl.RestartReasonHealthCheckFailure)
 	}
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))

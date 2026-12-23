@@ -52,7 +52,7 @@ func TestDeleteVolume_AsksForAKeptOne(t *testing.T) {
 		"yes":               {volume: kept, in: "y\n", terminal: true, sent: &client.DeleteVolumeOptions{ConfirmKept: true}, out: []string{why, "destroys its storage, with all data: vol-1", "Delete it? (y/N)", "deleted"}},
 		"no":                {volume: kept, in: "\n", terminal: true, out: []string{why, "Deletion cancelled."}},
 		"input ends":        {volume: kept, terminal: true, out: []string{"Deletion cancelled."}},
-		"no terminal":       {volume: kept, in: "y\n", errText: "nothing was deleted. To confirm without a terminal, run 'rune volume delete data -n default --yes'", out: []string{why}},
+		"no terminal":       {volume: kept, in: "y\n", errText: "nothing was deleted. Without a terminal, pass --yes to confirm", out: []string{why}},
 		"--force isn't yes": {volume: kept, o: volumeDeleteOptions{force: true}, errText: "nothing was deleted", out: []string{why}},
 		"--yes":             {volume: kept, o: volumeDeleteOptions{yes: true}, sent: &client.DeleteVolumeOptions{ConfirmKept: true}, out: []string{why, "destroys its storage"}},
 		"its storage stays": {volume: testKeptVolume(types.ReclaimPolicyRetain, "vol-1"), o: volumeDeleteOptions{yes: true}, sent: &client.DeleteVolumeOptions{ConfirmKept: true}, out: []string{"leaves its storage, but Rune no longer knows about it: vol-1"}},

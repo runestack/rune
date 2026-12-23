@@ -144,6 +144,8 @@ func methodToAction(method string) (string, string) {
 	// re-apply write; DeleteRelease is the uninstall.
 	case strings.HasPrefix(method, "/rune.api.ReleaseService/Cast"):
 		return "releases", "create"
+	case strings.HasPrefix(method, "/rune.api.ReleaseService/CancelRelease"):
+		return "releases", "create" // the controller checks the rest, as for a cast
 	case strings.HasPrefix(method, "/rune.api.ReleaseService/Plan"):
 		return "releases", "get"
 	case strings.HasPrefix(method, "/rune.api.ReleaseService/ListReleases"):

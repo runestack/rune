@@ -282,6 +282,52 @@ func TestRefuseSecondRelease_Advice(t *testing.T) {
 	require.ErrorContains(t, err, "take the namespace out of runeset.yaml", "its files already put something elsewhere")
 }
 
+func TestSecondCopyWarning(t *testing.T) {
+	const plain, withNS = "name: app\nversion: 1.0.0\n", "name: app\nversion: 1.0.0\nnamespace: prod\n"
+	const inProd, unnamed, template = "namespace: prod,", "", `namespace: "{{ context:namespace }}",`
+	const both = " already has volume data. This cast starts a second copy in prod, and the first one stays as it is. To update the first one instead, "
+	const update = "release app in default" + both + "cast with -n default --override-namespace. Earlier versions"
+	before := fakeReleases{"default": owning("default")}
+	denied := fmt.Errorf("%w", client.ErrPermissionDenied)
+	for name, tc := range map[string]struct {
+		manifest, written string
+		releases          fakeReleases
+		want              string
+	}{
+		"the file names it":              {"", inProd, before, update},
+		"a file in a runeset names it":   {plain, inProd, before, update},
+		"runeset.yaml names it":          {withNS, unnamed, before, update},
+		"where runeset.yaml would be":    {"name: app\nversion: 1.0.0\nnamespace: demo\n", inProd, fakeReleases{"demo": owning("demo")}, "release app in demo" + both + "cast with -n demo --override-namespace"},
+		"its files put others elsewhere": {"", inProd, fakeReleases{"default": owning("default", "x")}, "release app in default" + both + "leave out -n. Earlier"},
+		"only -n names it":               {"", unnamed, before, ""},
+		"a template takes it from -n":    {"", template, before, ""},
+		"no other release":               {"", inProd, fakeReleases{}, ""},
+		"the other was uninstalled":      {"", inProd, fakeReleases{"default": types.ReleaseStatusUninstalled}, ""},
+		"the other has other resources":  {"", inProd, fakeReleases{"default": types.ReleaseStatusDeployed}, ""},
+		"the other has this very one":    {"", inProd, fakeReleases{"default": owning("prod")}, ""},
+		"an update":                      {"", inProd, fakeReleases{"default": owning("default"), "prod": owning("prod")}, ""},
+		"may not read the other":         {"", inProd, fakeReleases{"default": denied}, ""},
+		"may not read this one":          {"", inProd, fakeReleases{"default": owning("default"), "prod": denied}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			render := func(opts *castOptions) (*renderedRelease, error) {
+				return renderIn(t, tc.manifest, fmt.Sprintf(everyKind, tc.written), opts)
+			}
+			r, err := render(optsNS("prod", &castOptions{releaseName: "app", namespaceGiven: true}))
+			require.NoError(t, err)
+			got := secondCopyWarning(tc.releases, "app", "prod", "default", r, func() (*renderedRelease, error) {
+				return render(optsNS("default", &castOptions{releaseName: "app"}))
+			})
+			if tc.want == "" {
+				require.Empty(t, got)
+				return
+			}
+			require.Contains(t, got, tc.want)
+			require.Empty(t, secondCopyWarning(tc.releases, "app", "prod", "default", r, func() (*renderedRelease, error) { return nil, errors.New("gone") }))
+		})
+	}
+}
+
 func TestSameContents_ComparesNamespaces(t *testing.T) {
 	rev := func(digest string, namespaces ...string) releaseRevision {
 		rel := owning(namespaces...)
@@ -299,4 +345,15 @@ func TestCast_OverrideNamespaceNeedsN(t *testing.T) {
 	cmd := newCastCmd()
 	cmd.SetArgs([]string{"nothing.yaml", "--override-namespace"})
 	require.ErrorContains(t, cmd.Execute(), "--override-namespace needs -n")
+}
+
+// The server can't see how the namespaces were chosen, so it's told.
+func TestToReleaseSpec_Namespaces(t *testing.T) {
+	r := &renderedRelease{}
+	spec := r.toReleaseSpec("app", types.ReleaseSource{}, &castOptions{})
+	require.True(t, spec.FileNamespaces)
+	require.False(t, spec.Move)
+	spec = r.toReleaseSpec("app", types.ReleaseSource{}, &castOptions{overrideNamespace: true, move: true})
+	require.False(t, spec.FileNamespaces)
+	require.True(t, spec.Move)
 }

@@ -26,3 +26,12 @@ func TestMergeInstanceStatus_agreement(t *testing.T) {
 	assert.Equal(t, types.InstanceStatusRunning,
 		mergeInstanceStatus(types.InstanceStatusRunning, types.InstanceStatusRunning))
 }
+
+// Neither has a container of its own that the runner could report on.
+func TestMergeInstanceStatus_stalledAndInitializingStand(t *testing.T) {
+	for _, stored := range []types.InstanceStatus{types.InstanceStatusStalled, types.InstanceStatusInitializing} {
+		for _, observed := range []types.InstanceStatus{types.InstanceStatusRunning, types.InstanceStatusFailed, types.InstanceStatusStopped, types.InstanceStatusExited} {
+			assert.Equal(t, stored, mergeInstanceStatus(stored, observed), "%s seen as %s", stored, observed)
+		}
+	}
+}

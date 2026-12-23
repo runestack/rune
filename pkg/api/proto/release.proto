@@ -110,6 +110,12 @@ message ReleaseSpec {
   // Agrees that the cast ends the mark of volumes that someone chose to keep.
   // An expected_plan agrees to those that it lists. With neither, Cast refuses.
   bool end_keep = 15;
+  // Agrees that resources move to another namespace, which deletes the old ones.
+  // Without it, Cast refuses a plan that does that.
+  bool move = 16;
+  // The resources are in the namespaces that the files name. Clients that don't
+  // set this put everything in the release's namespace.
+  bool file_namespaces = 17;
 }
 
 message ServiceMounts {
@@ -171,6 +177,21 @@ message CastResponse {
 // (dry-run / diff). Payloads are not required.
 message PlanRequest {
   ReleaseSpec spec = 1;
+}
+
+message CancelReleaseRequest {
+  string name = 1;
+  string namespace = 2;
+  // Cancel only this revision. 0 is whichever is in progress.
+  int32 revision = 3;
+}
+
+message CancelReleaseResponse {
+  int32 revision = 1;
+  // The cast was atomic, and all of its changes were undone.
+  bool rolled_back = 2;
+  // It had changed nothing yet, not even the release.
+  bool unrecorded = 3;
 }
 
 message PlanResponse {
@@ -292,6 +313,9 @@ service ReleaseService {
   // Unimplemented: it requires re-rendering historical source, which lands
   // with the cast PR.
   rpc Rollback(RollbackReleaseRequest) returns (ReleaseResponse);
+  // CancelRelease stops the cast of a release that is in progress, and returns
+  // once it has recorded itself failed, and rolled back if it was atomic.
+  rpc CancelRelease(CancelReleaseRequest) returns (CancelReleaseResponse);
 
   // RevealReleaseValues returns a revision's merged value set. Gated on
   // releases:reveal, which no builtin policy below admin grants — values can

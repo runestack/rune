@@ -341,8 +341,9 @@ func TestRetryCreateInstance_RemoveFailureKeepsRecordedID(t *testing.T) {
 	assert.Equal(t, "container-2", storedOnly(ctx, t, testStore).ContainerID)
 }
 
-// Any other restart leaves the backoff of an instance without a container alone.
-func TestRestartInstance_OnlyAnOperatorResetsAttempts(t *testing.T) {
+// A health restart leaves the backoff of an instance without a container
+// alone; an operator re-arms it with `rune restart` on its service.
+func TestRestartInstance_LeavesTheBackoffAlone(t *testing.T) {
 	ctx, testStore, controller, _, r := setupStartFailing(t)
 	rec := storedOnly(ctx, t, testStore)
 	require.NoError(t, testStore.UpdateFunc(ctx, types.ResourceTypeInstance, "default", rec.ID, &rec, func() error {
@@ -353,12 +354,9 @@ func TestRestartInstance_OnlyAnOperatorResetsAttempts(t *testing.T) {
 	}))
 
 	require.NoError(t, controller.RestartInstance(ctx, &rec, RestartReasonHealthCheckFailure))
-	assert.Equal(t, types.InstanceStatusStalled, storedOnly(ctx, t, testStore).Status)
-	require.NoError(t, controller.RestartInstance(ctx, &rec, RestartReasonManual))
 	got := storedOnly(ctx, t, testStore)
-	assert.Zero(t, got.CreateAttempts)
-	assert.Equal(t, types.InstanceStatusFailed, got.Status)
-	assert.Equal(t, "container-1", got.ContainerID, "the retry has to remove it")
+	assert.Equal(t, types.InstanceStatusStalled, got.Status)
+	assert.Equal(t, maxCreateAttempts, got.CreateAttempts)
 	assert.Equal(t, 1, r.created)
 }
 

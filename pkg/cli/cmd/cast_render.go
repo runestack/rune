@@ -454,6 +454,8 @@ func (r *renderedRelease) toReleaseSpec(name string, src types.ReleaseSource, op
 		Options:        release.Options{Adopt: opts.adopt, Uses: release.UsesOf(r.payloads.services)},
 		Detach:         opts.detach,
 		Atomic:         opts.atomic,
+		Move:           opts.move,
+		FileNamespaces: !opts.overrideNamespace,
 	}
 }
 

@@ -234,7 +234,7 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
 	}
-	if moves := movedResources(plan, false); len(moves) > 0 && !opts.move {
+	if moves := plan.Expected().Moves(true); len(moves) > 0 && !opts.move {
 		return fmt.Errorf("it would move resources to another namespace, which deletes the old ones and doesn't move their data:\n  - %s\n"+
 			"If you want that, roll back with --move", strings.Join(moves, "\n  - "))
 	}
@@ -430,10 +430,10 @@ func sameContents(a, b releaseRevision) bool {
 // renderRevision renders rev again from its source and stored values, and
 // returns an error unless the result is what rev deployed.
 func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOptions) (*renderedRelease, func(), error) {
-	if rev.final.RenderedDigest == "" {
-		return nil, nil, recastInstead("the revision doesn't record what it deployed, so there is no way to check that this would be the same")
+	if err := checkReproducible(rev); err != nil {
+		return nil, nil, recastInstead(err.Error())
 	}
-	rc, err := reproducibleSource(rev.final.Source, opts)
+	rc, err := fetchSource(rev.final.Source, opts)
 	if err != nil {
 		return nil, nil, recastInstead(err.Error())
 	}
@@ -506,9 +506,34 @@ func recastInstead(why string) error {
 		"and values files. Check the plan with --dry-run first", why)
 }
 
-// reproducibleSource fetches a revision's runeset again. Local directories and
-// loose cast files are refused: there is no package to go back to.
-func reproducibleSource(src types.ReleaseSource, opts *castOptions) (*resolvedCast, error) {
+// checkReproducible returns why a revision can't be rolled back to, as far as
+// that shows without fetching anything. Local directories and loose cast files
+// are refused: there is no package to go back to.
+func checkReproducible(rev releaseRevision) error {
+	if rev.final.RenderedDigest == "" {
+		return errors.New("the revision doesn't record what it deployed, so there is no way to check that this would be the same")
+	}
+	switch src := rev.final.Source; src.Type {
+	case types.RunesetSourceTypeRemoteArchive, types.RunesetSourceTypeGitHub:
+		return nil
+	case types.RunesetSourceTypePackageArchive:
+		if utils.FileExists(src.Location) {
+			return nil
+		}
+		why := fmt.Sprintf("package %q is no longer there", src.Location)
+		if !filepath.IsAbs(src.Location) {
+			why += ". The path is relative to the directory it was cast from"
+		}
+		return errors.New(why)
+	case types.RunesetSourceTypeDirectory:
+		return fmt.Errorf("the revision was cast from local files (%s), not a package, so they may have changed", src.Location)
+	default:
+		return fmt.Errorf("unknown source type %q", src.Type)
+	}
+}
+
+// fetchSource fetches the runeset of a revision that passed checkReproducible.
+func fetchSource(src types.ReleaseSource, opts *castOptions) (*resolvedCast, error) {
 	switch src.Type {
 	case types.RunesetSourceTypeRemoteArchive:
 		rc, err := resolveRemoteArchive(src.Location, opts)
@@ -517,13 +542,6 @@ func reproducibleSource(src types.ReleaseSource, opts *castOptions) (*resolvedCa
 		}
 		return rc, nil
 	case types.RunesetSourceTypePackageArchive:
-		if !utils.FileExists(src.Location) {
-			why := fmt.Sprintf("package %q is no longer there", src.Location)
-			if !filepath.IsAbs(src.Location) {
-				why += ". The path is relative to the directory it was cast from"
-			}
-			return nil, errors.New(why)
-		}
 		return resolvePackageArchive(src.Location, opts)
 	case types.RunesetSourceTypeGitHub:
 		loc := src.Location
@@ -531,8 +549,6 @@ func reproducibleSource(src types.ReleaseSource, opts *castOptions) (*resolvedCa
 			loc = loc + "@" + src.Ref
 		}
 		return resolveGitHub(loc, opts)
-	case types.RunesetSourceTypeDirectory:
-		return nil, fmt.Errorf("the revision was cast from local files (%s), not a package, so they may have changed", src.Location)
 	default:
 		return nil, fmt.Errorf("unknown source type %q", src.Type)
 	}

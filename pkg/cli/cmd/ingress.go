@@ -26,6 +26,7 @@ import (
 type ingressRow struct {
 	Namespace string                   `json:"namespace" yaml:"namespace"`
 	Service   string                   `json:"service" yaml:"service"`
+	ServiceID string                   `json:"serviceId,omitempty" yaml:"serviceId,omitempty"`
 	Host      string                   `json:"host" yaml:"host"`
 	Path      string                   `json:"path,omitempty" yaml:"path,omitempty"`
 	Port      string                   `json:"port,omitempty" yaml:"port,omitempty"`
@@ -43,7 +44,8 @@ func projectIngressRow(svc *types.Service) (ingressRow, bool) {
 	}
 	row := ingressRow{
 		Namespace: svc.Namespace,
-		Service:   svc.ID,
+		Service:   serviceName(svc),
+		ServiceID: svc.ID,
 		Host:      svc.Expose.Host,
 		Path:      svc.Expose.Path,
 		Port:      svc.Expose.Port,

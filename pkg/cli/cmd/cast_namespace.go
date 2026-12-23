@@ -4,10 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 )
 
 // contextRef matches what a loose file can say about its own cast.
@@ -149,33 +152,11 @@ func unresolvedNamespaces(cf *types.CastFile) []string {
 	return errs
 }
 
-// movedResources lists what plan replaces with a resource of the same name in
-// another namespace. The other one may exist already if overridden, as the file
-// didn't name it.
-func movedResources(plan *client.Plan, overridden bool) []string {
-	from := map[string]string{}
-	for _, ch := range plan.Changes {
-		if ch.Action == "prune" {
-			from[ch.ResourceType+" "+ch.Name] = ch.Namespace
-		}
-	}
-	var moves []string
-	for _, ch := range plan.Changes {
-		if ch.Action != "create" && ch.Action != "adopt" && (ch.Action != "update" || !overridden) {
-			continue
-		}
-		if old, ok := from[ch.ResourceType+" "+ch.Name]; ok {
-			moves = append(moves, fmt.Sprintf("%s %s: %s → %s", ch.ResourceType, ch.Name, old, ch.Namespace))
-		}
-	}
-	return moves
-}
-
 // refuseMove returns an error if plan moves a resource to another namespace.
 // That looks like a small edit to the file, but it deletes the old resource,
 // volumes included.
 func refuseMove(plan *client.Plan, overridden bool) error {
-	moves := movedResources(plan, overridden)
+	moves := plan.Expected().Moves(!overridden)
 	if len(moves) == 0 {
 		return nil
 	}
@@ -183,10 +164,9 @@ func refuseMove(plan *client.Plan, overridden bool) error {
 	if !overridden {
 		why, keep = keepAdvice(plan)
 	}
-	return fmt.Errorf("this would move resources to another namespace, nothing was applied:\n  - %s\n"+
-		"The old ones would be deleted, and their data isn't moved.%s\n"+
+	return fmt.Errorf("%w:\n  - %s\nThe old ones would be deleted, and their data isn't moved.%s\n"+
 		"To keep them where they are, %s. To move them, cast with --move",
-		strings.Join(moves, "\n  - "), why, keep)
+		release.ErrMoves, strings.Join(moves, "\n  - "), why, keep)
 }
 
 // keepAdvice says how to cast without moving anything, and why it may be needed.
@@ -238,6 +218,64 @@ func refuseSecondRelease(rcl releaseGetter, name, usual string, r *renderedRelea
 		"To update the one in %[3]s, %[4]s. To have both, cast with another --release name. "+
 		"To start over in %[2]s, run 'rune release uninstall %[1]s -n %[3]s' first, which deletes its resources, volumes included",
 		name, home, usual, update)
+}
+
+// secondCopyWarning says that a cast with -n starts a copy of resources that the
+// release already has where the cast would be without -n, or is "". It only means
+// resources that the files put in that namespace: versions that ignored the files
+// put them in the other one. Whatever can't be read is left out.
+func secondCopyWarning(rcl releaseGetter, name, given, usual string, r *renderedRelease, withoutN func() (*renderedRelease, error)) string {
+	if here, err := installedRelease(rcl, given, name); here != nil || err != nil {
+		return ""
+	}
+	without := utils.PickFirstNonEmpty(r.manifest.Namespace, usual)
+	for _, home := range slices.Compact([]string{without, usual}) {
+		there, err := installedRelease(rcl, home, name)
+		if err != nil || there == nil {
+			continue
+		}
+		twice := r.alsoIn(there, withoutN)
+		if len(twice) == 0 {
+			continue
+		}
+		update := fmt.Sprintf("cast with -n %s --override-namespace", home)
+		if !ownsOnlyIn(there, home) {
+			update = "leave out -n" + r.stayIn(home, without)
+		}
+		return fmt.Sprintf("release %s in %s already has %s. This cast starts a second copy in %s, and the first one stays as it is. "+
+			"To update the first one instead, %s. Earlier versions of rune ignored the namespace in the file",
+			name, home, strings.Join(twice, ", "), given, update)
+	}
+	return ""
+}
+
+// alsoIn lists the resources of r that rel has in another namespace, if r's files
+// name theirs. withoutN renders them without -n, which shows that.
+func (r *renderedRelease) alsoIn(rel *types.Release, withoutN func() (*renderedRelease, error)) []string {
+	has := map[string]bool{}
+	for _, ref := range rel.Owns {
+		has[string(ref.ResourceType)+" "+ref.Name] = true
+	}
+	var same []types.OwnerRef
+	for _, res := range r.resources {
+		if has[string(res.Ref.ResourceType)+" "+res.Ref.Name] && !slices.Contains(rel.Owns, res.Ref) {
+			same = append(same, res.Ref)
+		}
+	}
+	if len(same) == 0 {
+		return nil
+	}
+	other, err := withoutN()
+	if err != nil {
+		return nil
+	}
+	var twice []string
+	for _, ref := range same {
+		if slices.ContainsFunc(other.resources, func(res release.DesiredResource) bool { return res.Ref == ref }) {
+			twice = append(twice, fmt.Sprintf("%s %s", ref.ResourceType, ref.Name))
+		}
+	}
+	return twice
 }
 
 // explainDenied adds to a permission error that the file's namespaces may be

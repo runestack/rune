@@ -22,6 +22,7 @@ ACME_EMAIL=""
 CLUSTER_CIDR="10.96.0.0/16"
 RUNEFILE=""
 RUNEFILE_FLAGS=""
+NEW_CLUSTER=false # runed had no store before this run, so nobody can log in yet
 
 log() { echo "[install-server] $*"; }
 die() { echo "[install-server] ERROR: $*" >&2; exit 1; }
@@ -270,8 +271,6 @@ install_go() {
 }
 
 setup_cli_access() {
-  log "Setting up CLI access for primary users..."
-  
   # Detect a primary non-system user (prefer common cloud users, then first UID >= 1000)
   TARGET_USER=""
   for candidate in admin ubuntu ec2-user debian; do
@@ -297,11 +296,7 @@ setup_cli_access() {
       chmod 600 "$TARGET_HOME/.rune/config.yaml"
       log "✅ Copied CLI config to $TARGET_HOME/.rune/config.yaml for user $TARGET_USER"
       log "   User can now run: rune status"
-    else
-      log "⚠️  CLI config not found at $CLI_CONFIG_PATH; user will need to run 'rune login' manually"
     fi
-  else
-    log "⚠️  No primary user detected; CLI config will need to be set up manually"
   fi
 }
 
@@ -732,6 +727,7 @@ main() {
   log "Starting Rune Complete Server Installation..."
   ensure_root
   lock_out_upgrade
+  [ -e "$DATA_DIR/store" ] || NEW_CLUSTER=true
   # First: these two can refuse, and must leave the host alone.
   find_runefile
   require_free_ports
@@ -757,6 +753,34 @@ main() {
   log "Check service status with: systemctl status runed --no-pager"
   log "View logs with: journalctl -u runed -f"
   log "Configure it in: $RUNEFILE"
+  if [ "$NEW_CLUSTER" = true ]; then
+    print_login
+  fi
+}
+
+# print_login prints how to log in. Commands only: the token goes into a file
+# that only its user can read.
+print_login() {
+  local port server=""
+  # Steps for TLS would need the certificate pinned first, which bootstrap
+  # can't do; runed says at startup whether it serves TLS.
+  if runed_log -o cat 2>/dev/null | grep -F "TLS enabled for gRPC" >/dev/null; then
+    log "runed serves gRPC over TLS, so logging in starts with trusting its certificate: see https://docs.runestack.io/operations/security#tls"
+    return 0
+  fi
+  port=$(grpc_port "$(systemctl show -p MainPID --value runed)" 2>/dev/null)
+  port=${port:-$GRPC_PORT}
+  # grpc:// keeps it plaintext even for a user whose CLI context asks for TLS
+  # elsewhere. A release's CLI from before bootstrap took --api-server reaches
+  # the current context, or 7863 without one.
+  # Not grep -q: it stops reading, and the CLI could die of SIGPIPE under pipefail.
+  if /usr/local/bin/rune admin bootstrap --help 2>/dev/null | grep -e --api-server >/dev/null; then
+    server=" --api-server grpc://localhost:$port"
+  fi
+  log "To log in, run this as the user who will use rune:"
+  echo "  mkdir -p -m 700 ~/.rune"
+  echo "  rune admin bootstrap$server --out-file ~/.rune/token"
+  echo "  rune login local --server localhost:$port --token-file ~/.rune/token"
 }
 
 main "$@"

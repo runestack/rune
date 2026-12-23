@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/internal/agent/dataplane"
+	"github.com/runestack/rune/pkg/networking/ingress"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -147,8 +149,34 @@ func (f *fakeTargets) IngressTarget(serviceID string, port int, checkPolicy bool
 	return f.target, f.ok
 }
 
+func (f *fakeTargets) IngressTargetOther(failed string) (string, bool) {
+	return "other-than-" + failed, f.ok
+}
+
 func (f *fakeTargets) DialIngress(context.Context, string) (net.Conn, error) {
 	return nil, errors.New("not dialled here")
+}
+
+// A failed dial tells the ingress that it may try another instance, unless
+// the request had already ended.
+func TestDialUpstream_MarksUnreachable(t *testing.T) {
+	c := &Controller{cfg: Config{Targets: &fakeTargets{ok: true}}}
+	_, err := c.DialUpstream(context.Background(), "tcp", "x.rune-ingress:80")
+	assert.ErrorIs(t, err, ingress.ErrUpstreamUnreachable)
+
+	expired, stop := context.WithDeadline(context.Background(), time.Now())
+	defer stop()
+	_, err = c.DialUpstream(expired, "tcp", "x.rune-ingress:80")
+	assert.ErrorIs(t, err, ingress.ErrUpstreamUnreachable, "a dial that ran out of time failed")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = c.DialUpstream(ctx, "tcp", "x.rune-ingress:80")
+	assert.NotErrorIs(t, err, ingress.ErrUpstreamUnreachable)
+
+	other, ok := c.ResolveOther("x.rune-ingress:80")
+	assert.True(t, ok)
+	assert.Equal(t, "other-than-x.rune-ingress:80", other)
 }
 
 // The dataplane chooses for each request, and applies the policy except on the

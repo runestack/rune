@@ -290,6 +290,8 @@ func TestTLSDecision(t *testing.T) {
 		{"different host keeps tls, drops pin", "otherhost:7863", true, "", ""},
 		{"grpcs on different host: tls, no pin", "grpcs://otherhost:7863", true, "", ""},
 		{"grpcs on same host keeps pin", "grpcs://prodhost:7863", true, pin, caFile},
+		// What the installer prints for admin bootstrap on a new server.
+		{"grpc to loopback stays plaintext", "grpc://localhost:7870", false, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

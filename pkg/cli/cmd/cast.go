@@ -216,51 +216,48 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	}
 
 	// Decided here, but shown after the plan.
-	var moveErr error
-	if !opts.move {
-		moveErr = refuseMove(plan, opts.overrideNamespace)
+	refused := castRefusal(plan, opts, rc.releaseName)
+	warnings := append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...)
+	if opts.namespaceGiven {
+		usual := releaseNamespace("")
+		if second := secondCopyWarning(rcl, rc.releaseName, opts.namespace, usual, rendered, func() (*renderedRelease, error) {
+			withoutN := *opts
+			withoutN.namespace, withoutN.namespaceGiven, withoutN.overrideNamespace = usual, false, false
+			return renderResolvedCast(rc, &withoutN)
+		}); second != "" {
+			warnings = append([]string{second}, warnings...)
+		}
 	}
 
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).
 	if opts.dryRun {
 		if opts.outputJSON {
-			return writeDryRunJSON(buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil), moveErr)
+			out := buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)
+			out.Warnings = warnings
+			return writeDryRunJSON(out, refused)
 		}
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
-		printUpdateWarnings(os.Stdout, append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...))
-		if moveErr != nil {
-			return moveErr
+		printUpdateWarnings(os.Stdout, warnings)
+		if refused != nil {
+			return refused
 		}
 		fmt.Println(format.Dim("dry-run: nothing was applied. Re-run without --dry-run to apply."))
 		return nil
 	}
 
-	// 5) Detach pre-check (C3): refuse --detach when the plan prunes. We surface
-	// it here (before any mutation) rather than letting the server reject mid-flight.
-	if opts.detach && planHasPrune(plan) && usedVolumeError(plan, true) == nil {
-		return fmt.Errorf("--detach is not allowed: this plan prunes resources (detach is create/update-only)\n"+
-			"hint: drop --detach to apply the destructive plan, or run 'rune release diff %s' to inspect it", rc.releaseName)
-	}
-
-	// 6) Display the plan, then confirm before applying anything destructive (C5).
+	// 5) Display the plan, then confirm before applying anything destructive (C5).
 	if !opts.outputJSON {
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
 		// Under the plan and above the confirm prompt: the last place an
 		// operator is still deciding.
-		printUpdateWarnings(os.Stdout, append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...))
+		printUpdateWarnings(os.Stdout, warnings)
 	}
-	if err := usedVolumeError(plan, !opts.outputJSON); err != nil {
-		return err
-	}
-	if !plan.Applyable {
-		return fmt.Errorf("plan has unresolved ownership conflicts; pass --adopt to take ownership")
-	}
-	if moveErr != nil {
-		return moveErr
+	if refused != nil {
+		return refused
 	}
 	ok, err := confirmApply(plan, opts)
 	if err != nil {
@@ -273,7 +270,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	spec.Expected, spec.EndKeep = agreedTo(plan, opts)
 
-	// 7) Apply via the Cast RPC (server reconciles: create → update → verify →
+	// 6) Apply via the Cast RPC (server reconciles: create → update → verify →
 	// prune-last; C1). A spinner shows activity while the blocking reconcile runs
 	// (rune-scale-style loading UX); detach returns near-instantly.
 	timeout, _ := time.ParseDuration(opts.timeoutStr) // validated above
@@ -318,7 +315,9 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	// 8) Emit result.
 	if opts.outputJSON {
-		return writeCastJSON(buildCastJSON(rc.releaseName, rendered.namespace, false, plan, releaseToResult(rel)))
+		out := buildCastJSON(rc.releaseName, rendered.namespace, false, plan, releaseToResult(rel))
+		out.Warnings = warnings
+		return writeCastJSON(out)
 	}
 	printCastReleaseSummary(rel, startTime, opts)
 	printPlanNotes(os.Stdout, withoutNotes(plan, shown))

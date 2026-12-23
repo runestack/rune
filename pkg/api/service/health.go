@@ -467,6 +467,22 @@ func (s *HealthService) getServiceHealth(ctx context.Context, req *generated.Get
 	}, nil
 }
 
+// instanceHealth maps an instance's status to its health.
+func instanceHealth(st types.InstanceStatus) (generated.HealthStatus, string) {
+	switch st {
+	case types.InstanceStatusRunning:
+		return generated.HealthStatus_HEALTH_STATUS_HEALTHY, "Instance running"
+	case types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusInitializing,
+		types.InstanceStatusStarting, types.InstanceStatusTerminating:
+		return generated.HealthStatus_HEALTH_STATUS_DEGRADED, string(st)
+	case types.InstanceStatusStopped, types.InstanceStatusExited, types.InstanceStatusFailed,
+		types.InstanceStatusDeleted, types.InstanceStatusStalled:
+		return generated.HealthStatus_HEALTH_STATUS_UNHEALTHY, string(st)
+	default:
+		return generated.HealthStatus_HEALTH_STATUS_UNKNOWN, string(st)
+	}
+}
+
 // getInstanceHealth retrieves health for an instance or instances.
 func (s *HealthService) getInstanceHealth(ctx context.Context, req *generated.GetHealthRequest) (*generated.GetHealthResponse, error) {
 	namespace := req.Namespace
@@ -476,20 +492,6 @@ func (s *HealthService) getInstanceHealth(ctx context.Context, req *generated.Ge
 
 	var components []*generated.ComponentHealth
 
-	// Helper to map instance status to health
-	mapStatus := func(st types.InstanceStatus) (generated.HealthStatus, string) {
-		switch st {
-		case types.InstanceStatusRunning:
-			return generated.HealthStatus_HEALTH_STATUS_HEALTHY, "Instance running"
-		case types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusStarting:
-			return generated.HealthStatus_HEALTH_STATUS_DEGRADED, string(st)
-		case types.InstanceStatusStopped, types.InstanceStatusExited, types.InstanceStatusFailed, types.InstanceStatusDeleted:
-			return generated.HealthStatus_HEALTH_STATUS_UNHEALTHY, string(st)
-		default:
-			return generated.HealthStatus_HEALTH_STATUS_UNKNOWN, string(st)
-		}
-	}
-
 	if req.Name != "" {
 		// Treat name as instance ID for retrieval
 		inst, err := s.store.GetInstanceByID(ctx, namespace, req.Name)
@@ -497,7 +499,7 @@ func (s *HealthService) getInstanceHealth(ctx context.Context, req *generated.Ge
 			s.logger.Error("Failed to get instance", log.Err(err), log.Str("id", req.Name), log.Str("namespace", namespace))
 			return nil, status.Errorf(codes.NotFound, "instance not found: %s", req.Name)
 		}
-		hs, msg := mapStatus(inst.Status)
+		hs, msg := instanceHealth(inst.Status)
 		comp := &generated.ComponentHealth{
 			ComponentType: "instance",
 			Id:            inst.ID,
@@ -528,7 +530,7 @@ func (s *HealthService) getInstanceHealth(ctx context.Context, req *generated.Ge
 			return nil, status.Errorf(codes.Internal, "failed to list instances: %v", err)
 		}
 		for _, inst := range instances {
-			hs, msg := mapStatus(inst.Status)
+			hs, msg := instanceHealth(inst.Status)
 			comp := &generated.ComponentHealth{
 				ComponentType: "instance",
 				Id:            inst.ID,
