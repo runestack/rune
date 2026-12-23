@@ -292,6 +292,13 @@ func (r *phaseRenderer) line(frame string) string {
 //
 // In TTY mode the animated line is cleared first and repainted after, so the
 // note lands cleanly instead of on top of the spinner.
+// setTarget changes the instance count the phase waits for.
+func (r *phaseRenderer) setTarget(target int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.target = utils.ToInt32NonNegative(target)
+}
+
 func (r *phaseRenderer) note(text string) {
 	r.mu.Lock()
 	if r.notes == nil {
