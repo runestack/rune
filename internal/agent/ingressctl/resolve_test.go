@@ -2,6 +2,8 @@ package ingressctl
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
 
 	"github.com/runestack/rune/internal/agent/dataplane"
@@ -143,6 +145,10 @@ type fakeTargets struct {
 func (f *fakeTargets) IngressTarget(serviceID string, port int, checkPolicy bool) (string, bool) {
 	f.asked = append(f.asked, checkPolicy)
 	return f.target, f.ok
+}
+
+func (f *fakeTargets) DialIngress(context.Context, string) (net.Conn, error) {
+	return nil, errors.New("not dialled here")
 }
 
 // The dataplane chooses for each request, and applies the policy except on the

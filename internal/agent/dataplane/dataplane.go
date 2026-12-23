@@ -258,6 +258,12 @@ func (s *Subsystem) IngressTarget(serviceID string, port int, checkPolicy bool) 
 	return s.proxy.ingressTarget(serviceID, port, checkPolicy)
 }
 
+// DialIngress connects the ingress to an address IngressTarget returned, or to
+// any other address as it is.
+func (s *Subsystem) DialIngress(ctx context.Context, addr string) (net.Conn, error) {
+	return s.proxy.dialIngress(ctx, addr)
+}
+
 // Metrics returns the dataplane's Prometheus collector set so the
 // agent's HTTP server can register them.
 func (s *Subsystem) Metrics() *Metrics { return s.metrics }

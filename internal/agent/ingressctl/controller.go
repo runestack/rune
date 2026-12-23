@@ -180,9 +180,20 @@ func New(cfg Config) *Controller {
 	}
 }
 
-// ingressTargets is the dataplane's choice of an instance for one request.
+// ingressTargets is the dataplane's choice of an instance for one request, and
+// the connection to it.
 type ingressTargets interface {
 	IngressTarget(serviceID string, port int, checkPolicy bool) (string, bool)
+	DialIngress(ctx context.Context, addr string) (net.Conn, error)
+}
+
+// DialUpstream implements ingress.UpstreamDialer, for the addresses Resolve
+// returns.
+func (c *Controller) DialUpstream(ctx context.Context, _, addr string) (net.Conn, error) {
+	if c.cfg.Targets != nil {
+		return c.cfg.Targets.DialIngress(ctx, addr)
+	}
+	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
 }
 
 // Resolve implements ingress.UpstreamResolver. For a service with an address,

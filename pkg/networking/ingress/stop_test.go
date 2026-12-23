@@ -64,3 +64,53 @@ func TestServer_StopClosesIdleUpstreamConnections(t *testing.T) {
 		t.Error("the connection to the service is still open")
 	}
 }
+
+type dialingResolver struct {
+	target string
+	dial   func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (r dialingResolver) Resolve(string, string, int) (string, bool) { return r.target, true }
+func (r dialingResolver) DialUpstream(ctx context.Context, network, addr string) (net.Conn, error) {
+	return r.dial(ctx, network, addr)
+}
+
+// A resolver may name its targets in a way only its own dial understands.
+func TestServer_DialsThroughTheResolver(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	var asked string
+	router := NewRouter()
+	router.Apply([]Route{{Host: "a.test", Service: "api", Namespace: "prod", Port: 80}})
+	sub, err := New(Config{
+		TakeConn:   takeNone,
+		Router:     router,
+		Challenges: NewMemChallengeStore(),
+		Certs:      NewCertLoader(acme.NewMemCertStore()),
+		HTTPAddr:   "127.0.0.1:0",
+		UpstreamResolver: dialingResolver{target: "0a000007.80.svc-id.rune-ingress:3000",
+			dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				asked = addr
+				return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+			}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Stop(context.Background()) }()
+	req, _ := http.NewRequest("GET", "http://"+sub.httpLn.Addr().String()+"/", nil)
+	req.Host = "a.test"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || asked != "0a000007.80.svc-id.rune-ingress:3000" {
+		t.Fatalf("status %d, dialled %q", resp.StatusCode, asked)
+	}
+}
