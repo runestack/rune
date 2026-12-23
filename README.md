@@ -24,9 +24,7 @@ On a fresh Linux server (for example Ubuntu 24.04), as a user with `sudo`:
 
 ```bash
 # 1. Install: Docker, runed (the server) and rune (the CLI)
-VER=v0.0.1-dev.153
-curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-server.sh" \
-  | sudo bash -s -- --version "$VER"
+curl -fsSL https://install.runestack.io | sudo sh
 
 # 2. Log in
 mkdir -p -m 700 ~/.rune
@@ -54,25 +52,42 @@ The token in `~/.rune/token` has full admin rights. Next:
 
 ## Installation
 
-The quick start installs a server. Find the latest tag on the
-[releases page](https://github.com/runestack/rune/releases); the examples use
-`v0.0.1-dev.153`.
+`install.runestack.io` installs a server: Docker, `runed` and the CLI.
 
-For an edge node, also pass `--edge` to the server installer, and
-`--acme-email you@example.com` for your Let's Encrypt contact. Other server
-options (e.g. `--http-port 7861`) go after `-s --`.
+For an edge node, pass `--edge`, and `--acme-email you@example.com` for your
+Let's Encrypt contact. Other server options (e.g. `--http-port 7861`) go after
+`-s --` too:
 
-To install only the CLI, on your own machine (`/usr/local/bin` with sudo,
-`~/.local/bin` without):
+```bash
+curl -fsSL https://install.runestack.io | sudo sh -s -- --edge --acme-email you@example.com
+```
+
+`install-cli.runestack.io` installs only the CLI, for example on your own
+machine: into `/usr/local/bin` with sudo, `~/.local/bin` without.
+
+```bash
+curl -fsSL https://install-cli.runestack.io | sh
+```
+
+Both addresses always install the newest release.
+
+To install a fixed version, for example in CI, take the script of that release
+(tags are on the [releases page](https://github.com/runestack/rune/releases)).
+The server:
+
+```bash
+VER=v0.0.1-dev.153
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-server.sh" \
+  | sudo bash -s -- --version "$VER"
+```
+
+Only the CLI:
 
 ```bash
 VER=v0.0.1-dev.153
 curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-cli.sh" \
   | sudo bash -s -- --version "$VER"
 ```
-
-> `get.runestack.io` / `install.runestack.io` still serve older scripts, so use
-> the URLs above.
 
 ### From source
 
