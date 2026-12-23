@@ -2,6 +2,8 @@ package scaling
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -132,7 +134,8 @@ func TestScaling_AGradualOperationStopsWhenSomethingElseScales(t *testing.T) {
 }
 
 // A restart cancels a stop that has not finished: one not yet applied, and a
-// gradual one part way. It leaves an operation to another scale alone.
+// gradual one part way, whose steps it undoes. It leaves an operation to
+// another scale alone.
 func TestScaling_CancelPendingStops(t *testing.T) {
 	t.Run("not yet applied", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -156,11 +159,31 @@ func TestScaling_CancelPendingStops(t *testing.T) {
 			st, c := startScaling(t, 5)
 			scaleTo(t, c, 5, 0, true)
 			time.Sleep(6 * time.Second)
+			require.Equal(t, 3, scalingTestScale(t, st, "default", "web"))
 			require.NoError(t, c.CancelPendingStops(context.Background(), "default", "web"))
 			time.Sleep(time.Minute)
 			c.Stop()
-			require.Equal(t, 3, scalingTestScale(t, st, "default", "web"))
+			require.Equal(t, 5, scalingTestScale(t, st, "default", "web"))
 			requireCancelled(t, st, 0, "superseded by a restart")
+		})
+	})
+	t.Run("gradual, not started", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// Scaled down to 3 by a cast since it was at 5: nothing to undo.
+			ctx := context.Background()
+			st := store.NewTestStore()
+			svc := newestTestService(3)
+			svc.Metadata.LastNonZeroScale = 5
+			require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", svc))
+			require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", "stop", &types.ScalingOperation{
+				ID: "stop", Namespace: "default", ServiceName: "web", ServiceID: "web-id", CurrentScale: 3, TargetScale: 0,
+				StepSize: 1, Interval: 5, StartTime: time.Now(), Status: types.ScalingOperationStatusInProgress, Mode: types.ScalingModeGradual}))
+			c := NewController(st, log.NewTestLogger())
+			require.NoError(t, c.CancelPendingStops(ctx, "default", "web"))
+			require.NoError(t, c.Start(ctx))
+			time.Sleep(time.Minute)
+			c.Stop()
+			require.Equal(t, 3, scalingTestScale(t, st, "default", "web"))
 		})
 	})
 	t.Run("to another scale", func(t *testing.T) {
@@ -289,5 +312,114 @@ func TestScaling_RecoveryDoesNotResumeAnOperationCancelledSince(t *testing.T) {
 		c.Stop()
 		require.Equal(t, 1, scalingTestScale(t, st.TestStore, "default", "web"))
 		requireCancelled(t, st.TestStore, 0, "superseded by a restart")
+	})
+}
+
+// A request for the current scale arriving while a step is under way: the
+// step must not land after the request has cancelled it.
+func TestScaling_ARequestWaitsForAStepUnderWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st := &afterGet{TestStore: store.NewTestStore()}
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(5)))
+		c := NewController(st, log.NewTestLogger())
+		require.NoError(t, c.Start(ctx))
+		scaleTo(t, c, 5, 0, true)
+		time.Sleep(6 * time.Second)
+		require.Equal(t, 3, scalingTestScale(t, st.TestStore, "default", "web"))
+		request := func() { // at the next step's read of the service
+			scaleTo(t, c, 3, 3, false)
+			time.Sleep(time.Second)
+		}
+		st.then.Store(&request)
+		time.Sleep(time.Minute)
+		c.Stop()
+		require.Equal(t, 3, scalingTestScale(t, st.TestStore, "default", "web"))
+	})
+}
+
+// afterGetOp runs then once, right after the operation named id is read.
+type afterGetOp struct {
+	*store.TestStore
+	id   string
+	then func()
+}
+
+func (s *afterGetOp) Get(ctx context.Context, rt types.ResourceType, ns, name string, out interface{}) error {
+	err := s.TestStore.Get(ctx, rt, ns, name, out)
+	if rt == types.ResourceTypeScalingOperation && name == s.id && s.then != nil {
+		then := s.then
+		s.then = nil
+		then()
+	}
+	return err
+}
+
+// A request arriving while recovery is applying an older one waits for it.
+func TestScaling_ARequestWaitsForRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st := &afterGetOp{TestStore: store.NewTestStore(), id: "stop"}
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(1)))
+		require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", "stop", &types.ScalingOperation{
+			ID: "stop", Namespace: "default", ServiceName: "web", ServiceID: "web-id", CurrentScale: 1, TargetScale: 0,
+			StartTime: time.Now(), Status: types.ScalingOperationStatusInProgress, Mode: types.ScalingModeImmediate}))
+		c := NewController(st, log.NewTestLogger())
+		st.then = func() { // as recovery reads the operation again
+			scaleTo(t, c, 1, 2, false)
+			time.Sleep(time.Second)
+		}
+		require.NoError(t, c.Start(ctx))
+		time.Sleep(time.Minute)
+		c.Stop()
+		require.Equal(t, 2, scalingTestScale(t, st.TestStore, "default", "web"))
+	})
+}
+
+// A restart of one service leaves another's stop alone.
+func TestScaling_CancelPendingStopsKeepsToItsService(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st, c := startScaling(t, 1)
+		api := &types.Service{ID: "api-id", Name: "api", Namespace: "default", Scale: 5, Metadata: &types.ServiceMetadata{Generation: 1}}
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "api", api))
+		require.NoError(t, c.CreateScalingOperation(ctx, api, types.ScalingOperationParams{
+			CurrentScale: 5, TargetScale: 0, StepSize: 1, IntervalSeconds: 5, IsGradual: true}))
+		time.Sleep(6 * time.Second)
+		require.NoError(t, c.CancelPendingStops(ctx, "default", "web"))
+		time.Sleep(time.Minute)
+		c.Stop()
+		require.Equal(t, 0, scalingTestScale(t, st, "default", "api"))
+	})
+}
+
+// failingList fails listing scaling operations while fail is set.
+type failingList struct {
+	*store.TestStore
+	fail atomic.Bool
+}
+
+func (s *failingList) List(ctx context.Context, rt types.ResourceType, ns string, out interface{}) error {
+	if rt == types.ResourceTypeScalingOperation && s.fail.Load() {
+		return errors.New("store unavailable")
+	}
+	return s.TestStore.List(ctx, rt, ns, out)
+}
+
+// An operation that cannot be started ends as failed, so a waiting CLI hears.
+func TestScaling_AnOperationThatCannotStartFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st := &failingList{TestStore: store.NewTestStore()}
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(1)))
+		c := NewController(st, log.NewTestLogger())
+		require.NoError(t, c.Start(ctx))
+		synctest.Wait()
+		st.fail.Store(true)
+		scaleTo(t, c, 1, 2, false)
+		time.Sleep(time.Second)
+		st.fail.Store(false)
+		c.Stop()
+		requireOneFailed(t, st.TestStore, "failed to supersede earlier requests")
 	})
 }

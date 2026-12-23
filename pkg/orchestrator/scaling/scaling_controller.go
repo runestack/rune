@@ -27,7 +27,8 @@ type Controller interface {
 	GetActiveOperation(ctx context.Context, namespace, serviceName string) (*types.ScalingOperation, error)
 
 	// CancelPendingStops cancels the service's operations to scale to 0 that
-	// have not finished, for a restart that comes after them.
+	// have not finished, for a restart that comes after them, and brings back
+	// what a gradual one had already taken away.
 	CancelPendingStops(ctx context.Context, namespace, serviceName string) error
 }
 
@@ -48,7 +49,7 @@ type scalingController struct {
 	store            store.Store
 	logger           log.Logger
 	ops              sync.Map // operation ID → context.CancelFunc, for each running gradual operation
-	locks            sync.Map // ns/name → *sync.Mutex, see lock
+	locks            sync.Map // ns/name → chan struct{}, see lock
 	wg               sync.WaitGroup
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -66,11 +67,14 @@ func (e scaleChanged) Error() string {
 // lock serialises, per service, everything that decides which request wins:
 // applying an operation, a gradual step, and cancelling operations. Without it
 // a step already past its check could land after the request that cancelled it.
+//
+// A channel rather than a mutex: tests on a fake clock can only advance it
+// while every goroutine is blocked on a channel or a timer.
 func (c *scalingController) lock(namespace, name string) func() {
-	m, _ := c.locks.LoadOrStore(namespace+"/"+name, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	v, _ := c.locks.LoadOrStore(namespace+"/"+name, make(chan struct{}, 1))
+	ch := v.(chan struct{})
+	ch <- struct{}{}
+	return func() { <-ch }
 }
 
 // newer reports whether a was asked for after b.
@@ -208,17 +212,18 @@ func (c *scalingController) startOperation(ctx context.Context, created *types.S
 	unlock := c.lock(created.Namespace, created.ServiceName)
 	defer unlock()
 
-	// The event's copy may predate a restart cancelling it.
+	// The event's copy may predate a restart cancelling it. Whatever fails
+	// here fails the operation: left in progress, a waiting CLI never hears.
 	var op types.ScalingOperation
 	if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, created.Namespace, created.ID, &op); err != nil {
-		c.logger.Error("Failed to read new scaling operation", log.Str("operation_id", created.ID), log.Err(err))
+		c.abandonOperation(ctx, created, fmt.Errorf("failed to read new scaling operation: %w", err))
 		return
 	}
 	if op.Status != types.ScalingOperationStatusInProgress {
 		return
 	}
 	if err := c.supersedeOthers(ctx, &op); err != nil {
-		c.logger.Error("Failed to supersede scaling operations", log.Str("operation_id", op.ID), log.Err(err))
+		c.abandonOperation(ctx, &op, fmt.Errorf("failed to supersede earlier requests: %w", err))
 		return
 	}
 	if op.Status != types.ScalingOperationStatusInProgress {
@@ -320,6 +325,7 @@ func (c *scalingController) CancelPendingStops(ctx context.Context, namespace, s
 	if err != nil {
 		return err
 	}
+	var stepped *types.ScalingOperation
 	for _, op := range pending {
 		if op.TargetScale != 0 {
 			continue
@@ -327,8 +333,34 @@ func (c *scalingController) CancelPendingStops(ctx context.Context, namespace, s
 		if err := c.cancelOperation(ctx, op, "superseded by a restart"); err != nil {
 			return err
 		}
+		if op.Mode == types.ScalingModeGradual {
+			stepped = op
+		}
 	}
-	return nil
+	if stepped == nil {
+		return nil
+	}
+	return c.undoSteps(ctx, stepped)
+}
+
+// undoSteps puts a service back at its last non-zero scale after a cancelled
+// gradual stop has taken it part way down: a restart means running as before.
+// The stop's first step recorded that scale.
+func (c *scalingController) undoSteps(ctx context.Context, op *types.ScalingOperation) error {
+	var service types.Service
+	return c.store.UpdateFunc(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &service, func() error {
+		if checkService(op, &service) != nil || service.Metadata == nil {
+			return store.ErrSkipUpdate
+		}
+		// Not stepped yet: the stored scale is still where the stop began.
+		if service.Scale >= op.CurrentScale || service.Metadata.LastNonZeroScale <= service.Scale {
+			return store.ErrSkipUpdate
+		}
+		service.Scale = service.Metadata.LastNonZeroScale
+		service.Metadata.Generation++
+		service.Metadata.UpdatedAt = time.Now()
+		return nil
+	}, store.WithOrchestrator())
 }
 
 // CreateScalingOperation creates a new scaling operation for a service
