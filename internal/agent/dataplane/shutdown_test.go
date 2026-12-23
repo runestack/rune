@@ -16,6 +16,7 @@ type countingVIPHost struct {
 	onRemove func()
 }
 
+func (h *countingVIPHost) holdRange() error { return nil }
 func (h *countingVIPHost) add(net.IP) error { h.held.Add(1); return nil }
 func (h *countingVIPHost) remove(net.IP) {
 	if h.onRemove != nil {

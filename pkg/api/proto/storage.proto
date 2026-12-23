@@ -139,11 +139,14 @@ message VolumeKept {
   string since = 1;
   // The volume's own reclaim policy, which applies again without the mark.
   string reclaim_policy = 2;
-  // Nobody asked for it: the volume has data from before the cast that uses it.
+  // Nobody asked for it: the volume has data from before the cast that uses it,
+  // or it was needed.
   bool leftover = 3;
   // The storage was there before the volume. With reclaim policy delete, no
   // cast ends the mark.
   bool found = 4;
+  // It would have been deleted, but a service needed it.
+  bool needed = 5;
 }
 
 message CreateVolumeRequest {

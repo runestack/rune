@@ -6,6 +6,7 @@ service:
     environment: development
     team: platform
   image: rune-demo-app:latest
+  imagePull: never # built on the server itself, see the README
   scale: 2
   ports:
     - name: http
@@ -42,18 +43,18 @@ service:
       type: http
       path: /health
       port: 8080
-      interval: 60s
-      timeout: 10s
-      initialDelay: 30s
+      intervalSeconds: 60
+      timeoutSeconds: 10
+      initialDelaySeconds: 30
       failureThreshold: 5
       successThreshold: 1
     readiness:
       type: http
       path: /health
       port: 8080
-      interval: 30s
-      timeout: 5s
-      initialDelay: 15s
+      intervalSeconds: 30
+      timeoutSeconds: 5
+      initialDelaySeconds: 15
       failureThreshold: 3
       successThreshold: 1
   

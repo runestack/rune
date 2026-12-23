@@ -211,36 +211,18 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 		return fmt.Errorf("failed to list volumes in %q: %w", service.Namespace, err)
 	}
 
-	// Instance names whose BoundClaim we must release (instance-cleanup already
-	// removed the instance records, but a volume row may still point at one).
-	instanceNames := make(map[string]struct{})
-	var instances []types.Instance
-	if err := r.store.List(ctx, types.ResourceTypeInstance, service.Namespace, &instances); err == nil {
-		for i := range instances {
-			if instances[i].ServiceName == service.Name {
-				instanceNames[service.Namespace+"/"+instances[i].Name] = struct{}{}
-			}
-		}
-	}
-
-	// Every other service's instances, in every namespace: one may share
-	// one of these volumes, and unbinding it would unmount it under them.
-	var all, others []types.Instance
-	if err := r.store.ListAll(ctx, types.ResourceTypeInstance, &all); err != nil {
-		return fmt.Errorf("failed to list instances to check volume users: %w", err)
-	}
-	for _, in := range all {
-		if in.ServiceName != service.Name || types.NS(in.Namespace) != types.NS(service.Namespace) {
-			others = append(others, in)
-		}
+	claims, others, err := r.volumeUsersFor(ctx, service)
+	if err != nil {
+		return err
 	}
 
 	var pass volumeCleanupPass
 	for i := range vols {
 		v := &vols[i]
-		_, claimed := instanceNames[v.BoundClaim]
-		if claimed || v.OwnerService == owner {
-			r.cleanupServiceVolume(ctx, v, v.MadeBy(owner), keep, others, &pass)
+		if claims[v.BoundClaim] || v.OwnerService == owner {
+			if stop, err := r.cleanupServiceVolume(ctx, service, v, keep, others, &pass); stop || err != nil {
+				return err
+			}
 		}
 	}
 
@@ -265,21 +247,45 @@ func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.S
 	return nil
 }
 
+// volumeUsersFor returns the claims of service's own instances, which a volume
+// may still point at although they are gone, and every other instance, in every
+// namespace: one may share a volume, and unbinding it would unmount it under
+// that instance.
+func (r *Reconciler) volumeUsersFor(ctx context.Context, service *types.Service) (claims map[string]bool, others []types.Instance, err error) {
+	var all []types.Instance
+	if err := r.store.ListAll(ctx, types.ResourceTypeInstance, &all); err != nil {
+		return nil, nil, fmt.Errorf("failed to list instances to check volume users: %w", err)
+	}
+	claims = map[string]bool{}
+	for _, in := range all {
+		if in.ServiceName == service.Name && types.NS(in.Namespace) == types.NS(service.Namespace) {
+			claims[service.Namespace+"/"+in.Name] = true
+		} else {
+			others = append(others, in)
+		}
+	}
+	return claims, others, nil
+}
+
 // volumeCleanupPass is what one pass over a service's volumes did and met.
 type volumeCleanupPass struct {
 	unbound, deleted int
 	// inUse says who still uses an owned volume that is to be deleted.
 	inUse []string
 	errs  []error
+	// mayDelete is set once the service records that its volumes go.
+	mayDelete bool
 }
 
 // cleanupServiceVolume unbinds v from a service that is being torn down, and
-// deletes it if the service owns it and it isn't kept on purpose.
-func (r *Reconciler) cleanupServiceVolume(ctx context.Context, v *types.Volume, owned, keep bool, others []types.Instance, pass *volumeCleanupPass) {
+// deletes it if the service owns it and it isn't kept on purpose. It returns
+// stop if the teardown was lifted, so that no volume may be touched any more.
+func (r *Reconciler) cleanupServiceVolume(ctx context.Context, service *types.Service, v *types.Volume, keep bool, others []types.Instance, pass *volumeCleanupPass) (stop bool, err error) {
+	owned := v.MadeBy(service.Namespace + "/" + service.Name)
 	if owned {
 		if err := r.keepIfNeeded(ctx, v, keep); err != nil {
 			pass.errs = append(pass.errs, err)
-			return
+			return false, nil
 		}
 	}
 
@@ -293,7 +299,7 @@ func (r *Reconciler) cleanupServiceVolume(ctx context.Context, v *types.Volume, 
 			pass.inUse = append(pass.inUse, fmt.Sprintf("volume %s/%s still in use by instance %s/%s of service %s",
 				v.Namespace, v.Name, u.Namespace, u.Name, u.ServiceName))
 		}
-		return
+		return false, nil
 	}
 
 	released, moved, touched := r.releaseVolumeBinding(ctx, v)
@@ -304,31 +310,43 @@ func (r *Reconciler) cleanupServiceVolume(ctx context.Context, v *types.Volume, 
 		// Same binding, but written since it was listed: a bind that
 		// shares the volume writes it, and may bring a user not checked.
 		pass.errs = append(pass.errs, fmt.Errorf("volume %s changed during teardown; retrying", v.Name))
-		return
+		return false, nil
 	}
 	if moved {
 		// Bound since it was listed; its users were not checked.
 		if owned {
 			pass.errs = append(pass.errs, fmt.Errorf("volume %s was bound during teardown; retrying", v.Name))
 		}
-		return
+		return false, nil
 	}
 
 	// Delete owned (claimTemplate) volume rows. `claim:` volumes, and those a
 	// release declares, are retained.
-	if !owned {
-		return
+	if !owned || v.Kept != nil {
+		return false, nil
 	}
-	gone, err := r.deleteOwnedVolume(ctx, v)
+	return r.deleteOwnedVolume(ctx, service, v, pass)
+}
+
+// deleteOwnedVolume deletes v once the service records that its volumes go. It
+// returns stop if the teardown was lifted before that.
+func (r *Reconciler) deleteOwnedVolume(ctx context.Context, service *types.Service, v *types.Volume, pass *volumeCleanupPass) (stop bool, err error) {
+	if !pass.mayDelete {
+		if pass.mayDelete, err = r.beginDeletingVolumes(ctx, service); err != nil || !pass.mayDelete {
+			return true, err
+		}
+	}
+	gone, err := r.deleteVolumeOf(ctx, v)
 	if err != nil {
 		pass.errs = append(pass.errs, fmt.Errorf("delete owned volume %s: %w", v.Name, err))
-		return
+		return false, nil
 	}
 	if gone {
 		pass.deleted++
 	}
 	// The VolumeController's delete-watch runs the ReclaimPolicy
 	// (Retain/Delete→driver) asynchronously.
+	return false, nil
 }
 
 // keepIfNeeded marks v, which its service made, as kept if keep says so or
@@ -341,7 +359,7 @@ func (r *Reconciler) keepIfNeeded(ctx context.Context, v *types.Volume, keep boo
 		return nil
 	}
 	user, err := r.serviceNeeding(ctx, v)
-	if err != nil || user == "" {
+	if err != nil || user == nil {
 		return err
 	}
 	if err := r.keepVolume(ctx, v, true); err != nil {
@@ -351,43 +369,48 @@ func (r *Reconciler) keepIfNeeded(ctx context.Context, v *types.Volume, keep boo
 	return nil
 }
 
-// serviceNeeding names a service that needs v, or returns "".
-func (r *Reconciler) serviceNeeding(ctx context.Context, v *types.Volume) (string, error) {
+// serviceNeeding returns a service that needs v, or nil.
+func (r *Reconciler) serviceNeeding(ctx context.Context, v *types.Volume) (*types.Service, error) {
 	var services []types.Service
 	if err := r.store.ListAll(ctx, types.ResourceTypeService, &services); err != nil {
-		return "", fmt.Errorf("list services to check who needs volume %s: %w", v.Name, err)
+		return nil, fmt.Errorf("list services to check who needs volume %s: %w", v.Name, err)
 	}
 	for i := range services {
 		if services[i].NeedsVolume(v) {
-			return services[i].Namespace + "/" + services[i].Name, nil
+			return &services[i], nil
 		}
 	}
-	return "", nil
+	return nil, nil
 }
 
-func (r *Reconciler) emitVolumeKept(ctx context.Context, v *types.Volume, user string) {
+func (r *Reconciler) emitVolumeKept(ctx context.Context, v *types.Volume, user *types.Service) {
+	name := user.Namespace + "/" + user.Name
 	r.logger.Info("Keeping a volume that another service needs",
-		log.Str("volume", v.Namespace+"/"+v.Name), log.Str("needed_by", user))
+		log.Str("volume", v.Namespace+"/"+v.Name), log.Str("needed_by", name))
 	if r.events == nil {
 		return
 	}
+	who := "service " + name
+	if types.NS(user.Namespace) != types.NS(v.Namespace) {
+		who = "a service in another namespace" // who reads this event may not see that service
+	}
 	if err := r.events.Emit(ctx, types.Event{
 		Namespace: v.Namespace, Kind: "Volume", Name: v.Name, UID: v.ID, Level: types.EventLevelWarn, Reason: "VolumeKept",
-		Message: fmt.Sprintf("kept, though service %s, which made it, was deleted: service %s needs it. If nothing does any more, delete it with 'rune volume delete'", v.OwnerService, user),
+		Message: fmt.Sprintf("kept, though service %s, which made it, was deleted: %s needs it. If nothing does any more, delete it with 'rune volume delete'", v.OwnerService, who),
 	}); err != nil {
 		r.logger.Warn("Failed to emit volume event", log.Str("volume", v.Name), log.Err(err))
 	}
 }
 
-// keepVolume marks v as kept, and reads it again. byRune is for
-// VolumeKept.Leftover.
-func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume, byRune bool) error {
+// keepVolume marks v as kept, and reads it again. needed is for a mark that
+// nobody asked for (VolumeKept.Needed).
+func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume, needed bool) error {
 	var stored types.Volume
 	err := r.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
-		if byRune && stored.Kept != nil || !stored.Keep(time.Now()) {
+		if needed && stored.Kept != nil || !stored.Keep(time.Now()) {
 			return store.ErrSkipUpdate
 		}
-		stored.Kept.Leftover = byRune
+		stored.Kept.Leftover, stored.Kept.Needed = needed, needed
 		return nil
 	})
 	if err != nil {
@@ -397,9 +420,9 @@ func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume, byRune boo
 	return nil
 }
 
-// deleteOwnedVolume deletes v, unless it is kept on purpose or was detached from
+// deleteVolumeOf deletes v, unless it is kept on purpose or was detached from
 // its service. Both can happen while the service is torn down.
-func (r *Reconciler) deleteOwnedVolume(ctx context.Context, v *types.Volume) (gone bool, err error) {
+func (r *Reconciler) deleteVolumeOf(ctx context.Context, v *types.Volume) (gone bool, err error) {
 	var stored types.Volume
 	err = r.store.DeleteFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
 		gone = stored.Kept == nil && stored.MadeBy(v.OwnerService)
@@ -412,6 +435,27 @@ func (r *Reconciler) deleteOwnedVolume(ctx context.Context, v *types.Volume) (go
 		return false, nil
 	}
 	return gone, err
+}
+
+// beginDeletingVolumes records on the service that its volumes are being
+// deleted. It returns false if they must not be: a release rollback can lift
+// the teardown up to this write, and relies on the volumes being there.
+func (r *Reconciler) beginDeletingVolumes(ctx context.Context, service *types.Service) (bool, error) {
+	var fresh types.Service
+	ok := false
+	err := r.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
+		md := fresh.Metadata
+		ok = md != nil && md.DeletionTimestamp != nil && len(md.Finalizers) > 0 && md.Finalizers[0] == types.FinalizerTypeVolumeCleanup
+		if !ok || md.DeletingVolumes {
+			return store.ErrSkipUpdate
+		}
+		md.DeletingVolumes = true
+		return nil
+	}, store.WithOrchestrator())
+	if err != nil {
+		return false, fmt.Errorf("record that the volumes of %s/%s are being deleted: %w", service.Namespace, service.Name, err)
+	}
+	return ok, nil
 }
 
 // releaseVolumeBinding clears v's binding on the record as stored, only if

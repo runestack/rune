@@ -298,7 +298,7 @@ func TestReconcile_WaitsForAContainerWithoutAnInstance(t *testing.T) {
 			ctx, st, _, r, svc := restartFixture(t, kind)
 			require.NoError(t, st.Delete(ctx, types.ResourceTypeInstance, "default", "api-0"))
 			lost := &types.Instance{ID: "lost", Name: "default-api-0-1234abcd", Status: types.InstanceStatusRunning}
-			require.NoError(t, ensureWith(ctx, r, svc, &ServiceInstanceData{OrphanedInstances: []*types.Instance{lost}}))
+			require.ErrorContains(t, ensureWith(ctx, r, svc, &ServiceInstanceData{OrphanedInstances: []*types.Instance{lost}}), "may still be running")
 			assert.Empty(t, liveInstances(t, ctx, st))
 
 			lost.Status = types.InstanceStatusStopped
@@ -413,7 +413,7 @@ func TestReconcile_ARetriedCreateWaitsToo(t *testing.T) {
 			data := func() *ServiceInstanceData {
 				return &ServiceInstanceData{Instances: []types.Instance{*inst}, OrphanedInstances: []*types.Instance{lost}}
 			}
-			require.NoError(t, ensureWith(ctx, r, svc, data()))
+			require.ErrorContains(t, ensureWith(ctx, r, svc, data()), "may still be running")
 			assert.Len(t, sr.CreatedInstances, 1)
 			lost.Status = types.InstanceStatusStopped
 			require.NoError(t, ensureWith(ctx, r, svc, data()))

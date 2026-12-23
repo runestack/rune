@@ -6,6 +6,7 @@ package reconciler
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -77,15 +78,16 @@ func (r *Reconciler) reconcileService(ctx context.Context, service *types.Servic
 	}
 
 	// Ensure we have the right number of instances and they're up to date
-	if err := r.ensureServiceInstances(ctx, service); err != nil {
+	undone := r.ensureServiceInstances(ctx, service)
+	if undone != nil {
 		r.logger.Error("Error ensuring service instances",
 			log.Str("service", service.Name),
-			log.Err(err))
+			log.Err(undone))
 		// Continue with the rest of reconciliation
 	}
 
 	// Update service status based on the latest instance data
-	if err := r.updateServiceStatus(ctx, service); err != nil {
+	if err := r.updateServiceStatus(ctx, service, undone); err != nil {
 		r.logger.Error("Failed to update service status",
 			log.Str("service", service.Name),
 			log.Err(err))
@@ -126,10 +128,15 @@ func (r *Reconciler) getServiceInstances(ctx context.Context, service *types.Ser
 
 	// Track which running instances belong to this service
 	serviceRunningInstances := make(map[string]bool)
+	ended := make(map[string]bool)
 
 	for _, instance := range storeInstances {
 		if instance.ServiceName != service.Name {
 			continue
+		}
+		if run := runningInstances[instance.ID]; run != nil && run.Instance != nil && hasEnded(run.Instance) &&
+			run.Instance.ContainerID == instance.ContainerID { // an init step's has the same labels
+			ended[instance.ID] = true
 		}
 		if !instance.CountsTowardScale() {
 			// A stopped container is kept for its logs until the retention of
@@ -174,6 +181,7 @@ func (r *Reconciler) getServiceInstances(ctx context.Context, service *types.Ser
 	return &ServiceInstanceData{
 		Instances:         serviceInstances,
 		OrphanedInstances: orphanedInstances,
+		Ended:             ended,
 		Unknown:           slices.Contains(unknown, runnerTypeOf(service)),
 	}, nil
 }
@@ -218,11 +226,15 @@ func (r *Reconciler) hasStopped(ctx context.Context, listed *types.Instance) boo
 
 // mayBeRunning is for an instance as the runner lists it.
 func mayBeRunning(listed *types.Instance) bool {
+	return !hasEnded(listed) && listed.Status != types.InstanceStatusPending
+}
+
+func hasEnded(listed *types.Instance) bool {
 	switch listed.Status {
-	case types.InstanceStatusFailed, types.InstanceStatusStopped, types.InstanceStatusExited, types.InstanceStatusPending:
-		return false
+	case types.InstanceStatusFailed, types.InstanceStatusStopped, types.InstanceStatusExited:
+		return true
 	}
-	return true
+	return false
 }
 
 // scaleDownService removes excess instances when the desired scale is lower than current
@@ -434,7 +446,7 @@ func (r *Reconciler) createNewInstance(ctx context.Context, service *types.Servi
 // isRecreationRequired checks if an error from UpdateInstance indicates that
 // the instance needs to be recreated rather than updated in-place
 func (r *Reconciler) isRecreationRequired(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, instancectl.ErrUnknownState) {
 		return false
 	}
 

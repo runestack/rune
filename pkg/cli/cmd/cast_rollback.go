@@ -55,6 +55,8 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	rollbackOpts.namespace = namespace
 	// A package can use the mode, so a dry run must render as the real one would.
 	rollbackOpts.dryRun = false
+	// The release stays where it is, whatever runeset.yaml says.
+	rollbackOpts.namespaceGiven = true
 	rendered, cleanup, err := renderRevision(rcl, target, &rollbackOpts)
 	if cleanup != nil {
 		defer cleanup()
@@ -232,6 +234,10 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
 	}
+	if moves := movedResources(plan, false); len(moves) > 0 && !opts.move {
+		return fmt.Errorf("it would move resources to another namespace, which deletes the old ones and doesn't move their data:\n  - %s\n"+
+			"If you want that, roll back with --move", strings.Join(moves, "\n  - "))
+	}
 	if dryRun {
 		return nil
 	}
@@ -407,8 +413,18 @@ func checkNotARepeat(revs []releaseRevision, from int) error {
 		"If it was one, %s. If not, pass --to %d", revs[from].number, revs[oldest].number, ifRollback, before.number)
 }
 
+// sameContents compares the resources too, as the same text can be deployed to
+// other namespaces.
 func sameContents(a, b releaseRevision) bool {
-	return a.final.RenderedDigest != "" && a.final.RenderedDigest == b.final.RenderedDigest
+	if a.final.RenderedDigest == "" || a.final.RenderedDigest != b.final.RenderedDigest || len(a.intent.Owns) != len(b.intent.Owns) {
+		return false
+	}
+	for _, ref := range a.intent.Owns {
+		if !slices.Contains(b.intent.Owns, ref) {
+			return false
+		}
+	}
+	return true
 }
 
 // renderRevision renders rev again from its source and stored values, and
@@ -441,6 +457,13 @@ func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOp
 			"It has probably changed since. Otherwise this version of rune reads it differently", rev.final.Source.Location))
 	}
 	if !rendered.matches(rev.intent) {
+		// The revision may have put everything in the release's namespace.
+		// Earlier versions of rune always did.
+		override := *opts
+		override.overrideNamespace = true
+		if again, err := renderRunesetValues(rc, &override, values); err == nil && again.matches(rev.intent) {
+			return again, rc.cleanup, nil
+		}
 		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer gives what the revision deployed. "+
 			"It has probably changed since. Otherwise another version of rune rendered it, or it uses a value that isn't "+
 			"stored exactly, such as a date", rev.final.Source.Location))

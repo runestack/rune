@@ -24,11 +24,15 @@ A comprehensive hello world application designed to test various Rune platform f
 ### 1. Build and Deploy
 
 ```bash
-# Build the Docker image
+# Build both images on the server, from the root of this repository
 docker build -t rune-hello-world:latest -f examples/rune-hello-world/Dockerfile .
+docker build -t rune-log-generator:bash -f examples/logging/log-generator/Dockerfile .
 
-# Cast to Rune
-rune cast examples/rune-hello-world/service.yaml --detach
+# rune-hello-world waits for the log-generator service, so cast that first.
+# Both files are called service.yaml: without --release, the second cast would
+# replace the first.
+rune cast examples/logging/log-generator/service.yaml --release log-generator
+rune cast examples/rune-hello-world/service.yaml --release rune-hello-world
 ```
 
 ### 2. Test Basic Functionality
