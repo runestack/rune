@@ -49,7 +49,8 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	if err := c.admission.AdmitReleaseReads(ctx, plan.Changes); err != nil {
 		return nil, err
 	}
-	if err := c.findEndsKeep(ctx, plan, spec.Mounts, c.admission.AdmitReleaseReads); err != nil {
+	// The cast names the volumes left out here when it refuses to end their marks.
+	if err := c.findEndsKeep(ctx, plan, spec.Mounts, func(ref types.OwnerRef) bool { return c.mayRead(ctx, ref) }); err != nil {
 		return nil, err
 	}
 	var declared []types.OwnerRef

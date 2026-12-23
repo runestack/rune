@@ -190,8 +190,9 @@ type VolumeKept struct {
 	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
 
 	// Leftover says that nobody asked for the mark: Rune set it, because the
-	// volume has data from before the cast that uses it. The next cast that is
-	// deployed ends it, without asking.
+	// volume has data from before the cast that uses it, or because a service
+	// needed it when the one that made it was deleted. The next deployed cast that
+	// makes or declares the volume ends it, without asking.
 	Leftover bool `json:"leftover,omitempty" yaml:"leftover,omitempty"`
 
 	// Found says that the storage was there before the volume, so nobody has said

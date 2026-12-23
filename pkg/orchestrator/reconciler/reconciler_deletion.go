@@ -201,8 +201,8 @@ func (r *Reconciler) cleanupServiceInstances(ctx context.Context, service *types
 // nets are being retired, so volume reclaim must be authoritative here (the
 // #124 leak class).
 //
-// A volume that is kept on purpose is only unbound. With keep, all owned ones are
-// marked as that first.
+// A volume that is kept is only unbound. With keep, all owned ones are marked as
+// that first, and otherwise those that another service needs.
 func (r *Reconciler) cleanupServiceVolumes(ctx context.Context, service *types.Service, keep bool) error {
 	owner := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
 
@@ -282,8 +282,8 @@ type volumeCleanupPass struct {
 // stop if the teardown was lifted, so that no volume may be touched any more.
 func (r *Reconciler) cleanupServiceVolume(ctx context.Context, service *types.Service, v *types.Volume, keep bool, others []types.Instance, pass *volumeCleanupPass) (stop bool, err error) {
 	owned := v.MadeBy(service.Namespace + "/" + service.Name)
-	if keep && owned {
-		if err := r.keepVolume(ctx, v); err != nil {
+	if owned {
+		if err := r.keepIfNeeded(ctx, v, keep); err != nil {
 			pass.errs = append(pass.errs, err)
 			return false, nil
 		}
@@ -349,13 +349,63 @@ func (r *Reconciler) deleteOwnedVolume(ctx context.Context, service *types.Servi
 	return false, nil
 }
 
-// keepVolume marks v as kept on purpose, and reads it again.
-func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume) error {
+// keepIfNeeded marks v, which its service made, as kept if keep says so or
+// another service needs it. That one's instances may come and go.
+func (r *Reconciler) keepIfNeeded(ctx context.Context, v *types.Volume, keep bool) error {
+	if keep {
+		return r.keepVolume(ctx, v, false)
+	}
+	if v.Kept != nil {
+		return nil
+	}
+	user, err := r.serviceNeeding(ctx, v)
+	if err != nil || user == "" {
+		return err
+	}
+	if err := r.keepVolume(ctx, v, true); err != nil {
+		return err
+	}
+	r.emitVolumeKept(ctx, v, user)
+	return nil
+}
+
+// serviceNeeding names a service that needs v, or returns "".
+func (r *Reconciler) serviceNeeding(ctx context.Context, v *types.Volume) (string, error) {
+	var services []types.Service
+	if err := r.store.ListAll(ctx, types.ResourceTypeService, &services); err != nil {
+		return "", fmt.Errorf("list services to check who needs volume %s: %w", v.Name, err)
+	}
+	for i := range services {
+		if services[i].NeedsVolume(v) {
+			return services[i].Namespace + "/" + services[i].Name, nil
+		}
+	}
+	return "", nil
+}
+
+func (r *Reconciler) emitVolumeKept(ctx context.Context, v *types.Volume, user string) {
+	r.logger.Info("Keeping a volume that another service needs",
+		log.Str("volume", v.Namespace+"/"+v.Name), log.Str("needed_by", user))
+	if r.events == nil {
+		return
+	}
+	if err := r.events.Emit(ctx, types.Event{
+		Namespace: v.Namespace, Kind: "Volume", Name: v.Name, UID: v.ID, Level: types.EventLevelWarn, Reason: "VolumeKept",
+		Message: fmt.Sprintf("kept, though service %s, which made it, was deleted: service %s needs it. If nothing does any more, delete it with 'rune volume delete'", v.OwnerService, user),
+	}); err != nil {
+		r.logger.Warn("Failed to emit volume event", log.Str("volume", v.Name), log.Err(err))
+	}
+}
+
+// keepVolume marks v as kept, and reads it again. byRune is for
+// VolumeKept.Leftover.
+func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume, byRune bool) error {
 	var stored types.Volume
 	err := r.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
-		if !stored.Keep(time.Now()) {
+		if byRune && stored.Kept != nil || !stored.Keep(time.Now()) {
 			return store.ErrSkipUpdate
 		}
+		stored.Kept.Leftover = byRune
 		return nil
 	})
 	if err != nil {

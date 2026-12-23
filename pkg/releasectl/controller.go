@@ -191,7 +191,10 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		if err != nil {
 			return err
 		}
-		if err := c.findEndsKeep(ctx, plan, mounts, c.admission.AdmitReleaseChanges); err != nil {
+		if err := c.findEndsKeep(ctx, plan, mounts, func(types.OwnerRef) bool { return true }); err != nil {
+			return err
+		}
+		if err := c.admitEndsKeep(ctx, plan); err != nil {
 			return err
 		}
 		// Only the plan's own changes, each already admitted: a payload the

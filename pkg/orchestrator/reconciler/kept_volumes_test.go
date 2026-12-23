@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/runestack/rune/pkg/events"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
@@ -171,4 +172,78 @@ func TestCleanupServiceVolumesLeavesDeclaredOnes(t *testing.T) {
 		assert.Nil(t, got.Kept)
 		assert.Empty(t, got.BoundNode+got.BoundClaim, "its instances are gone")
 	}
+}
+
+type volumeEvents struct {
+	events.EventLog
+	messages []string
+}
+
+func (l *volumeEvents) Emit(_ context.Context, e types.Event) error {
+	l.messages = append(l.messages, e.Kind+" "+e.Name+": "+e.Message)
+	return nil
+}
+
+// A service without running instances still has its data there.
+func TestCleanupServiceVolumesKeepsWhatAnotherServiceNeeds(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	for name, tc := range map[string]struct {
+		user *types.Service
+		kept bool
+	}{
+		"scaled to 0": {&types.Service{Status: types.ServiceStatusRunning}, true},
+		"failed":      {&types.Service{Status: types.ServiceStatusFailed, Scale: 1}, true},
+		"deleted":     {&types.Service{Metadata: &types.ServiceMetadata{DeletionTimestamp: &now}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts := store.NewTestStore()
+			db := &types.Service{Name: "db", Namespace: "default", Metadata: &types.ServiceMetadata{DeletionTimestamp: &now},
+				Volumes: []types.VolumeMount{{Name: "data", ClaimTemplate: &types.VolumeClaimTemplate{}}}}
+			tc.user.Name, tc.user.Namespace = "report", "other"
+			tc.user.Volumes = []types.VolumeMount{{Name: "d", Claim: &types.VolumeClaim{Name: "default/data-db-0"}}}
+			for _, svc := range []*types.Service{db, tc.user} {
+				require.NoError(t, ts.Create(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc))
+			}
+			for _, vol := range []string{"data-db-0", "data-db-1"} {
+				require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", vol, ownedVolume(vol)))
+			}
+			seen := &volumeEvents{}
+			r := &Reconciler{logger: log.NewLogger(), store: ts, events: seen}
+			require.NoError(t, r.cleanupServiceVolumes(ctx, db, false))
+
+			var got types.Volume
+			require.ErrorIs(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data-db-1", &got), store.ErrNotFound)
+			err := ts.Get(ctx, types.ResourceTypeVolume, "default", "data-db-0", &got)
+			if !tc.kept {
+				require.ErrorIs(t, err, store.ErrNotFound)
+				require.Empty(t, seen.messages)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, got.Kept.Leftover)
+			require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
+			require.Len(t, seen.messages, 1)
+			require.Contains(t, seen.messages[0], "Volume data-db-0: kept, though service default/db, which made it, was deleted: service other/report needs it")
+		})
+	}
+}
+
+// Its running instance is no reason to wait: the volume stays.
+func TestCleanupServiceVolumesDoesNotWaitForAServiceThatNeedsOne(t *testing.T) {
+	ctx := context.Background()
+	ts := store.NewTestStore()
+	vol := ownedVolume("data-db-0")
+	vol.BoundClaim = "default/web-0"
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", vol.Name, vol))
+	web := &types.Service{Name: "web", Namespace: "default", Scale: 1, Volumes: []types.VolumeMount{{Name: "d", Claim: &types.VolumeClaim{Name: vol.Name}}}}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeService, "default", "web", web))
+	inst := &types.Instance{ID: "i-w", Name: "web-0", Namespace: "default", ServiceName: "web", NodeID: "node-a", Status: types.InstanceStatusRunning}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeInstance, "default", inst.ID, inst))
+	r := &Reconciler{logger: log.NewLogger(), store: ts}
+	require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "db", Namespace: "default"}, false))
+	var got types.Volume
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", vol.Name, &got))
+	require.NotNil(t, got.Kept)
+	require.Equal(t, "default/web-0", got.BoundClaim)
 }
