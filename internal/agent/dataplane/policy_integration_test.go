@@ -585,8 +585,8 @@ func TestPolicyEgress_UnidentifiedSourceIsNotEgressFiltered(t *testing.T) {
 		t.Fatalf("RegisterService(api): %v", err)
 	}
 
-	// 10.1.2.3 is in no LocalInstances entry.
-	unknown := net.ParseIP("10.1.2.3")
+	// On this node, but in no LocalInstances entry.
+	unknown := net.ParseIP("127.0.0.9")
 	res := dp.evaluatePolicy("api-id7", unknown, net.ParseIP("127.0.0.1"), 8080, "tcp")
 	if res.Decision == policy.DecisionDeny {
 		t.Fatalf("unidentified source is not egress-filtered; got %v/%s", res.Decision, res.Reason)
