@@ -267,6 +267,7 @@ type castJSONOutput struct {
 	Plan      []castJSONChange   `json:"plan"`
 	Counts    map[string]int     `json:"counts"`
 	Owns      []castJSONResource `json:"owns,omitempty"`
+	Warnings  []string           `json:"warnings,omitempty"`
 }
 
 type castJSONChange struct {
