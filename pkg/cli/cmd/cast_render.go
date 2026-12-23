@@ -473,7 +473,7 @@ func (r *renderedRelease) ingressWarnings(plan *client.Plan) []string {
 	}
 	slices.Sort(urls)
 	return []string{fmt.Sprintf("this server doesn't serve public addresses: no node has the edge role, so nothing answers at %s. "+
-		"To turn it on, set role = \"edge\" under [node] in the server's /etc/rune/runefile.toml and restart runed",
+		"To turn it on, add \"edge\" to role under [node] in the server's runefile (/etc/rune/runefile.toml) and restart runed",
 		strings.Join(slices.Compact(urls), ", "))}
 }
 

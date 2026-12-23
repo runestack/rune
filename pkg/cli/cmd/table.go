@@ -73,7 +73,7 @@ func (t *ResourceTable) SetStripAnsiFunc(fn func(string) string) {
 // externalURL is the address that the ingress serves the service at, or "" if it
 // isn't exposed. It is https if TLS is configured.
 func externalURL(service *types.Service) string {
-	if service.Expose == nil || service.Expose.Host == "" {
+	if service == nil || service.Expose == nil || service.Expose.Host == "" {
 		return ""
 	}
 	scheme := "http"
@@ -81,6 +81,17 @@ func externalURL(service *types.Service) string {
 		scheme = "https"
 	}
 	return fmt.Sprintf("%s://%s%s", scheme, service.Expose.Host, service.Expose.Path)
+}
+
+func externalColumn(service *types.Service) string {
+	url := externalURL(service)
+	switch {
+	case url == "":
+		return "-"
+	case service.ExposeUnserved:
+		return "not served"
+	}
+	return url
 }
 
 // RenderServices renders a table of services
@@ -133,13 +144,7 @@ func (t *ResourceTable) RenderServices(services []*types.Service) error {
 			reason = "-"
 		}
 
-		external := externalURL(service)
-		switch {
-		case external == "":
-			external = "-"
-		case service.ExposeUnserved:
-			external = "not served"
-		}
+		external := externalColumn(service)
 
 		// Calculate age
 		var age, generation string
