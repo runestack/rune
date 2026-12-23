@@ -253,3 +253,31 @@ func TestScaling_AWaitingStopStillGetsItsReason(t *testing.T) {
 	assert.Equal(t, types.ScalingOperationStatusCompleted, read.Status)
 	assert.Equal(t, 10, countOps(t, st))
 }
+
+// On Badger a delete's event carries the record as a map; the controller's
+// own watch must not log it as an operation it cannot read.
+func TestPrune_ASweepOnBadgerLogsNoError(t *testing.T) {
+	ctx := context.Background()
+	var free atomic.Uint64
+	free.Store(10_000)
+	st := store.OpenTestBadgerStore(t, &free)
+	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(1)))
+	long := time.Now().Add(-3 * time.Hour)
+	for i := range 15 {
+		op := finishedOp(fmt.Sprintf("op-%02d", i), "web", "web-id", long.Add(time.Duration(i)*time.Second), long)
+		require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", op.ID, &op))
+	}
+	c := NewController(st, log.NewTestLogger()).(*scalingController)
+	logs := log.NewTestLogger()
+	c.logger = logs
+	require.NoError(t, c.Start(ctx))
+	require.Eventually(t, func() bool { return countOps(t, st) == 10 }, 10*time.Second, 20*time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // for the delete events to reach the watch
+	c.Stop()
+	for _, e := range logs.GetEntries() {
+		assert.Less(t, e.Level, log.ErrorLevel, e.Message)
+	}
+	assert.True(t, slices.ContainsFunc(logs.GetEntries(), func(e log.TestEntry) bool {
+		return e.Message == "Deleted old scaling operations"
+	}), "the sweep ran with this logger")
+}
