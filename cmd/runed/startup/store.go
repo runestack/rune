@@ -14,9 +14,9 @@ import (
 // mustOpenStore runs startup phases 3-4 (RUNE-313): the state store, the
 // dev-mode storage overlay, and the registry-secret bootstrap.
 //
-// Ordering constraint: the registry bootstrap writes docker.registries into
-// the GLOBAL viper, which runnerManager.Initialize() reads from
-// apiServer.Start(). It must therefore complete before the control-plane
+// Ordering constraint: the registry bootstrap resolves credentials into the
+// runner manager's in-memory holder, which runnerManager.Initialize() reads
+// from apiServer.Start(). It must therefore complete before the control-plane
 // phase, not merely "before runner construction".
 func mustOpenStore(b *boot) *controlPlane {
 	logger := b.logger
@@ -52,7 +52,8 @@ func mustOpenStore(b *boot) *controlPlane {
 		applyDevModeStorageOverlay(&appCfg.Storage, logger)
 	}
 
-	// Bootstrap and resolve registry secrets into viper before runner init
+	// Bootstrap and resolve registry secrets into the in-memory holder the runner
+	// reads, before runner init.
 	if err := bootstrapAndResolveRegistryAuth(appCfg, stateStore, logger); err != nil {
 		logger.Error("Failed to bootstrap/resolve registry auth", log.Err(err))
 		os.Exit(1)
