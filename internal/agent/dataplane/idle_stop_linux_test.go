@@ -12,10 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// shortIdleAtStop shortens the limit for the dataplanes the test starts next.
 func shortIdleAtStop(t *testing.T, d time.Duration) {
-	old := idleAtStop
-	idleAtStop = d
-	t.Cleanup(func() { idleAtStop = old })
+	old := defaultIdleAtStop
+	defaultIdleAtStop = d
+	t.Cleanup(func() { defaultIdleAtStop = old })
 }
 
 // keepTalking sends a byte and reads it back every few milliseconds until
@@ -57,7 +58,7 @@ func TestStop_ClosesIdleConnectionsOnly(t *testing.T) {
 
 	stopped := stopWithin(dp, 10*time.Second)
 	wantReset(t, "idle", idle)
-	time.Sleep(3 * idleAtStop)
+	time.Sleep(3 * defaultIdleAtStop)
 	close(quiet)
 	if err := <-failed; err != nil {
 		t.Fatalf("the busy connection was cut: %v", err)
@@ -71,6 +72,25 @@ func TestStop_ClosesIdleConnectionsOnly(t *testing.T) {
 	wantStopped(t, stopped, host)
 }
 
+// sendUntilClosed writes to conn until that fails, pausing between writes.
+func sendUntilClosed(conn net.Conn, pause time.Duration) {
+	for {
+		if _, err := conn.Write(make([]byte, 1024)); err != nil {
+			return
+		}
+		time.Sleep(pause)
+	}
+}
+
+func wantRunning(t *testing.T, stopped <-chan struct{}, why string) {
+	t.Helper()
+	select {
+	case <-stopped:
+		t.Fatal(why)
+	default:
+	}
+}
+
 // A download carries data one way only, and its client may stop reading for a
 // while. Both keep the whole drain.
 func TestStop_KeepsDownloads(t *testing.T) {
@@ -80,33 +100,21 @@ func TestStop_KeepsDownloads(t *testing.T) {
 			target, upstreams := startUpstream(t)
 			dp, svc := startDraining(t, target, 10*time.Second)
 			client := dialPort(t, svc.Ports[0].Port)
+			pause := 20 * time.Millisecond
 			if slowReader {
 				_ = client.(*net.TCPConn).SetReadBuffer(4096)
+				pause = 0
 			}
 			up := <-upstreams
-			go func() {
-				for {
-					if _, err := up.Write(make([]byte, 1024)); err != nil {
-						return
-					}
-					if !slowReader {
-						time.Sleep(20 * time.Millisecond)
-					}
-				}
-			}()
-			time.Sleep(3 * idleAtStop) // the client sends nothing all along
+			go sendUntilClosed(up, pause)
+			time.Sleep(3 * defaultIdleAtStop) // the client sends nothing all along
 			stopped := stopWithin(dp, 10*time.Second)
-			time.Sleep(3 * idleAtStop)
-			select {
-			case <-stopped:
-				t.Fatal("stopped in the middle of a download")
-			default:
-			}
+			time.Sleep(3 * defaultIdleAtStop)
+			wantRunning(t, stopped, "stopped in the middle of a download")
 			if !slowReader {
 				_ = client.SetReadDeadline(time.Now().Add(time.Second))
-				if _, err := client.Read(make([]byte, 1024)); err != nil {
-					t.Fatalf("the download was cut: %v", err)
-				}
+				_, err := client.Read(make([]byte, 1024))
+				require.NoError(t, err, "the download was cut")
 			}
 			_ = client.Close()
 			_ = up.Close()
@@ -144,7 +152,7 @@ func TestStop_WaitsForSlowAnswers(t *testing.T) {
 			ask(false)
 
 			stopped := stopWithin(dp, 10*time.Second)
-			time.Sleep(5 * idleAtStop)
+			time.Sleep(5 * defaultIdleAtStop)
 			_, _ = up.Write([]byte("answer"))
 			_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
 			_, err := client.Read(make([]byte, 6))
@@ -164,7 +172,7 @@ func TestDrain_KeepsIdleConnections(t *testing.T) {
 	conn := dialPort(t, svc.Ports[0].Port)
 	ping(t, conn)
 	dp.UnregisterService(svc.ID)
-	time.Sleep(5 * idleAtStop)
+	time.Sleep(5 * defaultIdleAtStop)
 	ping(t, conn)
 }
 
@@ -192,26 +200,16 @@ func TestStop_IngressConnections(t *testing.T) {
 			_ = conn.SetDeadline(time.Time{})
 			_ = instance.SetDeadline(time.Time{})
 			if tc.answered {
-				_, _ = instance.Write([]byte("answer"))
-				_, err := io.ReadFull(conn, make([]byte, 6))
-				require.NoError(t, err)
+				exchange(t, instance, conn, "answer")
 			}
 			if tc.again {
-				_, _ = conn.Write([]byte("x"))
-				_, err := instance.Read(make([]byte, 1))
-				require.NoError(t, err)
+				exchange(t, conn, instance, "x")
 			}
 			// The ingress always has a read waiting once it has passed
 			// everything on.
-			next := make(chan error, 1)
-			readNext := func() {
-				go func() {
-					_, err := io.ReadFull(conn, make([]byte, 6))
-					next <- err
-				}()
-			}
+			var next <-chan error
 			if tc.passedOn {
-				readNext()
+				next = readSix(conn)
 			}
 
 			start := time.Now()
@@ -219,28 +217,47 @@ func TestStop_IngressConnections(t *testing.T) {
 			if tc.cut {
 				wantReset(t, "instance", instance)
 				<-stopped
-				assert.Less(t, time.Since(start), 5*idleAtStop)
+				assert.Less(t, time.Since(start), 5*defaultIdleAtStop)
 				return
 			}
-			time.Sleep(5 * idleAtStop)
-			select {
-			case <-stopped:
-				t.Fatal("stopped while the ingress was not done")
-			default:
-			}
+			time.Sleep(5 * defaultIdleAtStop)
+			wantRunning(t, stopped, "stopped while the ingress was not done")
 			_, _ = instance.Write([]byte("answer"))
-			if !tc.passedOn {
-				readNext()
+			if next == nil {
+				next = readSix(conn)
 			}
-			select {
-			case err := <-next:
-				assert.NoError(t, err, "the connection was cut")
-			case <-time.After(2 * time.Second):
-				t.Fatal("no answer")
-			}
+			wantNoError(t, next, "the connection was cut")
 			_ = conn.Close()
 			_ = instance.Close()
 			<-stopped
 		})
+	}
+}
+
+// exchange sends msg from one end and reads it at the other.
+func exchange(t *testing.T, from, to net.Conn, msg string) {
+	t.Helper()
+	_, _ = from.Write([]byte(msg))
+	_, err := io.ReadFull(to, make([]byte, len(msg)))
+	require.NoError(t, err)
+}
+
+// readSix reads six bytes from conn in the background.
+func readSix(conn net.Conn) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(conn, make([]byte, 6))
+		done <- err
+	}()
+	return done
+}
+
+func wantNoError(t *testing.T, result <-chan error, why string) {
+	t.Helper()
+	select {
+	case err := <-result:
+		assert.NoError(t, err, why)
+	case <-time.After(2 * time.Second):
+		t.Fatal(why + ": no answer")
 	}
 }

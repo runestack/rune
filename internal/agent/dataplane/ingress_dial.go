@@ -112,7 +112,7 @@ func (l *listener) dialIngress(ctx context.Context, instance string) (net.Conn, 
 	// hold an answer for a client that stopped reading: that counts as waiting.
 	ended := make(chan struct{})
 	waiting := func() bool { return !c.instanceSpokeLast.Load() || c.reading.Load() == 0 || unread(conn) > 0 }
-	stopIdle := context.AfterFunc(l.stopping, func() { closeWhenIdle(ended, waiting, end, conn) })
+	stopIdle := context.AfterFunc(l.stopping, func() { closeWhenIdle(l.idleAtStop, ended, waiting, end, conn) })
 	c.done = func() {
 		close(ended)
 		stopIdle()
