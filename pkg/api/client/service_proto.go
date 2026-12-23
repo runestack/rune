@@ -261,6 +261,8 @@ func ServiceToProto(service *types.Service) *generated.Service {
 				PeriodSeconds:       utils.ToInt32NonNegative(service.Health.Liveness.IntervalSeconds),
 				TimeoutSeconds:      utils.ToInt32NonNegative(service.Health.Liveness.TimeoutSeconds),
 				Host:                service.Health.Liveness.Host,
+				SuccessThreshold:    utils.ToInt32NonNegative(service.Health.Liveness.SuccessThreshold),
+				FailureThreshold:    utils.ToInt32NonNegative(service.Health.Liveness.FailureThreshold),
 			}
 
 			switch service.Health.Liveness.Type {
@@ -283,6 +285,8 @@ func ServiceToProto(service *types.Service) *generated.Service {
 				PeriodSeconds:       utils.ToInt32NonNegative(service.Health.Readiness.IntervalSeconds),
 				TimeoutSeconds:      utils.ToInt32NonNegative(service.Health.Readiness.TimeoutSeconds),
 				Host:                service.Health.Readiness.Host,
+				SuccessThreshold:    utils.ToInt32NonNegative(service.Health.Readiness.SuccessThreshold),
+				FailureThreshold:    utils.ToInt32NonNegative(service.Health.Readiness.FailureThreshold),
 			}
 
 			switch service.Health.Readiness.Type {
@@ -683,6 +687,8 @@ func ProtoToService(proto *generated.Service) (*types.Service, error) {
 				IntervalSeconds:     int(proto.Health.Liveness.PeriodSeconds),
 				TimeoutSeconds:      int(proto.Health.Liveness.TimeoutSeconds),
 				Host:                proto.Health.Liveness.Host,
+				SuccessThreshold:    int(proto.Health.Liveness.SuccessThreshold),
+				FailureThreshold:    int(proto.Health.Liveness.FailureThreshold),
 			}
 
 			switch proto.Health.Liveness.Type {
@@ -705,6 +711,8 @@ func ProtoToService(proto *generated.Service) (*types.Service, error) {
 				IntervalSeconds:     int(proto.Health.Readiness.PeriodSeconds),
 				TimeoutSeconds:      int(proto.Health.Readiness.TimeoutSeconds),
 				Host:                proto.Health.Readiness.Host,
+				SuccessThreshold:    int(proto.Health.Readiness.SuccessThreshold),
+				FailureThreshold:    int(proto.Health.Readiness.FailureThreshold),
 			}
 
 			switch proto.Health.Readiness.Type {

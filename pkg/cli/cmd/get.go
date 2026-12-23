@@ -10,7 +10,6 @@ import (
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	resourceWatcher "github.com/runestack/rune/pkg/cli/watcher"
-	"github.com/runestack/rune/pkg/networking/policy"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/cobra"
 )
@@ -310,9 +309,7 @@ func handleNetpolicyGet(_ *cobra.Command, opts *getOptions, resourceName string)
 		if err != nil {
 			return fmt.Errorf("get service %s: %w", resourceName, err)
 		}
-		compiled := policy.Compile(svc)
-		out := compiled.Explain()
-		out.EgressUnenforced = egressUnenforcedReason(svc, out)
+		out := explainService(svc)
 		switch opts.outputFormat {
 		case "json":
 			enc := json.NewEncoder(os.Stdout)
@@ -358,7 +355,7 @@ func printNetpolicyTable(svcs []*types.Service) error {
 		np := s.NetworkPolicy
 		in := fmt.Sprintf("%d rule(s)", len(np.Ingress))
 		eg := fmt.Sprintf("%d rule(s)", len(np.Egress))
-		fmt.Printf("%-15s %-30s %-15s %-15s\n", emptyDash(s.Namespace), s.ID, in, eg)
+		fmt.Printf("%-15s %-30s %-15s %-15s\n", emptyDash(s.Namespace), serviceName(s), in, eg)
 	}
 	return nil
 }

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -28,6 +30,44 @@ type TestStore struct {
 
 	// KEK handling for tests
 	opts StoreOptions
+
+	disk *DiskGuard
+}
+
+// Disk returns the guard set with SetDiskGuard. The store itself refuses
+// nothing.
+func (s *TestStore) Disk() *DiskGuard { return s.disk }
+
+// SetDiskGuard sets the guard that DiskGuardOf returns for s.
+func (s *TestStore) SetDiskGuard(g *DiskGuard) { s.disk = g }
+
+// NewTestDiskGuard returns an active guard that reads the free space, in MB,
+// from freeMB. It refuses additions below 512 MB and all writes below 256.
+func NewTestDiskGuard(freeMB *atomic.Uint64) *DiskGuard {
+	g := &DiskGuard{path: "/data", logger: log.NewTestLogger(), stop: make(chan struct{}),
+		minAdd: 512 << 20, minAll: 256 << 20, warn: 1024 << 20}
+	g.space = func(string) (uint64, uint64, error) { return freeMB.Load() << 20, 0, nil }
+	g.active.Store(true)
+	return g
+}
+
+// OpenTestBadgerStore opens a store in a temporary directory that refuses
+// writes by the free space, in MB, in freeMB.
+func OpenTestBadgerStore(t interface {
+	TempDir() string
+	Fatal(args ...any)
+	Cleanup(func())
+}, freeMB *atomic.Uint64) *BadgerStore {
+	s := NewBadgerStore(log.NewTestLogger())
+	if err := s.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	s.disk = NewTestDiskGuard(freeMB)
+	t.Cleanup(func() {
+		freeMB.Store(10_000)
+		_ = s.Close()
+	})
+	return s
 }
 
 // NewTestStore creates a new TestStore instance.
