@@ -197,6 +197,13 @@ rm -rf ~op/.rune; sed -n '/To log in, run this/{n;p;n;p;n;p;}' "$out" | sed 's/^
 check "its login lines work for a user whose CLI asks for TLS elsewhere" "${ns[@]}" su - op -c \
   "mkdir -p ~/.rune && printf 'current-context: far\ncontexts:\n  far:\n    server: grpcs://far.invalid:7863\n    tls: true\n' > ~/.rune/config.yaml && sh -e login.sh && rune admin token list" > /dev/null
 
+echo "--- install-server.sh sends a server with TLS to the docs instead"
+wipe; mkdir -p /etc/rune; printf 'data_dir = "/var/lib/rune"\n[server.tls]\nenabled = true\n' > "$runefile"
+run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "says it serves TLS" said "runed serves gRPC over TLS"
+check "prints no plaintext login steps" not said "rune admin bootstrap"
+
 echo "--- install-server.sh fails when runed cannot start"
 wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install-server.sh
 check "exits non-zero" test "$rc" -ne 0

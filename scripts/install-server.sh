@@ -729,12 +729,19 @@ main() {
 # that only its user can read.
 print_login() {
   local port server=""
+  # Steps for TLS would need the certificate pinned first, which bootstrap
+  # can't do; runed says at startup whether it serves TLS.
+  if runed_log -o cat 2>/dev/null | grep -F "TLS enabled for gRPC" >/dev/null; then
+    log "runed serves gRPC over TLS, so logging in starts with trusting its certificate: see https://docs.runestack.io/operations/security#tls"
+    return 0
+  fi
   port=$(grpc_port "$(systemctl show -p MainPID --value runed)" 2>/dev/null)
   port=${port:-$GRPC_PORT}
   # grpc:// keeps it plaintext even for a user whose CLI context asks for TLS
   # elsewhere. A release's CLI from before bootstrap took --api-server reaches
   # the current context, or 7863 without one.
-  if /usr/local/bin/rune admin bootstrap --help 2>/dev/null | grep -q -- --api-server; then
+  # Not grep -q: it stops reading, and the CLI could die of SIGPIPE under pipefail.
+  if /usr/local/bin/rune admin bootstrap --help 2>/dev/null | grep -e --api-server >/dev/null; then
     server=" --api-server grpc://localhost:$port"
   fi
   log "To log in, run this as the user who will use rune:"
