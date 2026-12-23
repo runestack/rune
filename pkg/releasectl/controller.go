@@ -43,6 +43,7 @@ type Controller struct {
 	secrets  *repos.SecretRepo
 	configs  *repos.ConfigmapRepo
 	volumes  *repos.VolumeRepo
+	classes  *repos.StorageClassRepo
 	releases *repos.ReleaseRepo
 	log      log.Logger
 
@@ -74,6 +75,8 @@ type Controller struct {
 	// errors describe storage classes and the hostPath allowlist, which a
 	// denied caller must not learn.
 	validateVolume func(context.Context, *types.Volume) error
+
+	preserveLocal bool
 }
 
 // SetAdmission installs the payload-admission gate. Wired by the API
@@ -129,6 +132,7 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 		secrets:  repos.NewSecretRepo(st),
 		configs:  repos.NewConfigRepo(st),
 		volumes:  repos.NewVolumeRepo(st),
+		classes:  repos.NewStorageClassRepo(st),
 		releases: repos.NewReleaseRepo(st),
 		log:      logger.WithComponent("release-controller"),
 		// Must exceed the update stall deadline (types.UpdateStallSeconds,
@@ -468,7 +472,10 @@ type preImage struct {
 	AppliedTemplateGeneration int64
 	// Pruned records that this release tombstoned the resource, which is the
 	// only case where a revert should lift a teardown it finds in place.
-	Pruned    bool
+	Pruned bool
+	// DataLoss says why the service would come back without its data once
+	// the prune has reached its volumes. Empty if it would not.
+	DataLoss  string
 	Service   *types.Service
 	Secret    *types.Secret
 	Configmap *types.Configmap
@@ -793,6 +800,12 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 	// pre-image taken before an earlier Apply of the same ref).
 	_, hadPre := a.pre[ref.Key()]
 	a.capturePreDelete(ctx, ref)
+	dataLoss := ""
+	if ref.ResourceType == types.ResourceTypeService {
+		if dataLoss, err = a.c.dataLoss(ctx, ref); err != nil {
+			return err
+		}
+	}
 
 	outcome, err := a.deleteIfOurs(ctx, ref)
 	if err != nil {
@@ -813,6 +826,7 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 		// Revert lifts or recreates only a teardown this prune started.
 		if pi, ok := a.pre[ref.Key()]; ok && ref.ResourceType == types.ResourceTypeService {
 			pi.Pruned = true
+			pi.DataLoss = dataLoss
 			a.pre[ref.Key()] = pi
 		}
 	}
@@ -1063,6 +1077,11 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			if !pi.Pruned && cur.Metadata != nil && cur.Metadata.DeletionTimestamp != nil {
 				return errBeingDeleted
 			}
+			// The teardown records that before it deletes the first volume.
+			// Lifting it in this write keeps it from starting.
+			if pi.DataLoss != "" && cur.Metadata != nil && cur.Metadata.DeletionTimestamp != nil && cur.Metadata.DeletingVolumes {
+				return errNotRestored(ref, pi.DataLoss)
+			}
 			vip := ""
 			if cur.Discovery != nil {
 				vip = cur.Discovery.VIP
@@ -1081,6 +1100,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			// Any teardown still here is the one this release's prune started.
 			next.Metadata.DeletionTimestamp = nil
 			next.Metadata.Finalizers = nil
+			next.Metadata.DeletingVolumes = false
 			*cur = *next
 			return nil
 		})
@@ -1096,6 +1116,9 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		// running, stamped with the generation it reached.
 		if !pi.Pruned {
 			return nil
+		}
+		if pi.DataLoss != "" {
+			return errNotRestored(ref, pi.DataLoss)
 		}
 		next := deepCopy(pi.Service)
 		if next == nil {

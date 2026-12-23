@@ -19,6 +19,7 @@ func (f *fakeStream) Write(p []byte) (int, error)      { return len(p), nil }
 func (f *fakeStream) Stderr() io.Reader                { return nil }
 func (f *fakeStream) ResizeTerminal(w, h uint32) error { return nil }
 func (f *fakeStream) Signal(name string) error         { return nil }
+func (f *fakeStream) CloseStdin() error                { return nil }
 func (f *fakeStream) ExitCode() (int, error)           { return 0, nil }
 func (f *fakeStream) Close() error {
 	f.closed.Add(1)

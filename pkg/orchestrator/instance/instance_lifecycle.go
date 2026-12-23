@@ -331,7 +331,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	}
 	instance.CreateAttempts = 0
 	instance.NextCreateAttemptAt = nil
-	if err := c.store.Update(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
+	if err := c.recordStarted(ctx, instance); err != nil {
 		c.logger.Error("Failed to update instance status",
 			log.Str("instance", instance.ID),
 			log.Err(err))
@@ -344,6 +344,30 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	c.republishLocalInstances(ctx)
 
 	return nil
+}
+
+// recordStarted stores an instance whose container has just started. It tries
+// again if another write gets in between, such as one that records the new
+// container's address: nothing would ever move the instance on from Starting.
+func (c *Controller) recordStarted(ctx context.Context, instance *types.Instance) error {
+	var stored types.Instance
+	err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &stored, func() error {
+		switch stored.Status {
+		case types.InstanceStatusTerminating, types.InstanceStatusDeleted, types.InstanceStatusFailed:
+			// Deleted or restarted meanwhile, so it must not come back. That
+			// it has a container is still noted, or a Failed one would be
+			// taken for an instance that never got any, and never replaced.
+			stored.ContainerID = instance.ContainerID
+			stored.ContainerEverCreatedAt = instance.ContainerEverCreatedAt
+		default:
+			stored = *instance
+		}
+		return nil
+	})
+	if err == nil {
+		instance.Status, instance.StatusMessage = stored.Status, stored.StatusMessage
+	}
+	return err
 }
 
 func (c *Controller) persistContainerID(ctx context.Context, instance *types.Instance) {
@@ -463,6 +487,10 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 			log.Str("service", service.Name),
 			log.Str("reason", verdict.Reason))
 		return nil
+	case CompatUnknown:
+		// The template could be outdated, and stamping it as current below
+		// would keep the old container for good.
+		return fmt.Errorf("%w: %s: %s", ErrUnknownState, instance.ID, verdict.Reason)
 	}
 
 	// For compatible instances, we can apply in-place updates
@@ -714,6 +742,11 @@ func (c *Controller) TryDeleteInstance(ctx context.Context, instance *types.Inst
 // keepIfRunning, it also does if the container could be neither stopped nor
 // removed, and the instance stays Terminating then.
 func (c *Controller) RetireInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error {
+	// Once runed is stopping, it gets no answer about any container and takes
+	// them all for broken.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	end, ok := c.teardowns.beginAlone(instance.ID)
 	if !ok {
 		return ErrInstanceKept

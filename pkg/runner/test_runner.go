@@ -307,6 +307,7 @@ type TestExecStream struct {
 	ExitCodeVal   int
 	InputCapture  []byte
 	SignalsSent   []string
+	StdinClosed   bool
 	Resizes       []struct{ Width, Height uint32 }
 
 	stdoutPos    int
@@ -392,6 +393,14 @@ func (s *TestExecStream) Signal(sigName string) error {
 	}
 
 	s.SignalsSent = append(s.SignalsSent, sigName)
+	return nil
+}
+
+// CloseStdin records that the input has ended.
+func (s *TestExecStream) CloseStdin() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.StdinClosed = true
 	return nil
 }
 

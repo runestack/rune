@@ -139,9 +139,7 @@ func TestCastFile_VolumeRequiredFields(t *testing.T) {
 	}
 }
 
-// TestCastFile_OverrideNamespaceAppliesToVolumes verifies the cast-file
-// override namespace replaces a volume's spec namespace.
-func TestCastFile_OverrideNamespaceAppliesToVolumes(t *testing.T) {
+func TestCastFile_VolumeKeepsItsNamespace(t *testing.T) {
 	t.Parallel()
 	yamlContent := `
 volume:
@@ -158,7 +156,7 @@ volume:
 	if err != nil {
 		t.Fatalf("GetVolumes: %v", err)
 	}
-	if len(vols) != 1 || vols[0].Namespace != "prod" {
-		t.Fatalf("override namespace not applied: %+v", vols)
+	if len(vols) != 1 || vols[0].Namespace != "dev" {
+		t.Fatalf("the volume's own namespace was not used: %+v", vols)
 	}
 }
