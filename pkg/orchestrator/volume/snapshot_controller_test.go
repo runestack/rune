@@ -383,3 +383,26 @@ func TestSnapshotController_GoesOnWithDeletionsAtStart(t *testing.T) {
 	require.DirExists(t, filepath.Join(dir, "ready"))
 	require.Equal(t, types.SnapshotPhaseReady, loadSnapshot(t, ts, "default", "ready").Phase)
 }
+
+// notingDriver has something to say about every snapshot.
+type notingDriver struct{ driver.Driver }
+
+func (d notingDriver) Snapshot(ctx context.Context, opctx driver.OpContext, req driver.SnapshotRequest) (driver.SnapshotHandle, error) {
+	req.Note("OwnersNotKept", "owners aren't kept")
+	return d.Driver.Snapshot(ctx, opctx, req)
+}
+
+func TestSnapshotController_KeepsTheDriversNote(t *testing.T) {
+	ctx := context.Background()
+	c, ts, _ := idleSnapshotController(t)
+	real, err := c.driverFor(local.DriverNameLocal)
+	require.NoError(t, err)
+	c.drivers[local.DriverNameLocal] = notingDriver{real}
+	snap := pendingSnapshot("nightly")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap))
+	require.NoError(t, c.takeUp(ctx, "default", "nightly"))
+	got := loadSnapshot(t, ts, "default", "nightly")
+	require.Equal(t, types.SnapshotPhaseReady, got.Phase)
+	require.Equal(t, "OwnersNotKept", got.Reason)
+	require.Equal(t, "owners aren't kept", got.Message)
+}

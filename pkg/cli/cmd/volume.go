@@ -211,6 +211,7 @@ is given.`,
 			}
 			fmt.Printf("Volume %s/%s created from snapshot %s/%s (status=%s)\n",
 				vol.Namespace, vol.Name, snapNS, fromSnapshot, vol.Status)
+			printSnapshotNote(os.Stdout, client.NewSnapshotClient(api).GetSnapshot, snapNS, fromSnapshot)
 			return nil
 		},
 	}

@@ -263,15 +263,17 @@ func (c *snapshotController) create(ctx context.Context, snap *types.Snapshot) e
 		Volume:       &src,
 		Parameters:   resolved,
 	}
+	reason, message := "", ""
 	handle, err := d.Snapshot(ctx, opctx, driver.SnapshotRequest{
 		Handle:   driver.VolumeHandle(src.Handle),
 		Snapshot: snap,
+		Note:     func(r, m string) { reason, message = r, m },
 	})
 	if err != nil {
 		return c.markFailed(ctx, snap, "SnapshotFailed", err.Error())
 	}
 	snap.Handle = string(handle)
-	err = c.saveCreate(ctx, snap, types.SnapshotPhaseReady, "", "")
+	err = c.saveCreate(ctx, snap, types.SnapshotPhaseReady, reason, message)
 	if errors.Is(err, store.ErrNotFound) {
 		c.logger.Warn("Snapshot has no record any more, and stays where it is",
 			log.Str("namespace", snap.Namespace), log.Str("name", snap.Name),
