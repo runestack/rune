@@ -64,7 +64,7 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	if err != nil {
 		return refused(err)
 	}
-	spec, err := planRollback(api, current, target, rendered, &rollbackOpts, opts.dryRun)
+	spec, shown, err := planRollback(api, current, target, rendered, &rollbackOpts, opts.dryRun)
 	if err != nil {
 		return refused(err)
 	}
@@ -94,24 +94,24 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	}
 	fmt.Printf("%s Release %s/%s rolled back to the contents of revision %d (now revision %d)\n",
 		format.Success("✓"), namespace, name, target.number, rel.Revision)
-	printPlanNotes(os.Stdout, plan)
+	printPlanNotes(os.Stdout, withoutNotes(plan, shown))
 	return nil
 }
 
 // planRollback shows what casting rendered would do, and returns the spec to
-// cast, or an error if it may not be.
+// cast and the plan it showed, or an error if it may not be cast.
 func planRollback(api *client.Client, current *types.Release, target releaseRevision, rendered *renderedRelease,
-	opts *castOptions, dryRun bool) (release.ReleaseSpec, error) {
+	opts *castOptions, dryRun bool) (release.ReleaseSpec, *client.Plan, error) {
 	none := release.ReleaseSpec{}
 	if err := rendered.lint(); err != nil {
-		return none, err
+		return none, nil, err
 	}
 	notes, err := secretNotes(rendered.payloads.secrets, target.number)
 	if err != nil {
-		return none, err
+		return none, nil, err
 	}
 	if err := rendered.resolveSecretTemplates(api); err != nil {
-		return none, secretUnreadable(err)
+		return none, nil, secretUnreadable(err)
 	}
 
 	rcl := client.NewReleaseClient(api)
@@ -119,19 +119,19 @@ func planRollback(api *client.Client, current *types.Release, target releaseRevi
 	spec.RollbackOf = target.number
 	plan, err := rcl.PlanSpec(spec)
 	if err != nil {
-		return none, err
+		return none, nil, err
 	}
 	// Which revision to go back to was decided from the current one, and fetching
 	// its package can take a while. From here on, the server checks the plan.
 	now, err := rcl.GetRelease(opts.namespace, opts.releaseName)
 	if err != nil && !errors.Is(err, client.ErrNotFound) {
-		return none, err
+		return none, nil, err
 	}
 	if !unchangedRelease(current, now) {
-		return none, overtaken(errors.New("the release has changed since this started"), target.number)
+		return none, nil, overtaken(errors.New("the release has changed since this started"), target.number)
 	}
 	spec.Expected = plan.Expected()
-	return spec, approveRollback(os.Stdout, opts.releaseName, opts.namespace, plan, notes, opts, dryRun)
+	return spec, plan, approveRollback(os.Stdout, opts.releaseName, opts.namespace, plan, notes, opts, dryRun)
 }
 
 // unchangedRelease reports whether now, nil if it is gone, is still the release

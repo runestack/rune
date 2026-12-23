@@ -45,7 +45,7 @@ type ReleaseServiceClient interface {
 	// History returns the revision log of a release.
 	History(ctx context.Context, in *HistoryRequest, opts ...grpc.CallOption) (*HistoryResponse, error)
 	// DeleteRelease uninstalls a release (soft by default; --purge to forget).
-	DeleteRelease(ctx context.Context, in *DeleteReleaseRequest, opts ...grpc.CallOption) (*Status, error)
+	DeleteRelease(ctx context.Context, in *DeleteReleaseRequest, opts ...grpc.CallOption) (*DeleteReleaseResponse, error)
 	// Rollback rolls a release forward to a prior revision. Currently
 	// Unimplemented: it requires re-rendering historical source, which lands
 	// with the cast PR.
@@ -114,9 +114,9 @@ func (c *releaseServiceClient) History(ctx context.Context, in *HistoryRequest, 
 	return out, nil
 }
 
-func (c *releaseServiceClient) DeleteRelease(ctx context.Context, in *DeleteReleaseRequest, opts ...grpc.CallOption) (*Status, error) {
+func (c *releaseServiceClient) DeleteRelease(ctx context.Context, in *DeleteReleaseRequest, opts ...grpc.CallOption) (*DeleteReleaseResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(Status)
+	out := new(DeleteReleaseResponse)
 	err := c.cc.Invoke(ctx, ReleaseService_DeleteRelease_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
@@ -160,7 +160,7 @@ type ReleaseServiceServer interface {
 	// History returns the revision log of a release.
 	History(context.Context, *HistoryRequest) (*HistoryResponse, error)
 	// DeleteRelease uninstalls a release (soft by default; --purge to forget).
-	DeleteRelease(context.Context, *DeleteReleaseRequest) (*Status, error)
+	DeleteRelease(context.Context, *DeleteReleaseRequest) (*DeleteReleaseResponse, error)
 	// Rollback rolls a release forward to a prior revision. Currently
 	// Unimplemented: it requires re-rendering historical source, which lands
 	// with the cast PR.
@@ -194,7 +194,7 @@ func (UnimplementedReleaseServiceServer) GetRelease(context.Context, *GetRelease
 func (UnimplementedReleaseServiceServer) History(context.Context, *HistoryRequest) (*HistoryResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method History not implemented")
 }
-func (UnimplementedReleaseServiceServer) DeleteRelease(context.Context, *DeleteReleaseRequest) (*Status, error) {
+func (UnimplementedReleaseServiceServer) DeleteRelease(context.Context, *DeleteReleaseRequest) (*DeleteReleaseResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DeleteRelease not implemented")
 }
 func (UnimplementedReleaseServiceServer) Rollback(context.Context, *RollbackReleaseRequest) (*ReleaseResponse, error) {

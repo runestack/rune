@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Rune CLI installer — the script behind `curl -fsSL https://get.runestack.io | sh`.
+# Rune CLI installer — the script behind `curl -fsSL https://install-cli.runestack.io | sh`.
 # - Installs the rune CLI binary (no server components).
 # - Works on Linux and macOS, amd64/arm64.
 # - Defaults to the latest release; downloads a prebuilt, checksum-verified

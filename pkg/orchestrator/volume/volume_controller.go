@@ -442,8 +442,10 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 		Volume:       vol,
 		Parameters:   resolved,
 	}
+	found := false
 	handle, err := d.Provision(ctx, opctx, driver.ProvisionRequest{
-		SizeBytes: sizeBytes,
+		SizeBytes:     sizeBytes,
+		FoundExisting: func() { found = true },
 	})
 	if err != nil {
 		return c.handleProvisionFail(ctx, vol, err)
@@ -459,9 +461,17 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	// Stores a copy so subsequent mutations to `merged` don't leak.
 	vol.DriverParameters = copyStringMap(merged)
 	c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-	if err := c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters, withInitializing); err != nil {
+	also := []provisioned{withHandle, withDriverParameters, withInitializing}
+	if found {
+		also = append(also, keepFoundStorage)
+	}
+	if err := c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", also...); err != nil {
 		c.logUnrecorded(vol, err)
 		return err
+	}
+	if found && vol.Kept != nil {
+		c.emit(types.EventLevelWarn, vol, "ExistingStorageFound",
+			"the volume's storage was there before. It stays unless someone deletes the volume by name: "+vol.Handle)
 	}
 	return nil
 }
@@ -1185,6 +1195,24 @@ func withInitializing(stored, vol *types.Volume) { stored.Initializing = vol.Ini
 
 func withDriverParameters(stored, vol *types.Volume) {
 	stored.DriverParameters = vol.DriverParameters
+}
+
+// keepFoundStorage marks a volume whose storage was there before it, which was
+// then left on purpose. Otherwise a cast that fails, or a later delete, would
+// destroy it along with the volume. A claimTemplate's delete never replaces
+// retain, so that is enough there once the mark ends. The file of a declared
+// volume sets its policy at every cast, so its mark stays.
+func keepFoundStorage(stored, _ *types.Volume) {
+	if stored.OwnReclaimPolicy() != types.ReclaimPolicyDelete {
+		return // the storage outlives the volume anyway
+	}
+	if stored.Kept == nil {
+		stored.Keep(time.Now().UTC())
+		stored.Kept.Leftover, stored.Kept.Found = true, true
+	}
+	if stored.OwnerService != "" && stored.OwnedBy == nil {
+		stored.Kept.ReclaimPolicy = types.ReclaimPolicyRetain
+	}
 }
 
 // updateStatus writes the controller's status onto the volume as stored now,

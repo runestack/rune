@@ -39,8 +39,8 @@ func (c *Controller) dataLoss(ctx context.Context, ref types.OwnerRef) (string, 
 	var deleted, refilled []string
 	owner := ref.Namespace + "/" + ref.Name
 	for _, v := range vols {
-		if v.OwnerService != owner || v.Handle == "" {
-			continue // not its volume, or one that never held data
+		if !v.MadeBy(owner) || v.Kept != nil || v.Handle == "" {
+			continue // it doesn't go with the service, or never held data
 		}
 		class, err := c.classes.Get(ctx, v.StorageClassName)
 		if err != nil {

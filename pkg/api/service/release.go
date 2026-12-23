@@ -69,7 +69,7 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 		if errors.Is(err, types.ErrReservedLabel) || errors.Is(err, releasectl.ErrInvalidPayload) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		if errors.Is(err, releasectl.ErrReleaseBusy) {
+		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, release.ErrEndsKeep) {
 			// Unprefixed: CI logs show it as the whole failure.
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
@@ -137,7 +137,9 @@ func (s *ReleaseService) GetRelease(ctx context.Context, req *generated.GetRelea
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "get release: %v", err)
 	}
-	return &generated.ReleaseResponse{Release: toProtoRelease(rel), Status: &generated.Status{Code: int32(codes.OK)}}, nil
+	return &generated.ReleaseResponse{
+		Release: toProtoRelease(rel), Status: &generated.Status{Code: int32(codes.OK)}, CanKeepVolumes: true,
+	}, nil
 }
 
 // History returns the revision log of a release, newest first.
@@ -220,13 +222,21 @@ func (s *ReleaseService) releaseAtRevision(ctx context.Context, namespace, name 
 }
 
 // DeleteRelease uninstalls a release (soft by default, --purge to forget — D4).
-func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.DeleteReleaseRequest) (*generated.Status, error) {
+func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.DeleteReleaseRequest) (*generated.DeleteReleaseResponse, error) {
 	if req == nil || req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
+	out := &generated.DeleteReleaseResponse{Code: int32(codes.OK)}
 	err := s.ctl.Uninstall(ctx, req.Namespace, req.Name, releasectl.UninstallOptions{
 		KeepVolumes: req.GetKeepVolumes(),
 		Purge:       req.GetPurge(),
+		OnKept: func(vols []*types.Volume) {
+			for _, v := range vols {
+				out.KeptVolumes = append(out.KeptVolumes, &generated.KeptVolume{
+					Namespace: v.Namespace, Name: v.Name, Size: v.Size, Since: v.Kept.Since.Format(time.RFC3339),
+				})
+			}
+		},
 	})
 	if err != nil {
 		if authz.IsDenied(err) {
@@ -240,7 +250,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		}
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}
-	return &generated.Status{Code: int32(codes.OK)}, nil
+	return out, nil
 }
 
 // Rollback rolls a release forward to a prior revision.
@@ -269,6 +279,7 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 		Detach:         p.GetDetach(),
 		Atomic:         p.GetAtomic(),
 		Expected:       protoToExpectedPlan(p.GetExpectedPlan()),
+		EndKeep:        p.GetEndKeep(),
 	}
 	mf, err := protoToManifest(p.GetManifest())
 	if err != nil {
@@ -282,6 +293,14 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 	}
 	for _, ref := range p.GetResources() {
 		spec.Resources = append(spec.Resources, release.DesiredResource{Ref: protoToOwnerRef(ref)})
+	}
+	for _, m := range p.GetMounts() {
+		if spec.Mounts == nil {
+			spec.Mounts = map[string]release.Mounted{}
+		}
+		spec.Mounts[protoToOwnerRef(m.GetService()).Key()] = release.Mounted{
+			Claimed: protoToOwnerRefs(m.GetVolumes()), Made: protoToOwnerRefs(m.GetMade()),
+		}
 	}
 	return spec, nil
 }
@@ -298,6 +317,8 @@ func protoToExpectedPlan(p *generated.Plan) *release.Plan {
 			Ref:    protoToOwnerRef(ch.GetRef()),
 			Action: protoToAction(ch.GetAction()),
 			Owner:  ch.GetOwner(),
+
+			EndsKeep: protoToOwnerRefs(ch.GetEndsKeep()),
 		})
 	}
 	return out
@@ -417,6 +438,14 @@ func protoToOwnerRef(p *generated.OwnerRef) types.OwnerRef {
 	}
 }
 
+func protoToOwnerRefs(refs []*generated.OwnerRef) []types.OwnerRef {
+	var out []types.OwnerRef
+	for _, p := range refs {
+		out = append(out, protoToOwnerRef(p))
+	}
+	return out
+}
+
 func toProtoRelease(r *types.Release) *generated.Release {
 	if r == nil {
 		return nil
@@ -494,6 +523,9 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 			Action: toProtoAction(ch.Action),
 			Notes:  ch.Notes,
 			Owner:  ch.Owner,
+		}
+		for _, v := range ch.EndsKeep {
+			pc.EndsKeep = append(pc.EndsKeep, toProtoOwnerRef(v))
 		}
 		if ch.Conflict != nil {
 			pc.ConflictReason = ch.Conflict.Reason

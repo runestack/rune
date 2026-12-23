@@ -101,6 +101,20 @@ message ReleaseSpec {
   // The plan the caller was shown. If set and the server's own plan differs,
   // Cast changes nothing and returns ABORTED. Ignored by Plan.
   Plan expected_plan = 13;
+  // The volumes each service mounts, so that Plan can say which of them were
+  // kept. Ignored by Cast.
+  repeated ServiceMounts mounts = 14;
+  // Agrees that the cast ends the mark of volumes that someone chose to keep.
+  // An expected_plan agrees to those that it lists. With neither, Cast refuses.
+  bool end_keep = 15;
+}
+
+message ServiceMounts {
+  OwnerRef service = 1;
+  // Those it claims by name.
+  repeated OwnerRef volumes = 2;
+  // Those that its replicas have from a claimTemplate.
+  repeated OwnerRef made = 3;
 }
 
 // Action mirrors release.Action — the reconcile verb for a single resource.
@@ -123,6 +137,9 @@ message PlannedChange {
   // instances only pick up when they are next replaced.
   repeated string notes = 4;
   string owner = 5; // the release an adopted resource belongs to now, if any
+  // Volumes that someone chose to keep, and that this change takes into use. Once
+  // the cast is deployed, their reclaim policy applies, so clients ask first.
+  repeated OwnerRef ends_keep = 6;
 }
 
 // Plan is the full set of changes a cast revision would make, in apply order.
@@ -176,6 +193,9 @@ message GetReleaseRequest {
 message ReleaseResponse {
   Release release = 1;
   Status status = 2;
+  // GetRelease sets it if this server's DeleteRelease can keep all volumes.
+  // Others destroy those that services made from a claimTemplate.
+  bool can_keep_volumes = 3;
 }
 
 message HistoryRequest {
@@ -194,10 +214,28 @@ message HistoryResponse {
 message DeleteReleaseRequest {
   string name = 1;
   string namespace = 2;
-  // keep_volumes overrides reclaim to retain volume data on uninstall.
+  // keep_volumes keeps all volumes of the release, whatever their reclaim
+  // policy, until a cast that uses them is deployed or they are deleted by name.
   bool keep_volumes = 3;
   // purge removes the tombstone record entirely instead of soft-marking it.
   bool purge = 4;
+}
+
+// The first three fields are those of Status, which older clients expect.
+message DeleteReleaseResponse {
+  int32 code = 1;
+  string message = 2;
+  repeated string details = 3;
+  // The release's volumes that stay, because this request or an earlier one
+  // kept them.
+  repeated KeptVolume kept_volumes = 4;
+}
+
+message KeptVolume {
+  string namespace = 1;
+  string name = 2;
+  string since = 3;
+  string size = 4;
 }
 
 // RevealReleaseValuesRequest fetches the merged value set for one revision.
@@ -238,7 +276,7 @@ service ReleaseService {
   // History returns the revision log of a release.
   rpc History(HistoryRequest) returns (HistoryResponse);
   // DeleteRelease uninstalls a release (soft by default; --purge to forget).
-  rpc DeleteRelease(DeleteReleaseRequest) returns (Status);
+  rpc DeleteRelease(DeleteReleaseRequest) returns (DeleteReleaseResponse);
   // Rollback rolls a release forward to a prior revision. Currently
   // Unimplemented: it requires re-rendering historical source, which lands
   // with the cast PR.

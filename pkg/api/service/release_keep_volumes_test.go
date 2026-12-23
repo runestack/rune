@@ -15,16 +15,43 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// The CLI prints the message of this code as it is.
-func TestDeleteRelease_KeepVolumesRefusal(t *testing.T) {
+func TestDeleteRelease_KeepVolumes(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewTestStore()
 	s := NewReleaseService(releasectl.NewController(orchestrator.NewFakeOrchestrator(), st, log.NewTestLogger()), st, log.NewTestLogger())
 	_, err := s.Cast(ctx, webCastRequest(t, false))
 	require.NoError(t, err)
 	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", "data-web-0",
-		&types.Volume{Name: "data-web-0", Namespace: "default", OwnerService: "default/web", ReclaimPolicy: types.ReclaimPolicyDelete}))
+		&types.Volume{Name: "data-web-0", Namespace: "default", OwnerService: "default/web", Size: "10Gi", ReclaimPolicy: types.ReclaimPolicyDelete}))
+	got, err := s.GetRelease(ctx, &generated.GetReleaseRequest{Namespace: "default", Name: "app"})
+	require.NoError(t, err)
+	require.True(t, got.CanKeepVolumes)
+
+	resp, err := s.DeleteRelease(ctx, &generated.DeleteReleaseRequest{Namespace: "default", Name: "app", KeepVolumes: true})
+	require.NoError(t, err)
+	var v types.Volume
+	require.NoError(t, st.Get(ctx, types.ResourceTypeVolume, "default", "data-web-0", &v))
+	require.Len(t, resp.KeptVolumes, 1)
+	require.Equal(t, "default/data-web-0", resp.KeptVolumes[0].Namespace+"/"+resp.KeptVolumes[0].Name)
+	require.Equal(t, v.Kept.Since.Format("2006-01-02T15:04:05Z07:00"), resp.KeptVolumes[0].Since)
+	require.Equal(t, "10Gi", resp.KeptVolumes[0].Size)
+
+	// The CLI prints the message of this code as it is.
 	_, err = s.DeleteRelease(ctx, &generated.DeleteReleaseRequest{Namespace: "default", Name: "app", KeepVolumes: true})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.Regexp(t, "^this command deleted nothing: (?s).*detach data-web-0 -n default$", status.Convert(err).Message())
+	require.Regexp(t, "^this command deleted nothing: release default/app is deleted already", status.Convert(err).Message())
+}
+
+func TestPlan_NamesKeptVolumesOfTheMounts(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	s := NewReleaseService(releasectl.NewController(orchestrator.NewFakeOrchestrator(), st, log.NewTestLogger()), st, log.NewTestLogger())
+	v := &types.Volume{Name: "data-web-0", Namespace: "default", Kept: &types.VolumeKept{}}
+	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", v.Name, v))
+	web := &generated.OwnerRef{ResourceType: "service", Namespace: "default", Name: "web"}
+	resp, err := s.Plan(ctx, &generated.PlanRequest{Spec: &generated.ReleaseSpec{Name: "app", Namespace: "default", Resources: []*generated.OwnerRef{web},
+		Mounts: []*generated.ServiceMounts{{Service: web, Volumes: []*generated.OwnerRef{{ResourceType: "volume", Namespace: "default", Name: v.Name}}}}}})
+	require.NoError(t, err)
+	require.Len(t, resp.Plan.Changes[0].Notes, 1)
+	require.Contains(t, resp.Plan.Changes[0].Notes[0], "default/data-web-0")
 }

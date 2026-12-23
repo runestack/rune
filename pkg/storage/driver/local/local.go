@@ -196,6 +196,11 @@ func (d *managedDriver) Provision(ctx context.Context, opctx driver.OpContext, r
 	if err != nil {
 		return "", err
 	}
+	// An empty one may be from an earlier attempt, and has nothing to lose.
+	entries, err := os.ReadDir(dir)
+	if len(entries) > 0 || err != nil && !errors.Is(err, os.ErrNotExist) {
+		req.Found()
+	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", fmt.Errorf("local: mkdir %q: %w", dir, err)
 	}

@@ -29,7 +29,10 @@ type FinalizerType string
 
 const (
 	// Resource cleanup finalizers
-	FinalizerTypeVolumeCleanup  FinalizerType = "volume-cleanup"
+	FinalizerTypeVolumeCleanup FinalizerType = "volume-cleanup"
+	// FinalizerTypeVolumeRelease takes the place of volume-cleanup if the
+	// volumes are to be kept: it marks and unbinds them.
+	FinalizerTypeVolumeRelease  FinalizerType = "volume-release"
 	FinalizerTypeNetworkCleanup FinalizerType = "network-cleanup"
 	FinalizerTypeSecretCleanup  FinalizerType = "secret-cleanup"
 	FinalizerTypeConfigCleanup  FinalizerType = "config-cleanup"
@@ -165,6 +168,10 @@ type DeletionRequest struct {
 	// AbandonFinalizers clears the remaining finalizers of a service that is
 	// already being deleted. Rejected for a service that is not.
 	AbandonFinalizers bool `json:"abandon_finalizers,omitempty"`
+
+	// KeepVolumes keeps the volumes that the service made from a claimTemplate.
+	// In-process callers only.
+	KeepVolumes bool `json:"-"`
 
 	// Precondition, when set, must accept the service as stored for it to be
 	// marked for deletion. It runs inside the write that marks it, so it also
