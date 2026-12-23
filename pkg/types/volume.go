@@ -190,10 +190,13 @@ type VolumeKept struct {
 	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
 
 	// Leftover says that nobody asked for the mark: Rune set it, because the
-	// volume has data from before the cast that uses it, or because a service
-	// needed it when the one that made it was deleted. The next deployed cast that
-	// makes or declares the volume ends it, without asking.
+	// volume has data from before the cast that uses it, or because of Needed. The
+	// next deployed cast that makes or declares the volume ends it, without asking.
 	Leftover bool `json:"leftover,omitempty" yaml:"leftover,omitempty"`
+
+	// Needed says that a Leftover volume would have been deleted, but a service
+	// needed it.
+	Needed bool `json:"needed,omitempty" yaml:"needed,omitempty"`
 
 	// Found says that the storage was there before the volume, so nobody has said
 	// yet that it may be deleted. With ReclaimPolicy delete, no cast ends such a
@@ -209,7 +212,10 @@ func (k *VolumeKept) SinceText() string { return k.Since.UTC().Format("2006-01-0
 
 // Why completes "volume x is kept".
 func (k *VolumeKept) Why() string {
-	if k.Leftover {
+	switch {
+	case k.Needed:
+		return "since " + k.SinceText() + ", as another service needed it"
+	case k.Leftover:
 		return "since " + k.SinceText() + ", as it has data from before"
 	}
 	return "on purpose since " + k.SinceText()
@@ -229,7 +235,7 @@ func (v *Volume) KeptText() string {
 func (v *Volume) Keep(at time.Time) bool {
 	if v.Kept != nil {
 		changed := v.Kept.Leftover
-		v.Kept.Leftover, v.Kept.Found = false, false
+		v.Kept.Leftover, v.Kept.Needed, v.Kept.Found = false, false, false
 		if changed {
 			v.UpdatedAt = at
 		}
@@ -812,7 +818,7 @@ func CarryVolumeKept(stored, v *Volume) {
 	}
 	v.Kept, v.ReclaimPolicy = nil, policy
 	if stored.Kept != nil {
-		v.Kept = &VolumeKept{Since: stored.Kept.Since, ReclaimPolicy: policy, Leftover: stored.Kept.Leftover, Found: stored.Kept.Found}
+		v.Kept = &VolumeKept{Since: stored.Kept.Since, ReclaimPolicy: policy, Leftover: stored.Kept.Leftover, Needed: stored.Kept.Needed, Found: stored.Kept.Found}
 		v.ReclaimPolicy = ReclaimPolicyRetain
 	}
 }

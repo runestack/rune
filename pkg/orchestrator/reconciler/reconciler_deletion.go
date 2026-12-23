@@ -397,15 +397,15 @@ func (r *Reconciler) emitVolumeKept(ctx context.Context, v *types.Volume, user s
 	}
 }
 
-// keepVolume marks v as kept, and reads it again. byRune is for
-// VolumeKept.Leftover.
-func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume, byRune bool) error {
+// keepVolume marks v as kept, and reads it again. needed is for a mark that
+// nobody asked for (VolumeKept.Needed).
+func (r *Reconciler) keepVolume(ctx context.Context, v *types.Volume, needed bool) error {
 	var stored types.Volume
 	err := r.store.UpdateFunc(ctx, types.ResourceTypeVolume, v.Namespace, v.Name, &stored, func() error {
-		if byRune && stored.Kept != nil || !stored.Keep(time.Now()) {
+		if needed && stored.Kept != nil || !stored.Keep(time.Now()) {
 			return store.ErrSkipUpdate
 		}
-		stored.Kept.Leftover = byRune
+		stored.Kept.Leftover, stored.Kept.Needed = needed, needed
 		return nil
 	})
 	if err != nil {

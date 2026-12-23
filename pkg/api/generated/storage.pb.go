@@ -883,11 +883,14 @@ type VolumeKept struct {
 	Since string                 `protobuf:"bytes,1,opt,name=since,proto3" json:"since,omitempty"`
 	// The volume's own reclaim policy, which applies again without the mark.
 	ReclaimPolicy string `protobuf:"bytes,2,opt,name=reclaim_policy,json=reclaimPolicy,proto3" json:"reclaim_policy,omitempty"`
-	// Nobody asked for it: the volume has data from before the cast that uses it.
+	// Nobody asked for it: the volume has data from before the cast that uses it,
+	// or it was needed.
 	Leftover bool `protobuf:"varint,3,opt,name=leftover,proto3" json:"leftover,omitempty"`
 	// The storage was there before the volume. With reclaim policy delete, no
 	// cast ends the mark.
-	Found         bool `protobuf:"varint,4,opt,name=found,proto3" json:"found,omitempty"`
+	Found bool `protobuf:"varint,4,opt,name=found,proto3" json:"found,omitempty"`
+	// It would have been deleted, but a service needed it.
+	Needed        bool `protobuf:"varint,5,opt,name=needed,proto3" json:"needed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -946,6 +949,13 @@ func (x *VolumeKept) GetLeftover() bool {
 func (x *VolumeKept) GetFound() bool {
 	if x != nil {
 		return x.Found
+	}
+	return false
+}
+
+func (x *VolumeKept) GetNeeded() bool {
+	if x != nil {
+		return x.Needed
 	}
 	return false
 }
@@ -2146,13 +2156,14 @@ const file_pkg_api_proto_storage_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a=\n" +
 	"\x0fParametersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"{\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x93\x01\n" +
 	"\n" +
 	"VolumeKept\x12\x14\n" +
 	"\x05since\x18\x01 \x01(\tR\x05since\x12%\n" +
 	"\x0ereclaim_policy\x18\x02 \x01(\tR\rreclaimPolicy\x12\x1a\n" +
 	"\bleftover\x18\x03 \x01(\bR\bleftover\x12\x14\n" +
-	"\x05found\x18\x04 \x01(\bR\x05found\"j\n" +
+	"\x05found\x18\x04 \x01(\bR\x05found\x12\x16\n" +
+	"\x06needed\x18\x05 \x01(\bR\x06needed\"j\n" +
 	"\x13CreateVolumeRequest\x12(\n" +
 	"\x06volume\x18\x01 \x01(\v2\x10.rune.api.VolumeR\x06volume\x12)\n" +
 	"\x10ensure_namespace\x18\x02 \x01(\bR\x0fensureNamespace\"D\n" +

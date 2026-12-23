@@ -223,6 +223,7 @@ func TestCleanupServiceVolumesKeepsWhatAnotherServiceNeeds(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.True(t, got.Kept.Leftover)
+			require.Contains(t, got.Kept.Why(), "as another service needed it")
 			require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
 			require.Len(t, seen.messages, 1)
 			require.Contains(t, seen.messages[0], "Volume data-db-0: kept, though service default/db, which made it, was deleted: service other/report needs it")

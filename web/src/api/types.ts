@@ -112,6 +112,7 @@ export interface Volume {
   keptSince: string;
   // Rune marked it by itself, as it has data from before.
   keptLeftover: boolean;
+  keptNeeded: boolean;
 }
 export interface StorageClass {
   name: string;
