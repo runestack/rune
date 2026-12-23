@@ -95,7 +95,7 @@ func (l *listener) dialIngress(ctx context.Context, instance string) (net.Conn, 
 		l.letGo()
 		result := "dial_failed"
 		if errors.Is(ctx.Err(), context.Canceled) {
-			result = "dial_cancelled" // the request ended first
+			result = "dial_cancelled" // the request ended, or the ingress stopped
 		}
 		l.metrics.incTotal(l.service, "tcp", result)
 		return nil, err

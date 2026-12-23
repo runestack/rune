@@ -52,7 +52,7 @@ func stoppingIngress(t *testing.T, upstream http.Handler) (*Subsystem, *log.Test
 // does when its time is up. It echoes on an upgraded connection.
 func held(asked chan<- struct{}, release <-chan struct{}) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Upgrade") != "" {
+		if r.Header.Get("Upgrade") == "echo" {
 			echo(w)
 			return
 		}
@@ -89,11 +89,14 @@ type answer struct {
 	err  error
 }
 
-func ask(sub *Subsystem, path string) <-chan answer {
+func ask(sub *Subsystem, path string, header ...string) <-chan answer {
 	got := make(chan answer, 1)
 	go func() {
 		req, _ := http.NewRequest("GET", "http://"+sub.HTTPAddr()+path, nil)
 		req.Host = "a.test"
+		for i := 0; i+1 < len(header); i += 2 {
+			req.Header.Set(header[i], header[i+1])
+		}
 		resp, err := (&http.Client{Transport: &http.Transport{}}).Do(req)
 		if err == nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
@@ -102,6 +105,18 @@ func ask(sub *Subsystem, path string) <-chan answer {
 		got <- answer{resp, err}
 	}()
 	return got
+}
+
+// within receives from ch, failing the test rather than hanging it.
+func within[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out")
+		panic("unreachable")
+	}
 }
 
 func stillRunning(t *testing.T, logger *log.TestLogger) []log.TestEntry {
@@ -119,11 +134,13 @@ func stillRunning(t *testing.T, logger *log.TestLogger) []log.TestEntry {
 // ingress waits for half, says once what it left running, and leaves the rest
 // of the time, and the request, to the dataplane.
 func TestStop_LeavesTheDataplaneHalf(t *testing.T) {
-	asked, release := make(chan struct{}, 2), make(chan struct{})
+	asked, release := make(chan struct{}, 3), make(chan struct{})
 	sub, logger := stoppingIngress(t, held(asked, release))
-	got, cut := ask(sub, "/"), ask(sub, "/cut")
-	<-asked
-	<-asked
+	// Asking to upgrade without being switched is an ordinary request.
+	got, cut, notSwitched := ask(sub, "/"), ask(sub, "/cut"), ask(sub, "/", "Upgrade", "h2c")
+	for range 3 {
+		within(t, asked)
+	}
 	rawRequest(t, sub, "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n", http.StatusSwitchingProtocols)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -136,7 +153,7 @@ func TestStop_LeavesTheDataplaneHalf(t *testing.T) {
 
 	logged := stillRunning(t, logger)
 	require.Len(t, logged, 1)
-	assert.Contains(t, logged[0].Fields, log.Int("requests", 2), "upgrades aren't requests still running")
+	assert.Contains(t, logged[0].Fields, log.Int("requests", 3), "upgrades aren't requests still running")
 
 	<-ctx.Done()
 	select {
@@ -145,10 +162,12 @@ func TestStop_LeavesTheDataplaneHalf(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(release)
-	a := <-got
-	require.NoError(t, a.err)
-	assert.Equal(t, http.StatusOK, a.resp.StatusCode)
-	a = <-cut
+	for _, ch := range []<-chan answer{got, notSwitched} {
+		a := within(t, ch)
+		require.NoError(t, a.err)
+		assert.Equal(t, http.StatusOK, a.resp.StatusCode)
+	}
+	a := within(t, cut)
 	require.NoError(t, a.err)
 	assert.Equal(t, http.StatusBadGateway, a.resp.StatusCode)
 	for _, e := range logger.GetEntries() {
@@ -163,7 +182,7 @@ func TestStop_FinishesARunningRequest(t *testing.T) {
 	asked, release := make(chan struct{}, 1), make(chan struct{})
 	sub, logger := stoppingIngress(t, held(asked, release))
 	got := ask(sub, "/")
-	<-asked
+	within(t, asked)
 
 	stopped := make(chan struct{})
 	go func() { _ = sub.Stop(context.Background()); close(stopped) }()
@@ -183,19 +202,20 @@ func TestStop_FinishesARunningRequest(t *testing.T) {
 	}
 
 	close(release)
-	a := <-got
+	a := within(t, got)
 	require.NoError(t, a.err)
 	assert.Equal(t, http.StatusOK, a.resp.StatusCode)
 	assert.True(t, a.resp.Close, "the connection was offered for reuse")
-	<-stopped
+	within(t, stopped)
 	assert.Empty(t, stillRunning(t, logger))
 }
 
-// A connection kept for reuse, or upgraded, isn't waited for. The idle one is
-// closed; the upgraded one is left to the dataplane.
+// A connection kept for reuse, one that hasn't sent a request yet, or an
+// upgraded one, isn't waited for. The idle one is closed; the upgraded one is
+// left to the dataplane.
 func TestStop_DoesNotWaitForIdleOrUpgraded(t *testing.T) {
 	sub, logger := stoppingIngress(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Upgrade") != "" {
+		if r.Header.Get("Upgrade") == "echo" {
 			echo(w)
 			return
 		}
@@ -203,6 +223,10 @@ func TestStop_DoesNotWaitForIdleOrUpgraded(t *testing.T) {
 	}))
 	idle := rawRequest(t, sub, "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n", http.StatusOK)
 	upgraded := rawRequest(t, sub, "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n", http.StatusSwitchingProtocols)
+	silent, err := net.Dial("tcp", sub.HTTPAddr())
+	require.NoError(t, err)
+	defer silent.Close()
+	time.Sleep(100 * time.Millisecond) // accepted by the server
 
 	start := time.Now()
 	require.NoError(t, sub.Stop(context.Background()))
@@ -210,7 +234,7 @@ func TestStop_DoesNotWaitForIdleOrUpgraded(t *testing.T) {
 	assert.Empty(t, stillRunning(t, logger))
 
 	_ = idle.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, err := idle.Read(make([]byte, 1))
+	_, err = idle.Read(make([]byte, 1))
 	assert.ErrorIs(t, err, io.EOF, "the idle connection was left open")
 
 	_ = upgraded.SetDeadline(time.Now().Add(2 * time.Second))
@@ -242,17 +266,17 @@ func rawRequest(t *testing.T, sub *Subsystem, req string, want int) net.Conn {
 	return conn
 }
 
-// A client reading a large answer slowly gets all of it when it finishes
-// within the limit, including what is still queued in the kernel once the
-// ingress has closed the connection.
+// A client reading a large answer slowly gets all of it, even when it reads on
+// past the ingress's share of the stop.
 func TestStop_SlowReaderGetsTheWholeAnswer(t *testing.T) {
-	big := bytes.Repeat([]byte("0123456789abcdef"), 1<<18) // 4 MiB
+	big := bytes.Repeat([]byte("0123456789abcdef"), 1<<19) // 8 MiB
 	sub, _ := stoppingIngress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(big)
 	}))
 	conn, err := net.Dial("tcp", sub.HTTPAddr())
 	require.NoError(t, err)
 	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
 	require.NoError(t, err)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -261,7 +285,7 @@ func TestStop_SlowReaderGetsTheWholeAnswer(t *testing.T) {
 
 	stopped := make(chan struct{})
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = sub.Stop(ctx)
 		close(stopped)
@@ -275,15 +299,16 @@ func TestStop_SlowReaderGetsTheWholeAnswer(t *testing.T) {
 			require.ErrorIs(t, err, io.EOF)
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	assert.True(t, bytes.Equal(big, got.Bytes()), "got %d of %d bytes", got.Len(), len(big))
-	<-stopped
+	within(t, stopped)
 }
 
 // twoInstances refuses a.inst once refuse closes, then hangs on b.inst until
 // its dial is cancelled.
 type twoInstances struct {
+	firstAt  chan struct{}
 	refuse   <-chan struct{}
 	secondAt chan time.Time
 	ended    chan error
@@ -297,6 +322,7 @@ func (r *twoInstances) ResolveOther(failed string) (string, bool) {
 
 func (r *twoInstances) DialUpstream(ctx context.Context, _, name string) (net.Conn, error) {
 	if name == "a.inst:80" {
+		r.firstAt <- struct{}{}
 		<-r.refuse
 		return nil, fmt.Errorf("%w: refused", ErrUpstreamUnreachable)
 	}
@@ -310,7 +336,8 @@ func (r *twoInstances) DialUpstream(ctx context.Context, _, name string) (net.Co
 // of the stop, not with the time a dial may take.
 func TestStop_EndsASecondTryWithItsShare(t *testing.T) {
 	refuse := make(chan struct{})
-	resolver := &twoInstances{refuse: refuse, secondAt: make(chan time.Time, 1), ended: make(chan error, 1)}
+	resolver := &twoInstances{firstAt: make(chan struct{}, 1), refuse: refuse,
+		secondAt: make(chan time.Time, 1), ended: make(chan error, 1)}
 	router := NewRouter()
 	router.Apply([]Route{{Host: "a.test", Service: "api", Namespace: "prod", Port: 80}})
 	sub, err := New(Config{
@@ -326,7 +353,7 @@ func TestStop_EndsASecondTryWithItsShare(t *testing.T) {
 	require.NoError(t, sub.Start(context.Background()))
 	t.Cleanup(func() { _ = sub.Stop(context.Background()) })
 	got := ask(sub, "/")
-	time.Sleep(50 * time.Millisecond) // the first dial is under way
+	within(t, resolver.firstAt)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -334,7 +361,7 @@ func TestStop_EndsASecondTryWithItsShare(t *testing.T) {
 	stopped := make(chan struct{})
 	go func() { _ = sub.Stop(ctx); close(stopped) }()
 	close(refuse)
-	require.WithinDuration(t, start, <-resolver.secondAt, 500*time.Millisecond)
+	require.WithinDuration(t, start, within(t, resolver.secondAt), 500*time.Millisecond)
 
 	select {
 	case err := <-resolver.ended:
@@ -343,8 +370,17 @@ func TestStop_EndsASecondTryWithItsShare(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the second try went on after the ingress stopped")
 	}
-	a := <-got
+	a := within(t, got)
 	require.NoError(t, a.err)
 	assert.Equal(t, http.StatusBadGateway, a.resp.StatusCode)
-	<-stopped
+	within(t, stopped)
+
+	// Once stopped, the ingress doesn't even start a dial.
+	_, err = sub.upstreams.DialContext(context.Background(), "tcp", "b.inst:80")
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case <-resolver.secondAt:
+		t.Fatal("dialled after the stop")
+	default:
+	}
 }
