@@ -137,7 +137,10 @@ type volumeController struct {
 	retryTimers          map[string]*retryTimer
 	// retryQueue carries due provision retries to the watch loop, so every
 	// Provision runs on that one goroutine and two can never overlap.
-	retryQueue  chan volumeRef
+	retryQueue chan volumeRef
+	// unfinished carries the volumes that an earlier run of runed didn't finish
+	// to the watch loop, for the same reason.
+	unfinished  chan volumeRef
 	maxAttempts int
 	baseBackoff time.Duration
 	maxBackoff  time.Duration
@@ -185,6 +188,7 @@ func NewController(opts Options) (Controller, error) {
 		retries:              make(map[string]int),
 		retryTimers:          make(map[string]*retryTimer),
 		retryQueue:           make(chan volumeRef, 64),
+		unfinished:           make(chan volumeRef),
 		maxAttempts:          maxAttempts,
 		baseBackoff:          base,
 		maxBackoff:           max,
@@ -223,7 +227,13 @@ func (c *volumeController) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("volume controller: storage-class watch: %w", err)
 	}
-	c.wg.Add(2)
+	// After the watch is set up, so that no volume is missed in between.
+	unfinished, err := c.listUnfinished(ctx)
+	if err != nil {
+		c.logger.Error("Failed to look for volumes that aren't finished; they stay as they are", log.Err(err))
+	}
+	c.wg.Add(3)
+	go c.queueUnfinished(unfinished)
 	go c.run(watchCh)
 	go c.runStorageClassWatch(scWatchCh)
 	c.logger.Info("Volume controller started")
@@ -265,6 +275,8 @@ func (c *volumeController) run(initial <-chan store.WatchEvent) {
 			c.retryPendingReclaims(c.ctx)
 		case ref := <-c.retryQueue:
 			c.retryProvision(ref)
+		case ref := <-c.unfinished:
+			c.takeUp(c.ctx, ref)
 		case ev, ok := <-watchCh:
 			if !ok {
 				// Re-establish watch on close — the badger store recreates
@@ -313,6 +325,11 @@ func (c *volumeController) handle(ctx context.Context, ev store.WatchEvent) erro
 				return nil // deleted since; its delete event follows
 			}
 			return fmt.Errorf("re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)
+		}
+		if live.Status == types.VolumeStatusProvisioning {
+			// No attempt is under way, as they all run on this goroutine. So
+			// this is one that was cut off, or whose result couldn't be stored.
+			return c.resume(ctx, &live)
 		}
 		return c.reconcile(ctx, &live)
 	case store.WatchEventDeleted:

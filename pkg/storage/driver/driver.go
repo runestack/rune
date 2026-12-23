@@ -153,6 +153,10 @@ type Capabilities struct {
 
 	// Snapshots indicates Snapshot/RestoreFromSnapshot are implemented.
 	Snapshots bool
+	// RestoreRepeatable is true if RestoreFromSnapshot can be called again
+	// after an attempt was cut off, and then finishes the restore without
+	// leaving anything of that attempt behind.
+	RestoreRepeatable bool
 
 	// Expand indicates Expand is implemented (some drivers only support
 	// offline expand — see Driver.Expand docs).
@@ -292,6 +296,14 @@ var (
 	// "not ready, will retry" that buries the real cause.
 	ErrAuth = errors.New("storage driver: provider rejected credentials")
 )
+
+// DiskDescriber is optional, for drivers whose disks are at a cloud provider.
+type DiskDescriber interface {
+	// DescribeDisk says how a person finds the disk of opctx.Volume at the
+	// provider. The text is shown to users, so opctx.Parameters has references
+	// to secrets as they are, not their values.
+	DescribeDisk(opctx OpContext) string
+}
 
 // UsageReporter is an OPTIONAL capability: drivers that can measure a
 // volume's live on-disk usage implement it (the local directory drivers

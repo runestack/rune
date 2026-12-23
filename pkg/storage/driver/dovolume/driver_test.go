@@ -752,6 +752,11 @@ func TestSnapshotAndRestore(t *testing.T) {
 	if restoredHandle == handle {
 		t.Fatalf("restored handle should differ from source handle")
 	}
+	made := fake.volumes[string(restoredHandle)]
+	want := "a DigitalOcean volume named " + made.Name + " in region " + made.Region.Slug
+	if got := d.DescribeDisk(restoreOpCtx); got != want {
+		t.Fatalf("DescribeDisk: %q, want %q", got, want)
+	}
 }
 
 func TestExpand(t *testing.T) {
@@ -1019,5 +1024,33 @@ func TestMount_DerivesDeviceLocallyWithoutAPI(t *testing.T) {
 	}
 	if mounter.mounts[string(target)] != dev {
 		t.Fatalf("mounted %q at %q, want device %q", mounter.mounts[string(target)], target, dev)
+	}
+}
+
+// runed can stop after the provider has made the disk, but before it answered.
+func TestProvision_FindsTheDiskOfAnAttemptThatWasCutOff(t *testing.T) {
+	fake := newFakeDO(t)
+	lost := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && !lost {
+			lost = true
+			fake.handle(httptest.NewRecorder(), r)
+			panic(http.ErrAbortHandler)
+		}
+		fake.handle(w, r)
+	}))
+	defer ts.Close()
+	d, _ := newTestDriver(t, fake, ts)
+	opctx := nyc3OpCtx(mkVolume("data"))
+	if _, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 5 * 1_000_000_000}); err == nil {
+		t.Fatal("the answer was lost, so the first attempt has to fail")
+	}
+	found := false
+	handle, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 5 * 1_000_000_000, FoundExisting: func() { found = true }})
+	if err != nil || handle == "" || !found {
+		t.Fatalf("second attempt: handle %q, found %v: %v", handle, found, err)
+	}
+	if n := len(fake.volumes); n != 1 {
+		t.Fatalf("%d disks, want 1", n)
 	}
 }
