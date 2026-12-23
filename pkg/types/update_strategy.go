@@ -262,6 +262,10 @@ type UpdateParams struct {
 	Drain time.Duration
 }
 
+// WarnRecreatesStateful names the finding that an update replaces all replicas
+// at once. It only matters for a cast that does replace some.
+const WarnRecreatesStateful = "update-recreates-stateful"
+
 // UpdateWarnings returns the RUNE-042 advisory findings for this service:
 // things that are not wrong but are likely to disappoint. Callers decide how
 // to surface them — CastFile.LintWarnings prefixes each with the service it
@@ -281,7 +285,7 @@ func (svc *Service) UpdateWarnings() []string {
 	// operator who set nothing is the one most likely to expect rolling.
 	stateful := svc.HasClaimTemplateVolume()
 	if stateful {
-		msg := "update-recreates-stateful: stateful services (claimTemplate volumes) skip the rolling " +
+		msg := WarnRecreatesStateful + ": stateful services (claimTemplate volumes) skip the rolling " +
 			"planner — every replica is deleted and recreated together, so expect the service to be down " +
 			"for the length of an update"
 		if svc.UpdateStrategy != nil {

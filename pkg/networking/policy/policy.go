@@ -145,9 +145,8 @@ type Compiled struct {
 	// address services by name, so this is what denials are
 	// attributed to.
 	ServiceName string
-	// PolicyName is a stable label for log/metric attribution. We
-	// don't have a separate Policy resource yet, so this is just
-	// the service ID.
+	// PolicyName is the policy's label, "<namespace>/<name>": a policy
+	// belongs to its service and has no name of its own.
 	PolicyName string
 
 	// portNames maps this service's own port numbers to the names its
@@ -254,7 +253,7 @@ func Compile(svc *types.Service) *Compiled {
 		ServiceID:   svc.ID,
 		ServiceName: name,
 		Namespace:   svc.Namespace,
-		PolicyName:  svc.ID,
+		PolicyName:  svc.Namespace + "/" + name,
 		hasIngress:  len(pol.Ingress) > 0,
 		hasEgress:   len(pol.Egress) > 0,
 	}
@@ -640,6 +639,7 @@ func (c *Compiled) Explain() ExplainOutput {
 	}
 	out := ExplainOutput{
 		ServiceID:  c.ServiceID,
+		Service:    c.ServiceName,
 		Namespace:  c.Namespace,
 		PolicyName: c.PolicyName,
 	}
@@ -708,6 +708,7 @@ func explainRule(peers []peerMatcher, ports portSet, dir Direction) ExplainRule 
 // ExplainOutput is the JSON-friendly form rendered by the CLI.
 type ExplainOutput struct {
 	ServiceID          string `json:"serviceId,omitempty"`
+	Service            string `json:"service,omitempty"`
 	Namespace          string `json:"namespace,omitempty"`
 	PolicyName         string `json:"policy,omitempty"`
 	Open               bool   `json:"open,omitempty"`
