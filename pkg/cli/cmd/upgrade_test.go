@@ -134,15 +134,55 @@ func (f *fakeServer) GetServerVersion(context.Context, *generated.GetServerVersi
 	return &generated.GetServerVersionResponse{Version: f.version, Ready: f.ready}, nil
 }
 
-func (f *fakeServer) ListEvents(context.Context, *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
+func (f *fakeServer) ListEvents(_ context.Context, req *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
 	if f.events != nil {
-		return &generated.ListEventsResponse{Events: f.events}, nil
+		return listLike(f.events, req), nil
 	}
 	if f.event == "" {
 		return &generated.ListEventsResponse{}, nil
 	}
 	return &generated.ListEventsResponse{Events: []*generated.Event{{Seq: 2, Reason: f.event},
 		{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + f.staged + " staged by admin; applying now"}}}, nil
+}
+
+// listLike answers as the server does: the newest first, or with AfterSeq,
+// the oldest after it first; Limit at most. events is newest first.
+func listLike(events []*generated.Event, req *generated.ListEventsRequest) *generated.ListEventsResponse {
+	limit := int(req.GetLimit())
+	if limit <= 0 {
+		limit = 100
+	}
+	var last int64
+	if len(events) > 0 {
+		last = events[0].GetSeq()
+	}
+	if req.AfterSeq == nil {
+		return &generated.ListEventsResponse{Events: events[:min(limit, len(events))], LastSeq: &last}
+	}
+	var out []*generated.Event
+	for i := len(events) - 1; i >= 0 && len(out) < limit; i-- {
+		if events[i].GetSeq() > req.GetAfterSeq() {
+			out = append(out, events[i])
+		}
+	}
+	if len(out) > 0 {
+		last = out[len(out)-1].GetSeq()
+	}
+	return &generated.ListEventsResponse{Events: out, LastSeq: &last}
+}
+
+// An outcome counts however many events a restart wrote after the staging.
+func TestReadAttempt_ABusyRestart(t *testing.T) {
+	const target = "v0.0.1-dev.151"
+	events := []*generated.Event{{Seq: 2000, Reason: "UpgradeRolledBack", Message: "Server upgrade rolled-back: v0.0.1-dev.150 -> " + target}}
+	for seq := int64(1999); seq > 1; seq-- {
+		events = append(events, &generated.Event{Seq: seq, Reason: "Started"})
+	}
+	events = append(events, &generated.Event{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + target + " staged by admin; applying now"})
+	api, _ := (&fakeServer{events: events}).start(t)
+	if a := readAttempt(api, eventBaseline{}, target); !a.staged || !strings.HasPrefix(a.outcome, "UpgradeRolledBack") {
+		t.Errorf("got %+v", a)
+	}
 }
 
 // Success is only what the host has decided, or, from a release that has no
@@ -176,6 +216,8 @@ func TestServerWatch(t *testing.T) {
 		{"refused while staging", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
 			{Seq: 2, Reason: "UpgradeNotStaged", Message: "host-not-ready: the disk is full"}}}, 0, true, "disk is full"},
 		{"failed before the version was known", &fakeServer{version: from, ready: &yes, event: "UpgradeFailed"}, 0, true, "UpgradeFailed"},
+		{"another request, refused while this one stages", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
+			{Seq: 2, Reason: "UpgradeNotStaged", Message: "Server upgrade requested by bob wasn't staged: reason=upgrade-in-progress: staging " + target}}}, 0, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			c.server.staged = target

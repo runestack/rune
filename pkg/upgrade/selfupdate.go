@@ -76,15 +76,16 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 	if err := untarBinary(tarPath, "rune", newBin); err != nil {
 		return exe, err
 	}
-	if err := checkRuns(ctx, tag, newBin, "version", "--client"); err != nil {
-		return exe, err
-	}
 
 	// A new file with a name nobody can guess: the directory may be writable by
 	// others, and a link planted under a fixed name would redirect the write.
 	staged, err := os.CreateTemp(filepath.Dir(exe), ".rune.new-*")
 	if err == nil {
 		err = copyExecutable(newBin, staged)
+		if err == nil {
+			// Where it will run, not in the temp dir, which may be noexec.
+			err = checkRuns(ctx, tag, staged.Name(), "version", "--client")
+		}
 		if err == nil {
 			err = os.Rename(staged.Name(), exe)
 		}

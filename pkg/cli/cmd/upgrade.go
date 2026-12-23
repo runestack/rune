@@ -698,34 +698,66 @@ type attempt struct {
 // readAttempt finds this attempt's outcome. It counts only after this
 // attempt's UpgradeStaged, and only if it names this target or no version:
 // a runed that restarts reports the last result it saw, which may be another
-// attempt's. The window is generous because a restart is the noisiest moment
-// on the box, and the outcome must not be crowded out.
+// attempt's. Everything since the baseline is read, because a restart is the
+// noisiest moment on the box and would push the staging out of a short list.
 func readAttempt(api *client.Client, since eventBaseline, target string) attempt {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	resp, err := generated.NewEventServiceClient(api.Conn()).ListEvents(ctx, &generated.ListEventsRequest{Limit: 50})
-	if err != nil {
+	events, ok := eventsSince(api, since)
+	if !ok {
 		return attempt{}
 	}
 	a := attempt{listed: true}
 	var staged eventBaseline
-	for _, e := range resp.GetEvents() {
+	for _, e := range events {
 		if e.GetReason() == "UpgradeStaged" && since.newerThan(e.GetSeq(), e.GetLastSeen()) &&
 			strings.Contains(e.GetMessage(), " to "+target+" staged") {
 			a.staged, staged = true, baselineOf(e)
 			break
 		}
 	}
-	for _, e := range resp.GetEvents() { // newest first
-		switch {
-		case !since.newerThan(e.GetSeq(), e.GetLastSeen()):
-		case e.GetReason() == "UpgradeNotStaged" && !a.staged,
-			isUpgradeOutcome(e) && a.staged && staged.newerThan(e.GetSeq(), e.GetLastSeen()) && namesTarget(e.GetMessage(), target):
-			a.outcome = upgrade.SanitizeServerDetail(e.GetReason() + ": " + e.GetMessage())
-			return a
+	// In whatever order the server lists them: the newest that counts.
+	var best *generated.Event
+	for _, e := range events {
+		if !since.newerThan(e.GetSeq(), e.GetLastSeen()) || !a.counts(e, staged, target) {
+			continue
+		}
+		if best == nil || baselineOf(best).newerThan(e.GetSeq(), e.GetLastSeen()) {
+			best = e
 		}
 	}
+	if best != nil {
+		a.outcome = upgrade.SanitizeServerDetail(best.GetReason() + ": " + best.GetMessage())
+	}
 	return a
+}
+
+// counts reports whether e is this attempt's outcome.
+func (a attempt) counts(e *generated.Event, staged eventBaseline, target string) bool {
+	if e.GetReason() == "UpgradeNotStaged" {
+		// Not another request's "already in progress", which may be this one.
+		return !a.staged && upgrade.PreconditionReason(e.GetMessage()) != upgrade.ReasonInProgress
+	}
+	return isUpgradeOutcome(e) && a.staged && staged.newerThan(e.GetSeq(), e.GetLastSeen()) && namesTarget(e.GetMessage(), target)
+}
+
+// eventsSince reads the events after the baseline, a few pages at most. A
+// server that doesn't know AfterSeq answers with its newest ones instead.
+func eventsSince(api *client.Client, since eventBaseline) ([]*generated.Event, bool) {
+	var out []*generated.Event
+	after := since.seq
+	for range 5 {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		resp, err := generated.NewEventServiceClient(api.Conn()).ListEvents(ctx, &generated.ListEventsRequest{Limit: 1000, AfterSeq: &after})
+		cancel()
+		if err != nil {
+			return nil, false
+		}
+		out = append(out, resp.GetEvents()...)
+		if resp.LastSeq == nil || resp.GetLastSeq() <= after || len(resp.GetEvents()) == 0 {
+			break
+		}
+		after = resp.GetLastSeq()
+	}
+	return out, true
 }
 
 // namesTarget: an outcome's message names "from -> to" once the applier knew

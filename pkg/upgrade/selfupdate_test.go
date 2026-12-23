@@ -96,6 +96,9 @@ func TestSelfUpdate_RefusesWhatDoesntRun(t *testing.T) {
 			if b, _ := os.ReadFile(exe); string(b) != "old" {
 				t.Errorf("the binary was replaced: %q", b)
 			}
+			if left, _ := filepath.Glob(filepath.Join(dir, ".rune.new-*")); len(left) != 0 {
+				t.Errorf("left behind: %v", left)
+			}
 		})
 	}
 }
