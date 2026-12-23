@@ -276,21 +276,8 @@ type volumeCleanupPass struct {
 // cleanupServiceVolume unbinds v from a service that is being torn down, and
 // deletes it if the service owns it and it isn't kept on purpose.
 func (r *Reconciler) cleanupServiceVolume(ctx context.Context, v *types.Volume, owned, keep bool, others []types.Instance, pass *volumeCleanupPass) {
-	if owned && v.Kept == nil && !keep {
-		// Its instances, which are checked below, may come and go.
-		user, err := r.serviceNeeding(ctx, v)
-		if err == nil && user != "" {
-			if err = r.keepVolume(ctx, v, true); err == nil {
-				r.emitVolumeKept(ctx, v, user)
-			}
-		}
-		if err != nil {
-			pass.errs = append(pass.errs, err)
-			return
-		}
-	}
-	if keep && owned {
-		if err := r.keepVolume(ctx, v, false); err != nil {
+	if owned {
+		if err := r.keepIfNeeded(ctx, v, keep); err != nil {
 			pass.errs = append(pass.errs, err)
 			return
 		}
@@ -342,6 +329,26 @@ func (r *Reconciler) cleanupServiceVolume(ctx context.Context, v *types.Volume, 
 	}
 	// The VolumeController's delete-watch runs the ReclaimPolicy
 	// (Retain/Delete→driver) asynchronously.
+}
+
+// keepIfNeeded marks v, which its service made, as kept if keep says so or
+// another service needs it. That one's instances may come and go.
+func (r *Reconciler) keepIfNeeded(ctx context.Context, v *types.Volume, keep bool) error {
+	if keep {
+		return r.keepVolume(ctx, v, false)
+	}
+	if v.Kept != nil {
+		return nil
+	}
+	user, err := r.serviceNeeding(ctx, v)
+	if err != nil || user == "" {
+		return err
+	}
+	if err := r.keepVolume(ctx, v, true); err != nil {
+		return err
+	}
+	r.emitVolumeKept(ctx, v, user)
+	return nil
 }
 
 // serviceNeeding names a service that needs v, or returns "".
