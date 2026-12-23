@@ -101,23 +101,21 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 
 	renderer.start()
 
+	var lastErr error // the last failed poll, nil once one succeeds
 	for {
 		if time.Now().After(deadline) {
 			renderer.finish(false, "timeout")
-			problems := restartProblems(instanceClient, serviceName, namespace, templateGen)
-			hint := fmt.Sprintf("run `rune get instances -n %s` or `rune describe service %s -n %s` to investigate", namespace, serviceName, namespace)
-			if problems != "" {
-				return fmt.Errorf("timed out after %s waiting for restart to complete; problem instances: %s — %s", timeout, problems, hint)
-			}
-			return fmt.Errorf("timed out after %s waiting for restart to complete — %s", timeout, hint)
+			return restartTimeoutError(instanceClient, serviceName, namespace, templateGen, timeout, lastErr)
 		}
 
 		instances, err := instanceClient.ListInstances(namespace, serviceName, "", "")
 		if err != nil {
-			// Transient list failures shouldn't abort the wait.
+			// Keep waiting: runed may only be restarting.
+			lastErr = err
 			<-ticker.C
 			continue
 		}
+		lastErr = nil
 
 		// Surface WHY the update is where it is, and give up promptly on a
 		// stall instead of waiting out the full timeout. Without this an
@@ -232,6 +230,19 @@ func restartScale(svc *types.Service, waiting int, namespace string) (scale int,
 		return waiting, "", nil
 	}
 	return svc.Scale, fmt.Sprintf("%s was scaled to %d while it restarted; waiting for %d", svc.Name, svc.Scale, svc.Scale), nil
+}
+
+// restartTimeoutError says why the wait gave up: why the last check failed,
+// or else the instances still in the way.
+func restartTimeoutError(instanceClient *client.InstanceClient, serviceName, namespace string, templateGen int64, timeout time.Duration, lastErr error) error {
+	hint := fmt.Sprintf("run `rune get instances -n %s` or `rune describe service %s -n %s` to investigate", namespace, serviceName, namespace)
+	if lastErr != nil {
+		return fmt.Errorf("timed out after %s waiting for restart to complete; the last check failed: %v — %s", timeout, lastErr, hint)
+	}
+	if problems := restartProblems(instanceClient, serviceName, namespace, templateGen); problems != "" {
+		return fmt.Errorf("timed out after %s waiting for restart to complete; problem instances: %s — %s", timeout, problems, hint)
+	}
+	return fmt.Errorf("timed out after %s waiting for restart to complete — %s", timeout, hint)
 }
 
 // restartProblems summarizes non-Running replacement instances for the
