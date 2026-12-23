@@ -238,7 +238,7 @@ func (a *Applier) prepare(ctx context.Context, m *Manifest, tarball string) (p *
 	}
 	// Run as root, like the applier: it's the release's own runed, by its
 	// checksum, and it only parses its flags.
-	if err := checkRuns(ctx, m.Version, newRuned, nil, "-version"); err != nil {
+	if err := checkRuns(ctx, "runed", m.Version, newRuned, nil, "-version"); err != nil {
 		return p, "", err
 	}
 	if p.RunedSHA, err = SHA256File(newRuned); err != nil {
@@ -771,16 +771,7 @@ var holdPoll = 3 * time.Second
 // three looks in a row without a good answer. A look that ends the watch on a
 // bad answer is followed by more, until one is good or there are three.
 func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersionResponse, state func() (runedState, error), d, poll time.Duration) error {
-	// A state systemd didn't give is no evidence of a restart. Without one now,
-	// the count when it answered ready is what later ones are compared with,
-	// or else the count when it was started.
-	before, err := state()
-	if err != nil {
-		before = runedState{restarts: s.restarts}
-		if s.atReady != nil {
-			before = *s.atReady
-		}
-	}
+	before := s.baseline(state)
 	end := time.Now().Add(d)
 	bad := 0
 	for {
@@ -794,11 +785,7 @@ func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersion
 		case <-time.After(wait):
 		}
 		now, err := state()
-		switch {
-		case err != nil:
-		case before.pid == 0 && now.restarts == before.restarts && !now.failed:
-			before = now // the pid it answered with wasn't known
-		case now.failed || now.restarts != before.restarts || (before.pid != 0 && now.pid != before.pid):
+		if err == nil && restartedSince(&before, now) {
 			return fmt.Errorf("runed restarted within %s of answering as %s", d, s.version)
 		}
 		resp := ask()
@@ -816,6 +803,29 @@ func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersion
 			return nil
 		}
 	}
+}
+
+// baseline is what hold compares systemd's later states with. A state systemd
+// didn't give is no evidence of a restart, so without one now it is the state
+// when the server answered ready, or else the count when it was started.
+func (s *start) baseline(state func() (runedState, error)) runedState {
+	if now, err := state(); err == nil {
+		return now
+	}
+	if s.atReady != nil {
+		return *s.atReady
+	}
+	return runedState{restarts: s.restarts}
+}
+
+// restartedSince says whether runed restarted between before and now. A
+// baseline without a pid takes now's, if nothing else changed.
+func restartedSince(before *runedState, now runedState) bool {
+	if before.pid == 0 && now.restarts == before.restarts && !now.failed {
+		*before = now
+		return false
+	}
+	return now.failed || now.restarts != before.restarts || (before.pid != 0 && now.pid != before.pid)
 }
 
 // start follows a runed that was just started, and decides when to give up.

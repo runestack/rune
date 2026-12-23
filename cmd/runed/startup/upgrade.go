@@ -2,8 +2,11 @@ package startup
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/events"
@@ -69,10 +72,8 @@ func upgradeEvent(res *upgrade.Result) (types.EventLevel, string, string) {
 // The file lives in a directory only root can write to, which is what makes it
 // unforgeable by this (unprivileged) process's own account; ownership is
 // re-checked before trusting the content.
-func watchUpgradeResult(ctx context.Context, eventLog events.EventLog, nodeID string, logger log.Logger) {
-	logger = logger.WithComponent("upgrade-result-watch")
-	var lastSeen time.Time
-	first := true
+func watchUpgradeResult(ctx context.Context, eventLog events.EventLog, nodeID, reported string, logger log.Logger) {
+	lastSeen, first := readReported(reported), true
 
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
@@ -94,8 +95,8 @@ func watchUpgradeResult(ctx context.Context, eventLog events.EventLog, nodeID st
 			continue
 		}
 		// On the first observation (typically right after the restart an
-		// apply just performed) only a recent result is news; an old one
-		// was already reported by a previous incarnation.
+		// apply just performed) only a recent result is news; an old one was
+		// reported already, by a runed that didn't note which it reported.
 		if first && time.Since(mtime) > 10*time.Minute {
 			lastSeen = mtime
 			first = false
@@ -111,7 +112,33 @@ func watchUpgradeResult(ctx context.Context, eventLog events.EventLog, nodeID st
 			FirstSeen: now, LastSeen: now, Count: 1,
 		}); err != nil {
 			logger.Warn("Failed to emit upgrade result event", log.Err(err))
+		} else if err := writeReported(reported, mtime); err != nil {
+			logger.Warn("Failed to note the upgrade result as reported; a restart may report it again", log.Err(err))
 		}
 		logger.Info("Upgrade result observed", log.Str("outcome", res.Outcome), log.Str("to", res.ToVersion))
 	}
+}
+
+// reportedPath holds the time of the last result reported, so that a restart
+// doesn't report it again.
+func reportedPath(dataDir string) string { return filepath.Join(dataDir, "upgrade-reported") }
+
+func readReported(path string) time.Time {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return time.Time{}
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
+func writeReported(path string, t time.Time) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(t.UnixNano(), 10)+"\n"), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

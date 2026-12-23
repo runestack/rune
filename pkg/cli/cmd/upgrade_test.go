@@ -349,6 +349,39 @@ func TestServerWatch_RestartWhileStaging(t *testing.T) {
 	}
 }
 
+// A restart can fit between two looks, so the CLI sees only that the server
+// stopped answering and the old version came back. It then reads the server's
+// record, which a runed that restarted while staging writes at its next start,
+// but a dropped connection alone doesn't end the wait.
+func TestServerWatch_RestartBetweenLooks(t *testing.T) {
+	const from, target = "v0.0.1-dev.150", "v0.0.1-dev.151"
+	yes := true
+	server := &fakeServer{version: from, ready: &yes, events: []*generated.Event{}}
+	api, _ := server.start(t)
+	w := serverWatch{api: api, from: from, target: target}
+	w.silent()
+	for i := range 5 {
+		if done, err := w.poll(t.Context(), false); done {
+			t.Fatalf("look %d ended the wait on a dropped connection: %v", i, err)
+		}
+	}
+	server.events = []*generated.Event{{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + target + " staged by admin; applying now"}}
+	for i := range 5 {
+		if done, err := w.poll(t.Context(), false); done {
+			t.Fatalf("look %d ended the wait with the staging visible: %v", i, err)
+		}
+	}
+
+	server.events = []*generated.Event{{Seq: 1, Reason: "UpgradeNotStaged",
+		Message: "Server upgrade requested by admin to " + target + " wasn't staged: runed restarted while staging it, so nothing changed"}}
+	w = serverWatch{api: api, from: from, target: target}
+	w.silent()
+	done, err := w.poll(t.Context(), false)
+	if !done || err == nil || !strings.Contains(err.Error(), "didn't stage "+target) || !strings.Contains(err.Error(), "Retry:") {
+		t.Fatalf("got %v %v", done, err)
+	}
+}
+
 // A server that answers but is still starting isn't down.
 func TestServerWatch_DownFor(t *testing.T) {
 	no := false

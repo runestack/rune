@@ -45,6 +45,7 @@ var methodDiskUse = map[string]diskUse{
 	"AdminService/TestRegistry":            diskReads,
 	"AdminService/RegistriesStatus":        diskReads,
 	"AdminService/NetworkStatus":           diskReads,
+	"AdminService/UpgradeServer":           diskAdds, // downloads a release
 
 	"AuditService/ListAuditEvents": diskReads,
 

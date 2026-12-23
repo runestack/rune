@@ -521,6 +521,10 @@ type serverWatch struct {
 	// found the old version ready and nothing staged.
 	restarted bool
 	unstaged  int
+	// dropped: it stopped answering, and the old version answered after. A
+	// restart may fit between two looks, but so does a dropped connection, so
+	// this only makes the CLI read the server's record of the attempt.
+	dropped bool
 }
 
 // poll asks the server once, and reports whether the outcome is known. While
@@ -538,7 +542,7 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 	good := w.answered(resp)
 	back := w.restarted && w.version == w.from && w.ready
 	var a attempt
-	if good || checkEvents || back {
+	if good || checkEvents || back || (w.dropped && w.version == w.from) {
 		a = readAttempt(w.api, w.since, w.target)
 	}
 	event := a.outcome
@@ -578,6 +582,9 @@ func (w *serverWatch) answered(resp *generated.GetServerVersionResponse) bool {
 	w.version, w.ready = upgrade.SanitizeServerDetail(resp.GetVersion()), resp.Ready == nil || resp.GetReady()
 	if w.version == w.from && !w.ready {
 		w.restarted = true
+	}
+	if w.version == w.from && !w.downSince.IsZero() {
+		w.dropped = true
 	}
 	good := w.version == w.target && w.ready
 	if !good {
@@ -702,6 +709,8 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 		return fmt.Errorf("the server runs %s, but the host hasn't recorded whether it keeps it — on %s check: journalctl -u runed-upgrade -n 30", target, host)
 	case lastVersion == target && !lastReady:
 		return fmt.Errorf("the server runs %s but hasn't finished starting, and the host hasn't decided about it — on %s check: journalctl -u runed -u runed-upgrade -n 80", target, host)
+	case lastVersion == fromVersion && strings.HasPrefix(terminalEvent, "UpgradeNotStaged"):
+		return fmt.Errorf("the server didn't stage %s, so nothing changed. Retry:  rune upgrade %s\n(%s)", target, target, terminalEvent)
 	case lastVersion == fromVersion && strings.Contains(terminalEvent, "rolled-back"):
 		return fmt.Errorf("server rolled back to %s; what services wrote meanwhile is kept — see: journalctl -u runed-upgrade on %s\n(%s)", fromVersion, host, terminalEvent)
 	case lastVersion == fromVersion && terminalEvent == "":

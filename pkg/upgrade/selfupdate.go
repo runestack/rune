@@ -87,7 +87,7 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 		if err == nil {
 			// Where it will run, not in the temp dir, which may be noexec. With
 			// an empty home: the user's config is no business of this check.
-			err = checkRuns(ctx, tag, staged.Name(), []string{"HOME=" + tmpDir, "RUNE_CLI_CONFIG=" + filepath.Join(tmpDir, "none.yaml")}, "version", "--client")
+			err = checkRuns(ctx, "rune", tag, staged.Name(), []string{"HOME=" + tmpDir, "RUNE_CLI_CONFIG=" + filepath.Join(tmpDir, "none.yaml")}, "version", "--client")
 		}
 		if err == nil {
 			err = os.Rename(staged.Name(), exe)
@@ -108,7 +108,7 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 // checkRuns runs a new binary's version command before it replaces anything,
 // so that a release built for another machine, or one that says it is another
 // version, is refused while the old binary is still in place.
-func checkRuns(ctx context.Context, version, path string, env []string, args ...string) error {
+func checkRuns(ctx context.Context, name, version, path string, env []string, args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...) // #nosec G204 -- a binary whose checksum the release vouched for
@@ -119,10 +119,10 @@ func checkRuns(ctx context.Context, version, path string, env []string, args ...
 		if said := firstLine(strings.TrimSpace(string(out))); said != "" {
 			err = fmt.Errorf("%w: %s", err, said)
 		}
-		return fmt.Errorf("the new %s doesn't run here, so nothing was replaced: %w", filepath.Base(path), err)
+		return fmt.Errorf("the new %s doesn't run here, so nothing was replaced: %w", name, err)
 	}
 	if !slices.Contains(strings.Fields(string(out)), version) {
-		return fmt.Errorf("the new %s doesn't say it is %s, so nothing was replaced: %q", filepath.Base(path), version, firstLine(strings.TrimSpace(string(out))))
+		return fmt.Errorf("the new %s doesn't say it is %s, so nothing was replaced: %q", name, version, firstLine(strings.TrimSpace(string(out))))
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package startup
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/types"
 	"github.com/runestack/rune/pkg/upgrade"
@@ -36,5 +37,21 @@ func TestUpgradeEvent(t *testing.T) {
 		if tc.res.Reason != "" && !strings.Contains(msg, tc.res.Reason) {
 			t.Fatalf("%s: message must carry the reason: %q", tc.name, msg)
 		}
+	}
+}
+
+// A restart doesn't report a result again: the time of the last one reported
+// outlives runed.
+func TestReported_Survives(t *testing.T) {
+	path := reportedPath(t.TempDir())
+	if !readReported(path).IsZero() {
+		t.Fatal("a result reported before anything was")
+	}
+	mtime := time.Unix(1766480000, 123456789)
+	if err := writeReported(path, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if got := readReported(path); !got.Equal(mtime) {
+		t.Fatalf("read %v, wrote %v", got, mtime)
 	}
 }

@@ -105,22 +105,62 @@ type Stager struct {
 // A refusal or failure is recorded as an event as well as returned, so the
 // server's own record shows who tried what, not only the caller's terminal.
 func (s *Stager) Stage(ctx context.Context, version, sha256, requester string) error {
-	err := s.stage(ctx, version, sha256, requester)
-	if err != nil {
-		v := version
-		if len(v) > 80 {
-			v = v[:80] + "..."
-		}
-		msg := fmt.Sprintf("Server upgrade requested by %s to %s wasn't staged: %v", requester, v, err)
-		if len(msg) > 512 { // the error may quote whatever version was sent
-			msg = msg[:512] + "..."
-		}
-		s.emitLevel(types.EventLevelWarn, "UpgradeNotStaged", SanitizeServerDetail(msg))
+	recorded := false
+	err := s.stage(ctx, version, sha256, requester, &recorded)
+	if err != nil && !recorded {
+		_ = s.refused(requester, version, err)
 	}
 	return err
 }
 
-func (s *Stager) stage(ctx context.Context, version, sha256, requester string) error {
+// refused records that a request wasn't staged.
+func (s *Stager) refused(requester, version string, why error) error {
+	v := version
+	if len(v) > 80 {
+		v = v[:80] + "..."
+	}
+	msg := fmt.Sprintf("Server upgrade requested by %s to %s wasn't staged: %v", requester, v, why)
+	if len(msg) > 512 { // the error may quote whatever version was sent
+		msg = msg[:512] + "..."
+	}
+	return s.emitLevel(types.EventLevelWarn, "UpgradeNotStaged", SanitizeServerDetail(msg))
+}
+
+// request is what the stager is staging, kept on disk while it does, so that
+// a runed that stops meanwhile reports it at its next start: the refusal it
+// would have recorded may not have made it into the events.
+type request struct {
+	Version   string `json:"version"`
+	Requester string `json:"requester"`
+}
+
+func requestPath(dataDir string) string { return filepath.Join(dataDir, "upgrade-request.json") }
+
+// errInterrupted is what a staging that runed didn't finish is recorded with.
+var errInterrupted = errors.New("runed restarted while staging it, so nothing changed")
+
+// RecordInterrupted records a staging that the last runed began and didn't
+// finish. It runs at startup, before anything can stage.
+func (s *Stager) RecordInterrupted() {
+	b, err := os.ReadFile(requestPath(s.DataDir))
+	if err != nil {
+		return
+	}
+	var r request
+	if json.Unmarshal(b, &r) == nil && r.Version != "" {
+		if _, err := os.Lstat(ReadyPath(s.DataDir)); err == nil {
+			_ = os.Remove(requestPath(s.DataDir)) // it was staged; the applier reports the rest
+			return
+		}
+		if s.refused(r.Requester, r.Version, errInterrupted) != nil {
+			return // next time
+		}
+		_ = os.RemoveAll(StagingDir(s.DataDir))
+	}
+	_ = os.Remove(requestPath(s.DataDir))
+}
+
+func (s *Stager) stage(ctx context.Context, version, sha256, requester string, recorded *bool) (err error) {
 	if err := s.checkRequest(version, sha256); err != nil {
 		return err
 	}
@@ -148,6 +188,29 @@ func (s *Stager) stage(ctx context.Context, version, sha256, requester string) e
 	if v, ok := s.inFlight(staging); ok {
 		return &PreconditionError{Reason: ReasonInProgress, Detail: fmt.Sprintf("upgrade to %s is already in progress", v)}
 	}
+
+	rb, err := json.Marshal(request{Version: version, Requester: requester})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(requestPath(s.DataDir), rb, 0o600); err != nil {
+		return err
+	}
+	defer func() {
+		// Kept if the outcome couldn't be recorded, for the next start to.
+		if err != nil {
+			*recorded = true
+			if s.refused(requester, version, err) != nil {
+				return
+			}
+		}
+		_ = os.Remove(requestPath(s.DataDir))
+	}()
+	return s.stageLocked(ctx, staging, version, sha256, requester)
+}
+
+// stageLocked stages version while holding the lock.
+func (s *Stager) stageLocked(ctx context.Context, staging, version, sha256, requester string) error {
 	if err := s.checkHost(version); err != nil {
 		return err
 	}
@@ -379,15 +442,15 @@ func (s *Stager) httpClient() *http.Client {
 }
 
 func (s *Stager) emit(reason, message string) {
-	s.emitLevel(types.EventLevelInfo, reason, message)
+	_ = s.emitLevel(types.EventLevelInfo, reason, message)
 }
 
-func (s *Stager) emitLevel(level types.EventLevel, reason, message string) {
+func (s *Stager) emitLevel(level types.EventLevel, reason, message string) error {
 	if s.EventLog == nil {
-		return
+		return nil
 	}
 	now := time.Now().UTC()
-	_ = s.EventLog.Emit(context.Background(), types.Event{
+	return s.EventLog.Emit(context.Background(), types.Event{
 		Kind:      "Node",
 		Name:      s.NodeID,
 		Level:     level,

@@ -266,12 +266,61 @@ func TestExecStartFlag_ValuesAndPrecedence(t *testing.T) {
 // emitted records events; the rest of events.EventLog isn't used here.
 type emitted struct {
 	events.EventLog
-	got []types.Event
+	got  []types.Event
+	fail bool
 }
 
 func (e *emitted) Emit(_ context.Context, ev types.Event) error {
+	if e.fail {
+		return errors.New("shutting down")
+	}
 	e.got = append(e.got, ev)
 	return nil
+}
+
+// A staging that runed didn't finish is recorded at the next start, once.
+func TestStager_RecordInterrupted(t *testing.T) {
+	dir := t.TempDir()
+	log := &emitted{fail: true}
+	s := &Stager{DataDir: dir, NodeID: "n1", EventLog: log}
+	if err := os.MkdirAll(StagingDir(dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(requestPath(dir), []byte(`{"version":"v0.0.1-dev.151","requester":"alice"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.RecordInterrupted()
+	if _, err := os.Stat(requestPath(dir)); err != nil {
+		t.Fatalf("the request went though nothing was recorded: %v", err)
+	}
+	log.fail = false
+	s.RecordInterrupted()
+	s.RecordInterrupted()
+	if len(log.got) != 1 || log.got[0].Reason != "UpgradeNotStaged" ||
+		!strings.Contains(log.got[0].Message, "requested by alice to v0.0.1-dev.151 wasn't staged: runed restarted") {
+		t.Fatalf("events: %+v", log.got)
+	}
+	if _, err := os.Stat(StagingDir(dir)); !os.IsNotExist(err) {
+		t.Errorf("the partial staging stayed: %v", err)
+	}
+
+	// One that was staged is for the applier to report.
+	log.got = nil
+	if err := os.MkdirAll(StagingDir(dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for p, b := range map[string]string{requestPath(dir): `{"version":"v0.0.1-dev.151","requester":"alice"}`, ReadyPath(dir): "v0.0.1-dev.151\n"} {
+		if err := os.WriteFile(p, []byte(b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.RecordInterrupted()
+	if len(log.got) != 0 {
+		t.Errorf("recorded a staged upgrade as not staged: %+v", log.got)
+	}
+	if _, err := os.Stat(ReadyPath(dir)); err != nil {
+		t.Errorf("the staged upgrade went: %v", err)
+	}
 }
 
 func TestStage_RecordsARefusal(t *testing.T) {

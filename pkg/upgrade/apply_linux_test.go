@@ -462,10 +462,10 @@ func TestApply_Refuses(t *testing.T) {
 		}, "another upgrade, or an installer such as upgrade-server.sh, is working on this host"},
 		"a runed that can't run here": {after, func(t *testing.T, h *host) {
 			h.stageRuned(t, after, "\x7fELF built for another machine "+string(applierMarker))
-		}, "doesn't run here"},
+		}, "the new runed doesn't run here"},
 		"a runed that says it's another version": {after, func(t *testing.T, h *host) {
 			h.stageRuned(t, after, "#!/bin/sh\necho 'Rune "+before+" (test)'\n# "+string(applierMarker)+"\n")
-		}, "doesn't say it is " + after},
+		}, "the new runed doesn't say it is " + after},
 		"a tarball that isn't the release's": {after, func(t *testing.T, h *host) {
 			f, err := os.OpenFile(filepath.Join(h.StagingDir, tarballName), os.O_APPEND|os.O_WRONLY, 0)
 			if err != nil {
@@ -809,6 +809,30 @@ func TestStart(t *testing.T) {
 	}
 }
 
+// holdFakes answers with looks, then up, and gives systemd's states by read:
+// none where errs says so, else from states, else running.
+func holdFakes(looks []*generated.GetServerVersionResponse, up *generated.GetServerVersionResponse, states map[int]runedState, running runedState, errs map[int]bool) (func() *generated.GetServerVersionResponse, func() (runedState, error)) {
+	n, asked := 0, 0
+	ask := func() *generated.GetServerVersionResponse {
+		defer func() { asked++ }()
+		if asked < len(looks) {
+			return looks[asked]
+		}
+		return up
+	}
+	state := func() (runedState, error) {
+		defer func() { n++ }()
+		if errs[n] {
+			return runedState{}, errors.New("systemctl: Failed to connect to bus")
+		}
+		if st, ok := states[n]; ok {
+			return st, nil
+		}
+		return running, nil
+	}
+	return ask, state
+}
+
 func TestStart_Hold(t *testing.T) {
 	yes, no := true, false
 	up := &generated.GetServerVersionResponse{Version: after, Ready: &yes}
@@ -817,7 +841,6 @@ func TestStart_Hold(t *testing.T) {
 	const poll, d = time.Millisecond, 50 * time.Millisecond
 	type looks = []*generated.GetServerVersionResponse // then up, for as long as it takes
 	running := runedState{pid: 1, restarts: 2}         // two restarts before it answered
-	unknown := errors.New("systemctl: Failed to connect to bus")
 	for _, c := range []struct {
 		name   string
 		looks  looks
@@ -839,24 +862,7 @@ func TestStart_Hold(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := newStart(after, true, verifyBudget, time.Now(), running)
-			n, asked := 0, 0 // state reads, answers
-			ask := func() *generated.GetServerVersionResponse {
-				defer func() { asked++ }()
-				if asked < len(c.looks) {
-					return c.looks[asked]
-				}
-				return up
-			}
-			state := func() (runedState, error) {
-				defer func() { n++ }()
-				if c.errs[n] {
-					return runedState{}, unknown
-				}
-				if st, ok := c.states[n]; ok {
-					return st, nil
-				}
-				return running, nil
-			}
+			ask, state := holdFakes(c.looks, up, c.states, running, c.errs)
 			began := time.Now()
 			err := s.hold(t.Context(), ask, state, d, poll)
 			switch {

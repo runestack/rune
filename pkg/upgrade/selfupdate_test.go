@@ -79,8 +79,8 @@ const newCLI = "#!/bin/sh\necho 'Client:'; echo '  Version:    v0.0.1-dev.999'\n
 // old binary in place.
 func TestSelfUpdate_RefusesWhatDoesntRun(t *testing.T) {
 	for _, c := range []struct{ name, binary, want string }{
-		{"another machine's", "\x7fELF built for another machine", "doesn't run here"},
-		{"another version's", "#!/bin/sh\necho '  Version:    v0.0.1-dev.998'\n", "doesn't say it is v0.0.1-dev.999"},
+		{"another machine's", "\x7fELF built for another machine", "the new rune doesn't run here"},
+		{"another version's", "#!/bin/sh\necho '  Version:    v0.0.1-dev.998'\n", "the new rune doesn't say it is v0.0.1-dev.999"},
 		{"one that fails", "#!/bin/sh\necho 'it says why' >&2; exit 3\n", "it says why"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
