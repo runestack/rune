@@ -11,6 +11,7 @@ set -euo pipefail
 RUNE_USER="rune"
 RUNE_GROUP="rune"
 DATA_DIR="/var/lib/rune"
+BIN_DIR="/usr/local/bin"
 GRPC_PORT=7863
 HTTP_PORT=7861
 RUNE_VERSION=""
@@ -186,8 +187,8 @@ resolve_latest() {
 # the backups upgrade-server.sh keeps beside them.
 place_binaries() {
   local bak
-  install -o 0 -g 0 -m 0755 "$1/rune" "$1/runed" /usr/local/bin/
-  for bak in /usr/local/bin/.rune.bak /usr/local/bin/.runed.bak; do
+  replace_binaries "$1/rune" "$1/runed"
+  for bak in "$BIN_DIR/.rune.bak" "$BIN_DIR/.runed.bak"; do
     if [ -f "$bak" ]; then chown 0:0 "$bak"; chmod 0755 "$bak"; fi
   done
 }
@@ -337,6 +338,31 @@ fetch_release() {
   [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
 }
 
+# to_disk makes what this script changed survive a power cut. Only on the file
+# systems it writes to: a plain sync, for a coreutils from before -f, also waits
+# for a network mount that no longer answers.
+to_disk() {
+  sync -f "$BIN_DIR" /etc/systemd/system "$RUNEFILE" /var/lib/rune 2>/dev/null || sync
+}
+
+# replace_binaries puts files named rune and runed, or their .rune.bak and
+# .runed.bak, in place in BIN_DIR. The new files are on the disk before they take
+# over the names, so a power cut leaves each binary complete, old or new.
+replace_binaries() {
+  local file name names=""
+  for file in "$@"; do
+    name=${file##*/}; name=${name#.}; name=${name%.bak}; names="$names $name"
+    if ! install -o 0 -g 0 -m 0755 "$file" "$BIN_DIR/.$name.new"; then
+      rm -f "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
+      return 1
+    fi
+  done
+  to_disk
+  for name in $names; do
+    mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name" || return 1
+  done
+}
+
 # runed_pid prints the PID of the runed the unit is running, which is not the
 # unit's main process if a wrapper started it.
 runed_pid() {
@@ -455,6 +481,7 @@ wait_for_runed() {
 # start_runed starts runed, and remembers where its log begins: lines from
 # earlier starts say nothing about this one.
 start_runed() {
+  to_disk
   journalctl --sync || true
   LOG_CURSOR=$(journalctl -q -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p' || true)
   # Not stop and start: interrupted in between, that leaves the server down.
@@ -745,6 +772,7 @@ main() {
   install_systemd
   verify_installation
   install_upgrader /usr/local/bin/runed
+  to_disk
 
   # Set up CLI access for primary users
   setup_cli_access
