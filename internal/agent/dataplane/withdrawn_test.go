@@ -176,7 +176,7 @@ func TestWithdrawals_LimitsOnlyWhatLeft(t *testing.T) {
 	set := func(eps ...types.Endpoint) { cache.Set("s", eps); w.endpointsChanged("s") }
 	set(one, two)
 	cache.Set("other", []types.Endpoint{one})
-	doneOne, doneTwo, doneOther := w.track("s", nil, nil, one), w.track("s", nil, nil, two), w.track("other", nil, nil, one)
+	doneOne, doneTwo, doneOther := w.track("s", one), w.track("s", two), w.track("other", one)
 
 	set(two)
 	if got := limited("s"); !got["i-1"] || got["i-2"] {
@@ -195,7 +195,7 @@ func TestWithdrawals_LimitsOnlyWhatLeft(t *testing.T) {
 		t.Error("still limited after i-1 came back")
 	}
 	set(one)
-	late := w.track("s", nil, nil, two)
+	late := w.track("s", two)
 	for c := range w.conns["s"] {
 		if c.instanceID == "i-2" && c.check == nil {
 			t.Error("a connection made as the instance left isn't limited")
@@ -256,7 +256,7 @@ func TestWithdrawals_FollowPublishedEndpoints(t *testing.T) {
 			return false
 		}
 	}
-	defer w.track("id-a", nil, nil, ep)()
+	defer w.track("id-a", ep)()
 	publish(ep)
 	eventually(t, "the limit to be lifted", limitedIs(false))
 	publish()

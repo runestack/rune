@@ -166,6 +166,7 @@ func newDeleteConfigSubCmd() *cobra.Command {
 // newDeleteSecretSubCmd for namespaced volumes.
 func newDeleteVolumeSubCmd() *cobra.Command {
 	opts := &deleteOptions{}
+	var volume volumeDeleteOptions
 	cmd := &cobra.Command{
 		Use:           "volume <name>",
 		Short:         "Delete a volume",
@@ -174,11 +175,11 @@ func newDeleteVolumeSubCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.namespace = effectiveCmdNS(opts.namespace)
-			return runDeleteVolume(cmd.Context(), args[0], opts, opts.force)
+			return runDeleteVolume(args[0], opts, volume)
 		},
 	}
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "default", "Namespace of the volume")
-	cmd.Flags().BoolVar(&opts.force, "force", false, "Delete even while an instance uses the volume (data-loss risk)")
+	volume.addFlags(cmd)
 	cmd.Flags().BoolVar(&opts.ignoreNotFound, "ignore-not-found", false, "Don't error if the volume doesn't exist")
 	return cmd
 }
@@ -219,8 +220,8 @@ var shorthandKinds = []deleteKind{
 	runDeleteSecret,
 	runDeleteConfigmap,
 	// Never forced: a volume in use is refused, not deleted.
-	func(ctx context.Context, target string, opts *deleteOptions) error {
-		return runDeleteVolume(ctx, target, opts, false)
+	func(_ context.Context, target string, opts *deleteOptions) error {
+		return runDeleteVolume(target, opts, volumeDeleteOptions{})
 	},
 	runDeleteStorageClass,
 }
@@ -1100,22 +1101,18 @@ func runDeleteConfigmap(ctx context.Context, name string, opts *deleteOptions) e
 // Honours the volume's reclaimPolicy (driver decides whether the
 // underlying storage is destroyed); used by the `rune delete <name>`
 // shorthand chain.
-func runDeleteVolume(ctx context.Context, name string, opts *deleteOptions, force bool) error {
+func runDeleteVolume(name string, opts *deleteOptions, volume volumeDeleteOptions) error {
 	apiClient, err := createAPIClient(&opts.cmdOptions)
 	if err != nil {
 		return err
 	}
 	defer apiClient.Close()
-	vc := client.NewVolumeClient(apiClient)
-	if err := vc.DeleteVolume(opts.namespace, name, force); err != nil {
-		if opts.ignores(err) {
-			fmt.Printf("Volume %s/%s not found (ignored)\n", opts.namespace, name)
-			return nil
-		}
-		return err
+	err = deleteVolume(client.NewVolumeClient(apiClient), opts.namespace, name, volume, os.Stdin, isInteractive())
+	if err != nil && opts.ignores(err) {
+		fmt.Printf("Volume %s/%s not found (ignored)\n", opts.namespace, name)
+		return nil
 	}
-	fmt.Printf("Volume %s/%s deleted\n", opts.namespace, name)
-	return nil
+	return err
 }
 
 // runDeleteStorageClass deletes a cluster-scoped StorageClass by name

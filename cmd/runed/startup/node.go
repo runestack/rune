@@ -297,18 +297,16 @@ func registerIngress(b *boot, cp *controlPlane, a *agent.Agent, n *node) error {
 	// the listener's UpstreamResolver lookups out of the
 	// dataplane endpoint cache. Without this, the route
 	// table stays empty and inbound requests 404.
-	ictl := ingressctl.New(ingressctl.Config{
-		Router:            router,
-		Store:             cp.store,
-		Cache:             n.dataplane.Cache(),
-		NodeID:            a.Identity().NodeID,
-		ACME:              orch,
-		Secrets:           repos.NewSecretRepo(cp.store),
-		Certs:             acmeCertStoreWithReload{store: certStore, loader: loader},
-		ClientCAs:         clientCAs,
-		Logger:            b.logger.WithComponent("ingressctl"),
-		ReservedHostPorts: ingressReservedPorts(httpAddr, httpsAddr, b.flags.DevMode),
-	})
+	ictlCfg := ingressUpstreams(a, n)
+	ictlCfg.Router = router
+	ictlCfg.Store = cp.store
+	ictlCfg.ACME = orch
+	ictlCfg.Secrets = repos.NewSecretRepo(cp.store)
+	ictlCfg.Certs = acmeCertStoreWithReload{store: certStore, loader: loader}
+	ictlCfg.ClientCAs = clientCAs
+	ictlCfg.Logger = b.logger.WithComponent("ingressctl")
+	ictlCfg.ReservedHostPorts = ingressReservedPorts(httpAddr, httpsAddr, b.flags.DevMode)
+	ictl := ingressctl.New(ictlCfg)
 
 	isub, ierr := ingress.New(ingress.Config{
 		Router:           router,
@@ -575,4 +573,15 @@ func addrPortOr(addr string, def int) int {
 		return def
 	}
 	return n
+}
+
+// ingressUpstreams is how the ingress controller chooses an instance on this
+// node. Without Targets, requests in a row reach one instance; without NodeID,
+// a local-only service without an address yet answers 503.
+func ingressUpstreams(a *agent.Agent, n *node) ingressctl.Config {
+	return ingressctl.Config{
+		Cache:   n.dataplane.Cache(),
+		NodeID:  a.Identity().NodeID,
+		Targets: n.dataplane,
+	}
 }

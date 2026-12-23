@@ -686,6 +686,8 @@ type Volume struct {
 	// spec size when the driver cannot report it).
 	UsedBytes     uint64 `protobuf:"varint,20,opt,name=used_bytes,json=usedBytes,proto3" json:"used_bytes,omitempty"`
 	CapacityBytes uint64 `protobuf:"varint,21,opt,name=capacity_bytes,json=capacityBytes,proto3" json:"capacity_bytes,omitempty"`
+	// Set while the volume is kept on purpose. Ignored on writes.
+	Kept          *VolumeKept `protobuf:"bytes,22,opt,name=kept,proto3" json:"kept,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -867,6 +869,97 @@ func (x *Volume) GetCapacityBytes() uint64 {
 	return 0
 }
 
+func (x *Volume) GetKept() *VolumeKept {
+	if x != nil {
+		return x.Kept
+	}
+	return nil
+}
+
+// VolumeKept is the mark on a volume that is kept: until a cast that
+// uses it is deployed, or someone deletes it by name.
+type VolumeKept struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Since string                 `protobuf:"bytes,1,opt,name=since,proto3" json:"since,omitempty"`
+	// The volume's own reclaim policy, which applies again without the mark.
+	ReclaimPolicy string `protobuf:"bytes,2,opt,name=reclaim_policy,json=reclaimPolicy,proto3" json:"reclaim_policy,omitempty"`
+	// Nobody asked for it: the volume has data from before the cast that uses it,
+	// or it was needed.
+	Leftover bool `protobuf:"varint,3,opt,name=leftover,proto3" json:"leftover,omitempty"`
+	// The storage was there before the volume. With reclaim policy delete, no
+	// cast ends the mark.
+	Found bool `protobuf:"varint,4,opt,name=found,proto3" json:"found,omitempty"`
+	// It would have been deleted, but a service needed it.
+	Needed        bool `protobuf:"varint,5,opt,name=needed,proto3" json:"needed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VolumeKept) Reset() {
+	*x = VolumeKept{}
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VolumeKept) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VolumeKept) ProtoMessage() {}
+
+func (x *VolumeKept) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VolumeKept.ProtoReflect.Descriptor instead.
+func (*VolumeKept) Descriptor() ([]byte, []int) {
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *VolumeKept) GetSince() string {
+	if x != nil {
+		return x.Since
+	}
+	return ""
+}
+
+func (x *VolumeKept) GetReclaimPolicy() string {
+	if x != nil {
+		return x.ReclaimPolicy
+	}
+	return ""
+}
+
+func (x *VolumeKept) GetLeftover() bool {
+	if x != nil {
+		return x.Leftover
+	}
+	return false
+}
+
+func (x *VolumeKept) GetFound() bool {
+	if x != nil {
+		return x.Found
+	}
+	return false
+}
+
+func (x *VolumeKept) GetNeeded() bool {
+	if x != nil {
+		return x.Needed
+	}
+	return false
+}
+
 type CreateVolumeRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Volume          *Volume                `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
@@ -877,7 +970,7 @@ type CreateVolumeRequest struct {
 
 func (x *CreateVolumeRequest) Reset() {
 	*x = CreateVolumeRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[12]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -889,7 +982,7 @@ func (x *CreateVolumeRequest) String() string {
 func (*CreateVolumeRequest) ProtoMessage() {}
 
 func (x *CreateVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[12]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -902,7 +995,7 @@ func (x *CreateVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateVolumeRequest.ProtoReflect.Descriptor instead.
 func (*CreateVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{12}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *CreateVolumeRequest) GetVolume() *Volume {
@@ -929,7 +1022,7 @@ type GetVolumeRequest struct {
 
 func (x *GetVolumeRequest) Reset() {
 	*x = GetVolumeRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[13]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -941,7 +1034,7 @@ func (x *GetVolumeRequest) String() string {
 func (*GetVolumeRequest) ProtoMessage() {}
 
 func (x *GetVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[13]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -954,7 +1047,7 @@ func (x *GetVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVolumeRequest.ProtoReflect.Descriptor instead.
 func (*GetVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{13}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GetVolumeRequest) GetName() string {
@@ -980,7 +1073,7 @@ type UpdateVolumeRequest struct {
 
 func (x *UpdateVolumeRequest) Reset() {
 	*x = UpdateVolumeRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[14]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -992,7 +1085,7 @@ func (x *UpdateVolumeRequest) String() string {
 func (*UpdateVolumeRequest) ProtoMessage() {}
 
 func (x *UpdateVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[14]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1005,7 +1098,7 @@ func (x *UpdateVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateVolumeRequest.ProtoReflect.Descriptor instead.
 func (*UpdateVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{14}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *UpdateVolumeRequest) GetVolume() *Volume {
@@ -1019,17 +1112,23 @@ func (x *UpdateVolumeRequest) GetVolume() *Volume {
 // while an instance that may be running uses the volume. With force=true
 // it is deleted anyway, and the caller assumes the data-loss risk.
 type DeleteVolumeRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Namespace     string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	Force         bool                   `protobuf:"varint,3,opt,name=force,proto3" json:"force,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Name      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Namespace string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Force     bool                   `protobuf:"varint,3,opt,name=force,proto3" json:"force,omitempty"`
+	// Someone confirmed that a volume that is kept on purpose may go. Without it,
+	// the server refuses, also with force.
+	ConfirmKept bool `protobuf:"varint,4,opt,name=confirm_kept,json=confirmKept,proto3" json:"confirm_kept,omitempty"`
+	// Deletes only the record, whatever the reclaim policy. Servers whose
+	// VolumeResponse lacks can_abandon_storage ignore it.
+	AbandonStorage bool `protobuf:"varint,5,opt,name=abandon_storage,json=abandonStorage,proto3" json:"abandon_storage,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *DeleteVolumeRequest) Reset() {
 	*x = DeleteVolumeRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[15]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1041,7 +1140,7 @@ func (x *DeleteVolumeRequest) String() string {
 func (*DeleteVolumeRequest) ProtoMessage() {}
 
 func (x *DeleteVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[15]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1054,7 +1153,7 @@ func (x *DeleteVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteVolumeRequest.ProtoReflect.Descriptor instead.
 func (*DeleteVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{15}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *DeleteVolumeRequest) GetName() string {
@@ -1078,6 +1177,20 @@ func (x *DeleteVolumeRequest) GetForce() bool {
 	return false
 }
 
+func (x *DeleteVolumeRequest) GetConfirmKept() bool {
+	if x != nil {
+		return x.ConfirmKept
+	}
+	return false
+}
+
+func (x *DeleteVolumeRequest) GetAbandonStorage() bool {
+	if x != nil {
+		return x.AbandonStorage
+	}
+	return false
+}
+
 type ListVolumesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
@@ -1090,7 +1203,7 @@ type ListVolumesRequest struct {
 
 func (x *ListVolumesRequest) Reset() {
 	*x = ListVolumesRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[16]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1102,7 +1215,7 @@ func (x *ListVolumesRequest) String() string {
 func (*ListVolumesRequest) ProtoMessage() {}
 
 func (x *ListVolumesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[16]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1115,7 +1228,7 @@ func (x *ListVolumesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListVolumesRequest.ProtoReflect.Descriptor instead.
 func (*ListVolumesRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{16}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ListVolumesRequest) GetNamespace() string {
@@ -1147,16 +1260,18 @@ func (x *ListVolumesRequest) GetPaging() *PagingParams {
 }
 
 type VolumeResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Volume        *Volume                `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
-	Status        *Status                `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Volume *Volume                `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
+	Status *Status                `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// GetVolume sets it if this server knows DeleteVolumeRequest.abandon_storage.
+	CanAbandonStorage bool `protobuf:"varint,3,opt,name=can_abandon_storage,json=canAbandonStorage,proto3" json:"can_abandon_storage,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *VolumeResponse) Reset() {
 	*x = VolumeResponse{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[17]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1168,7 +1283,7 @@ func (x *VolumeResponse) String() string {
 func (*VolumeResponse) ProtoMessage() {}
 
 func (x *VolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[17]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1181,7 +1296,7 @@ func (x *VolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeResponse.ProtoReflect.Descriptor instead.
 func (*VolumeResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{17}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *VolumeResponse) GetVolume() *Volume {
@@ -1198,6 +1313,13 @@ func (x *VolumeResponse) GetStatus() *Status {
 	return nil
 }
 
+func (x *VolumeResponse) GetCanAbandonStorage() bool {
+	if x != nil {
+		return x.CanAbandonStorage
+	}
+	return false
+}
+
 type ListVolumesResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Volumes       []*Volume              `protobuf:"bytes,1,rep,name=volumes,proto3" json:"volumes,omitempty"`
@@ -1208,7 +1330,7 @@ type ListVolumesResponse struct {
 
 func (x *ListVolumesResponse) Reset() {
 	*x = ListVolumesResponse{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[18]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1220,7 +1342,7 @@ func (x *ListVolumesResponse) String() string {
 func (*ListVolumesResponse) ProtoMessage() {}
 
 func (x *ListVolumesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[18]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1233,7 +1355,7 @@ func (x *ListVolumesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListVolumesResponse.ProtoReflect.Descriptor instead.
 func (*ListVolumesResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{18}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ListVolumesResponse) GetVolumes() []*Volume {
@@ -1262,7 +1384,7 @@ type RetryProvisionVolumeRequest struct {
 
 func (x *RetryProvisionVolumeRequest) Reset() {
 	*x = RetryProvisionVolumeRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[19]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1274,7 +1396,7 @@ func (x *RetryProvisionVolumeRequest) String() string {
 func (*RetryProvisionVolumeRequest) ProtoMessage() {}
 
 func (x *RetryProvisionVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[19]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1287,7 +1409,7 @@ func (x *RetryProvisionVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetryProvisionVolumeRequest.ProtoReflect.Descriptor instead.
 func (*RetryProvisionVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{19}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RetryProvisionVolumeRequest) GetName() string {
@@ -1319,7 +1441,7 @@ type DetachVolumeRequest struct {
 
 func (x *DetachVolumeRequest) Reset() {
 	*x = DetachVolumeRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[20]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1331,7 +1453,7 @@ func (x *DetachVolumeRequest) String() string {
 func (*DetachVolumeRequest) ProtoMessage() {}
 
 func (x *DetachVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[20]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1344,7 +1466,7 @@ func (x *DetachVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DetachVolumeRequest.ProtoReflect.Descriptor instead.
 func (*DetachVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{20}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *DetachVolumeRequest) GetName() string {
@@ -1399,7 +1521,7 @@ type Snapshot struct {
 
 func (x *Snapshot) Reset() {
 	*x = Snapshot{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[21]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1411,7 +1533,7 @@ func (x *Snapshot) String() string {
 func (*Snapshot) ProtoMessage() {}
 
 func (x *Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[21]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1424,7 +1546,7 @@ func (x *Snapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
 func (*Snapshot) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{21}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *Snapshot) GetId() string {
@@ -1535,7 +1657,7 @@ type CreateSnapshotRequest struct {
 
 func (x *CreateSnapshotRequest) Reset() {
 	*x = CreateSnapshotRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[22]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1547,7 +1669,7 @@ func (x *CreateSnapshotRequest) String() string {
 func (*CreateSnapshotRequest) ProtoMessage() {}
 
 func (x *CreateSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[22]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1560,7 +1682,7 @@ func (x *CreateSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*CreateSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{22}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *CreateSnapshotRequest) GetSnapshot() *Snapshot {
@@ -1587,7 +1709,7 @@ type GetSnapshotRequest struct {
 
 func (x *GetSnapshotRequest) Reset() {
 	*x = GetSnapshotRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[23]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1599,7 +1721,7 @@ func (x *GetSnapshotRequest) String() string {
 func (*GetSnapshotRequest) ProtoMessage() {}
 
 func (x *GetSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[23]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1612,7 +1734,7 @@ func (x *GetSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*GetSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{23}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *GetSnapshotRequest) GetName() string {
@@ -1639,7 +1761,7 @@ type DeleteSnapshotRequest struct {
 
 func (x *DeleteSnapshotRequest) Reset() {
 	*x = DeleteSnapshotRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[24]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1651,7 +1773,7 @@ func (x *DeleteSnapshotRequest) String() string {
 func (*DeleteSnapshotRequest) ProtoMessage() {}
 
 func (x *DeleteSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[24]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1664,7 +1786,7 @@ func (x *DeleteSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{24}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *DeleteSnapshotRequest) GetName() string {
@@ -1692,7 +1814,7 @@ type ListSnapshotsRequest struct {
 
 func (x *ListSnapshotsRequest) Reset() {
 	*x = ListSnapshotsRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[25]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1704,7 +1826,7 @@ func (x *ListSnapshotsRequest) String() string {
 func (*ListSnapshotsRequest) ProtoMessage() {}
 
 func (x *ListSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[25]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1717,7 +1839,7 @@ func (x *ListSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*ListSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{25}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ListSnapshotsRequest) GetNamespace() string {
@@ -1751,7 +1873,7 @@ type SnapshotResponse struct {
 
 func (x *SnapshotResponse) Reset() {
 	*x = SnapshotResponse{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[26]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1763,7 +1885,7 @@ func (x *SnapshotResponse) String() string {
 func (*SnapshotResponse) ProtoMessage() {}
 
 func (x *SnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[26]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1776,7 +1898,7 @@ func (x *SnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{26}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *SnapshotResponse) GetSnapshot() *Snapshot {
@@ -1803,7 +1925,7 @@ type ListSnapshotsResponse struct {
 
 func (x *ListSnapshotsResponse) Reset() {
 	*x = ListSnapshotsResponse{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[27]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1815,7 +1937,7 @@ func (x *ListSnapshotsResponse) String() string {
 func (*ListSnapshotsResponse) ProtoMessage() {}
 
 func (x *ListSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[27]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1828,7 +1950,7 @@ func (x *ListSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*ListSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{27}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ListSnapshotsResponse) GetSnapshots() []*Snapshot {
@@ -1866,7 +1988,7 @@ type RestoreVolumeRequest struct {
 
 func (x *RestoreVolumeRequest) Reset() {
 	*x = RestoreVolumeRequest{}
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[28]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1878,7 +2000,7 @@ func (x *RestoreVolumeRequest) String() string {
 func (*RestoreVolumeRequest) ProtoMessage() {}
 
 func (x *RestoreVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_storage_proto_msgTypes[28]
+	mi := &file_pkg_api_proto_storage_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1891,7 +2013,7 @@ func (x *RestoreVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreVolumeRequest.ProtoReflect.Descriptor instead.
 func (*RestoreVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{28}
+	return file_pkg_api_proto_storage_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *RestoreVolumeRequest) GetSnapshotName() string {
@@ -1996,7 +2118,7 @@ const file_pkg_api_proto_storage_proto_rawDesc = "" +
 	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"D\n" +
 	"\x10SnapshotSchedule\x12\x12\n" +
 	"\x04cron\x18\x01 \x01(\tR\x04cron\x12\x1c\n" +
-	"\tretention\x18\x02 \x01(\x05R\tretention\"\xe7\x06\n" +
+	"\tretention\x18\x02 \x01(\x05R\tretention\"\x91\a\n" +
 	"\x06Volume\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
@@ -2027,13 +2149,21 @@ const file_pkg_api_proto_storage_proto_rawDesc = "" +
 	"updated_at\x18\x13 \x01(\tR\tupdatedAt\x12\x1d\n" +
 	"\n" +
 	"used_bytes\x18\x14 \x01(\x04R\tusedBytes\x12%\n" +
-	"\x0ecapacity_bytes\x18\x15 \x01(\x04R\rcapacityBytes\x1a9\n" +
+	"\x0ecapacity_bytes\x18\x15 \x01(\x04R\rcapacityBytes\x12(\n" +
+	"\x04kept\x18\x16 \x01(\v2\x14.rune.api.VolumeKeptR\x04kept\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a=\n" +
 	"\x0fParametersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"j\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x93\x01\n" +
+	"\n" +
+	"VolumeKept\x12\x14\n" +
+	"\x05since\x18\x01 \x01(\tR\x05since\x12%\n" +
+	"\x0ereclaim_policy\x18\x02 \x01(\tR\rreclaimPolicy\x12\x1a\n" +
+	"\bleftover\x18\x03 \x01(\bR\bleftover\x12\x14\n" +
+	"\x05found\x18\x04 \x01(\bR\x05found\x12\x16\n" +
+	"\x06needed\x18\x05 \x01(\bR\x06needed\"j\n" +
 	"\x13CreateVolumeRequest\x12(\n" +
 	"\x06volume\x18\x01 \x01(\v2\x10.rune.api.VolumeR\x06volume\x12)\n" +
 	"\x10ensure_namespace\x18\x02 \x01(\bR\x0fensureNamespace\"D\n" +
@@ -2041,11 +2171,13 @@ const file_pkg_api_proto_storage_proto_rawDesc = "" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"?\n" +
 	"\x13UpdateVolumeRequest\x12(\n" +
-	"\x06volume\x18\x01 \x01(\v2\x10.rune.api.VolumeR\x06volume\"]\n" +
+	"\x06volume\x18\x01 \x01(\v2\x10.rune.api.VolumeR\x06volume\"\xa9\x01\n" +
 	"\x13DeleteVolumeRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x14\n" +
-	"\x05force\x18\x03 \x01(\bR\x05force\"\x96\x03\n" +
+	"\x05force\x18\x03 \x01(\bR\x05force\x12!\n" +
+	"\fconfirm_kept\x18\x04 \x01(\bR\vconfirmKept\x12'\n" +
+	"\x0fabandon_storage\x18\x05 \x01(\bR\x0eabandonStorage\"\x96\x03\n" +
 	"\x12ListVolumesRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12V\n" +
 	"\x0elabel_selector\x18\x02 \x03(\v2/.rune.api.ListVolumesRequest.LabelSelectorEntryR\rlabelSelector\x12V\n" +
@@ -2056,10 +2188,11 @@ const file_pkg_api_proto_storage_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a@\n" +
 	"\x12FieldSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"d\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x94\x01\n" +
 	"\x0eVolumeResponse\x12(\n" +
 	"\x06volume\x18\x01 \x01(\v2\x10.rune.api.VolumeR\x06volume\x12(\n" +
-	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"k\n" +
+	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x12.\n" +
+	"\x13can_abandon_storage\x18\x03 \x01(\bR\x11canAbandonStorage\"k\n" +
 	"\x13ListVolumesResponse\x12*\n" +
 	"\avolumes\x18\x01 \x03(\v2\x10.rune.api.VolumeR\avolumes\x12(\n" +
 	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"O\n" +
@@ -2157,7 +2290,7 @@ func file_pkg_api_proto_storage_proto_rawDescGZIP() []byte {
 	return file_pkg_api_proto_storage_proto_rawDescData
 }
 
-var file_pkg_api_proto_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
+var file_pkg_api_proto_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 41)
 var file_pkg_api_proto_storage_proto_goTypes = []any{
 	(*TopologyMatchExpression)(nil),     // 0: rune.api.TopologyMatchExpression
 	(*TopologySelector)(nil),            // 1: rune.api.TopologySelector
@@ -2171,111 +2304,113 @@ var file_pkg_api_proto_storage_proto_goTypes = []any{
 	(*ListStorageClassesResponse)(nil),  // 9: rune.api.ListStorageClassesResponse
 	(*SnapshotSchedule)(nil),            // 10: rune.api.SnapshotSchedule
 	(*Volume)(nil),                      // 11: rune.api.Volume
-	(*CreateVolumeRequest)(nil),         // 12: rune.api.CreateVolumeRequest
-	(*GetVolumeRequest)(nil),            // 13: rune.api.GetVolumeRequest
-	(*UpdateVolumeRequest)(nil),         // 14: rune.api.UpdateVolumeRequest
-	(*DeleteVolumeRequest)(nil),         // 15: rune.api.DeleteVolumeRequest
-	(*ListVolumesRequest)(nil),          // 16: rune.api.ListVolumesRequest
-	(*VolumeResponse)(nil),              // 17: rune.api.VolumeResponse
-	(*ListVolumesResponse)(nil),         // 18: rune.api.ListVolumesResponse
-	(*RetryProvisionVolumeRequest)(nil), // 19: rune.api.RetryProvisionVolumeRequest
-	(*DetachVolumeRequest)(nil),         // 20: rune.api.DetachVolumeRequest
-	(*Snapshot)(nil),                    // 21: rune.api.Snapshot
-	(*CreateSnapshotRequest)(nil),       // 22: rune.api.CreateSnapshotRequest
-	(*GetSnapshotRequest)(nil),          // 23: rune.api.GetSnapshotRequest
-	(*DeleteSnapshotRequest)(nil),       // 24: rune.api.DeleteSnapshotRequest
-	(*ListSnapshotsRequest)(nil),        // 25: rune.api.ListSnapshotsRequest
-	(*SnapshotResponse)(nil),            // 26: rune.api.SnapshotResponse
-	(*ListSnapshotsResponse)(nil),       // 27: rune.api.ListSnapshotsResponse
-	(*RestoreVolumeRequest)(nil),        // 28: rune.api.RestoreVolumeRequest
-	nil,                                 // 29: rune.api.TopologySelector.MatchLabelsEntry
-	nil,                                 // 30: rune.api.StorageClass.ParametersEntry
-	nil,                                 // 31: rune.api.StorageClass.LabelsEntry
-	nil,                                 // 32: rune.api.ListStorageClassesRequest.LabelSelectorEntry
-	nil,                                 // 33: rune.api.Volume.LabelsEntry
-	nil,                                 // 34: rune.api.Volume.ParametersEntry
-	nil,                                 // 35: rune.api.ListVolumesRequest.LabelSelectorEntry
-	nil,                                 // 36: rune.api.ListVolumesRequest.FieldSelectorEntry
-	nil,                                 // 37: rune.api.Snapshot.LabelsEntry
-	nil,                                 // 38: rune.api.ListSnapshotsRequest.LabelSelectorEntry
-	nil,                                 // 39: rune.api.RestoreVolumeRequest.LabelsEntry
-	(*PagingParams)(nil),                // 40: rune.api.PagingParams
-	(*Status)(nil),                      // 41: rune.api.Status
+	(*VolumeKept)(nil),                  // 12: rune.api.VolumeKept
+	(*CreateVolumeRequest)(nil),         // 13: rune.api.CreateVolumeRequest
+	(*GetVolumeRequest)(nil),            // 14: rune.api.GetVolumeRequest
+	(*UpdateVolumeRequest)(nil),         // 15: rune.api.UpdateVolumeRequest
+	(*DeleteVolumeRequest)(nil),         // 16: rune.api.DeleteVolumeRequest
+	(*ListVolumesRequest)(nil),          // 17: rune.api.ListVolumesRequest
+	(*VolumeResponse)(nil),              // 18: rune.api.VolumeResponse
+	(*ListVolumesResponse)(nil),         // 19: rune.api.ListVolumesResponse
+	(*RetryProvisionVolumeRequest)(nil), // 20: rune.api.RetryProvisionVolumeRequest
+	(*DetachVolumeRequest)(nil),         // 21: rune.api.DetachVolumeRequest
+	(*Snapshot)(nil),                    // 22: rune.api.Snapshot
+	(*CreateSnapshotRequest)(nil),       // 23: rune.api.CreateSnapshotRequest
+	(*GetSnapshotRequest)(nil),          // 24: rune.api.GetSnapshotRequest
+	(*DeleteSnapshotRequest)(nil),       // 25: rune.api.DeleteSnapshotRequest
+	(*ListSnapshotsRequest)(nil),        // 26: rune.api.ListSnapshotsRequest
+	(*SnapshotResponse)(nil),            // 27: rune.api.SnapshotResponse
+	(*ListSnapshotsResponse)(nil),       // 28: rune.api.ListSnapshotsResponse
+	(*RestoreVolumeRequest)(nil),        // 29: rune.api.RestoreVolumeRequest
+	nil,                                 // 30: rune.api.TopologySelector.MatchLabelsEntry
+	nil,                                 // 31: rune.api.StorageClass.ParametersEntry
+	nil,                                 // 32: rune.api.StorageClass.LabelsEntry
+	nil,                                 // 33: rune.api.ListStorageClassesRequest.LabelSelectorEntry
+	nil,                                 // 34: rune.api.Volume.LabelsEntry
+	nil,                                 // 35: rune.api.Volume.ParametersEntry
+	nil,                                 // 36: rune.api.ListVolumesRequest.LabelSelectorEntry
+	nil,                                 // 37: rune.api.ListVolumesRequest.FieldSelectorEntry
+	nil,                                 // 38: rune.api.Snapshot.LabelsEntry
+	nil,                                 // 39: rune.api.ListSnapshotsRequest.LabelSelectorEntry
+	nil,                                 // 40: rune.api.RestoreVolumeRequest.LabelsEntry
+	(*PagingParams)(nil),                // 41: rune.api.PagingParams
+	(*Status)(nil),                      // 42: rune.api.Status
 }
 var file_pkg_api_proto_storage_proto_depIdxs = []int32{
-	29, // 0: rune.api.TopologySelector.match_labels:type_name -> rune.api.TopologySelector.MatchLabelsEntry
+	30, // 0: rune.api.TopologySelector.match_labels:type_name -> rune.api.TopologySelector.MatchLabelsEntry
 	0,  // 1: rune.api.TopologySelector.match_expressions:type_name -> rune.api.TopologyMatchExpression
-	30, // 2: rune.api.StorageClass.parameters:type_name -> rune.api.StorageClass.ParametersEntry
+	31, // 2: rune.api.StorageClass.parameters:type_name -> rune.api.StorageClass.ParametersEntry
 	1,  // 3: rune.api.StorageClass.allowed_topologies:type_name -> rune.api.TopologySelector
-	31, // 4: rune.api.StorageClass.labels:type_name -> rune.api.StorageClass.LabelsEntry
+	32, // 4: rune.api.StorageClass.labels:type_name -> rune.api.StorageClass.LabelsEntry
 	2,  // 5: rune.api.CreateStorageClassRequest.storage_class:type_name -> rune.api.StorageClass
 	2,  // 6: rune.api.UpdateStorageClassRequest.storage_class:type_name -> rune.api.StorageClass
-	32, // 7: rune.api.ListStorageClassesRequest.label_selector:type_name -> rune.api.ListStorageClassesRequest.LabelSelectorEntry
-	40, // 8: rune.api.ListStorageClassesRequest.paging:type_name -> rune.api.PagingParams
+	33, // 7: rune.api.ListStorageClassesRequest.label_selector:type_name -> rune.api.ListStorageClassesRequest.LabelSelectorEntry
+	41, // 8: rune.api.ListStorageClassesRequest.paging:type_name -> rune.api.PagingParams
 	2,  // 9: rune.api.StorageClassResponse.storage_class:type_name -> rune.api.StorageClass
-	41, // 10: rune.api.StorageClassResponse.status:type_name -> rune.api.Status
+	42, // 10: rune.api.StorageClassResponse.status:type_name -> rune.api.Status
 	2,  // 11: rune.api.ListStorageClassesResponse.storage_classes:type_name -> rune.api.StorageClass
-	41, // 12: rune.api.ListStorageClassesResponse.status:type_name -> rune.api.Status
-	33, // 13: rune.api.Volume.labels:type_name -> rune.api.Volume.LabelsEntry
-	34, // 14: rune.api.Volume.parameters:type_name -> rune.api.Volume.ParametersEntry
+	42, // 12: rune.api.ListStorageClassesResponse.status:type_name -> rune.api.Status
+	34, // 13: rune.api.Volume.labels:type_name -> rune.api.Volume.LabelsEntry
+	35, // 14: rune.api.Volume.parameters:type_name -> rune.api.Volume.ParametersEntry
 	10, // 15: rune.api.Volume.snapshot_schedule:type_name -> rune.api.SnapshotSchedule
-	11, // 16: rune.api.CreateVolumeRequest.volume:type_name -> rune.api.Volume
-	11, // 17: rune.api.UpdateVolumeRequest.volume:type_name -> rune.api.Volume
-	35, // 18: rune.api.ListVolumesRequest.label_selector:type_name -> rune.api.ListVolumesRequest.LabelSelectorEntry
-	36, // 19: rune.api.ListVolumesRequest.field_selector:type_name -> rune.api.ListVolumesRequest.FieldSelectorEntry
-	40, // 20: rune.api.ListVolumesRequest.paging:type_name -> rune.api.PagingParams
-	11, // 21: rune.api.VolumeResponse.volume:type_name -> rune.api.Volume
-	41, // 22: rune.api.VolumeResponse.status:type_name -> rune.api.Status
-	11, // 23: rune.api.ListVolumesResponse.volumes:type_name -> rune.api.Volume
-	41, // 24: rune.api.ListVolumesResponse.status:type_name -> rune.api.Status
-	37, // 25: rune.api.Snapshot.labels:type_name -> rune.api.Snapshot.LabelsEntry
-	21, // 26: rune.api.CreateSnapshotRequest.snapshot:type_name -> rune.api.Snapshot
-	38, // 27: rune.api.ListSnapshotsRequest.label_selector:type_name -> rune.api.ListSnapshotsRequest.LabelSelectorEntry
-	40, // 28: rune.api.ListSnapshotsRequest.paging:type_name -> rune.api.PagingParams
-	21, // 29: rune.api.SnapshotResponse.snapshot:type_name -> rune.api.Snapshot
-	41, // 30: rune.api.SnapshotResponse.status:type_name -> rune.api.Status
-	21, // 31: rune.api.ListSnapshotsResponse.snapshots:type_name -> rune.api.Snapshot
-	41, // 32: rune.api.ListSnapshotsResponse.status:type_name -> rune.api.Status
-	39, // 33: rune.api.RestoreVolumeRequest.labels:type_name -> rune.api.RestoreVolumeRequest.LabelsEntry
-	3,  // 34: rune.api.StorageClassService.CreateStorageClass:input_type -> rune.api.CreateStorageClassRequest
-	4,  // 35: rune.api.StorageClassService.GetStorageClass:input_type -> rune.api.GetStorageClassRequest
-	5,  // 36: rune.api.StorageClassService.UpdateStorageClass:input_type -> rune.api.UpdateStorageClassRequest
-	6,  // 37: rune.api.StorageClassService.DeleteStorageClass:input_type -> rune.api.DeleteStorageClassRequest
-	7,  // 38: rune.api.StorageClassService.ListStorageClasses:input_type -> rune.api.ListStorageClassesRequest
-	12, // 39: rune.api.VolumeService.CreateVolume:input_type -> rune.api.CreateVolumeRequest
-	13, // 40: rune.api.VolumeService.GetVolume:input_type -> rune.api.GetVolumeRequest
-	14, // 41: rune.api.VolumeService.UpdateVolume:input_type -> rune.api.UpdateVolumeRequest
-	15, // 42: rune.api.VolumeService.DeleteVolume:input_type -> rune.api.DeleteVolumeRequest
-	16, // 43: rune.api.VolumeService.ListVolumes:input_type -> rune.api.ListVolumesRequest
-	19, // 44: rune.api.VolumeService.RetryProvisionVolume:input_type -> rune.api.RetryProvisionVolumeRequest
-	20, // 45: rune.api.VolumeService.DetachVolume:input_type -> rune.api.DetachVolumeRequest
-	22, // 46: rune.api.SnapshotService.CreateSnapshot:input_type -> rune.api.CreateSnapshotRequest
-	23, // 47: rune.api.SnapshotService.GetSnapshot:input_type -> rune.api.GetSnapshotRequest
-	24, // 48: rune.api.SnapshotService.DeleteSnapshot:input_type -> rune.api.DeleteSnapshotRequest
-	25, // 49: rune.api.SnapshotService.ListSnapshots:input_type -> rune.api.ListSnapshotsRequest
-	28, // 50: rune.api.SnapshotService.RestoreVolume:input_type -> rune.api.RestoreVolumeRequest
-	8,  // 51: rune.api.StorageClassService.CreateStorageClass:output_type -> rune.api.StorageClassResponse
-	8,  // 52: rune.api.StorageClassService.GetStorageClass:output_type -> rune.api.StorageClassResponse
-	8,  // 53: rune.api.StorageClassService.UpdateStorageClass:output_type -> rune.api.StorageClassResponse
-	41, // 54: rune.api.StorageClassService.DeleteStorageClass:output_type -> rune.api.Status
-	9,  // 55: rune.api.StorageClassService.ListStorageClasses:output_type -> rune.api.ListStorageClassesResponse
-	17, // 56: rune.api.VolumeService.CreateVolume:output_type -> rune.api.VolumeResponse
-	17, // 57: rune.api.VolumeService.GetVolume:output_type -> rune.api.VolumeResponse
-	17, // 58: rune.api.VolumeService.UpdateVolume:output_type -> rune.api.VolumeResponse
-	41, // 59: rune.api.VolumeService.DeleteVolume:output_type -> rune.api.Status
-	18, // 60: rune.api.VolumeService.ListVolumes:output_type -> rune.api.ListVolumesResponse
-	17, // 61: rune.api.VolumeService.RetryProvisionVolume:output_type -> rune.api.VolumeResponse
-	17, // 62: rune.api.VolumeService.DetachVolume:output_type -> rune.api.VolumeResponse
-	26, // 63: rune.api.SnapshotService.CreateSnapshot:output_type -> rune.api.SnapshotResponse
-	26, // 64: rune.api.SnapshotService.GetSnapshot:output_type -> rune.api.SnapshotResponse
-	41, // 65: rune.api.SnapshotService.DeleteSnapshot:output_type -> rune.api.Status
-	27, // 66: rune.api.SnapshotService.ListSnapshots:output_type -> rune.api.ListSnapshotsResponse
-	17, // 67: rune.api.SnapshotService.RestoreVolume:output_type -> rune.api.VolumeResponse
-	51, // [51:68] is the sub-list for method output_type
-	34, // [34:51] is the sub-list for method input_type
-	34, // [34:34] is the sub-list for extension type_name
-	34, // [34:34] is the sub-list for extension extendee
-	0,  // [0:34] is the sub-list for field type_name
+	12, // 16: rune.api.Volume.kept:type_name -> rune.api.VolumeKept
+	11, // 17: rune.api.CreateVolumeRequest.volume:type_name -> rune.api.Volume
+	11, // 18: rune.api.UpdateVolumeRequest.volume:type_name -> rune.api.Volume
+	36, // 19: rune.api.ListVolumesRequest.label_selector:type_name -> rune.api.ListVolumesRequest.LabelSelectorEntry
+	37, // 20: rune.api.ListVolumesRequest.field_selector:type_name -> rune.api.ListVolumesRequest.FieldSelectorEntry
+	41, // 21: rune.api.ListVolumesRequest.paging:type_name -> rune.api.PagingParams
+	11, // 22: rune.api.VolumeResponse.volume:type_name -> rune.api.Volume
+	42, // 23: rune.api.VolumeResponse.status:type_name -> rune.api.Status
+	11, // 24: rune.api.ListVolumesResponse.volumes:type_name -> rune.api.Volume
+	42, // 25: rune.api.ListVolumesResponse.status:type_name -> rune.api.Status
+	38, // 26: rune.api.Snapshot.labels:type_name -> rune.api.Snapshot.LabelsEntry
+	22, // 27: rune.api.CreateSnapshotRequest.snapshot:type_name -> rune.api.Snapshot
+	39, // 28: rune.api.ListSnapshotsRequest.label_selector:type_name -> rune.api.ListSnapshotsRequest.LabelSelectorEntry
+	41, // 29: rune.api.ListSnapshotsRequest.paging:type_name -> rune.api.PagingParams
+	22, // 30: rune.api.SnapshotResponse.snapshot:type_name -> rune.api.Snapshot
+	42, // 31: rune.api.SnapshotResponse.status:type_name -> rune.api.Status
+	22, // 32: rune.api.ListSnapshotsResponse.snapshots:type_name -> rune.api.Snapshot
+	42, // 33: rune.api.ListSnapshotsResponse.status:type_name -> rune.api.Status
+	40, // 34: rune.api.RestoreVolumeRequest.labels:type_name -> rune.api.RestoreVolumeRequest.LabelsEntry
+	3,  // 35: rune.api.StorageClassService.CreateStorageClass:input_type -> rune.api.CreateStorageClassRequest
+	4,  // 36: rune.api.StorageClassService.GetStorageClass:input_type -> rune.api.GetStorageClassRequest
+	5,  // 37: rune.api.StorageClassService.UpdateStorageClass:input_type -> rune.api.UpdateStorageClassRequest
+	6,  // 38: rune.api.StorageClassService.DeleteStorageClass:input_type -> rune.api.DeleteStorageClassRequest
+	7,  // 39: rune.api.StorageClassService.ListStorageClasses:input_type -> rune.api.ListStorageClassesRequest
+	13, // 40: rune.api.VolumeService.CreateVolume:input_type -> rune.api.CreateVolumeRequest
+	14, // 41: rune.api.VolumeService.GetVolume:input_type -> rune.api.GetVolumeRequest
+	15, // 42: rune.api.VolumeService.UpdateVolume:input_type -> rune.api.UpdateVolumeRequest
+	16, // 43: rune.api.VolumeService.DeleteVolume:input_type -> rune.api.DeleteVolumeRequest
+	17, // 44: rune.api.VolumeService.ListVolumes:input_type -> rune.api.ListVolumesRequest
+	20, // 45: rune.api.VolumeService.RetryProvisionVolume:input_type -> rune.api.RetryProvisionVolumeRequest
+	21, // 46: rune.api.VolumeService.DetachVolume:input_type -> rune.api.DetachVolumeRequest
+	23, // 47: rune.api.SnapshotService.CreateSnapshot:input_type -> rune.api.CreateSnapshotRequest
+	24, // 48: rune.api.SnapshotService.GetSnapshot:input_type -> rune.api.GetSnapshotRequest
+	25, // 49: rune.api.SnapshotService.DeleteSnapshot:input_type -> rune.api.DeleteSnapshotRequest
+	26, // 50: rune.api.SnapshotService.ListSnapshots:input_type -> rune.api.ListSnapshotsRequest
+	29, // 51: rune.api.SnapshotService.RestoreVolume:input_type -> rune.api.RestoreVolumeRequest
+	8,  // 52: rune.api.StorageClassService.CreateStorageClass:output_type -> rune.api.StorageClassResponse
+	8,  // 53: rune.api.StorageClassService.GetStorageClass:output_type -> rune.api.StorageClassResponse
+	8,  // 54: rune.api.StorageClassService.UpdateStorageClass:output_type -> rune.api.StorageClassResponse
+	42, // 55: rune.api.StorageClassService.DeleteStorageClass:output_type -> rune.api.Status
+	9,  // 56: rune.api.StorageClassService.ListStorageClasses:output_type -> rune.api.ListStorageClassesResponse
+	18, // 57: rune.api.VolumeService.CreateVolume:output_type -> rune.api.VolumeResponse
+	18, // 58: rune.api.VolumeService.GetVolume:output_type -> rune.api.VolumeResponse
+	18, // 59: rune.api.VolumeService.UpdateVolume:output_type -> rune.api.VolumeResponse
+	42, // 60: rune.api.VolumeService.DeleteVolume:output_type -> rune.api.Status
+	19, // 61: rune.api.VolumeService.ListVolumes:output_type -> rune.api.ListVolumesResponse
+	18, // 62: rune.api.VolumeService.RetryProvisionVolume:output_type -> rune.api.VolumeResponse
+	18, // 63: rune.api.VolumeService.DetachVolume:output_type -> rune.api.VolumeResponse
+	27, // 64: rune.api.SnapshotService.CreateSnapshot:output_type -> rune.api.SnapshotResponse
+	27, // 65: rune.api.SnapshotService.GetSnapshot:output_type -> rune.api.SnapshotResponse
+	42, // 66: rune.api.SnapshotService.DeleteSnapshot:output_type -> rune.api.Status
+	28, // 67: rune.api.SnapshotService.ListSnapshots:output_type -> rune.api.ListSnapshotsResponse
+	18, // 68: rune.api.SnapshotService.RestoreVolume:output_type -> rune.api.VolumeResponse
+	52, // [52:69] is the sub-list for method output_type
+	35, // [35:52] is the sub-list for method input_type
+	35, // [35:35] is the sub-list for extension type_name
+	35, // [35:35] is the sub-list for extension extendee
+	0,  // [0:35] is the sub-list for field type_name
 }
 
 func init() { file_pkg_api_proto_storage_proto_init() }
@@ -2290,7 +2425,7 @@ func file_pkg_api_proto_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_api_proto_storage_proto_rawDesc), len(file_pkg_api_proto_storage_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   40,
+			NumMessages:   41,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

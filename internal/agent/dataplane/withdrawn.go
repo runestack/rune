@@ -32,10 +32,11 @@ type withdrawals struct {
 	conns map[string]map[*openConn]struct{} // by service ID
 }
 
-// openConn is a client's connection and the one to the instance serving it.
+// openConn is a client's connection and the one to the instance serving it,
+// or only the latter for the ingress, whose clients the dataplane doesn't see.
 type openConn struct {
-	client, upstream net.Conn
-	instanceID, ip   string
+	conns          []net.Conn
+	instanceID, ip string
 
 	// Only while the instance is gone:
 	check *time.Timer
@@ -48,8 +49,8 @@ func newWithdrawals(cache *Cache, limit func(string) time.Duration) *withdrawals
 }
 
 // track follows a connection until the returned function is called.
-func (w *withdrawals) track(serviceID string, client, upstream net.Conn, ep types.Endpoint) (done func()) {
-	c := &openConn{client: client, upstream: upstream, instanceID: ep.InstanceID, ip: ep.IP}
+func (w *withdrawals) track(serviceID string, ep types.Endpoint, conns ...net.Conn) (done func()) {
+	c := &openConn{conns: conns, instanceID: ep.InstanceID, ip: ep.IP}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.conns[serviceID] == nil {
@@ -110,7 +111,7 @@ func (w *withdrawals) checkProgress(serviceID string, c *openConn) {
 		c.acked, c.moved = acked, time.Now()
 	}
 	if time.Since(c.moved) >= limit {
-		reset(c.client, c.upstream)
+		reset(c.conns...)
 		return
 	}
 	c.check.Reset(w.every)
@@ -119,7 +120,7 @@ func (w *withdrawals) checkProgress(serviceID string, c *openConn) {
 // progress returns how much both sides have acknowledged so far, and whether
 // there is more to send to either.
 func (c *openConn) progress() (acked uint64, waiting bool) {
-	for _, conn := range []net.Conn{c.client, c.upstream} {
+	for _, conn := range c.conns {
 		a, w := sendProgress(conn)
 		acked += a
 		waiting = waiting || w

@@ -35,7 +35,8 @@ func TestCreateInstance(t *testing.T) {
 	assert.Equal(t, instance.ID, storedInstance.ID, "Stored instance ID should match")
 
 	// Verify runner calls were made
-	assert.Contains(t, testRunner.CreatedInstances, instance, "Runner should have created the instance")
+	require.Len(t, testRunner.CreatedInstances, 1, "Runner should have created the instance")
+	assert.Equal(t, instance.ID, testRunner.CreatedInstances[0].ID, "Runner should have created the instance")
 	assert.Contains(t, testRunner.StartedInstances, instance.ID, "Runner should have started the instance")
 
 	// Verify environment variables

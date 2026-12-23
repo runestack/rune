@@ -1,6 +1,7 @@
 package releasectl
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -82,7 +83,7 @@ func annotatePlan(plan *release.Plan, notes map[string][]string) {
 	}
 	for i := range plan.Changes {
 		if n, ok := notes[plan.Changes[i].Ref.Key()]; ok {
-			plan.Changes[i].Notes = n
+			plan.Changes[i].Notes = append(slices.Clone(n), plan.Changes[i].Notes...)
 		}
 	}
 }
@@ -118,19 +119,21 @@ func nextRollNotes(stored, rendered *types.Service) []string {
 // name, so those volumes keep what they were created with, whatever the
 // template now says. stored is the service before this cast, or nil: a
 // template it already had was noted when it changed, and repeating that on
-// every later cast would bury the note.
+// every later cast would bury the note. What happens to the policy of kept
+// volumes once this cast is deployed is said for an old template too.
 func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []string {
 	var notes []string
 	for _, m := range svc.Volumes {
-		if m.ClaimTemplate == nil || sameClaimTemplate(stored, m) {
+		if m.ClaimTemplate == nil {
 			continue
 		}
+		unchanged := sameClaimTemplate(stored, m)
 		existing := claimTemplateVolumes(svc, m.Name, vols)
 		if len(existing) == 0 {
 			continue
 		}
 		var sizes []string
-		otherDiff := false
+		otherDiff, keptTakeRetain, keptStayRetain := false, false, false
 		for _, v := range existing {
 			if v.Size != m.ClaimTemplate.Size && !slices.Contains(sizes, v.Size) {
 				sizes = append(sizes, v.Size)
@@ -138,13 +141,19 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 			// An empty class means the default, which the volume records
 			// under its resolved name.
 			classDiffers := m.ClaimTemplate.StorageClassName != "" && v.StorageClassName != m.ClaimTemplate.StorageClassName
-			if classDiffers || v.AccessMode != m.ClaimTemplate.AccessMode ||
-				v.ReclaimPolicy != m.ClaimTemplate.ReclaimPolicy || !maps.Equal(v.Parameters, m.ClaimTemplate.Parameters) {
+			policyDiffers := cmp.Or(v.OwnReclaimPolicy(), types.ReclaimPolicyRetain) != cmp.Or(m.ClaimTemplate.ReclaimPolicy, types.ReclaimPolicyRetain)
+			if policyDiffers && v.Kept != nil {
+				stays := v.OwnReclaimPolicy() != types.ReclaimPolicyDelete
+				policyDiffers, keptTakeRetain, keptStayRetain = false, keptTakeRetain || !stays, keptStayRetain || stays
+			}
+			if classDiffers || policyDiffers || v.AccessMode != m.ClaimTemplate.AccessMode ||
+				!maps.Equal(v.Parameters, m.ClaimTemplate.Parameters) {
 				otherDiff = true
 			}
 		}
 		sort.Strings(sizes)
 		switch {
+		case unchanged:
 		case len(sizes) > 0:
 			notes = append(notes, fmt.Sprintf(
 				"volume %s: existing volumes stay %s; only replicas without a volume yet get %s",
@@ -152,6 +161,12 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 		case otherDiff:
 			notes = append(notes, fmt.Sprintf(
 				"volume %s: the claim template change applies only to replicas without a volume yet", m.Name))
+		}
+		if keptTakeRetain {
+			notes = append(notes, fmt.Sprintf("volume %s: volumes that were kept get its reclaimPolicy, retain, unless a release declares them", m.Name))
+		}
+		if keptStayRetain {
+			notes = append(notes, fmt.Sprintf("volume %s: volumes that were kept with reclaimPolicy retain stay that way, though the claimTemplate says %s", m.Name, m.ClaimTemplate.ReclaimPolicy))
 		}
 	}
 	return notes

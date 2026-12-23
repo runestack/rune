@@ -18,7 +18,7 @@ import (
 // NotFound.
 var errCorruptRead = errors.New("file with ID: 3 not found")
 
-// corruptStore fails every read and delete of one resource type.
+// corruptStore fails every read, change and delete of one resource type.
 type corruptStore struct {
 	store.Store
 	rt types.ResourceType
@@ -36,6 +36,13 @@ func (s *corruptStore) Delete(ctx context.Context, rt types.ResourceType, ns, na
 		return errCorruptRead
 	}
 	return s.Store.Delete(ctx, rt, ns, name)
+}
+
+func (s *corruptStore) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	if rt == s.rt {
+		return errCorruptRead
+	}
+	return s.Store.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
 }
 
 func (s *corruptStore) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error, opts ...store.UpdateOption) error {

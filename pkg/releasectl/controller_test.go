@@ -182,6 +182,43 @@ func TestUninstall_SoftMarks(t *testing.T) {
 	}
 }
 
+// An uninstall also removes what an earlier cast didn't get to prune.
+func TestUninstall_RemovesPendingPrunes(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	web, old := secretRef("default", "web"), secretRef("default", "old")
+	payloads := Payloads{Secrets: map[string]*types.Secret{
+		web.Key(): {Name: "web", Namespace: "default", Type: "static"},
+		old.Key(): {Name: "old", Namespace: "default", Type: "static"},
+	}}
+	if _, _, err := c.Cast(ctx, release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: web}, {Ref: old}}}, payloads); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.releases.UpdateFunc(ctx, "default", "app", func(r *types.Release) error {
+		r.Owns, r.PendingPrune = []types.OwnerRef{web}, []types.OwnerRef{old}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Uninstall(ctx, "default", "app", UninstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"web", "old"} {
+		if _, err := c.secrets.Get(ctx, "default", name); err == nil {
+			t.Errorf("secret %s is still there", name)
+		}
+	}
+	rec, err := c.releases.GetByName(ctx, "default", "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Cleanup()) != 0 {
+		t.Errorf("the record still lists %v", rec.Cleanup())
+	}
+}
+
 // TestUninstall_Purge removes the record entirely.
 func TestUninstall_Purge(t *testing.T) {
 	c, _ := newTestController(t)
@@ -484,6 +521,53 @@ func TestUninstall_SkipsSecretOwnedByAnotherNamespacesRelease(t *testing.T) {
 	}
 	if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr == nil {
 		t.Fatal("service should have been pruned")
+	}
+}
+
+// A refused uninstall (a secret prune the unusable key blocks) must stop before
+// keepForUninstall marks any volume. Otherwise a key problem would leave the
+// release's volumes marked kept even though the uninstall never went through.
+func TestUninstall_RefusedByKeyBlock_MarksNoVolumeKept(t *testing.T) {
+	c, st, gate := newGatedController(t)
+	ctx := context.Background()
+	sref := svcRef("default", "web")
+	scrref := secretRef("default", "creds")
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}}}
+	payloads := Payloads{
+		Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
+		Secrets:  map[string]*types.Secret{scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}},
+	}
+	if _, _, err := c.Cast(ctx, spec, payloads); err != nil {
+		t.Fatalf("cast: %v", err)
+	}
+	// A volume the release's service made, so keepForUninstall would mark it.
+	vol := &types.Volume{Name: "data-web-0", Namespace: "default", StorageClassName: "local", Size: "1Gi",
+		AccessMode: types.AccessModeRWO, ReclaimPolicy: types.ReclaimPolicyDelete, OwnerService: "default/web"}
+	if err := st.Create(ctx, types.ResourceTypeVolume, "default", "data-web-0", vol); err != nil {
+		t.Fatalf("create volume: %v", err)
+	}
+
+	gate.Set(false, "the secret master key is missing")
+	if err := c.Uninstall(ctx, "default", "app", UninstallOptions{KeepVolumes: true}); err == nil || !strings.Contains(err.Error(), "refusing to uninstall") {
+		t.Fatalf("uninstall should be refused while the key is blocked, got %v", err)
+	}
+	if got, gerr := c.volumes.Get(ctx, "default", "data-web-0"); gerr != nil {
+		t.Fatalf("get volume: %v", gerr)
+	} else if got.Kept != nil {
+		t.Fatal("a refused uninstall must not mark any volume kept")
+	}
+
+	// With the key restored, the same uninstall keeps the volume — proof the
+	// refusal, not the setup, is why it was left unmarked.
+	gate.Set(true, "")
+	if err := c.Uninstall(ctx, "default", "app", UninstallOptions{KeepVolumes: true}); err != nil {
+		t.Fatalf("uninstall after restoring the key: %v", err)
+	}
+	if got, gerr := c.volumes.Get(ctx, "default", "data-web-0"); gerr != nil {
+		t.Fatalf("get volume: %v", gerr)
+	} else if got.Kept == nil {
+		t.Fatal("with the key usable, the kept volume should be marked")
 	}
 }
 
