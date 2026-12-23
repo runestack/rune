@@ -311,7 +311,7 @@ func (s *Subsystem) TakeConn(conn net.Conn) bool {
 }
 
 // UnregisterService closes listeners for serviceID. Connections drain
-// for up to DrainTimeout. Idempotent.
+// in the background for up to DrainTimeout. Idempotent.
 //
 // It deliberately does NOT drop policy state. This is also called
 // mid-reconcile when a service's VIP changes, and dropping the
@@ -320,7 +320,7 @@ func (s *Subsystem) TakeConn(conn net.Conn) bool {
 // Policy is dropped only when the service itself goes away —
 // see dropPolicy.
 func (s *Subsystem) UnregisterService(serviceID string) {
-	s.proxy.Unregister(serviceID)
+	s.proxy.Unregister(serviceID, func() {})
 }
 
 // dropPolicy removes all policy state for serviceID, and its gauges.
