@@ -126,6 +126,10 @@ func (c *Controller) refuseIfNeeded(ctx context.Context, rel *types.Release, vol
 // keepIfNeeded marks the volume as kept if a service needs it, which can have
 // come after the plan was checked.
 func (a *applier) keepIfNeeded(ctx context.Context, ref types.OwnerRef) (bool, error) {
+	// A full disk can hold up the delete for a long time, so wait before looking.
+	if err := store.DiskGuardOf(a.c.store).AwaitWrite(ctx); err != nil {
+		return false, err
+	}
 	v, err := a.c.volumes.Get(ctx, ref.Namespace, ref.Name)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil

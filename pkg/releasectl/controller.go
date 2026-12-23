@@ -41,6 +41,7 @@ type Payloads struct {
 // Controller executes release specs against the cluster.
 type Controller struct {
 	orch     orchestrator.Orchestrator
+	store    store.Store
 	secrets  *repos.SecretRepo
 	configs  *repos.ConfigmapRepo
 	volumes  *repos.VolumeRepo
@@ -130,6 +131,7 @@ func sortedServiceKeys(m map[string]*types.Service) []string {
 func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Logger) *Controller {
 	return &Controller{
 		orch:     orch,
+		store:    st,
 		secrets:  repos.NewSecretRepo(st),
 		configs:  repos.NewConfigRepo(st),
 		volumes:  repos.NewVolumeRepo(st),
