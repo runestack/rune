@@ -59,6 +59,13 @@ func WaitForDisk(ctx context.Context, stop <-chan struct{}) context.Context {
 	return context.WithValue(ctx, waitForDiskKey{}, stop)
 }
 
+// RefuseWhenFull undoes WaitForDisk: writes with the returned context are
+// refused when there isn't room. It is for writes under a lock that others
+// need, after a wait for space before taking it.
+func RefuseWhenFull(ctx context.Context) context.Context {
+	return context.WithValue(ctx, waitForDiskKey{}, nil)
+}
+
 // WithCancelWaitingForDisk is context.WithCancel for a controller whose writes
 // wait for free space. Its cancel ends every wait.
 func WithCancelWaitingForDisk(parent context.Context) (context.Context, context.CancelFunc) {

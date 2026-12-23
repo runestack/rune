@@ -348,8 +348,8 @@ func (a *Allocator) flushReady(now time.Time) {
 
 // propose commits op, and only then updates state.
 func (a *Allocator) propose(ctx context.Context, op orderedlog.Op) error {
-	// Before the lock: a proposal that waits for space must not hold up the
-	// others. Propose asks again, which costs nothing when there is room.
+	// Wait for space before the lock, and refuse under it: a proposal that
+	// waits must not hold up the others.
 	if w, ok := a.olog.(interface{ AwaitWrite(context.Context) error }); ok {
 		if err := w.AwaitWrite(ctx); err != nil {
 			return err
@@ -357,7 +357,7 @@ func (a *Allocator) propose(ctx context.Context, op orderedlog.Op) error {
 	}
 	a.proposeMu.Lock()
 	defer a.proposeMu.Unlock()
-	if _, err := a.olog.Propose(ctx, op); err != nil {
+	if _, err := a.olog.Propose(store.RefuseWhenFull(ctx), op); err != nil {
 		return err
 	}
 	a.mu.Lock()
