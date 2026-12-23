@@ -121,11 +121,14 @@ func (c *scalingController) Start(ctx context.Context) error {
 		c.watchScalingOperations()
 	}()
 
-	// Recover any in-progress scaling operations that might have been interrupted by a server restart
+	// Recover any in-progress scaling operations that might have been
+	// interrupted by a server restart, then delete old finished ones: after
+	// recovery, so that it has ended those whose service is gone.
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
 		c.recoverInProgressOperations(c.ctx, interrupted)
+		c.pruneLoop(c.ctx)
 	}()
 
 	return nil
