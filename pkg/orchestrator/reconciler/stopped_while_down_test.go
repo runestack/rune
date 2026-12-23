@@ -164,11 +164,16 @@ func newRunnerManager(tr *runner.TestRunner) *manager.TestRunnerManager {
 // After a reboot, no endpoint points to a stopped container once anyone can
 // read them, and the service doesn't claim to run.
 func TestStart_AfterARebootNoEndpointPointsToAStoppedContainer(t *testing.T) {
-	r, st, _, eps, old := startFixture(t, types.InstanceStatusStopped)
+	r, st, tr, eps, old := startFixture(t, types.InstanceStatusStopped)
+	// Until the test has looked, so that no replacement can run by then.
+	hold := &holdCreate{TestRunner: tr, release: make(chan struct{})}
+	useRunner(r, st, hold)
+	r.instanceController.(*instancectl.Controller).SetEndpointPublisher(eps, types.LocalNodeIDFallback)
 	require.NoError(t, r.Start(context.Background()))
 	eps.open()
 	svc := reload(t, context.Background(), st, &types.Service{Namespace: "default", Name: "api"})
 	assert.NotEqual(t, types.ServiceStatusRunning, svc.Status, "right after start")
+	close(hold.release)
 	defer r.Stop()
 
 	require.Eventually(t, func() bool {
@@ -284,6 +289,21 @@ func (s *refuseInstances) UpdateFunc(ctx context.Context, rt types.ResourceType,
 		return fmt.Errorf("update instance: %w", store.ErrDiskSpace)
 	}
 	return s.TestStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// holdCreate creates no container until released.
+type holdCreate struct {
+	*runner.TestRunner
+	release chan struct{}
+}
+
+func (h *holdCreate) Create(ctx context.Context, inst *types.Instance) error {
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return h.TestRunner.Create(ctx, inst)
 }
 
 // dockerDown is a Docker that may not answer.
