@@ -126,8 +126,13 @@ func (r *TestRunner) Create(ctx context.Context, instance *types.Instance) error
 		return r.ErrorToReturn
 	}
 
-	r.CreatedInstances = append(r.CreatedInstances, instance)
-	r.Instances[instance.ID] = instance
+	// Kept and listed as copies: the caller goes on writing its instance
+	// while others read what List returns, and the Docker runner shares no
+	// object either. The copies are shallow, so Metadata and the like are
+	// still shared.
+	stored := *instance
+	r.CreatedInstances = append(r.CreatedInstances, &stored)
+	r.Instances[instance.ID] = &stored
 	return nil
 }
 
@@ -243,7 +248,8 @@ func (r *TestRunner) List(ctx context.Context, namespace string) ([]*types.Insta
 
 	instances := make([]*types.Instance, 0, len(r.Instances))
 	for _, instance := range r.Instances {
-		instances = append(instances, instance)
+		listed := *instance
+		instances = append(instances, &listed)
 	}
 
 	return instances, nil

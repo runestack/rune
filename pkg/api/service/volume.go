@@ -138,8 +138,9 @@ func (s *VolumeService) GetVolume(ctx context.Context, req *generated.GetVolumeR
 	}
 	s.enrichVolumesUsage(ctx, []*types.Volume{v})
 	return &generated.VolumeResponse{
-		Volume: volumeToProto(v),
-		Status: &generated.Status{Code: int32(codes.OK)},
+		Volume:            volumeToProto(v),
+		Status:            &generated.Status{Code: int32(codes.OK)},
+		CanAbandonStorage: true,
 	}, nil
 }
 
@@ -198,6 +199,50 @@ func (s *VolumeService) UpdateVolume(ctx context.Context, req *generated.UpdateV
 // its users were checked.
 var errDeleteRaced = errors.New("volume binding changed during delete")
 
+// setDeletePolicy gives v the reclaim policy that req asks for. It refuses a
+// volume that is kept, unless req confirms the delete or leaves the
+// storage.
+func setDeletePolicy(v *types.Volume, req *generated.DeleteVolumeRequest) error {
+	switch {
+	case req.AbandonStorage:
+		v.ReclaimPolicy = types.ReclaimPolicyRetain
+	case v.Kept != nil && !req.ConfirmKept:
+		effect := "leaves its storage without a record"
+		if v.OwnReclaimPolicy() == types.ReclaimPolicyDelete {
+			effect = "destroys its storage"
+		}
+		return status.Errorf(codes.FailedPrecondition,
+			"delete: volume %s is kept %s, and deleting it %s. Use a rune CLI that asks for confirmation, or pass --yes to it",
+			v, v.Kept.Why(), effect)
+	default:
+		v.EndKeep()
+	}
+	return nil
+}
+
+// prepareForcedDelete sets the reclaim policy of a volume that may be in use.
+func (s *VolumeService) prepareForcedDelete(ctx context.Context, namespace string, req *generated.DeleteVolumeRequest) error {
+	var stored types.Volume
+	err := s.store.UpdateFunc(ctx, types.ResourceTypeVolume, namespace, req.Name, &stored, func() error {
+		if stored.Kept == nil && !req.AbandonStorage {
+			return store.ErrSkipUpdate
+		}
+		return setDeletePolicy(&stored, req)
+	}, store.WithSource(store.EventSourceAPI))
+	return volumeDeleteError(err, namespace, req.Name)
+}
+
+// volumeDeleteError gives err the status a client expects, if it has none.
+func volumeDeleteError(err error, namespace, name string) error {
+	if _, ok := status.FromError(err); ok { // also if err is nil
+		return err
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
+	}
+	return status.Errorf(codes.Internal, "delete: %v", err)
+}
+
 // DeleteVolume deletes a volume row; the agent then unmounts it and the
 // reclaim policy runs. Without force it refuses while an instance that may
 // be running uses the volume, since the unmount would happen under it.
@@ -205,24 +250,29 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, req *generated.DeleteV
 	if req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
+	ns := types.NS(req.Namespace)
+	var fencedAt time.Time
+	var err error
 	if req.Force {
-		if err := s.repo.Delete(ctx, types.NS(req.Namespace), req.Name); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
-			}
-			return nil, status.Errorf(codes.Internal, "delete: %v", err)
-		}
-		return &generated.Status{Code: int32(codes.OK)}, nil
+		err = s.prepareForcedDelete(ctx, ns, req)
+	} else {
+		fencedAt, err = s.fenceUnusedVolume(ctx, ns, req)
 	}
-	fencedAt, err := s.fenceUnusedVolume(ctx, types.NS(req.Namespace), req.Name)
 	if err != nil {
 		return nil, err
 	}
 	// Delete only the record as fenced: a write since then, which no bind
 	// makes to a Released volume, is something this delete has not checked.
+	// A forced one goes ahead, unless the volume was marked as kept
+	// meanwhile, or would lose storage that has to stay.
 	var stored types.Volume
-	err = s.store.DeleteFunc(ctx, types.ResourceTypeVolume, types.NS(req.Namespace), req.Name, &stored, func() error {
-		if stored.Status != types.VolumeStatusReleased || !stored.UpdatedAt.Equal(fencedAt) {
+	err = s.store.DeleteFunc(ctx, types.ResourceTypeVolume, ns, req.Name, &stored, func() error {
+		changed := stored.Status != types.VolumeStatusReleased || !stored.UpdatedAt.Equal(fencedAt)
+		if req.Force {
+			changed = stored.Kept != nil && !req.AbandonStorage ||
+				req.AbandonStorage && stored.ReclaimPolicy != types.ReclaimPolicyRetain
+		}
+		if changed {
 			return errDeleteRaced
 		}
 		return nil
@@ -233,10 +283,10 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, req *generated.DeleteV
 	case errors.Is(err, store.ErrNotFound):
 		return nil, status.Errorf(codes.NotFound, "volume not found: %s/%s", req.Namespace, req.Name)
 	case errors.Is(err, errDeleteRaced):
-		return nil, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; it is marked Released, run the delete again",
+		return nil, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; run the delete again",
 			req.Namespace, req.Name)
 	default:
-		return nil, status.Errorf(codes.Internal, "delete: volume %s/%s is marked Released and unmounted but its row remains; run the delete again: %v",
+		return nil, status.Errorf(codes.Internal, "delete: the row of volume %s/%s remains; run the delete again: %v",
 			req.Namespace, req.Name, err)
 	}
 }
@@ -322,6 +372,9 @@ func volumeToProto(v *types.Volume) *generated.Volume {
 		UsedBytes:        v.UsedBytes,
 		CapacityBytes:    v.CapacityBytes,
 	}
+	if v.Kept != nil {
+		out.Kept = &generated.VolumeKept{Since: v.Kept.Since.Format(time.RFC3339), ReclaimPolicy: string(v.Kept.ReclaimPolicy), Leftover: v.Kept.Leftover, Needed: v.Kept.Needed, Found: v.Kept.Found}
+	}
 	if v.SnapshotSchedule != nil {
 		ret := v.SnapshotSchedule.Retention
 		if ret < 0 {
@@ -358,6 +411,9 @@ func protoToVolume(p *generated.Volume) (*types.Volume, error) {
 		Status:           types.VolumeStatus(p.Status),
 		StatusReason:     p.StatusReason,
 		Message:          p.Message,
+	}
+	if p.Kept != nil {
+		v.Kept = &types.VolumeKept{ReclaimPolicy: types.ReclaimPolicy(p.Kept.ReclaimPolicy), Leftover: p.Kept.Leftover, Needed: p.Kept.Needed, Found: p.Kept.Found}
 	}
 	if p.SnapshotSchedule != nil {
 		v.SnapshotSchedule = &types.SnapshotSchedule{
@@ -422,14 +478,20 @@ func (s *VolumeService) RetryProvisionVolume(ctx context.Context, req *generated
 // the UpdatedAt it stamped. Every bind
 // writes the row, and only to an Available or Bound volume, so a bind that
 // lands after the check either changes the row first (this returns
-// Aborted) or is refused.
-func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name string) (time.Time, error) {
+// Aborted) or is refused. The same write sets the reclaim policy for req.
+func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace string, req *generated.DeleteVolumeRequest) (time.Time, error) {
+	name := req.Name
 	v, err := s.repo.Get(ctx, namespace, name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return time.Time{}, status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
 		}
 		return time.Time{}, status.Errorf(codes.Internal, "get: %v", err)
+	}
+	// Before the users: a volume that may not go is the better reason.
+	preview := *v
+	if err := setDeletePolicy(&preview, req); err != nil {
+		return time.Time{}, err
 	}
 	var instances []types.Instance
 	if err := s.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
@@ -448,6 +510,9 @@ func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name s
 		if stored.BoundNode != v.BoundNode || stored.BoundClaim != v.BoundClaim || !stored.UpdatedAt.Equal(v.UpdatedAt) {
 			return errDeleteRaced
 		}
+		if err := setDeletePolicy(&stored, req); err != nil {
+			return err
+		}
 		stored.Status = types.VolumeStatusReleased
 		stored.StatusReason = "Deleting"
 		stored.Message = "being deleted"
@@ -457,10 +522,8 @@ func (s *VolumeService) fenceUnusedVolume(ctx context.Context, namespace, name s
 	switch {
 	case errors.Is(err, errDeleteRaced):
 		return time.Time{}, status.Errorf(codes.Aborted, "delete: volume %s/%s changed while deleting; retry", v.Namespace, v.Name)
-	case errors.Is(err, store.ErrNotFound):
-		return time.Time{}, status.Errorf(codes.NotFound, "volume not found: %s/%s", namespace, name)
 	case err != nil:
-		return time.Time{}, status.Errorf(codes.Internal, "delete: %v", err)
+		return time.Time{}, volumeDeleteError(err, namespace, name)
 	}
 	return stored.UpdatedAt, nil
 }

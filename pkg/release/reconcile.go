@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +17,10 @@ import (
 // unresolved ownership conflicts (resource owned elsewhere, no --adopt).
 var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --adopt or resolve ownership")
 
+// ErrVolumeInUse is returned when a plan drops a volume that a service
+// still mounts.
+var ErrVolumeInUse = errors.New("the cast would drop a volume that is still needed")
+
 // ErrDetachWouldPrune is returned when --detach is requested for a plan that
 // would delete resources (Decision C3: detach is create/update-only).
 var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that prunes resources")
@@ -22,6 +28,10 @@ var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that pr
 // ErrPlanChanged is returned when a cast would no longer do what the caller
 // was shown.
 var ErrPlanChanged = errors.New("the plan has changed since it was made")
+
+// ErrEndsKeep is returned for a cast that would stop keeping volumes that someone
+// chose to keep, if the caller hasn't agreed to that.
+var ErrEndsKeep = errors.New("this cast would use volumes that are kept on purpose, and end that")
 
 // ErrReleaseConflict is returned when the stored release record is not at the
 // revision a write expected: another writer changed it since it was read.
@@ -46,11 +56,17 @@ type ReleaseSpec struct {
 	// RollbackOf is the revision this cast restores, or 0.
 	RollbackOf int
 	Resources  []DesiredResource
-	Options    Options
+	// Mounts says which volumes each service mounts, by the service's key. Only
+	// planning needs it: a cast has the services themselves.
+	Mounts  map[string]Mounted
+	Options Options
 
 	// Expected is the plan the caller was shown, or nil. Prepare returns
 	// ErrPlanChanged if its own plan is not the same.
 	Expected *Plan
+	// EndKeep agrees to all of the plan's EndsKeep. Expected agrees to those that
+	// it has.
+	EndKeep bool
 
 	// Detach requests create/update-only async completion (Decision C3). A
 	// detach spec whose plan prunes is rejected with ErrDetachWouldPrune.
@@ -63,6 +79,22 @@ type ReleaseSpec struct {
 	// The release is still recorded `failed` (the rollback is noted in the
 	// cause); the default (false) keeps today's leave-as-failed behavior.
 	Atomic bool
+}
+
+// Mounted is the volumes that a service mounts: those it claims by name, and
+// those that its replicas have from a claimTemplate.
+type Mounted struct{ Claimed, Made []types.OwnerRef }
+
+// Mounts says which volumes each of services mounts, by the service's key.
+func Mounts(services map[string]*types.Service) map[string]Mounted {
+	out := map[string]Mounted{}
+	for key, svc := range services {
+		if svc != nil {
+			claimed, made := svc.MountedVolumes()
+			out[key] = Mounted{Claimed: claimed, Made: made}
+		}
+	}
+	return out
 }
 
 // Applier executes individual plan actions against the cluster. Implemented
@@ -115,6 +147,25 @@ type PreparedCast struct {
 // Pending release and no bumped revision behind.
 type Admit func(ctx context.Context, plan *Plan) error
 
+// agreedTo checks that plan does nothing that the caller of s would have to be
+// asked about once more.
+func (s *ReleaseSpec) agreedTo(plan *Plan) error {
+	if s.Expected != nil && !plan.sameChanges(s.Expected) {
+		return ErrPlanChanged
+	}
+	ends := plan.endsKeep()
+	switch {
+	case s.Expected != nil && slices.Equal(ends, s.Expected.endsKeep()):
+		return nil
+	case len(ends) > 0 && !s.EndKeep:
+		return fmt.Errorf("%w: %s. Nothing was applied. Cast again to see the plan and be asked. "+
+			"If rune doesn't ask, it is too old for that, so update it", ErrEndsKeep, strings.Join(ends, ", "))
+	case s.Expected != nil:
+		return ErrPlanChanged
+	}
+	return nil
+}
+
 // Prepare runs the 3-way plan, validates it (admit when non-nil, the expected
 // plan, conflicts, detach-prune), and writes the pending release intent. It does NOT mutate the cluster — that is
 // the returned PreparedCast.Execute closure's job. On a validation error it
@@ -141,8 +192,13 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 			return nil, err
 		}
 	}
-	if spec.Expected != nil && !plan.Same(spec.Expected) {
-		return &PreparedCast{Plan: plan}, ErrPlanChanged
+	if err := spec.agreedTo(plan); err != nil {
+		return &PreparedCast{Plan: plan}, err
+	}
+	for _, ch := range plan.Changes {
+		if ch.Action == ActionPrune && ch.Conflict != nil {
+			return &PreparedCast{Plan: plan}, fmt.Errorf("%w: %s: %s", ErrVolumeInUse, ch.Ref.Key(), ch.Conflict.Reason)
+		}
 	}
 	if !plan.Applyable() {
 		return &PreparedCast{Plan: plan}, ErrConflicts
@@ -161,6 +217,12 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		operation = uuid.New().String()
 	}
 
+	applies, prunes := splitForExecution(plan)
+	var pending []types.OwnerRef
+	for _, c := range prunes {
+		pending = append(pending, c.Ref)
+	}
+
 	// Record intent up front so a crash — or the async detach handoff — is
 	// recoverable.
 	rel := &types.Release{
@@ -175,6 +237,7 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		RenderedDigest: spec.RenderedDigest,
 		RollbackOf:     spec.RollbackOf,
 		Owns:           owns,
+		PendingPrune:   pending,
 		References:     refs,
 	}
 	if found && current.ID != "" {
@@ -183,8 +246,6 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	if err := recs.Save(ctx, rel, expect); err != nil {
 		return &PreparedCast{Plan: plan}, err
 	}
-
-	applies, prunes := splitForExecution(plan)
 
 	exec := &execution{
 		spec: spec, recs: recs, rel: rel, prev: prev, owns: owns,
@@ -229,6 +290,7 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 			return e.fail(ctx, applier, done, err)
 		}
 	}
+	e.rel.PendingPrune = nil
 	e.rel.Status = types.ReleaseStatusDeployed
 	if err := e.recs.Save(ctx, e.rel, e.rel.Revision); err != nil {
 		return e.rel, err
@@ -258,8 +320,9 @@ func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedCha
 			// failed record's owned set reflect that reality.
 			if e.prev != nil {
 				e.rel.Owns, e.rel.References = e.prev.Owns, e.prev.References
+				e.rel.PendingPrune = e.prev.PendingPrune
 			} else {
-				e.rel.Owns, e.rel.References = nil, nil
+				e.rel.Owns, e.rel.References, e.rel.PendingPrune = nil, nil, nil
 			}
 			cause = fmt.Errorf("%w (atomic: this revision's changes were rolled back)", cause)
 		}

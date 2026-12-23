@@ -62,7 +62,8 @@ func runStop(cmd *cobra.Command, args []string) error {
 		Scale:     0,
 		Mode:      generated.ScalingMode_SCALING_MODE_IMMEDIATE,
 	}
-	if _, err := svcClient.ScaleServiceWithRequest(req); err != nil {
+	resp, err := svcClient.ScaleServiceWithRequest(req)
+	if err != nil {
 		return fmt.Errorf("failed to stop service: %w", err)
 	}
 
@@ -75,5 +76,5 @@ func runStop(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
 	renderer := newPhaseRenderer("Stopping", 0)
-	return waitForScalingComplete(apiClient, ctx, serviceName, stopNamespace, 0, renderer, waitOptions{})
+	return waitForScalingComplete(apiClient, ctx, serviceName, stopNamespace, 0, resp.GetScalingOperationId(), renderer, waitOptions{})
 }

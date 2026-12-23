@@ -23,7 +23,7 @@ func (s busyReleaseSvc) Cast(context.Context, *generated.CastRequest, ...grpc.Ca
 	return nil, s.err
 }
 
-func (s busyReleaseSvc) DeleteRelease(context.Context, *generated.DeleteReleaseRequest, ...grpc.CallOption) (*generated.Status, error) {
+func (s busyReleaseSvc) DeleteRelease(context.Context, *generated.DeleteReleaseRequest, ...grpc.CallOption) (*generated.DeleteReleaseResponse, error) {
 	return nil, s.err
 }
 
@@ -39,5 +39,6 @@ func TestReleaseBusy_PrintedVerbatim(t *testing.T) {
 
 	_, _, err := rc.Cast(release.ReleaseSpec{Name: "app", Namespace: "default"}, CastPayloads{}, time.Second)
 	assert.EqualError(t, err, msg)
-	assert.EqualError(t, rc.DeleteRelease("default", "app", false, false), msg)
+	_, _, err = rc.DeleteRelease("default", "app", false, false)
+	assert.EqualError(t, err, msg)
 }

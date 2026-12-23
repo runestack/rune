@@ -95,6 +95,7 @@ func (d *hcloudVolumeDriver) Provision(ctx context.Context, opctx driver.OpConte
 	// Hetzner's name-uniqueness error. Mirrors the adopt-on-conflict path
 	// in dovolume / aws-ebs.
 	if existing, err := d.client.volumeByName(ctx, hcName, location); err == nil {
+		req.Found()
 		return driver.VolumeHandle(strconv.FormatInt(existing.ID, 10)), nil
 	} else if !errors.Is(err, errHCNotFound) {
 		return "", fmt.Errorf("hcloudvolume: lookup existing volume %q: %w", hcName, err)

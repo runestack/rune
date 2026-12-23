@@ -260,7 +260,7 @@ func (s *SnapshotService) RestoreVolume(ctx context.Context, req *generated.Rest
 			target.AccessMode = src.AccessMode
 		}
 		if target.ReclaimPolicy == "" {
-			target.ReclaimPolicy = src.ReclaimPolicy
+			target.ReclaimPolicy = src.OwnReclaimPolicy()
 		}
 	}
 	if err := ensureNamespaceExists(ctx, s.nsRepo, targetNS, false); err != nil {

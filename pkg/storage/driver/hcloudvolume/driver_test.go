@@ -405,17 +405,24 @@ func TestProvision_AdoptsExisting(t *testing.T) {
 	defer ts.Close()
 	d, _ := newTestDriver(t, ts)
 	opctx := nbg1OpCtx(mkVolume("data"))
-	req := driver.ProvisionRequest{SizeBytes: 10 * 1_000_000_000}
+	found := 0
+	req := driver.ProvisionRequest{SizeBytes: 10 * 1_000_000_000, FoundExisting: func() { found++ }}
 
 	first, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("first Provision: %v", err)
+	}
+	if found != 0 {
+		t.Fatal("the first one makes it")
 	}
 	// Second Provision of the same Rune volume must adopt the existing
 	// Hetzner volume and return the same handle, not create a duplicate.
 	second, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("second Provision (adopt): %v", err)
+	}
+	if found != 1 {
+		t.Fatalf("existing storage reported %d times, want once", found)
 	}
 	if second != first {
 		t.Fatalf("adopt returned %q, want existing %q", second, first)
