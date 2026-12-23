@@ -48,6 +48,10 @@ const (
 	// ResourceTypeVolume represents persistent volumes (RUNE-069).
 	ResourceTypeVolume ResourceType = "volume"
 
+	// ResourceTypeVolumeInit is the resource type for unfinished
+	// initializations whose volume record was deleted.
+	ResourceTypeVolumeInit ResourceType = "volume_init"
+
 	// ResourceTypeStorageClass represents cluster-scoped storage classes (RUNE-073).
 	ResourceTypeStorageClass ResourceType = "storage_class"
 

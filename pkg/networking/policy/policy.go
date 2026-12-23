@@ -83,6 +83,9 @@ const (
 	ReasonDeniedNoMatch        Reason = "no_matching_rule"
 	ReasonDeniedPort           Reason = "port_not_allowed"
 	ReasonDeniedCrossNodeIdent Reason = "cross_node_identity_unresolved"
+	ReasonDeniedSourceGone     Reason = "source_service_gone"
+	ReasonDeniedOutsideNode    Reason = "outside_node"
+	ReasonDeniedOriginUnknown  Reason = "origin_unknown"
 )
 
 // Direction says which half of a policy produced a decision. It is a
@@ -179,10 +182,21 @@ type peerMatcher struct {
 	// kind reflects which selector applies for explanation/logging.
 	kind matcherKind
 
-	service   string
+	service string
+	// namespace is never empty for a service; AnyNamespace matches all.
 	namespace string
-	selector  map[string]string
-	cidr      *net.IPNet
+	// ownNamespace records that the rule named no namespace, so a refusal
+	// can say which one it would have needed.
+	ownNamespace bool
+	selector     map[string]string
+	cidr         *net.IPNet
+}
+
+// AnyNamespace as a peer's namespace matches every namespace.
+const AnyNamespace = "*"
+
+func (m peerMatcher) inNamespace(ns string) bool {
+	return m.namespace == AnyNamespace || m.namespace == ns
 }
 
 type matcherKind int
@@ -255,20 +269,23 @@ func Compile(svc *types.Service) *Compiled {
 	}
 	for _, r := range pol.Ingress {
 		c.ingress = append(c.ingress, ingressRule{
-			peers: compilePeers(r.From),
+			peers: compilePeers(r.From, svc.Namespace),
 			ports: compilePortSet(r.Ports),
 		})
 	}
 	for _, r := range pol.Egress {
 		c.egress = append(c.egress, egressRule{
-			peers: compilePeers(r.To),
+			peers: compilePeers(r.To, svc.Namespace),
 			ports: compilePortSet(r.Ports),
 		})
 	}
 	return c
 }
 
-func compilePeers(peers []types.NetworkPolicyPeer) []peerMatcher {
+// compilePeers resolves a peer named without a namespace to the policy's own
+// namespace, so such a name matches only in that namespace and not in every
+// namespace.
+func compilePeers(peers []types.NetworkPolicyPeer, own string) []peerMatcher {
 	out := make([]peerMatcher, 0, len(peers))
 	for _, p := range peers {
 		switch {
@@ -285,11 +302,11 @@ func compilePeers(peers []types.NetworkPolicyPeer) []peerMatcher {
 			}
 			out = append(out, peerMatcher{kind: matcherSelector, selector: cp})
 		case p.Service != "":
-			out = append(out, peerMatcher{
-				kind:      matcherService,
-				service:   p.Service,
-				namespace: p.Namespace,
-			})
+			m := peerMatcher{kind: matcherService, service: p.Service, namespace: p.Namespace}
+			if m.namespace == "" {
+				m.namespace, m.ownNamespace = types.NS(own), true
+			}
+			out = append(out, m)
 		case p.Namespace != "":
 			out = append(out, peerMatcher{kind: matcherNamespace, namespace: p.Namespace})
 		}
@@ -384,6 +401,24 @@ type Result struct {
 	// the destination for ingress, the *source* for egress. Denials
 	// are attributed to it so an operator opens the right spec.
 	PolicyOwner types.NamespacedName
+	// Err is why a decision couldn't be made, if that's the reason to deny.
+	Err error
+	// OtherNamespace is set on a denial when a rule names this service, but
+	// without a namespace, and the service is in another one.
+	OtherNamespace types.NamespacedName
+}
+
+// otherNamespace finds the case Result.OtherNamespace describes.
+func otherNamespace(peers []peerMatcher, service, namespace string) (types.NamespacedName, bool) {
+	if namespace == "" {
+		return types.NamespacedName{}, false
+	}
+	for _, m := range peers {
+		if m.kind == matcherService && m.ownNamespace && m.service == service && m.namespace != namespace {
+			return types.NamespacedName{Namespace: namespace, Name: service}, true
+		}
+	}
+	return types.NamespacedName{}, false
 }
 
 // owner returns the NamespacedName a decision should be attributed to.
@@ -422,10 +457,17 @@ func (c *Compiled) EvaluateIngress(peer PeerInfo, port int, proto string) Result
 	}
 	// Default-deny: did any rule match the port at all?
 	portReachable := false
+	var other types.NamespacedName
 	for _, r := range c.ingress {
-		if r.ports.matches(port, proto, names) {
-			portReachable = true
-			break
+		if !r.ports.matches(port, proto, names) {
+			continue
+		}
+		portReachable = true
+		if peer.Identity != nil {
+			if o, ok := otherNamespace(r.peers, peer.Identity.Service, peer.Identity.Namespace); ok {
+				other = o
+				break
+			}
 		}
 	}
 	reason := ReasonDeniedNoMatch
@@ -445,11 +487,12 @@ func (c *Compiled) EvaluateIngress(peer PeerInfo, port int, proto string) Result
 		}
 	}
 	return Result{
-		Decision:    DecisionDeny,
-		Reason:      reason,
-		MatchedRule: -1,
-		Direction:   DirectionIngress,
-		PolicyOwner: c.owner(),
+		Decision:       DecisionDeny,
+		Reason:         reason,
+		MatchedRule:    -1,
+		Direction:      DirectionIngress,
+		PolicyOwner:    c.owner(),
+		OtherNamespace: other,
 	}
 }
 
@@ -477,9 +520,14 @@ func (c *Compiled) EvaluateEgress(target EgressTarget, proto string) Result {
 	}
 	reason := ReasonDeniedNoMatch
 	portReachable := false
+	var other types.NamespacedName
 	for _, r := range c.egress {
-		if r.ports.matches(target.Port, proto, target.PortNames) {
-			portReachable = true
+		if !r.ports.matches(target.Port, proto, target.PortNames) {
+			continue
+		}
+		portReachable = true
+		if o, ok := otherNamespace(r.peers, target.Service, target.Namespace); ok {
+			other = o
 			break
 		}
 	}
@@ -487,11 +535,12 @@ func (c *Compiled) EvaluateEgress(target EgressTarget, proto string) Result {
 		reason = ReasonDeniedPort
 	}
 	return Result{
-		Decision:    DecisionDeny,
-		Reason:      reason,
-		MatchedRule: -1,
-		Direction:   DirectionEgress,
-		PolicyOwner: c.owner(),
+		Decision:       DecisionDeny,
+		Reason:         reason,
+		MatchedRule:    -1,
+		Direction:      DirectionEgress,
+		PolicyOwner:    c.owner(),
+		OtherNamespace: other,
 	}
 }
 
@@ -509,7 +558,7 @@ func matchPeer(m peerMatcher, peer PeerInfo) (Reason, bool) {
 		if peer.Identity.Service != m.service {
 			return "", false
 		}
-		if m.namespace != "" && peer.Identity.Namespace != m.namespace {
+		if !m.inNamespace(peer.Identity.Namespace) {
 			return "", false
 		}
 		return ReasonAllowedBySvc, true
@@ -517,7 +566,7 @@ func matchPeer(m peerMatcher, peer PeerInfo) (Reason, bool) {
 		// Namespace match: same-node uses the resolved identity;
 		// cross-node has no identity so namespace selectors only
 		// match same-node peers in v1.
-		if peer.Identity != nil && peer.Identity.Namespace == m.namespace {
+		if peer.Identity != nil && m.inNamespace(peer.Identity.Namespace) {
 			return ReasonAllowedByNamespace, true
 		}
 	case matcherSelector:
@@ -549,12 +598,12 @@ func matchEgressPeer(m peerMatcher, t EgressTarget) (Reason, bool) {
 		if t.Service != m.service {
 			return "", false
 		}
-		if m.namespace != "" && t.Namespace != m.namespace {
+		if !m.inNamespace(t.Namespace) {
 			return "", false
 		}
 		return ReasonAllowedBySvc, true
 	case matcherNamespace:
-		if t.Namespace == m.namespace {
+		if m.inNamespace(t.Namespace) {
 			return ReasonAllowedByNamespace, true
 		}
 	case matcherSelector:
@@ -617,11 +666,7 @@ func explainRule(peers []peerMatcher, ports portSet, dir Direction) ExplainRule 
 	for _, p := range peers {
 		switch p.kind {
 		case matcherService:
-			ns := p.namespace
-			if ns == "" {
-				ns = "*"
-			}
-			er.Peers = append(er.Peers, fmt.Sprintf("service=%s ns=%s %s", p.service, ns, scope))
+			er.Peers = append(er.Peers, fmt.Sprintf("service=%s ns=%s %s", p.service, p.namespace, scope))
 		case matcherNamespace:
 			er.Peers = append(er.Peers, fmt.Sprintf("namespace=%s %s", p.namespace, scope))
 		case matcherSelector:

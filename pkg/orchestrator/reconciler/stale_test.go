@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator/health"
 	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
@@ -27,9 +28,24 @@ type staleRunner struct {
 	stuck bool
 	// unremovable lets them stop, but not be removed.
 	unremovable bool
+	// noAnswer is what it says when asked how a container is.
+	noAnswer error
+	// mute is the only container it doesn't answer for, "" for all.
+	mute string
+	// gone is what the runner says once somebody else has removed them.
+	gone bool
+	// stops counts the attempts to stop one.
+	stops int
+	// onList runs before the containers are listed.
+	onList func() error
 }
 
 func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Duration) error {
+	r.stops++
+	if r.gone {
+		delete(r.Instances, inst.ID) // no longer listed either
+		return fmt.Errorf("stop: %w", errdefs.ErrNotFound)
+	}
 	if r.stuck {
 		return errors.New("daemon busy")
 	}
@@ -37,10 +53,38 @@ func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Dur
 }
 
 func (r *staleRunner) Remove(ctx context.Context, inst *types.Instance, force bool) error {
+	if r.gone {
+		return fmt.Errorf("remove: %w", errdefs.ErrNotFound)
+	}
 	if r.stuck || r.unremovable {
 		return errors.New("daemon busy")
 	}
 	return r.TestRunner.Remove(ctx, inst, force)
+}
+
+func (r *staleRunner) Status(ctx context.Context, inst *types.Instance) (types.InstanceStatus, error) {
+	if r.noAnswer != nil && (r.mute == "" || r.mute == inst.ID) {
+		return "", r.noAnswer
+	}
+	if _, ok := r.Instances[inst.ID]; !ok && r.gone {
+		return "", fmt.Errorf("inspect: %w", errdefs.ErrNotFound)
+	}
+	return r.TestRunner.Status(ctx, inst)
+}
+
+func (r *staleRunner) List(ctx context.Context, namespace string) ([]*types.Instance, error) {
+	if r.onList != nil {
+		if err := r.onList(); err != nil {
+			return nil, err
+		}
+	}
+	return r.TestRunner.List(ctx, namespace)
+}
+
+// stopped makes a container look stopped however it is asked for.
+func (r *staleRunner) stopped(id string) {
+	r.StatusResults[id] = types.InstanceStatusStopped
+	r.Instances[id].Status = types.InstanceStatusStopped
 }
 
 func (r *staleRunner) StaleSettings(_ context.Context, inst *types.Instance) (string, error) {
@@ -48,11 +92,11 @@ func (r *staleRunner) StaleSettings(_ context.Context, inst *types.Instance) (st
 }
 
 // useRunner rebuilds r's instance controller over another runner.
-func useRunner(r *Reconciler, st store.Store, rn runner.Runner) {
+func useRunner(r *Reconciler, st store.Store, rn runner.Runner, opts ...instancectl.Option) {
 	rm := manager.NewTestRunnerManager(nil)
 	rm.SetDockerRunner(rn)
 	rm.SetProcessRunner(rn)
-	r.instanceController = instancectl.NewController(st, rm, log.NewTestLogger())
+	r.instanceController = instancectl.NewController(st, rm, log.NewTestLogger(), opts...)
 }
 
 // repairFixture is a service of three stale instances, with the runner that
@@ -251,18 +295,26 @@ func TestReconcile_KeepsAStaleInstanceWhoseSecretIsGone(t *testing.T) {
 
 // A pass that creates an instance replaces none as well: that would be two
 // missing at once.
-func TestReconcile_ScaleDownAndRepairTakeTurns(t *testing.T) {
+func TestReconcile_FillsAnEmptySlotBeforeRepairing(t *testing.T) {
 	ctx, st, sr, r, svc := repairFixture(t, true)
-	first, err := st.GetInstanceByID(ctx, "default", "api-0")
-	require.NoError(t, err)
-	// Scaling down removes the oldest, so slot 0 is created again.
-	first.CreatedAt = first.CreatedAt.Add(-time.Hour)
-	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", first.ID, first))
+	require.NoError(t, st.Delete(ctx, types.ResourceTypeInstance, "default", "api-0"))
+	delete(sr.Instances, "api-0")
+
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Len(t, liveInstances(t, ctx, st), 3)
+	assert.Equal(t, 2, staleLeft(t, ctx, st, sr))
+}
+
+// Scaling down removes no instance that stays, so one can be repaired in the
+// same pass.
+func TestReconcile_ScaleDownThenRepair(t *testing.T) {
+	ctx, st, sr, r, svc := repairFixture(t, true)
 	svc.Scale = 2
 	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
 
 	require.NoError(t, r.reconcileService(ctx, svc))
-	assert.Equal(t, 2, staleLeft(t, ctx, st, sr))
+	assert.Len(t, liveInstances(t, ctx, st), 2)
+	assert.Equal(t, 1, staleLeft(t, ctx, st, sr))
 }
 
 func TestReconcile_FillsAMissingInstanceBeforeRepairing(t *testing.T) {
@@ -383,10 +435,12 @@ func TestReconcile_LeavesARunningTeardownAlone(t *testing.T) {
 		assert.Len(t, sr.CreatedInstances, 3)
 		assert.Contains(t, r.repairs.held["default/api"]["api-1"], "its teardown has not finished")
 		assert.Contains(t, r.repairs.held["default/api"]["api-0"], "not all other instances")
+		sr.stopped("api-1")
 		return nil
 	}
 	ic := r.instanceController.(*instancectl.Controller)
 	require.NoError(t, ic.RestartInstance(ctx, inst, instancectl.RestartReasonHealthCheckFailure))
+	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Equal(t, map[string]int{"api-0": 1, "api-1": 1, "api-2": 1}, slotsOf(t, ctx, st))
 }
 
@@ -409,8 +463,10 @@ func TestReconcile_KeepsTheSlotUntilTheOldContainerIsGone(t *testing.T) {
 	ctx, st, sr, r, svc := repairFixture(t, true)
 	leave(t, ctx, st, "api-1")
 	sr.stuck = true
+	require.NoError(t, r.reconcileService(ctx, svc))
 	before, err := st.GetInstanceByID(ctx, "default", "api-1")
 	require.NoError(t, err)
+	assert.Contains(t, before.StatusMessage, "can be neither stopped nor removed")
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Len(t, sr.CreatedInstances, 3)
 	after, err := st.GetInstanceByID(ctx, "default", "api-1")

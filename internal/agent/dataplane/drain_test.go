@@ -72,6 +72,7 @@ func TestDrain_ResetsConnectionsThatOutlastIt(t *testing.T) {
 
 	ln := dp.proxy.listeners[listenerKey{serviceID: "id-a", port: svc.Ports[0].Port, protocol: "tcp"}]
 	dp.UnregisterService("id-a")
+	dp.proxy.draining.Wait()
 	if n := ln.activeConns(); n != 0 {
 		t.Errorf("%d connections still open after the drain", n)
 	}
@@ -86,7 +87,8 @@ func TestDrain_LeavesConnectionsAloneUntilItRunsOut(t *testing.T) {
 	upstream := <-upstreams
 
 	var done atomic.Bool
-	go func() { dp.UnregisterService("id-a"); done.Store(true) }()
+	dp.UnregisterService("id-a")
+	go func() { dp.proxy.draining.Wait(); done.Store(true) }()
 	time.Sleep(200 * time.Millisecond)
 	_, _ = upstream.Write([]byte("all of it"))
 	_ = upstream.Close()
@@ -114,6 +116,7 @@ func TestDrain_ResetsABlockedDownload(t *testing.T) {
 	}()
 	time.Sleep(100 * time.Millisecond)
 	dp.UnregisterService("id-a")
+	dp.proxy.draining.Wait()
 	wantReset(t, "client", client)
 	select {
 	case <-sent:
@@ -148,6 +151,7 @@ func TestDrain_DoesNotWaitForUDPReplies(t *testing.T) {
 	}
 	start := time.Now()
 	dp.UnregisterService("id-u")
+	dp.proxy.draining.Wait()
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("took %s", took)
 	}

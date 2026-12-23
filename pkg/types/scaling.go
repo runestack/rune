@@ -50,6 +50,10 @@ type ScalingOperation struct {
 	// Name of the service being scaled
 	ServiceName string `json:"service_name"`
 
+	// ID of the service being scaled. Another service can take the name once
+	// this one is deleted. Empty on operations stored before it was recorded.
+	ServiceID string `json:"service_id,omitempty"`
+
 	// Current scale when operation started
 	CurrentScale int `json:"current_scale"`
 

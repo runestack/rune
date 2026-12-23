@@ -32,12 +32,13 @@ func NewEventService(eventLog events.EventLog, logger log.Logger) *EventService 
 	}
 }
 
-// maxEventLimit bounds what one request may ask for.
+// maxEventLimit bounds what one request can make the server collect.
 const maxEventLimit = 1000
 
-// ListEvents returns the most-recent events for the requested target.
-// For="<kind>/<name>" narrows to one resource; empty For lists across
-// the namespace. Limit defaults to 20 when zero.
+// ListEvents returns the most recent events of the requested target, newest
+// first: one resource with For="<kind>/<name>", else the namespace. With
+// AfterSeq it returns the namespace's events after that number, oldest first.
+// Limit defaults to 20 when zero.
 func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
 	if s.log == nil {
 		return nil, status.Error(codes.Unavailable, "event log not configured on this server")
@@ -46,19 +47,24 @@ func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEvents
 	if limit <= 0 {
 		limit = 20
 	}
-	// Clamp at the boundary: req.Limit is an int32 off the wire, and
-	// EventService maps to ("*","get") — which the builtin readonly policy
-	// grants — so an unclamped value would let any authenticated caller
-	// size an allocation inside the control plane.
-	if limit > maxEventLimit {
-		limit = maxEventLimit
+	limit = min(limit, maxEventLimit)
+	if req.For != "" && req.AfterSeq != nil {
+		return nil, status.Error(codes.InvalidArgument, "after_seq can't be used together with for")
+	}
+
+	if strings.Contains(req.Namespace, "/") {
+		// It becomes part of a key prefix, where "default/Service" would read
+		// the services of "default".
+		return nil, status.Errorf(codes.InvalidArgument, "invalid namespace %q", req.Namespace)
 	}
 
 	var (
-		out []types.Event
-		err error
+		out  []types.Event
+		last *int64
+		err  error
 	)
-	if req.For != "" {
+	switch {
+	case req.For != "":
 		kind, name, ok := splitKindName(req.For)
 		if !ok {
 			return nil, status.Errorf(codes.InvalidArgument, "for must be <kind>/<name>, got %q", req.For)
@@ -77,22 +83,20 @@ func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEvents
 			ns = ""
 		}
 		out, err = s.log.ListByResource(ctx, ns, canonKind, name, limit)
-	} else {
-		// Namespace-wide view: newest first, filtered inside the scan.
-		//
-		// Reading the sequence index in reverse rather than taking the
-		// first N of the ascending outbox view, which returns the OLDEST
-		// events — so on a busy box the newest never reached the response
-		// at all. The namespace filter runs inside the recorder so this
-		// request's limit sizes the result and not the scan.
-		out, err = s.log.ListLatestFiltered(ctx, req.Namespace, limit, 0)
+	case req.AfterSeq != nil:
+		last = new(int64)
+		out, *last, err = s.log.ListSince(ctx, req.Namespace, *req.AfterSeq, limit)
+	default:
+		last = new(int64)
+		out, *last, err = s.log.ListLatest(ctx, req.Namespace, limit)
 	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "list events: %v", err)
 	}
 	return &generated.ListEventsResponse{
-		Events: protoEvents(out),
-		Status: &generated.Status{Code: int32(codes.OK)},
+		Events:  protoEvents(out),
+		Status:  &generated.Status{Code: int32(codes.OK)},
+		LastSeq: last,
 	}, nil
 }
 

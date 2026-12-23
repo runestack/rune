@@ -8,11 +8,13 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator/health"
 	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
+	"github.com/runestack/rune/pkg/orchestrator/queue"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/store"
@@ -423,4 +425,47 @@ func TestComputeUpdateStatus_PeaksResetOnNewTemplate(t *testing.T) {
 	assert.Equal(t, 1, next.UpdatedReady)
 	assert.Equal(t, 1, next.PeakUpdatedReady, "peak must not carry over from generation 2")
 	assert.Equal(t, 1, next.PeakUpdated)
+}
+
+// A ready replacement must get another reconcile when its availability
+// window ends, even if no store event or periodic resync arrives.
+func TestReconcile_RequeueWhenReplacementBecomesAvailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, st, tr, r := updateFixture(t)
+		r.queue = queue.New("test", queue.DefaultRateLimiter())
+		t.Cleanup(r.queue.ShutDown)
+		svc := updateSvc(t, ctx, st, 1, 2)
+		seedInstance(t, ctx, st, tr, svc, "api-old", 1, time.Minute)
+		replacement := seedInstance(t, ctx, st, tr, svc, "api-new", 2, 0)
+		require.NoError(t, r.reconcileService(ctx, svc))
+		require.Len(t, liveInstances(t, ctx, st), 2, "the old instance still serves during minReady")
+		time.Sleep(svc.ResolveUpdateParams().MinReady - time.Millisecond)
+		synctest.Wait()
+		require.Zero(t, r.queue.Len(), "do not run again before the replacement is available")
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 1, r.queue.Len(), "the replacement becoming available wakes the queue")
+		key, shutdown := r.queue.Get()
+		require.False(t, shutdown)
+		defer r.queue.Done(key)
+		require.Equal(t, "default/api", key)
+		require.NoError(t, r.syncService(ctx, key))
+		instances := liveInstances(t, ctx, st)
+		require.Len(t, instances, 1, "the queued pass retires the old instance")
+		require.Equal(t, replacement.ID, instances[0].ID)
+	})
+}
+
+func TestReconcile_NoAvailabilityRequeueForSettledTemplate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, st, tr, r := updateFixture(t)
+		r.queue = queue.New("test", queue.DefaultRateLimiter())
+		t.Cleanup(r.queue.ShutDown)
+		svc := updateSvc(t, ctx, st, 1, 2)
+		seedInstance(t, ctx, st, tr, svc, "api-new", 2, 0)
+		require.NoError(t, r.reconcileService(ctx, svc))
+		time.Sleep(svc.ResolveUpdateParams().MinReady)
+		synctest.Wait()
+		require.Zero(t, r.queue.Len(), "without an update there is no retirement waiting")
+	})
 }

@@ -3,6 +3,9 @@ package events
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,21 +48,43 @@ func TestRecorder_EmitAssignsSeqAndID(t *testing.T) {
 	assert.False(t, got[0].LastSeen.IsZero())
 }
 
-// Identical consecutive events fold: Count bumps, Seq stays put, no
-// new record in the by-resource scan.
+// Identical consecutive events fold into one record, which moves to the end of
+// the log, so that a reader who has already seen it gets it again.
 func TestRecorder_Fold(t *testing.T) {
 	r := newTestRecorder(t)
 	ctx := context.Background()
 
 	require.NoError(t, r.Emit(ctx, mkEvent("VolumeNotReady", "stalled")))
+	first, cursor, err := r.ListSince(ctx, "", 0, 10)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	emitN(t, r, "other", 1)
 	require.NoError(t, r.Emit(ctx, mkEvent("VolumeNotReady", "stalled")))
-	require.NoError(t, r.Emit(ctx, mkEvent("VolumeNotReady", "stalled")))
+	milder := mkEvent("VolumeNotReady", "stalled")
+	milder.Level = types.EventLevelWarn
+	require.NoError(t, r.Emit(ctx, milder))
+
+	again, last, err := r.ListSince(ctx, "shared", cursor, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4}, seqsOf(again))
+	assert.Equal(t, int64(4), last)
+	assert.Equal(t, first[0].ID, again[0].ID)
+	assert.True(t, first[0].FirstSeen.Equal(again[0].FirstSeen))
+	all, _, err := r.ListLatest(ctx, "", 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4, 2}, seqsOf(all))
+	r.cache = map[cacheKey][]types.Event{} // read it from the store
+	stored, err := r.ListByResource(ctx, "shared", "Instance", "flo-0", 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4}, seqsOf(stored))
+	r.cache = map[cacheKey][]types.Event{{"shared", "Instance", "flo-0"}: stored}
 
 	got, err := r.ListByResource(ctx, "shared", "Instance", "flo-0", 10)
 	require.NoError(t, err)
 	require.Len(t, got, 1, "three identical events fold into one")
 	assert.Equal(t, 3, got[0].Count)
-	assert.Equal(t, int64(1), got[0].Seq)
+	assert.Equal(t, int64(4), got[0].Seq)
+	assert.Equal(t, types.EventLevelWarn, got[0].Level, "from the last one")
 }
 
 // A change in Reason breaks the fold.
@@ -98,24 +123,164 @@ func TestRecorder_FoldBreaksOnUID(t *testing.T) {
 	assert.Len(t, got, 2, "different UIDs do not fold")
 }
 
-func TestRecorder_ListSince(t *testing.T) {
-	r := newTestRecorder(t)
+func emitN(t *testing.T, r *Recorder, namespace string, n int) {
+	t.Helper()
+	for i := range n {
+		e := mkEvent("R", fmt.Sprint(n, i)) // a repeated event would keep its number
+		e.Namespace, e.Name = namespace, fmt.Sprintf("api-%d", i%7)
+		require.NoError(t, r.Emit(context.Background(), e))
+	}
+}
+
+func seqsOf(evs []types.Event) []int64 {
+	var out []int64
+	for _, e := range evs {
+		out = append(out, e.Seq)
+	}
+	return out
+}
+
+func TestRecorder_ListLatest(t *testing.T) {
 	ctx := context.Background()
-
-	require.NoError(t, r.Emit(ctx, mkEvent("A", "1")))
-	require.NoError(t, r.Emit(ctx, mkEvent("B", "2")))
-	require.NoError(t, r.Emit(ctx, mkEvent("C", "3")))
-
-	all, err := r.ListSince(ctx, 0, 10)
+	r := newTestRecorder(t)
+	evs, last, err := r.ListLatest(ctx, "", 5)
 	require.NoError(t, err)
-	require.Len(t, all, 3)
-	assert.Equal(t, int64(1), all[0].Seq)
-	assert.Equal(t, int64(3), all[2].Seq)
+	assert.Empty(t, evs)
+	assert.Zero(t, last)
 
-	tail, err := r.ListSince(ctx, 1, 10)
+	emitN(t, r, "quiet", 2)  // 1, 2
+	emitN(t, r, "quiet2", 1) // 3
+	emitN(t, r, "busy", 300) // 4 to 303, so more than one byte of the number changes
+	for ns, want := range map[string][]int64{
+		"": {303, 302, 301}, "busy": {303, 302, 301}, "quiet": {2, 1}, "quiet2": {3}, "none": nil,
+	} {
+		evs, last, err := r.ListLatest(ctx, ns, 3)
+		require.NoError(t, err)
+		assert.Equal(t, want, seqsOf(evs), ns)
+		assert.Equal(t, int64(303), last)
+	}
+	evs, _, err = r.ListLatest(ctx, "quiet", -1)
 	require.NoError(t, err)
-	require.Len(t, tail, 2)
-	assert.Equal(t, int64(2), tail[0].Seq)
+	assert.Equal(t, []int64{2}, seqsOf(evs), "at least one")
+}
+
+func TestRecorder_ListSince(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRecorder(t)
+	emitN(t, r, "a", 2) // 1, 2
+	emitN(t, r, "b", 2) // 3, 4
+	emitN(t, r, "a", 1) // 5
+	emitN(t, r, "b", 1) // 6
+	for _, tt := range []struct {
+		namespace string
+		cursor    int64
+		limit     int
+		want      []int64
+		last      int64
+	}{
+		{"", 0, 10, []int64{1, 2, 3, 4, 5, 6}, 6},
+		{"", 4, 10, []int64{5, 6}, 6},
+		{"a", 0, 10, []int64{1, 2, 5}, 6},
+		{"a", 0, 2, []int64{1, 2}, 2}, // the rest comes with the next call
+		{"a", 2, 2, []int64{5}, 6},
+		{"b", 6, 10, nil, 6},
+		{"none", 0, 10, nil, 6},
+		{"a", 7, 10, []int64{1, 2, 5}, 6}, // from another data directory
+		{"b", 0, 0, []int64{3}, 3},        // at least one
+	} {
+		evs, last, err := r.ListSince(ctx, tt.namespace, tt.cursor, tt.limit)
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, seqsOf(evs), "%+v", tt)
+		assert.Equal(t, tt.last, last, "%+v", tt)
+	}
+}
+
+// One call reads a bounded number of events, and the next one goes on there.
+func TestRecorder_ListSinceContinues(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRecorder(t)
+	emitN(t, r, "busy", maxScan)
+	emitN(t, r, "quiet", 1)
+
+	evs, last, err := r.ListSince(ctx, "quiet", 0, 10)
+	require.NoError(t, err)
+	assert.Empty(t, evs)
+	require.Equal(t, int64(maxScan), last)
+	evs, last, err = r.ListSince(ctx, "quiet", last, 10)
+	require.NoError(t, err)
+	assert.Len(t, evs, 1)
+	assert.Equal(t, int64(maxScan+1), last)
+}
+
+// Following events while others are written misses none.
+func TestRecorder_ListSinceWhileWriting(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRecorder(t)
+	const n = 3000
+	var writers sync.WaitGroup
+	for _, ns := range []string{"a", "b"} {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for i := range n {
+				e := mkEvent("R", fmt.Sprint(i))
+				e.Namespace = ns
+				assert.NoError(t, r.Emit(ctx, e))
+			}
+		}()
+	}
+	done := make(chan struct{})
+	go func() { writers.Wait(); close(done) }()
+
+	var got []types.Event
+	var cursor int64
+	for finished := false; !finished; {
+		select {
+		case <-done:
+			finished = true // one more read, for the last events
+		default:
+		}
+		evs, last, err := r.ListSince(ctx, "a", cursor, 2*n)
+		require.NoError(t, err)
+		got = append(got, evs...)
+		cursor = last
+	}
+	require.Len(t, got, n)
+	for i, e := range got {
+		require.Equal(t, fmt.Sprint(i), e.Message)
+	}
+}
+
+// Listing while others write, and following from there, shows each event once.
+func TestRecorder_ListLatestThenFollowWhileWriting(t *testing.T) {
+	ctx := context.Background()
+	for range 20 {
+		r := newTestRecorder(t)
+		const n = 300
+		started, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := range n {
+				assert.NoError(t, r.Emit(ctx, mkEvent("R", fmt.Sprint(i))))
+				if i == n/10 {
+					close(started)
+				}
+			}
+		}()
+		<-started
+		evs, last, err := r.ListLatest(ctx, "", n)
+		require.NoError(t, err)
+		<-done
+		after, _, err := r.ListSince(ctx, "", last, n)
+		require.NoError(t, err)
+		var want []int64
+		for i := range int64(n) {
+			want = append(want, i+1)
+		}
+		got := seqsOf(append(evs, after...))
+		slices.Sort(got)
+		require.Equal(t, want, got)
+	}
 }
 
 func TestRecorder_Cursors(t *testing.T) {
@@ -143,15 +308,65 @@ func TestRecorder_SeqResumesAcrossRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r1.Emit(context.Background(), mkEvent("A", "1")))
 	require.NoError(t, r1.Emit(context.Background(), mkEvent("B", "2")))
+	// Versions that don't store the highest number leave only the events.
+	require.NoError(t, db.Update(func(txn *badger.Txn) error { return txn.Delete([]byte(lastSeqKey)) }))
 
 	r2, err := NewRecorder(db, log.GetDefaultLogger(), Options{})
 	require.NoError(t, err)
 	require.NoError(t, r2.Emit(context.Background(), mkEvent("C", "3")))
 
-	all, err := r2.ListSince(context.Background(), 0, 10)
+	all, _, err := r2.ListSince(context.Background(), "", 0, 10)
 	require.NoError(t, err)
 	require.Len(t, all, 3)
 	assert.Equal(t, int64(3), all[2].Seq, "new emit lands above the persisted max")
+}
+
+// Expired events don't make the numbers start again: a cursor from before the
+// restart would skip the new ones.
+func TestRecorder_SeqResumesAfterEventsExpired(t *testing.T) {
+	ctx := context.Background()
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	r1, err := NewRecorder(db, log.GetDefaultLogger(), Options{TTL: time.Second})
+	require.NoError(t, err)
+	emitN(t, r1, "a", 3)
+	require.Eventually(t, func() bool {
+		evs, _, err := r1.ListLatest(ctx, "", 10)
+		return err == nil && len(evs) == 0
+	}, 10*time.Second, 50*time.Millisecond)
+
+	r2, err := NewRecorder(db, log.GetDefaultLogger(), Options{})
+	require.NoError(t, err)
+	emitN(t, r2, "a", 1)
+	evs, _, err := r2.ListSince(ctx, "", 3, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4}, seqsOf(evs))
+}
+
+// The number of an event that couldn't be written is used again after a restart,
+// so a follower must not get it as its cursor.
+func TestRecorder_FailedWriteIsNotACursor(t *testing.T) {
+	ctx := context.Background()
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	r1, err := NewRecorder(db, log.GetDefaultLogger(), Options{})
+	require.NoError(t, err)
+	emitN(t, r1, "a", 1)
+	tooLong := mkEvent("R", "m")
+	tooLong.Name = strings.Repeat("x", 70000)
+	require.Error(t, r1.Emit(ctx, tooLong))
+	_, cursor, err := r1.ListSince(ctx, "", 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), cursor)
+
+	r2, err := NewRecorder(db, log.GetDefaultLogger(), Options{})
+	require.NoError(t, err)
+	emitN(t, r2, "a", 2)
+	evs, _, err := r2.ListSince(ctx, "", cursor, 10)
+	require.NoError(t, err)
+	assert.Len(t, evs, 2)
 }
 
 // Per-key ring is bounded — older events are dropped from the cache
@@ -179,96 +394,4 @@ func TestRecorder_EmitRejectsBadInput(t *testing.T) {
 	require.Error(t, err)
 	err = r.Emit(context.Background(), types.Event{Kind: "x"})
 	require.Error(t, err)
-}
-
-// ListSince is the ascending outbox view, so asking it for "the newest" by
-// passing cursor 0 hands back the OLDEST events. ListLatestFiltered exists
-// because the CLI's event views want recency; a caller that confuses the two shows
-// a stale window on exactly the busy box where it matters.
-func TestListLatestFiltered_ReturnsNewestNotOldest(t *testing.T) {
-	r := newTestRecorder(t)
-	ctx := context.Background()
-	for i := 0; i < 30; i++ {
-		if err := r.Emit(ctx, mkEvent("Reason", fmt.Sprintf("event-%02d", i))); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	latest, err := r.ListLatestFiltered(ctx, "", 5, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(latest) != 5 {
-		t.Fatalf("want 5 events, got %d", len(latest))
-	}
-	if latest[0].Message != "event-29" {
-		t.Fatalf("newest first: got %q, want event-29", latest[0].Message)
-	}
-	if latest[4].Message != "event-25" {
-		t.Fatalf("descending: got %q, want event-25", latest[4].Message)
-	}
-
-	// The distinction this function exists for: the ascending view with a
-	// zero cursor starts at the other end of the log.
-	oldest, err := r.ListSince(ctx, 0, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if oldest[0].Message != "event-00" {
-		t.Fatalf("ListSince(0) must start at the oldest, got %q", oldest[0].Message)
-	}
-	if latest[0].Seq <= oldest[0].Seq {
-		t.Fatalf("ListLatestFiltered must return higher sequences than ListSince(0): %d vs %d", latest[0].Seq, oldest[0].Seq)
-	}
-}
-
-// A request field must never size an allocation. ListEvents takes its limit
-// off the wire from a caller any readonly token can be, so an unclamped
-// value reaching make() is a remote OOM of the control plane.
-func TestListLatestFiltered_BoundsAllocationAndScan(t *testing.T) {
-	r := newTestRecorder(t)
-	ctx := context.Background()
-	for i := 0; i < 20; i++ {
-		e := mkEvent("Reason", fmt.Sprintf("event-%02d", i))
-		e.Namespace = "busy"
-		if i%10 == 0 {
-			e.Namespace = "quiet"
-		}
-		if err := r.Emit(ctx, e); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// An absurd limit must not be honoured as a capacity.
-	got, err := r.ListLatestFiltered(ctx, "", 1<<30, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cap(got) > maxEventScan {
-		t.Fatalf("capacity %d exceeds the scan bound %d", cap(got), maxEventScan)
-	}
-
-	// A quiet namespace is still found behind busier ones, because the
-	// filter runs inside the scan rather than over a fixed window.
-	quiet, err := r.ListLatestFiltered(ctx, "quiet", 5, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(quiet) == 0 {
-		t.Fatal("a quiet namespace must not be starved by busier ones")
-	}
-	for _, e := range quiet {
-		if e.Namespace != "quiet" {
-			t.Fatalf("filter leaked %q", e.Namespace)
-		}
-	}
-
-	// maxScan is a real budget: examining one key cannot return more.
-	capped, err := r.ListLatestFiltered(ctx, "", 10, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(capped) > 1 {
-		t.Fatalf("maxScan=1 returned %d events", len(capped))
-	}
 }

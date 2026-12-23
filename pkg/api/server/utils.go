@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/runestack/rune/pkg/api/generated"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -222,6 +223,11 @@ func methodToResource(method string) string {
 
 // extractNamespace best-effort extracts a Namespace string field from request
 func extractNamespace(req interface{}) string {
+	// Warnings are about the whole server, so a right to one namespace must not
+	// be enough, whichever namespace the request names.
+	if r, ok := req.(*generated.GetHealthRequest); ok && r.GetComponentType() == "warnings" {
+		return ""
+	}
 	rv := reflect.ValueOf(req)
 	if rv.Kind() == reflect.Ptr {
 		rv = rv.Elem()
