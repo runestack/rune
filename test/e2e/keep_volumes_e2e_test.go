@@ -19,7 +19,6 @@ import (
 func TestReleaseDelete_KeepVolumes(t *testing.T) {
 	harness.RequireDocker(t)
 	root := t.TempDir()
-	removeContainersOf(t, root)
 	ctx := harness.New(t, harness.WithRunefileExtra(fmt.Sprintf(
 		"[storage.drivers.local]\nlocalVolumeRoot = %q\nsnapshotRoot = %q\n", root, t.TempDir())))
 	source := strings.Replace(claimTemplate, "retain", "delete", 1)

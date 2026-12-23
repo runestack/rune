@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -203,4 +205,24 @@ func TestRenderPlanBlock_NamesWhoAnAdoptedResourceIsTakenFrom(t *testing.T) {
 	var out bytes.Buffer
 	renderPlanBlock(&out, "app", "default", 0, planWith(change))
 	require.Contains(t, out.String(), "configmap/shared from release prod/other")
+}
+
+func TestWriteDryRunJSON(t *testing.T) {
+	plan := &client.Plan{Applyable: true}
+	for name, refused := range map[string]error{"goes through": nil, "refused": errors.New("it would move")} {
+		t.Run(name, func(t *testing.T) {
+			var err error
+			printed := captureStdout(t, func() { err = writeDryRunJSON(buildCastJSON("app", "default", true, plan, nil), refused) })
+			if err != nil {
+				printed += err.Error() + "\n" // as Execute does
+			}
+			var out castJSONOutput
+			require.NoError(t, json.Unmarshal([]byte(printed), &out), printed)
+			require.Equal(t, refused == nil, err == nil)
+			require.Equal(t, refused == nil, out.Applyable)
+			if refused != nil {
+				require.Equal(t, refused.Error(), out.Refused)
+			}
+		})
+	}
 }

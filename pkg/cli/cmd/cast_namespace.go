@@ -91,21 +91,38 @@ func ownsOnlyIn(rel *types.Release, namespace string) bool {
 // refuseDuplicates returns an error if two resources are the same one. Only
 // one of them would be deployed, and if the release had both, the other deleted.
 func (r *renderedRelease) refuseDuplicates(overridden bool) error {
-	seen := map[string]bool{}
+	refs := make([]types.OwnerRef, 0, len(r.resources))
 	for _, res := range r.resources {
-		if res.Ref.Namespace == "" {
+		refs = append(refs, res.Ref)
+	}
+	twice := duplicates(refs)
+	if len(twice) == 0 {
+		return nil
+	}
+	return duplicateError(twice[0], overridden)
+}
+
+func duplicateError(ref types.OwnerRef, overridden bool) error {
+	msg := fmt.Sprintf("%s %s is there twice in namespace %s", ref.ResourceType, ref.Name, ref.Namespace)
+	if overridden {
+		msg += " after overriding"
+	}
+	return fmt.Errorf("%s, and only one of them would be deployed. Give them different names or namespaces", msg)
+}
+
+// duplicates returns the refs that are there more than once.
+func duplicates(refs []types.OwnerRef) []types.OwnerRef {
+	var twice []types.OwnerRef
+	count := map[string]int{}
+	for _, ref := range refs {
+		if ref.Namespace == "" {
 			continue // shared, and only referenced
 		}
-		if seen[res.Ref.Key()] {
-			msg := fmt.Sprintf("%s %s is there twice in namespace %s", res.Ref.ResourceType, res.Ref.Name, res.Ref.Namespace)
-			if overridden {
-				msg += " after overriding"
-			}
-			return fmt.Errorf("%s, and only one of them would be deployed. Give them different names or namespaces", msg)
+		if count[ref.Key()]++; count[ref.Key()] == 2 {
+			twice = append(twice, ref)
 		}
-		seen[res.Ref.Key()] = true
 	}
-	return nil
+	return twice
 }
 
 // unresolvedNamespaces returns an error for each resource in cf whose namespace
