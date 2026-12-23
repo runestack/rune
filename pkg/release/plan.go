@@ -112,9 +112,14 @@ func (p *Plan) endsKeep() []string {
 // Same reports whether both plans do the same things to the same revision. Times
 // are compared in seconds, which is what the API carries.
 func (p *Plan) Same(other *Plan) bool {
+	return p.sameChanges(other) && slices.Equal(p.endsKeep(), other.endsKeep())
+}
+
+// sameChanges is Same without EndsKeep, which older clients don't know.
+func (p *Plan) sameChanges(other *Plan) bool {
 	return p.Revision == other.Revision && p.CreatedAt.Unix() == other.CreatedAt.Unix() &&
 		slices.EqualFunc(p.Changes, other.Changes, func(a, b PlannedChange) bool {
-			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner && slices.Equal(a.EndsKeep, b.EndsKeep)
+			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner
 		})
 }
 
