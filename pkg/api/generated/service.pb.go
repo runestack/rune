@@ -2168,9 +2168,11 @@ type ServiceResponse struct {
 	// The service, if successful
 	Service *Service `protobuf:"bytes,1,opt,name=service,proto3" json:"service,omitempty"`
 	// Status message
-	Status        *Status `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Status *Status `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// ID of the scaling operation a scale request created, to pass to WatchScaling
+	ScalingOperationId string `protobuf:"bytes,3,opt,name=scaling_operation_id,json=scalingOperationId,proto3" json:"scaling_operation_id,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ServiceResponse) Reset() {
@@ -2215,6 +2217,13 @@ func (x *ServiceResponse) GetStatus() *Status {
 		return x.Status
 	}
 	return nil
+}
+
+func (x *ServiceResponse) GetScalingOperationId() string {
+	if x != nil {
+		return x.ScalingOperationId
+	}
+	return ""
 }
 
 // GetServiceRequest requests a specific service.
@@ -3577,7 +3586,10 @@ type WatchScalingRequest struct {
 	// Namespace of the service (optional, default: "default")
 	Namespace string `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	// Target scale to watch for (optional, if not specified, just watch current scaling operation)
-	TargetScale   int32 `protobuf:"varint,3,opt,name=target_scale,json=targetScale,proto3" json:"target_scale,omitempty"`
+	TargetScale int32 `protobuf:"varint,3,opt,name=target_scale,json=targetScale,proto3" json:"target_scale,omitempty"`
+	// Scaling operation to follow (optional). The watch ends with an error if a
+	// later request supersedes it or it fails.
+	OperationId   string `protobuf:"bytes,4,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3631,6 +3643,13 @@ func (x *WatchScalingRequest) GetTargetScale() int32 {
 		return x.TargetScale
 	}
 	return 0
+}
+
+func (x *WatchScalingRequest) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
 }
 
 // ScalingStatusResponse returns the current scaling status.
@@ -4064,10 +4083,11 @@ const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\x14CreateServiceRequest\x12+\n" +
 	"\aservice\x18\x01 \x01(\v2\x11.rune.api.ServiceR\aservice\x12%\n" +
 	"\x0edeployment_tag\x18\x02 \x01(\tR\rdeploymentTag\x12)\n" +
-	"\x10ensure_namespace\x18\x03 \x01(\bR\x0fensureNamespace\"h\n" +
+	"\x10ensure_namespace\x18\x03 \x01(\bR\x0fensureNamespace\"\x9a\x01\n" +
 	"\x0fServiceResponse\x12+\n" +
 	"\aservice\x18\x01 \x01(\v2\x11.rune.api.ServiceR\aservice\x12(\n" +
-	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"E\n" +
+	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x120\n" +
+	"\x14scaling_operation_id\x18\x03 \x01(\tR\x12scalingOperationId\"E\n" +
 	"\x11GetServiceRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"\x99\x03\n" +
@@ -4192,11 +4212,12 @@ const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"_\n" +
 	"\x16RestartServiceResponse\x12/\n" +
 	"\x13template_generation\x18\x01 \x01(\x03R\x12templateGeneration\x12\x14\n" +
-	"\x05scale\x18\x02 \x01(\x05R\x05scale\"y\n" +
+	"\x05scale\x18\x02 \x01(\x05R\x05scale\"\x9c\x01\n" +
 	"\x13WatchScalingRequest\x12!\n" +
 	"\fservice_name\x18\x01 \x01(\tR\vserviceName\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12!\n" +
-	"\ftarget_scale\x18\x03 \x01(\x05R\vtargetScale\"\xc3\x03\n" +
+	"\ftarget_scale\x18\x03 \x01(\x05R\vtargetScale\x12!\n" +
+	"\foperation_id\x18\x04 \x01(\tR\voperationId\"\xc3\x03\n" +
 	"\x15ScalingStatusResponse\x12#\n" +
 	"\rcurrent_scale\x18\x01 \x01(\x05R\fcurrentScale\x12!\n" +
 	"\ftarget_scale\x18\x02 \x01(\x05R\vtargetScale\x12+\n" +
