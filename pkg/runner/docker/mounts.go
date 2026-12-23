@@ -63,69 +63,47 @@ func (m *mountMaterializer) prepareSecretMounts(secretMounts []types.ResolvedSec
 	var mounts []mount.Mount
 
 	for _, secretMount := range secretMounts {
-		// Create a temporary directory for this mount
-		tempDir, err := os.MkdirTemp("", fmt.Sprintf("rune-secret-%s-", secretMount.Name))
-		if err != nil {
-			return nil, fmt.Errorf("failed to create temp directory for secret mount %s: %w", secretMount.Name, err)
-		}
-		// Adjust directory permissions to allow Docker Desktop to stat/bind mount
-		// Keep files themselves locked down (0600) while directory is world-executable for traversal
 		dirMode := m.secretDirMode
 		if dirMode == 0 {
 			dirMode = 0o755
 		}
-		_ = os.Chmod(tempDir, dirMode)
-
-		// Create files for each secret key
+		fileMode := m.secretFileMode
+		if fileMode == 0 {
+			fileMode = 0o444
+		}
+		// A 0700 outer dir keeps other local users out of the secret material;
+		// the inner dir carries dirMode (0755 default) so a container running as a
+		// different user can still traverse and read the files Docker bind-mounts.
+		outer, inner, err := newConfinedMountDir(fmt.Sprintf("rune-secret-%s-", secretMount.Name), dirMode)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create temp directory for secret mount %s: %w", secretMount.Name, err)
+		}
+		// Open the inner dir as a root so a projection key or path containing ".."
+		// (or a symlink) cannot write outside it. Stored services skip spec
+		// validation, so this is the backstop that actually contains the write.
+		root, err := os.OpenRoot(inner)
+		if err != nil {
+			os.RemoveAll(outer)
+			return nil, fmt.Errorf("failed to open secret mount dir: %w", err)
+		}
 		for key, value := range secretMount.Data {
-			// Determine the file path
-			var filePath string
-			if len(secretMount.Items) > 0 {
-				// Check if there's a specific path mapping for this key
-				for _, item := range secretMount.Items {
-					if item.Key == key {
-						filePath = filepath.Join(tempDir, item.Path)
-						break
-					}
-				}
-				// If no specific mapping, use the key name
-				if filePath == "" {
-					filePath = filepath.Join(tempDir, key)
-				}
-			} else {
-				// No specific mapping, use the key name
-				filePath = filepath.Join(tempDir, key)
-			}
-
-			// Ensure subdirectories exist if path contains directories
-			// Use 0755 so the container user (often not the host owner due to Docker Desktop FUSE) can traverse
-			parentMode := m.secretDirMode
-			if parentMode == 0 {
-				parentMode = 0o755
-			}
-			if err := os.MkdirAll(filepath.Dir(filePath), parentMode); err != nil {
-				os.RemoveAll(tempDir)
-				return nil, fmt.Errorf("failed to create directory for secret file %s: %w", filePath, err)
-			}
-			// Create the file with the secret value (decode base64 if applicable)
-			fileMode := m.secretFileMode
-			if fileMode == 0 {
-				fileMode = 0o444
-			}
+			rel := projectedRelPath(key, secretMount.Items)
 			data := []byte(value)
 			if decoded, ok := decodeIfBase64(value); ok {
 				data = decoded
 			}
-			if err := os.WriteFile(filePath, data, fileMode); err != nil {
-				os.RemoveAll(tempDir) // Clean up on error
-				return nil, fmt.Errorf("failed to write secret file %s: %w", filePath, err)
+			if err := writeConfinedMountFile(root, rel, data, fileMode, dirMode); err != nil {
+				root.Close()
+				os.RemoveAll(outer)
+				return nil, fmt.Errorf("secret mount %q: cannot project key %q to %q inside the mount: %w", secretMount.Name, key, rel, err)
 			}
 		}
+		root.Close()
 
 		// Create Docker mount
 		dockerMount := mount.Mount{
 			Type:        mount.TypeBind,
-			Source:      tempDir,
+			Source:      inner,
 			Target:      secretMount.MountPath,
 			ReadOnly:    true,
 			BindOptions: &mount.BindOptions{},
@@ -135,6 +113,64 @@ func (m *mountMaterializer) prepareSecretMounts(secretMounts []types.ResolvedSec
 	}
 
 	return mounts, nil
+}
+
+// newConfinedMountDir makes a per-mount directory whose contents no other local
+// user can reach: a 0700 outer dir (owned by runed) holding an inner "data" dir
+// at innerMode. Docker bind-mounts the inner dir, and a container running as a
+// different user can still traverse it, but a local user cannot enter the 0700
+// outer to reach it — secrets were previously left world-readable in /tmp.
+// Returns the outer (remove this to clean up) and the inner (bind this).
+func newConfinedMountDir(prefix string, innerMode os.FileMode) (outer, inner string, err error) {
+	outer, err = os.MkdirTemp("", prefix) // MkdirTemp creates 0700; do not widen it
+	if err != nil {
+		return "", "", err
+	}
+	inner = filepath.Join(outer, "data")
+	if err := os.Mkdir(inner, 0o700); err != nil {
+		os.RemoveAll(outer)
+		return "", "", err
+	}
+	if err := os.Chmod(inner, innerMode); err != nil {
+		os.RemoveAll(outer)
+		return "", "", err
+	}
+	return outer, inner, nil
+}
+
+// projectedRelPath returns the path (relative to the mount dir) a key projects
+// to: its items[].path when mapped and non-empty, otherwise the key itself.
+func projectedRelPath(key string, items []types.KeyToPath) string {
+	for _, it := range items {
+		if it.Key == key {
+			if it.Path != "" {
+				return it.Path
+			}
+			break
+		}
+	}
+	return key
+}
+
+// writeConfinedMountFile writes one projected file under root, creating parents
+// the same way. root refuses any path that leaves the mount directory (a ".."
+// segment or a symlink), so a crafted key/path — or a stored service that was
+// never validated — cannot make the runner write elsewhere.
+func writeConfinedMountFile(root *os.Root, rel string, data []byte, fileMode, dirMode os.FileMode) error {
+	// Drop a leading slash first: filepath.Join treated "/x" as relative to the
+	// mount dir on earlier releases, so keep that meaning (os.Root needs a
+	// relative path). A ".." that leaves the dir, or a value that is the dir
+	// itself, is still refused.
+	clean := filepath.Clean(strings.TrimLeft(rel, "/\\"))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%q is not inside the mount directory", rel)
+	}
+	if dir := filepath.Dir(clean); dir != "." {
+		if err := root.MkdirAll(dir, dirMode); err != nil {
+			return err
+		}
+	}
+	return root.WriteFile(clean, data, fileMode)
 }
 
 // decodeIfBase64 attempts to decode s as standard base64 if it looks like base64 content.
@@ -163,64 +199,40 @@ func (m *mountMaterializer) prepareConfigmapsMounts(configMounts []types.Resolve
 	var mounts []mount.Mount
 
 	for _, configMount := range configMounts {
-		// Create a temporary directory for this mount
-		tempDir, err := os.MkdirTemp("", fmt.Sprintf("rune-config-%s-", configMount.Name))
-		if err != nil {
-			return nil, fmt.Errorf("failed to create temp directory for config mount %s: %w", configMount.Name, err)
-		}
-		// Adjust directory permissions to allow Docker Desktop to stat/bind mount
 		dirMode := m.configDirMode
 		if dirMode == 0 {
 			dirMode = 0o755
 		}
-		_ = os.Chmod(tempDir, dirMode)
-
-		// Create files for each config key
+		fileMode := m.configFileMode
+		if fileMode == 0 {
+			fileMode = 0o644
+		}
+		// 0700 outer dir, dirMode inner — same containment as prepareSecretMounts.
+		outer, inner, err := newConfinedMountDir(fmt.Sprintf("rune-config-%s-", configMount.Name), dirMode)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create temp directory for config mount %s: %w", configMount.Name, err)
+		}
+		// Confine writes to the inner dir (see prepareSecretMounts): a key or path
+		// with ".." or a symlink cannot escape, stored services included.
+		root, err := os.OpenRoot(inner)
+		if err != nil {
+			os.RemoveAll(outer)
+			return nil, fmt.Errorf("failed to open config mount dir: %w", err)
+		}
 		for key, value := range configMount.Data {
-			// Determine the file path
-			var filePath string
-			if len(configMount.Items) > 0 {
-				// Check if there's a specific path mapping for this key
-				for _, item := range configMount.Items {
-					if item.Key == key {
-						filePath = filepath.Join(tempDir, item.Path)
-						break
-					}
-				}
-				// If no specific mapping, use the key name
-				if filePath == "" {
-					filePath = filepath.Join(tempDir, key)
-				}
-			} else {
-				// No specific mapping, use the key name
-				filePath = filepath.Join(tempDir, key)
-			}
-
-			// Ensure subdirectories exist if path contains directories
-			// Use 0755 so the container user can traverse
-			parentMode := m.configDirMode
-			if parentMode == 0 {
-				parentMode = 0o755
-			}
-			if err := os.MkdirAll(filepath.Dir(filePath), parentMode); err != nil {
-				os.RemoveAll(tempDir)
-				return nil, fmt.Errorf("failed to create directory for config file %s: %w", filePath, err)
-			}
-			// Create the file with the config value
-			fileMode := m.configFileMode
-			if fileMode == 0 {
-				fileMode = 0o644
-			}
-			if err := os.WriteFile(filePath, []byte(value), fileMode); err != nil {
-				os.RemoveAll(tempDir) // Clean up on error
-				return nil, fmt.Errorf("failed to write config file %s: %w", filePath, err)
+			rel := projectedRelPath(key, configMount.Items)
+			if err := writeConfinedMountFile(root, rel, []byte(value), fileMode, dirMode); err != nil {
+				root.Close()
+				os.RemoveAll(outer)
+				return nil, fmt.Errorf("config mount %q: cannot project key %q to %q inside the mount: %w", configMount.Name, key, rel, err)
 			}
 		}
+		root.Close()
 
 		// Create Docker mount
 		dockerMount := mount.Mount{
 			Type:        mount.TypeBind,
-			Source:      tempDir,
+			Source:      inner,
 			Target:      configMount.MountPath,
 			ReadOnly:    true,
 			BindOptions: &mount.BindOptions{},

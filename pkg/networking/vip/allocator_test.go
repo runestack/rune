@@ -3,6 +3,7 @@ package vip
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"sync"
@@ -199,7 +200,7 @@ func TestRelease_TwiceLeavesTheNextOwnerAlone(t *testing.T) {
 	second := make(chan error)
 	go func() { second <- a.Release("svc-1") }()
 	time.Sleep(50 * time.Millisecond)
-	if _, err := a.olog.Propose(ctx, &releaseOp{ServiceID: "svc-1"}); err != nil {
+	if err := a.propose(ctx, &releaseOp{ServiceID: "svc-1"}); err != nil {
 		t.Fatal(err)
 	}
 	delete(a.pending, "svc-1")
@@ -214,6 +215,127 @@ func TestRelease_TwiceLeavesTheNextOwnerAlone(t *testing.T) {
 	a.flushReady(time.Now().Add(2 * ReleaseCooldown))
 	if got, err := a.Allocate(ctx, "svc-3"); err == nil {
 		t.Fatalf("svc-3 was given %v, which svc-2 holds", got)
+	}
+}
+
+// failingLog can fail a commit after the applier has run, as a full disk does.
+type failingLog struct {
+	orderedlog.OrderedLog
+	fail bool
+	// saved makes a failing commit take effect all the same.
+	saved bool
+}
+
+var errDiskFull = errors.New("disk full")
+
+func (l *failingLog) Register(opType string, apply orderedlog.Applier, u orderedlog.OpUnmarshaler) error {
+	return l.OrderedLog.Register(opType, func(tx orderedlog.Txn, op orderedlog.Op) ([]orderedlog.Mutation, error) {
+		muts, err := apply(tx, op)
+		if err == nil && l.fail && !l.saved {
+			err = errDiskFull
+		}
+		return muts, err
+	}, u)
+}
+
+func (l *failingLog) Propose(ctx context.Context, op orderedlog.Op) (uint64, error) {
+	seq, err := l.OrderedLog.Propose(ctx, op)
+	if err == nil && l.fail {
+		err = errDiskFull
+	}
+	return seq, err
+}
+
+func newFailingAllocator(t *testing.T) (*Allocator, *failingLog) {
+	t.Helper()
+	olog := &failingLog{OrderedLog: newOlog(t)}
+	a, err := New(olog, Options{CIDR: "10.96.0.0/29", SkipRouteCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	if err := a.Bootstrap(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return a, olog
+}
+
+// An address from a commit that failed was never saved, so the next service
+// would be given it too.
+func TestAllocate_FailedCommit(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saved=%v", saved), func(t *testing.T) {
+			ctx := context.Background()
+			a, olog := newFailingAllocator(t)
+			olog.fail, olog.saved = true, saved
+			for range 2 {
+				if ip, err := a.Allocate(ctx, "svc-1"); !errors.Is(err, errDiskFull) {
+					t.Fatalf("Allocate with a full disk = %v, %v, want an error", ip, err)
+				}
+			}
+			olog.fail = false
+			first, err := a.Allocate(ctx, "svc-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := a.Allocate(ctx, "svc-2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.Equal(second) {
+				t.Fatalf("both services were given %v", first)
+			}
+		})
+	}
+}
+
+// A release that failed to commit leaves the service its VIP, and is retried.
+func TestRelease_FailedCommit(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saved=%v", saved), func(t *testing.T) {
+			a, olog := newFailingAllocator(t)
+			if _, err := a.Allocate(context.Background(), "svc-1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Release("svc-1"); err != nil {
+				t.Fatal(err)
+			}
+			olog.fail, olog.saved = true, saved
+			later := time.Now().Add(2 * ReleaseCooldown)
+			a.flushReady(later)
+			if cn, pending := a.Status(); cn.AllocatedVIPs["svc-1"] == "" || pending != 1 {
+				t.Errorf("after a failed release: %+v with %d pending, want svc-1 still waiting", cn, pending)
+			}
+			olog.fail = false
+			a.flushReady(later)
+			if cn, pending := a.Status(); cn.AllocatedVIPs["svc-1"] != "" || pending != 0 {
+				t.Errorf("after the retry: %+v with %d pending, want svc-1 released", cn, pending)
+			}
+		})
+	}
+}
+
+// Retrying a commit that had been saved after all changes nothing, and must
+// not bring back another op's failed commit.
+func TestFailedCommit_RetryAfterAnotherFailure(t *testing.T) {
+	ctx := context.Background()
+	a, olog := newFailingAllocator(t)
+	for _, op := range []orderedlog.Op{&allocateOp{ServiceID: "svc-1"}, &releaseOp{ServiceID: "svc-1"}} {
+		olog.fail, olog.saved = true, true
+		if err := a.propose(ctx, op); !errors.Is(err, errDiskFull) {
+			t.Fatal(err)
+		}
+		olog.saved = false
+		if _, err := a.Allocate(ctx, "svc-2"); !errors.Is(err, errDiskFull) {
+			t.Fatal(err)
+		}
+		olog.fail = false
+		if err := a.propose(ctx, op); err != nil {
+			t.Fatal(err)
+		}
+		if cn, _ := a.Status(); cn.AllocatedVIPs["svc-2"] != "" {
+			t.Errorf("after retrying %s: svc-2 has %s, which was never saved", op.OpType(), cn.AllocatedVIPs["svc-2"])
+		}
 	}
 }
 

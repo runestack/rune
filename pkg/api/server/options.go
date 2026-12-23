@@ -12,8 +12,10 @@ import (
 	"github.com/runestack/rune/pkg/orchestrator"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
+	"github.com/runestack/rune/pkg/storage/driver/local"
 	"github.com/runestack/rune/pkg/storage/driverparams"
 	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
 	"google.golang.org/grpc"
 )
 
@@ -51,6 +53,10 @@ type Options struct {
 	// runed to plug in WatchService (RUNE-028) without forcing the
 	// API server to depend on every networking-layer package.
 	ExtraGRPCRegistrars []func(grpc.ServiceRegistrar)
+
+	// Warnings are asked on every `rune status` for what the operator should
+	// act on.
+	Warnings []func() []types.Warning
 
 	// NetworkStatusProvider, if set, is wired into AdminService so
 	// the NetworkStatus RPC can report ClusterNetwork CIDR + VIP
@@ -242,6 +248,17 @@ func WithExtraGRPCRegistrar(reg func(grpc.ServiceRegistrar)) Option {
 	}
 }
 
+// WithWarnings adds a source of warnings for `rune status` and the dashboard.
+// It is called on every request, so it should report what is already known. See
+// types.Warning for what the texts must not contain.
+func WithWarnings(source func() []types.Warning) Option {
+	return func(opts *Options) {
+		if source != nil {
+			opts.Warnings = append(opts.Warnings, source)
+		}
+	}
+}
+
 // WithNetworkStatusProvider plugs the live VIP allocator into the
 // AdminService.NetworkStatus RPC.
 func WithNetworkStatusProvider(p service.NetworkStatusProvider) Option {
@@ -341,4 +358,11 @@ func WithSession(s SessionOptions) Option {
 	return func(opts *Options) {
 		opts.Session = s
 	}
+}
+
+// preservesLocalVolumes reports whether the local driver keeps the data of a
+// deleted volume whatever its reclaim policy. The setting exists for the whole
+// server and for the driver alone.
+func (o *Options) preservesLocalVolumes() bool {
+	return o.StoragePreserveOnDelete || local.PreservesOnDelete(o.StorageDriverConfigs[local.DriverNameLocal])
 }

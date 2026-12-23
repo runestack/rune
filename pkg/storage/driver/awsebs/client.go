@@ -31,7 +31,7 @@ type ec2Client interface {
 	createVolume(ctx context.Context, in createVolumeIn) (*ebsVolume, error)
 	createVolumeFromSnapshot(ctx context.Context, in createVolumeIn, snapshotID string) (*ebsVolume, error)
 	getVolume(ctx context.Context, id string) (*ebsVolume, error)
-	volumeByTag(ctx context.Context, key, value string) (*ebsVolume, error)
+	volumeByTags(ctx context.Context, filters map[string]string) (*ebsVolume, error)
 	deleteVolume(ctx context.Context, id string) error
 	attachVolume(ctx context.Context, volumeID, instanceID, device string) error
 	detachVolume(ctx context.Context, volumeID, instanceID string) error
@@ -47,6 +47,7 @@ type ebsVolume struct {
 	SizeGiB     int32
 	State       string // creating | available | in-use | deleting | ...
 	Attachments []ebsAttachment
+	Tags        map[string]string
 }
 
 // ebsAttachment is one volume->instance attachment.
@@ -100,6 +101,12 @@ func awsFromContext(ctx context.Context) (awsParams, error) {
 // errNotFound is returned for the various EC2 "...NotFound" API errors.
 // The driver translates it into driver.ErrNotFound / nil at the boundary.
 var errNotFound = errors.New("awsebs: aws resource not found")
+
+// errAmbiguousMatch wraps the refusal to adopt when more than one AWS volume
+// carries the same id+namespace tags. The driver recognizes it to add the
+// operator-facing recovery command, which needs the Rune volume's Name (the id
+// tag can be a UUID, not the name).
+var errAmbiguousMatch = errors.New("awsebs: ambiguous volume match")
 
 // isAWSNotFound reports whether err is one of the EC2 not-found API
 // error codes (volume / snapshot / instance).
@@ -187,6 +194,12 @@ func toEBSVolume(v ec2types.Volume) *ebsVolume {
 	if v.Size != nil {
 		out.SizeGiB = *v.Size
 	}
+	if len(v.Tags) > 0 {
+		out.Tags = make(map[string]string, len(v.Tags))
+		for _, t := range v.Tags {
+			out.Tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
+		}
+	}
 	for _, a := range v.Attachments {
 		out.Attachments = append(out.Attachments, ebsAttachment{
 			InstanceID: aws.ToString(a.InstanceId),
@@ -258,26 +271,70 @@ func (c *sdkClient) getVolume(ctx context.Context, id string) (*ebsVolume, error
 	return toEBSVolume(out.Volumes[0]), nil
 }
 
-func (c *sdkClient) volumeByTag(ctx context.Context, key, value string) (*ebsVolume, error) {
+func (c *sdkClient) volumeByTags(ctx context.Context, filters map[string]string) (*ebsVolume, error) {
 	cli, err := c.cli(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out, err := cli.DescribeVolumes(ctx, &ec2.DescribeVolumesInput{
-		Filters: []ec2types.Filter{{Name: aws.String("tag:" + key), Values: []string{value}}},
-	})
-	if err != nil {
-		return nil, err
+	f := make([]ec2types.Filter, 0, len(filters))
+	for k, v := range filters {
+		f = append(f, ec2types.Filter{Name: aws.String("tag:" + k), Values: []string{v}})
 	}
-	// Ignore volumes that are being deleted — a stale match should not
-	// block re-provisioning.
-	for i := range out.Volumes {
-		v := toEBSVolume(out.Volumes[i])
-		if v.State != "deleting" && v.State != "deleted" {
-			return v, nil
+	// Walk every page: a tag filter can match more than one volume, and we must
+	// see all of them to refuse an ambiguous match rather than silently pick one.
+	var matches []*ebsVolume
+	var token *string
+	for {
+		out, err := cli.DescribeVolumes(ctx, &ec2.DescribeVolumesInput{Filters: f, NextToken: token})
+		if err != nil {
+			return nil, err
+		}
+		for i := range out.Volumes {
+			v := toEBSVolume(out.Volumes[i])
+			// An EC2 tag filter treats * and ? in the value as wildcards, so a
+			// returned volume need not actually carry the literal tag we asked
+			// for. Re-check every requested tag by exact value.
+			if !tagsMatchExactly(v.Tags, filters) {
+				continue
+			}
+			// Skip a volume that is gone or failed — a stale match should not
+			// block re-provisioning.
+			switch v.State {
+			case "deleting", "deleted", "error":
+				continue
+			}
+			matches = append(matches, v)
+		}
+		if aws.ToString(out.NextToken) == "" {
+			break
+		}
+		token = out.NextToken
+	}
+	switch len(matches) {
+	case 0:
+		return nil, errNotFound
+	case 1:
+		return matches[0], nil
+	default:
+		ids := make([]string, len(matches))
+		for i, m := range matches {
+			ids[i] = m.ID
+		}
+		return nil, fmt.Errorf(
+			"%w: volume id %q in namespace %q matches %d AWS volumes (%s); refusing to adopt one at random",
+			errAmbiguousMatch, filters[tagRuneVolumeID], filters[tagRuneNS], len(matches), strings.Join(ids, ", "))
+	}
+}
+
+// tagsMatchExactly reports whether have contains every key in want with the
+// exact same value.
+func tagsMatchExactly(have, want map[string]string) bool {
+	for k, v := range want {
+		if have[k] != v {
+			return false
 		}
 	}
-	return nil, errNotFound
+	return true
 }
 
 func (c *sdkClient) deleteVolume(ctx context.Context, id string) error {

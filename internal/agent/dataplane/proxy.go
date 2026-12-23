@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +56,12 @@ type ProxyManager struct {
 	stopped   bool
 	listeners map[listenerKey]*listener
 	services  map[string]*types.Service // serviceID -> last-known spec
+	draining  sync.WaitGroup            // closed listeners whose connections are still open
+
+	cut    context.Context // parent of each listener's cut
+	cutAll context.CancelFunc
+
+	handoffs handoffs
 }
 
 func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges, fresh freshFn, eval policyEvalFn) *ProxyManager {
@@ -73,6 +80,7 @@ func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges
 		defer pm.mu.Unlock()
 		return max(pm.services[serviceID].DrainWindow(), minStandstill)
 	})
+	pm.cut, pm.cutAll = context.WithCancel(context.Background())
 	return pm
 }
 
@@ -106,18 +114,21 @@ func (pm *ProxyManager) Register(svc *types.Service) error {
 	if err != nil {
 		return err
 	}
+	before := pm.services[svc.ID]
 	pm.services[svc.ID] = svc
 
 	wantKeys := map[listenerKey]struct{}{}
 	for _, p := range svc.Ports {
-		// Skip ports the ingress owns on an edge node — a <vip>:80
-		// listener collides with the ingress 0.0.0.0:80 wildcard bind.
-		if PortReserved(pm.cfg.ReservedHostPorts, p.Port) {
-			pm.cfg.Logger.Debug("dataplane: skipping VIP listener on ingress-reserved port",
-				log.Str("service", svc.Name), log.Int("port", p.Port))
+		proto := normalizeProtocol(p.Protocol)
+		// In dev mode every service and the ingress share 127.0.0.1, so the
+		// ingress can't tell whose connection it received.
+		if pm.cfg.Mode == ModeDev && pm.ingressListens(proto, p.Port) {
+			if !hasPort(before, p.Port) {
+				pm.cfg.Logger.Warn("the ingress uses this port in dev mode, so the service can't be reached on it from other services; give it another port",
+					log.Str("namespace", svc.Namespace), log.Str("service", svc.Name), log.Int("port", p.Port))
+			}
 			continue
 		}
-		proto := normalizeProtocol(p.Protocol)
 		key := listenerKey{serviceID: svc.ID, port: p.Port, protocol: proto}
 		if _, repeated := wantKeys[key]; repeated {
 			continue // the first port with this number wins
@@ -135,35 +146,60 @@ func (pm *ProxyManager) Register(svc *types.Service) error {
 		pm.gauges.listenerOpened(svc.ID, proto)
 	}
 
-	// Tear down any listener for this service that no longer
-	// corresponds to a port in the spec.
-	for key, ln := range pm.listeners {
-		if key.serviceID != svc.ID {
-			continue
-		}
-		if _, ok := wantKeys[key]; ok {
-			continue
-		}
-		ln.shutdown(pm.cfg.DrainTimeout)
-		delete(pm.listeners, key)
-		pm.gauges.listenerClosed(svc.ID, key.protocol)
-	}
+	pm.drainLocked(pm.closeListenersLocked(svc.ID, wantKeys), nil)
 	return nil
 }
 
-// Unregister tears down all listeners for serviceID.
-func (pm *ProxyManager) Unregister(serviceID string) {
+// Unregister closes all listeners for serviceID and returns without waiting
+// for their connections. It calls drained once those have finished or run
+// out of time.
+func (pm *ProxyManager) Unregister(serviceID string, drained func()) {
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
+	closed := pm.closeListenersLocked(serviceID, nil)
+	pm.drainLocked(closed, drained)
+	delete(pm.services, serviceID)
+	pm.mu.Unlock()
+	if len(closed) == 0 {
+		drained()
+	}
+}
+
+// closeListenersLocked closes serviceID's listeners except those in keep,
+// and returns them.
+func (pm *ProxyManager) closeListenersLocked(serviceID string, keep map[listenerKey]struct{}) []*listener {
+	var closed []*listener
 	for key, ln := range pm.listeners {
 		if key.serviceID != serviceID {
 			continue
 		}
-		ln.shutdown(pm.cfg.DrainTimeout)
+		if _, ok := keep[key]; ok {
+			continue
+		}
+		ln.close()
+		closed = append(closed, ln)
 		delete(pm.listeners, key)
 		pm.gauges.listenerClosed(serviceID, key.protocol)
 	}
-	delete(pm.services, serviceID)
+	return closed
+}
+
+// drainLocked waits for closed listeners' connections in the background,
+// then calls drained. One goroutine applies every service's changes, so
+// waiting there would hold up other services' policy updates.
+func (pm *ProxyManager) drainLocked(closed []*listener, drained func()) {
+	if len(closed) == 0 {
+		return
+	}
+	pm.draining.Go(func() {
+		var conns sync.WaitGroup
+		for _, ln := range closed {
+			conns.Go(func() { ln.waitDrained(pm.cfg.DrainTimeout) })
+		}
+		conns.Wait()
+		if drained != nil {
+			drained()
+		}
+	})
 }
 
 // Shutdown closes all listeners, draining for at most ctx's deadline.
@@ -180,13 +216,15 @@ func (pm *ProxyManager) Shutdown(ctx context.Context) {
 			deadline = remaining
 		}
 	}
-	var wg sync.WaitGroup
+	deadline = max(deadline, 100*time.Millisecond)
 	for _, ln := range all {
-		ln := ln
-		wg.Add(1)
-		go func() { defer wg.Done(); ln.shutdown(deadline) }()
+		ln.close()
+		pm.draining.Go(func() { ln.waitDrained(deadline) })
 	}
-	wg.Wait()
+	// Drains already under way can have longer left. They end now too, or
+	// runed would exit with their VIPs still on the node.
+	defer time.AfterFunc(deadline, pm.cutAll).Stop()
+	pm.draining.Wait()
 }
 
 // Snapshot returns one entry per active listener for diagnostics.
@@ -235,6 +273,16 @@ func (pm *ProxyManager) bindIPFor(svc *types.Service) (net.IP, error) {
 	return ip, nil
 }
 
+// ingressListens reports whether the ingress listens on this port on every
+// address of the node. It only uses TCP.
+func (pm *ProxyManager) ingressListens(proto string, port int) bool {
+	return proto == "tcp" && PortReserved(pm.cfg.ReservedHostPorts, port)
+}
+
+func hasPort(svc *types.Service, port int) bool {
+	return svc != nil && slices.ContainsFunc(svc.Ports, func(p types.ServicePort) bool { return p.Port == port })
+}
+
 // openListener binds the socket and starts the accept goroutine.
 func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, proto string, bindIP net.IP) (*listener, error) {
 	addr := net.JoinHostPort(bindIP.String(), strconv.Itoa(p.Port))
@@ -259,7 +307,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		drain:       pm.cfg.DrainTimeout,
 		stop:        make(chan struct{}),
 	}
-	l.cut, l.cutOpen = context.WithCancel(context.Background())
+	l.cut, l.cutOpen = context.WithCancel(pm.cut)
 	l.dial.Store(dialSpecOf(svc, p))
 	if proto == "udp" {
 		pc, err := net.ListenPacket("udp", addr)
@@ -270,7 +318,13 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		l.wg.Add(1)
 		go l.serveUDP()
 	} else {
-		nl, err := net.Listen("tcp", addr)
+		var nl net.Listener
+		var err error
+		if pm.ingressListens(proto, p.Port) {
+			nl, err = pm.handoffs.listen(bindIP, p.Port)
+		} else {
+			nl, err = net.Listen("tcp", addr)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -339,6 +393,7 @@ type listener struct {
 	log         log.Logger
 	cache       *Cache
 	metrics     *Metrics
+	denied      deniedLog
 	fresh       freshFn
 	eval        policyEvalFn
 	withdrawals *withdrawals
@@ -364,9 +419,8 @@ type listener struct {
 
 func (l *listener) activeConns() int64 { return atomic.LoadInt64(&l.active) }
 
-// shutdown closes the listener, waits up to drain for its connections to
-// finish, and then closes the ones still open.
-func (l *listener) shutdown(drain time.Duration) {
+// close stops accepting connections. Those already open carry on.
+func (l *listener) close() {
 	l.stopOnce.Do(func() {
 		close(l.stop)
 		if l.tcp != nil {
@@ -376,14 +430,27 @@ func (l *listener) shutdown(drain time.Duration) {
 			_ = l.udp.Close()
 		}
 	})
-	if drain <= 0 {
-		drain = 100 * time.Millisecond
+}
+
+func (l *listener) closed() bool {
+	select {
+	case <-l.stop:
+		return true
+	default:
+		return false
 	}
+}
+
+// waitDrained waits up to timeout for a closed listener's connections to
+// finish, and then closes the ones still open.
+func (l *listener) waitDrained(timeout time.Duration) {
 	done := make(chan struct{})
 	go func() { l.wg.Wait(); close(done) }()
+	expired, cancel := context.WithTimeout(l.cut, timeout)
+	defer cancel()
 	select {
 	case <-done:
-	case <-time.After(drain):
+	case <-expired.Done():
 		l.log.Warn("listener drain timeout, closing the connections still open",
 			log.Str("addr", l.addr),
 			log.F("active", atomic.LoadInt64(&l.active)),
@@ -452,20 +519,11 @@ func (l *listener) handleTCP(client net.Conn) {
 	if l.eval != nil {
 		src := remoteIP(client.RemoteAddr())
 		res := l.eval(l.serviceID, src, remoteIP(client.LocalAddr()), l.servicePort, "tcp")
+		if l.closed() {
+			return // the policy may already have been dropped
+		}
 		if res.Decision == policy.DecisionDeny {
-			deniedBy := l.deniedBy(res)
-			l.metrics.incTotal(l.service, "tcp", "policy_denied")
-			l.metrics.incPolicyDrop(l.service, deniedBy, string(res.Direction), string(res.Reason))
-			l.log.Warn("connection dropped by network policy",
-				log.Str("service_id", l.serviceID),
-				log.Str("namespace", l.service.Namespace),
-				log.Str("direction", string(res.Direction)),
-				log.Str("denied_by", deniedBy),
-				log.Str("src", src.String()),
-				log.Int("port", l.servicePort),
-				log.Str("protocol", "tcp"),
-				log.Str("reason", string(res.Reason)),
-			)
+			l.recordDenied(res, src, "tcp")
 			return
 		}
 		if res.Decision == policy.DecisionAllow {
@@ -563,23 +621,11 @@ func (l *listener) handleUDP(payload []byte, from net.Addr) {
 			dst = remoteIP(l.udp.LocalAddr())
 		}
 		res := l.eval(l.serviceID, src, dst, l.servicePort, "udp")
+		if l.closed() {
+			return // the policy may already have been dropped
+		}
 		if res.Decision == policy.DecisionDeny {
-			deniedBy := l.deniedBy(res)
-			l.metrics.incTotal(l.service, "udp", "policy_denied")
-			l.metrics.incPolicyDrop(l.service, deniedBy, string(res.Direction), string(res.Reason))
-			// Debug, not Warn: a denied UDP flow re-sends, and one
-			// warn per datagram lets a workload fill the disk.
-			// rune_policy_drops_total is the durable signal.
-			l.log.Debug("datagram dropped by network policy",
-				log.Str("service_id", l.serviceID),
-				log.Str("namespace", l.service.Namespace),
-				log.Str("direction", string(res.Direction)),
-				log.Str("denied_by", deniedBy),
-				log.Str("src", src.String()),
-				log.Int("port", l.servicePort),
-				log.Str("protocol", "udp"),
-				log.Str("reason", string(res.Reason)),
-			)
+			l.recordDenied(res, src, "udp")
 			return
 		}
 		if res.Decision == policy.DecisionAllow {

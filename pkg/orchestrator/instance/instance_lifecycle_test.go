@@ -198,17 +198,7 @@ func TestRestartInstance(t *testing.T) {
 		// Call the method
 		err = controller.RestartInstance(context.Background(), instance, RestartReasonManual)
 
-		// Verify: new tombstone+replace semantics. The original instance
-		// is stopped (preserved), then a NEW replacement instance with the
-		// same logical Name (but fresh UUID) is Create+Start'd.
-		assert.NoError(t, err)
-		assert.Contains(t, testRunner.StoppedInstances, instance.ID, "Original instance should have been stopped")
-		require.NotEmpty(t, testRunner.CreatedInstances, "A replacement instance should have been created")
-		assert.Equal(t, instance.Name, testRunner.CreatedInstances[len(testRunner.CreatedInstances)-1].Name,
-			"Replacement should share the original's logical Name")
-		assert.NotEqual(t, instance.ID, testRunner.CreatedInstances[len(testRunner.CreatedInstances)-1].ID,
-			"Replacement should have a brand-new UUID")
-		require.NotEmpty(t, testRunner.StartedInstances, "Replacement should have been started")
+		assertStoppedForRestart(t, err, testStore, testRunner, instance.ID)
 	})
 
 	// Test with OnFailure restart policy
@@ -249,17 +239,8 @@ func TestRestartInstance(t *testing.T) {
 		assert.Empty(t, testRunner.StartedInstances, "Instance should not have been started with update reason")
 
 		// Now call with failure reason - should restart.
-		// New semantics: the original is tombstoned (Failed). Subsequent
-		// RestartInstance calls against the same pointer no-op because
-		// the store-loaded record reports Status=Failed (terminal state
-		// short-circuit). The first failure call is the only one that
-		// triggers Create/Start; re-build a fresh "live" instance to
-		// re-exercise the path with different reasons.
 		err = controller.RestartInstance(context.Background(), instance, RestartReasonFailure)
-		assert.NoError(t, err)
-		assert.Contains(t, testRunner.StoppedInstances, instance.ID, "Original should have been stopped")
-		require.NotEmpty(t, testRunner.CreatedInstances, "Replacement should have been created")
-		assert.Equal(t, instance.Name, testRunner.CreatedInstances[len(testRunner.CreatedInstances)-1].Name)
+		assertStoppedForRestart(t, err, testStore, testRunner, instance.ID)
 	})
 
 	// Test with Never restart policy
@@ -316,13 +297,23 @@ func TestRestartInstance(t *testing.T) {
 		testRunnerMgr.SetProcessRunner(testRunner)
 
 		// Call with manual restart - should restart even with Never policy.
-		// New semantics: original tombstoned, fresh replacement created.
 		err = controller.RestartInstance(context.Background(), instance, RestartReasonManual)
-		assert.NoError(t, err)
-		assert.Contains(t, testRunner.StoppedInstances, instance.ID, "Original should have been stopped (manual override)")
-		require.NotEmpty(t, testRunner.CreatedInstances, "Replacement should have been created (manual override)")
-		assert.Equal(t, instance.Name, testRunner.CreatedInstances[len(testRunner.CreatedInstances)-1].Name)
+		assertStoppedForRestart(t, err, testStore, testRunner, instance.ID)
 	})
+}
+
+// assertStoppedForRestart checks that the instance was stopped, and kept for
+// its logs. The replacement is the reconciler's to create.
+func assertStoppedForRestart(t *testing.T, err error, st *store.TestStore, tr *runner.TestRunner, id string) {
+	t.Helper()
+	require.NoError(t, err)
+	assert.Contains(t, tr.StoppedInstances, id)
+	assert.Empty(t, tr.RemovedInstances)
+	assert.Empty(t, tr.CreatedInstances)
+	stored, err := st.GetInstanceByID(context.Background(), "default", id)
+	require.NoError(t, err)
+	assert.Equal(t, types.InstanceStatusFailed, stored.Status)
+	assert.NotNil(t, stored.FailedAt)
 }
 
 // TestUpdateInstance tests the UpdateInstance method
@@ -542,13 +533,8 @@ func TestRetryCreateInstance_ResetsTransientStateAndPreservesAttempts(t *testing
 	assert.NotEqual(t, "old error", got.StatusMessage, "StatusMessage refreshed to the new failure")
 }
 
-// TestRestartInstance_StuckInCreateReusesSameRecord asserts the
-// operator-action path: `rune restart <service>` on a Stalled (or
-// Failed-with-backoff) stuck-in-create record clears CreateAttempts
-// and re-runs the create pipeline against the SAME UUID, instead of
-// the tombstone+replace dance used for Running instances. Operators
-// following an instance ID don't have to chase a moving identifier
-// just because they restarted a stuck slot.
+// An operator's restart of an instance that never got a container gives the
+// same record a fresh retry budget, so that its ID stays valid.
 func TestRestartInstance_StuckInCreateReusesSameRecord(t *testing.T) {
 	ctx, testStore, _, controller := setupTestController(t)
 	service := instanceControllerCreateTestService(ctx, t, testStore, "test-service", types.RestartPolicyAlways)
@@ -575,10 +561,9 @@ func TestRestartInstance_StuckInCreateReusesSameRecord(t *testing.T) {
 	require.Len(t, stored, 1, "manual restart on stuck-in-create must NOT spawn a new UUID")
 	got := stored[0]
 	assert.Equal(t, "stalled-id", got.ID, "same UUID preserved across operator restart")
-	// CreateAttempts was reset to 0 before the retry, then the (successful)
-	// retry zeroes it again at the Running transition. Either way, must be 0.
-	assert.Equal(t, 0, got.CreateAttempts, "operator restart resets attempt counter")
-	assert.Equal(t, types.InstanceStatusRunning, got.Status, "successful retry promotes to Running")
+	assert.Zero(t, got.CreateAttempts)
+	assert.Nil(t, got.NextCreateAttemptAt, "due now")
+	assert.Equal(t, types.InstanceStatusFailed, got.Status, "the reconciler retries it")
 }
 
 // TestCreateInstance_WithReadinessProbe_StaysStartingUntilProbePasses

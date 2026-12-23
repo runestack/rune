@@ -67,6 +67,12 @@ export function Overview({ go, openSvc }: { go: (r: string, arg?: Service) => vo
         }
       />
 
+      {data.warnings.map((w, i) => (
+        <Card key={`${w.code}-${i}`} style={{ marginBottom: 16, padding: 14 }}>
+          <div role="alert" style={{ display: "flex", gap: 8, alignItems: "center" }}><Icon name="alert" size={14} /><div><b>{w.message}</b>{w.action && <div>{w.action}</div>}</div></div>
+        </Card>
+      ))}
+
       {/* cluster summary — Legend-style KPI row */}
       <Card style={{ marginBottom: 16 }}>
         <CardHead actions={<>{scopeNs !== "all" && <Tag>scope · {scopeNs}</Tag>}<Tag>{data.cluster.uptime === "—" ? "live" : `up ${data.cluster.uptime}`}</Tag></>}>Cluster summary</CardHead>

@@ -189,7 +189,10 @@ reverse dependency order, then keeps a soft 'uninstalled' tombstone record by
 default (Decision D4) so the release stays visible in 'release list --all' and
 can be reinstalled or rolled back.
 
-  --keep-volumes  retain volume data instead of reclaiming it
+  --keep-volumes  keep the release's volumes. Refuses if its services made
+                  volumes that would be destroyed, or if the release is
+                  deleted already. If a delete was interrupted, repeat it
+                  with this flag
   --purge         remove the release record entirely (forget it)
 
 Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
@@ -221,7 +224,7 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
-	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Retain volume data instead of reclaiming it")
+	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Keep the release's volumes, or refuse if that isn't possible")
 	cmd.Flags().BoolVar(&purge, "purge", false, "Remove the release record entirely")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm destructive operation")
 	return cmd
@@ -232,7 +235,7 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 func newReleaseRollbackCmd() *cobra.Command {
 	var ns string
 	var revision int
-	var yes, dryRun bool
+	var yes, dryRun, move bool
 	cmd := &cobra.Command{
 		Use:   "rollback <name>",
 		Short: "Cast an earlier revision of a release again",
@@ -254,7 +257,7 @@ It shows the plan, and asks first if that would prune anything. With --dry-run i
 stops there.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := &castOptions{yes: yes, dryRun: dryRun}
+			opts := &castOptions{yes: yes, dryRun: dryRun, move: move}
 			opts.namespace = ns
 			// Matches the cast default; must outlast the update stall
 			// deadline or a rollback's own rolling update is cut short.
@@ -266,6 +269,7 @@ stops there.`,
 	cmd.Flags().IntVar(&revision, "to", 0, "Revision to roll back to (default: the last one deployed before the current one)")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Skip the confirmation prompt for plans that prune")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show what would be rolled back, without doing it")
+	cmd.Flags().BoolVar(&move, "move", false, "Let resources move to another namespace: the old ones are deleted, and their data isn't moved")
 	return cmd
 }
 

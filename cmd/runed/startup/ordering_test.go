@@ -15,6 +15,7 @@ import (
 	"github.com/runestack/rune/internal/agent"
 	dnssub "github.com/runestack/rune/internal/agent/dns"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/networking/vip"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/orderedlog"
 	"github.com/runestack/rune/pkg/types"
@@ -39,7 +40,15 @@ func testBoot(t *testing.T, role, acmeDirectory string) (*boot, *controlPlane) {
 		ctx: t.Context(), logger: logger, identity: agent.Identity{NodeID: "node-a"},
 		flags: &Flags{DevMode: true, DataDir: t.TempDir(), GPUProvider: "none", NodeRole: role, ACMEDirectory: acmeDirectory},
 	}
-	cp := &controlPlane{store: bs, olog: olog}
+	alloc, err := vip.New(olog, vip.Options{CIDR: "10.96.0.0/16", SkipRouteCheck: true, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := alloc.Bootstrap(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = alloc.Close() })
+	cp := &controlPlane{store: bs, olog: olog, vip: alloc}
 	candidates := dnsBindCandidates
 	dnsBindCandidates = func(bool, log.Logger) []string { return []string{"127.0.0.1:0"} }
 	t.Cleanup(func() { dnsBindCandidates = candidates })

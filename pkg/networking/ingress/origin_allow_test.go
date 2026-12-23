@@ -37,6 +37,13 @@ func TestRoute_PeerAllowed(t *testing.T) {
 	if r.PeerAllowed(nil) {
 		t.Error("nil peer must be denied when an allowlist is set")
 	}
+
+	// DenyAll (a configured allowlist that parsed to nothing) denies every peer,
+	// including one that an empty allowlist would otherwise allow.
+	deny := Route{DenyAll: true}
+	if deny.PeerAllowed(net.ParseIP("8.8.8.8")) {
+		t.Error("DenyAll must refuse every peer")
+	}
 }
 
 func TestPeerIP(t *testing.T) {
@@ -61,41 +68,45 @@ func TestPeerIP(t *testing.T) {
 }
 
 func TestMTLSGate(t *testing.T) {
-	noMTLS := Route{}
-	mtls := Route{RequireClientCert: true}
-
 	cases := []struct {
 		name     string
-		rt       Route
-		scheme   string
+		required bool // a cert is required for this route/host
 		hasPool  bool
+		scheme   string
 		sniMatch bool
 		verified bool
 		wantOK   bool
 		wantCode int
 	}{
-		// Routes without clientCert always proceed.
-		{"no-mtls http", noMTLS, "http", false, false, false, true, 0},
-		{"no-mtls https", noMTLS, "https", false, false, false, true, 0},
-		// mTLS-required: plaintext is never allowed (no client cert possible).
-		{"mtls http refused", mtls, "http", true, false, false, false, 403},
-		// mTLS-required on https but CA pool not loaded → fail closed.
-		{"mtls https no pool", mtls, "https", false, false, false, false, 503},
-		// Pool present but no verified client cert. The SNI/Host relation
-		// decides the status: a mismatch means the client used the wrong
-		// connection (421, retryable); a match means it simply failed to
-		// present a valid cert (403).
-		{"mtls https pool, unverified, sni mismatch", mtls, "https", true, false, false, false, 421},
-		{"mtls https pool, unverified, sni match", mtls, "https", true, true, false, false, 403},
-		// Verified client cert → proceed, regardless of whether SNI matched
-		// the Host (verification is against the Host's pool either way).
-		{"mtls https verified", mtls, "https", true, true, true, true, 0},
-		{"mtls https verified cross-sni", mtls, "https", true, false, true, true, 0},
+		// No certificate required → always proceed, no verification.
+		{"not required http", false, false, "http", false, false, true, 0},
+		{"not required https", false, false, "https", false, false, true, 0},
+		// Required: plaintext is never allowed (no client cert possible).
+		{"required http refused", true, true, "http", false, false, false, 403},
+		// Required on https but no pool loaded → fail closed.
+		{"required https no pool", true, false, "https", false, false, false, 503},
+		// Pool present, SNI matches the Host: verified → serve, else 403.
+		{"required sni match verified", true, true, "https", true, true, true, 0},
+		{"required sni match unverified", true, true, "https", true, false, false, 403},
+		// A valid cert is served whatever SNI was used (fixed-SNI proxy): verify
+		// runs before the SNI check, so a verified cert on a mismatched SNI is 200.
+		{"required sni mismatch verified", true, true, "https", false, true, true, 0},
+		// No valid cert AND the SNI did not match the Host → retryable 421.
+		{"required sni mismatch unverified", true, true, "https", false, false, false, 421},
 	}
 	for _, c := range cases {
-		code, ok := mtlsGate(c.rt, c.scheme, c.hasPool, c.sniMatch, c.verified)
+		called := false
+		verify := func() bool { called = true; return c.verified }
+		target := verifyTarget{required: c.required, hasPool: c.hasPool}
+		code, ok := mtlsGate(c.scheme, target, c.sniMatch, verify)
 		if ok != c.wantOK || code != c.wantCode {
 			t.Errorf("%s: mtlsGate = (%d, %v), want (%d, %v)", c.name, code, ok, c.wantCode, c.wantOK)
+		}
+		// Verification runs whenever a cert is required on https with a pool —
+		// regardless of SNI (so a valid cert on any SNI is honored).
+		wantCalled := c.required && c.scheme == "https" && c.hasPool
+		if called != wantCalled {
+			t.Errorf("%s: verify called = %v, want %v", c.name, called, wantCalled)
 		}
 	}
 }

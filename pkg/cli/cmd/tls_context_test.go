@@ -115,10 +115,11 @@ contexts:
 		t.Errorf("prod's pin reused for a different server: %q", o.TLSPinSHA256)
 	}
 
-	// Different host, no scheme → plaintext, no pin.
+	// Different host, no scheme → TLS stays on (a pinned context asks for TLS),
+	// but prod's pin must not travel to it.
 	o = buildClientOptions("otherhost:7863")
-	if o.UseTLS || o.TLSPinSHA256 != "" {
-		t.Errorf("override to another host should be plain + unpinned: tls=%v pin=%q", o.UseTLS, o.TLSPinSHA256)
+	if !o.UseTLS || o.TLSPinSHA256 != "" {
+		t.Errorf("override to another host should be TLS + unpinned: tls=%v pin=%q", o.UseTLS, o.TLSPinSHA256)
 	}
 
 	// Same host as the context → the context's tls + pin apply.
@@ -286,13 +287,13 @@ func TestTLSDecision(t *testing.T) {
 	}{
 		{"same server inherits tls+pin", "prodhost:7863", true, pin, caFile},
 		{"same server, case/port normalized", "PRODHOST", true, pin, caFile},
-		{"different host drops tls+pin", "otherhost:7863", false, "", ""},
+		{"different host keeps tls, drops pin", "otherhost:7863", true, "", ""},
 		{"grpcs on different host: tls, no pin", "grpcs://otherhost:7863", true, "", ""},
 		{"grpcs on same host keeps pin", "grpcs://prodhost:7863", true, pin, caFile},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotTLS, gotPin, gotCA := tlsDecision(tc.target, ctxServer, true, pin, caFile)
+			gotTLS, gotPin, gotCA := tlsDecision(tc.target, ctxServer, true, pin, caFile, true)
 			if gotTLS != tc.wantTLS || gotPin != tc.wantPin || gotCA != tc.wantCAFile {
 				t.Errorf("tlsDecision(%q) = (%v,%q,%q), want (%v,%q,%q)",
 					tc.target, gotTLS, gotPin, gotCA, tc.wantTLS, tc.wantPin, tc.wantCAFile)
@@ -473,16 +474,17 @@ contexts:
 // A pin or CA file set on the context's own server implies TLS, even with
 // tls unset — otherwise the client would dial plaintext and ignore the pin.
 func TestPinImpliesTLS(t *testing.T) {
-	if useTLS, pin, _ := tlsDecision("h:7863", "h:7863", false, "sha256:abcd", ""); !useTLS || pin != "sha256:abcd" {
+	if useTLS, pin, _ := tlsDecision("h:7863", "h:7863", false, "sha256:abcd", "", true); !useTLS || pin != "sha256:abcd" {
 		t.Errorf("caFingerprint without tls: useTLS=%v pin=%q, want true + pin carried", useTLS, pin)
 	}
-	if useTLS, _, caFile := tlsDecision("h:7863", "h:7863", false, "", "/ca.pem"); !useTLS || caFile != "/ca.pem" {
+	if useTLS, _, caFile := tlsDecision("h:7863", "h:7863", false, "", "/ca.pem", true); !useTLS || caFile != "/ca.pem" {
 		t.Errorf("caFile without tls: useTLS=%v caFile=%q, want true + caFile carried", useTLS, caFile)
 	}
-	// The implication is scoped to the context's own server: an override to a
-	// different host neither inherits the pin nor turns on TLS.
-	if useTLS, pin, _ := tlsDecision("other:7863", "h:7863", false, "sha256:abcd", ""); useTLS || pin != "" {
-		t.Errorf("pin leaked to a different host: useTLS=%v pin=%q", useTLS, pin)
+	// The pin is scoped to the context's own server: an override to a different
+	// host does not inherit it. TLS stays on, though — a pinned context asks for
+	// TLS, so the override must not drop to plaintext.
+	if useTLS, pin, _ := tlsDecision("other:7863", "h:7863", false, "sha256:abcd", "", true); !useTLS || pin != "" {
+		t.Errorf("pin/TLS scope wrong on a different host: useTLS=%v pin=%q, want TLS on + no pin", useTLS, pin)
 	}
 }
 
@@ -628,7 +630,7 @@ contexts:
 // A stored grpcs:// server means TLS even with tls unset, so an --api-server
 // override to the same host (no scheme) must not downgrade to plaintext.
 func TestTLSDecisionLegacyGrpcsCtxServer(t *testing.T) {
-	useTLS, _, _ := tlsDecision("h:7863", "grpcs://h:7863", false, "", "")
+	useTLS, _, _ := tlsDecision("h:7863", "grpcs://h:7863", false, "", "", true)
 	if !useTLS {
 		t.Error("override to a legacy grpcs:// context's own host dialed plaintext")
 	}

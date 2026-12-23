@@ -418,7 +418,8 @@ func (x *NodeResources) GetMemUsedBytes() int64 {
 // GetHealthRequest requests health information.
 type GetHealthRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Component type to check (e.g., "service", "instance", "node", "api-server")
+	// Component type to check (e.g., "service", "instance", "node", "api-server").
+	// "warnings" fills only warnings in the response.
 	ComponentType string `protobuf:"bytes,1,opt,name=component_type,json=componentType,proto3" json:"component_type,omitempty"`
 	// Component name to check (optional)
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
@@ -494,7 +495,10 @@ type GetHealthResponse struct {
 	// Health information of the requested components
 	Components []*ComponentHealth `protobuf:"bytes,1,rep,name=components,proto3" json:"components,omitempty"`
 	// Status message
-	Status        *Status `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	Status *Status `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// What the operator should act on; empty if all is well. Only for the
+	// component type "warnings".
+	Warnings      []*HealthWarning `protobuf:"bytes,3,rep,name=warnings,proto3" json:"warnings,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -543,6 +547,86 @@ func (x *GetHealthResponse) GetStatus() *Status {
 	return nil
 }
 
+func (x *GetHealthResponse) GetWarnings() []*HealthWarning {
+	if x != nil {
+		return x.Warnings
+	}
+	return nil
+}
+
+// HealthWarning is shown to people as it is: the message, then the action.
+type HealthWarning struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Short and stable, for scripts (e.g., "disk-full")
+	Code string `protobuf:"bytes,1,opt,name=code,proto3" json:"code,omitempty"`
+	// DEGRADED, or UNHEALTHY if something no longer works
+	Status HealthStatus `protobuf:"varint,2,opt,name=status,proto3,enum=rune.api.HealthStatus" json:"status,omitempty"`
+	// What is wrong
+	Message string `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
+	// What to do about it
+	Action        string `protobuf:"bytes,4,opt,name=action,proto3" json:"action,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HealthWarning) Reset() {
+	*x = HealthWarning{}
+	mi := &file_pkg_api_proto_health_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthWarning) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthWarning) ProtoMessage() {}
+
+func (x *HealthWarning) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_api_proto_health_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthWarning.ProtoReflect.Descriptor instead.
+func (*HealthWarning) Descriptor() ([]byte, []int) {
+	return file_pkg_api_proto_health_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *HealthWarning) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *HealthWarning) GetStatus() HealthStatus {
+	if x != nil {
+		return x.Status
+	}
+	return HealthStatus_HEALTH_STATUS_UNSPECIFIED
+}
+
+func (x *HealthWarning) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *HealthWarning) GetAction() string {
+	if x != nil {
+		return x.Action
+	}
+	return ""
+}
+
 // GetServerVersionRequest requests server build/version information.
 type GetServerVersionRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -552,7 +636,7 @@ type GetServerVersionRequest struct {
 
 func (x *GetServerVersionRequest) Reset() {
 	*x = GetServerVersionRequest{}
-	mi := &file_pkg_api_proto_health_proto_msgTypes[5]
+	mi := &file_pkg_api_proto_health_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -564,7 +648,7 @@ func (x *GetServerVersionRequest) String() string {
 func (*GetServerVersionRequest) ProtoMessage() {}
 
 func (x *GetServerVersionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_health_proto_msgTypes[5]
+	mi := &file_pkg_api_proto_health_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -577,7 +661,7 @@ func (x *GetServerVersionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetServerVersionRequest.ProtoReflect.Descriptor instead.
 func (*GetServerVersionRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_health_proto_rawDescGZIP(), []int{5}
+	return file_pkg_api_proto_health_proto_rawDescGZIP(), []int{6}
 }
 
 // GetServerVersionResponse returns server build/version information.
@@ -601,7 +685,7 @@ type GetServerVersionResponse struct {
 
 func (x *GetServerVersionResponse) Reset() {
 	*x = GetServerVersionResponse{}
-	mi := &file_pkg_api_proto_health_proto_msgTypes[6]
+	mi := &file_pkg_api_proto_health_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -613,7 +697,7 @@ func (x *GetServerVersionResponse) String() string {
 func (*GetServerVersionResponse) ProtoMessage() {}
 
 func (x *GetServerVersionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_health_proto_msgTypes[6]
+	mi := &file_pkg_api_proto_health_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -626,7 +710,7 @@ func (x *GetServerVersionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetServerVersionResponse.ProtoReflect.Descriptor instead.
 func (*GetServerVersionResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_health_proto_rawDescGZIP(), []int{6}
+	return file_pkg_api_proto_health_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *GetServerVersionResponse) GetVersion() string {
@@ -702,12 +786,18 @@ const file_pkg_api_proto_health_proto_rawDesc = "" +
 	"\x0ecomponent_type\x18\x01 \x01(\tR\rcomponentType\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x03 \x01(\tR\tnamespace\x12%\n" +
-	"\x0einclude_checks\x18\x04 \x01(\bR\rincludeChecks\"x\n" +
+	"\x0einclude_checks\x18\x04 \x01(\bR\rincludeChecks\"\xad\x01\n" +
 	"\x11GetHealthResponse\x129\n" +
 	"\n" +
 	"components\x18\x01 \x03(\v2\x19.rune.api.ComponentHealthR\n" +
 	"components\x12(\n" +
-	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"\x19\n" +
+	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x123\n" +
+	"\bwarnings\x18\x03 \x03(\v2\x17.rune.api.HealthWarningR\bwarnings\"\x85\x01\n" +
+	"\rHealthWarning\x12\x12\n" +
+	"\x04code\x18\x01 \x01(\tR\x04code\x12.\n" +
+	"\x06status\x18\x02 \x01(\x0e2\x16.rune.api.HealthStatusR\x06status\x12\x18\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\x12\x16\n" +
+	"\x06action\x18\x04 \x01(\tR\x06action\"\x19\n" +
 	"\x17GetServerVersionRequest\"\xae\x01\n" +
 	"\x18GetServerVersionResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x16\n" +
@@ -746,7 +836,7 @@ func file_pkg_api_proto_health_proto_rawDescGZIP() []byte {
 }
 
 var file_pkg_api_proto_health_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_pkg_api_proto_health_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_pkg_api_proto_health_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_pkg_api_proto_health_proto_goTypes = []any{
 	(HealthStatus)(0),                // 0: rune.api.HealthStatus
 	(HealthCheckType)(0),             // 1: rune.api.HealthCheckType
@@ -755,27 +845,30 @@ var file_pkg_api_proto_health_proto_goTypes = []any{
 	(*NodeResources)(nil),            // 4: rune.api.NodeResources
 	(*GetHealthRequest)(nil),         // 5: rune.api.GetHealthRequest
 	(*GetHealthResponse)(nil),        // 6: rune.api.GetHealthResponse
-	(*GetServerVersionRequest)(nil),  // 7: rune.api.GetServerVersionRequest
-	(*GetServerVersionResponse)(nil), // 8: rune.api.GetServerVersionResponse
-	(*Status)(nil),                   // 9: rune.api.Status
+	(*HealthWarning)(nil),            // 7: rune.api.HealthWarning
+	(*GetServerVersionRequest)(nil),  // 8: rune.api.GetServerVersionRequest
+	(*GetServerVersionResponse)(nil), // 9: rune.api.GetServerVersionResponse
+	(*Status)(nil),                   // 10: rune.api.Status
 }
 var file_pkg_api_proto_health_proto_depIdxs = []int32{
-	1, // 0: rune.api.HealthCheckResult.type:type_name -> rune.api.HealthCheckType
-	0, // 1: rune.api.HealthCheckResult.status:type_name -> rune.api.HealthStatus
-	0, // 2: rune.api.ComponentHealth.status:type_name -> rune.api.HealthStatus
-	2, // 3: rune.api.ComponentHealth.check_results:type_name -> rune.api.HealthCheckResult
-	4, // 4: rune.api.ComponentHealth.resources:type_name -> rune.api.NodeResources
-	3, // 5: rune.api.GetHealthResponse.components:type_name -> rune.api.ComponentHealth
-	9, // 6: rune.api.GetHealthResponse.status:type_name -> rune.api.Status
-	5, // 7: rune.api.HealthService.GetHealth:input_type -> rune.api.GetHealthRequest
-	7, // 8: rune.api.HealthService.GetServerVersion:input_type -> rune.api.GetServerVersionRequest
-	6, // 9: rune.api.HealthService.GetHealth:output_type -> rune.api.GetHealthResponse
-	8, // 10: rune.api.HealthService.GetServerVersion:output_type -> rune.api.GetServerVersionResponse
-	9, // [9:11] is the sub-list for method output_type
-	7, // [7:9] is the sub-list for method input_type
-	7, // [7:7] is the sub-list for extension type_name
-	7, // [7:7] is the sub-list for extension extendee
-	0, // [0:7] is the sub-list for field type_name
+	1,  // 0: rune.api.HealthCheckResult.type:type_name -> rune.api.HealthCheckType
+	0,  // 1: rune.api.HealthCheckResult.status:type_name -> rune.api.HealthStatus
+	0,  // 2: rune.api.ComponentHealth.status:type_name -> rune.api.HealthStatus
+	2,  // 3: rune.api.ComponentHealth.check_results:type_name -> rune.api.HealthCheckResult
+	4,  // 4: rune.api.ComponentHealth.resources:type_name -> rune.api.NodeResources
+	3,  // 5: rune.api.GetHealthResponse.components:type_name -> rune.api.ComponentHealth
+	10, // 6: rune.api.GetHealthResponse.status:type_name -> rune.api.Status
+	7,  // 7: rune.api.GetHealthResponse.warnings:type_name -> rune.api.HealthWarning
+	0,  // 8: rune.api.HealthWarning.status:type_name -> rune.api.HealthStatus
+	5,  // 9: rune.api.HealthService.GetHealth:input_type -> rune.api.GetHealthRequest
+	8,  // 10: rune.api.HealthService.GetServerVersion:input_type -> rune.api.GetServerVersionRequest
+	6,  // 11: rune.api.HealthService.GetHealth:output_type -> rune.api.GetHealthResponse
+	9,  // 12: rune.api.HealthService.GetServerVersion:output_type -> rune.api.GetServerVersionResponse
+	11, // [11:13] is the sub-list for method output_type
+	9,  // [9:11] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_pkg_api_proto_health_proto_init() }
@@ -790,7 +883,7 @@ func file_pkg_api_proto_health_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_api_proto_health_proto_rawDesc), len(file_pkg_api_proto_health_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   7,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -13,10 +13,8 @@ import (
 type RunIfType string
 
 const (
-	// RunIfFreshVolume is the default: the step runs only when the
-	// parent volume(s) have not been successfully initialised for the
-	// owning service before. Anchored on
-	// Volume.Status.InitializedFor[serviceID].
+	// RunIfFreshVolume is the default: the step runs only while the parent
+	// volume(s) are empty, or to finish an initialization that it started.
 	RunIfFreshVolume RunIfType = "freshVolume"
 
 	// RunIfFileMissing runs the step only when RunIf.Path does not
@@ -265,6 +263,8 @@ const (
 	InitStepReasonNonZeroExit      = "NonZeroExit"
 	InitStepReasonTimeout          = "Timeout"
 	InitStepReasonRuntimeError     = "RuntimeError"
+	// A freshVolume step was skipped because a volume holds data or is in use.
+	InitStepReasonVolumeInUse = "VolumeInUse"
 )
 
 // InitStepState records the per-instance, per-step execution outcome
