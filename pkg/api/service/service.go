@@ -344,7 +344,7 @@ func matchSelectors(service *types.Service, labels map[string]string, fields map
 				return false
 			}
 		case "status":
-			if string(service.Status) != v {
+			if string(service.Status) != v && string(service.Status.Shown()) != v {
 				return false
 			}
 		case "runtime":
