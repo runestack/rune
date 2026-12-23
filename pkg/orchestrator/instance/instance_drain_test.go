@@ -227,7 +227,7 @@ func TestRestartInstance_WithdrawsBeforeStop(t *testing.T) {
 		return nil
 	}
 
-	require.NoError(t, c.RestartInstance(ctx, inst, RestartReasonManual))
+	require.NoError(t, c.RestartInstance(ctx, inst, RestartReasonHealthCheckFailure))
 	assert.Less(t, lg.indexOf("publish:0"), lg.indexOf("stop"),
 		"restart must withdraw before stopping: %v", lg.snapshot())
 
