@@ -50,6 +50,8 @@ type ProxyManager struct {
 	fresh   freshFn
 	eval    policyEvalFn
 
+	withdrawals *withdrawals
+
 	mu        sync.Mutex
 	stopped   bool
 	listeners map[listenerKey]*listener
@@ -77,6 +79,11 @@ func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges
 		listeners: make(map[listenerKey]*listener),
 		services:  make(map[string]*types.Service),
 	}
+	pm.withdrawals = newWithdrawals(cache, func(serviceID string) time.Duration {
+		pm.mu.Lock()
+		defer pm.mu.Unlock()
+		return max(pm.services[serviceID].DrainWindow(), minStandstill)
+	})
 	pm.cut, pm.cutAll = context.WithCancel(context.Background())
 	pm.stopping, pm.beginStop = context.WithCancel(context.Background())
 	return pm
@@ -301,6 +308,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 		metrics:     pm.metrics,
 		fresh:       pm.fresh,
 		eval:        pm.eval,
+		withdrawals: pm.withdrawals,
 		localNode:   localNode,
 		drain:       pm.cfg.DrainTimeout,
 		stop:        make(chan struct{}),
@@ -395,6 +403,7 @@ type listener struct {
 	denied      deniedLog
 	fresh       freshFn
 	eval        policyEvalFn
+	withdrawals *withdrawals
 	localNode   string
 	drain       time.Duration
 
@@ -555,6 +564,7 @@ func (l *listener) handleTCP(client net.Conn) {
 		return
 	}
 	defer upstream.Close()
+	defer l.withdrawals.track(l.serviceID, client, upstream, ep)()
 	stopCut := context.AfterFunc(l.cut, func() { reset(client, upstream) })
 	defer stopCut()
 	ended := make(chan struct{})

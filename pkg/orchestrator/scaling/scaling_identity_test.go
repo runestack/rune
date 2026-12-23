@@ -128,7 +128,8 @@ func TestScaling_AReplacedServiceDoesNotBlockTheNewOne(t *testing.T) {
 	})
 }
 
-// An operation stored before the ID was recorded still finishes.
+// An operation stored before the ID was recorded still resumes, and a later
+// request still stops it.
 func TestScaling_ResumesAnOperationWithoutAServiceID(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
@@ -141,18 +142,19 @@ func TestScaling_ResumesAnOperationWithoutAServiceID(t *testing.T) {
 		c := NewController(st, log.NewTestLogger())
 		require.NoError(t, c.Start(ctx))
 		time.Sleep(12 * time.Second)
-		// It still holds the service against another gradual one.
+		require.Equal(t, 3, scalingTestScale(t, st, "default", "web"))
 		require.NoError(t, c.CreateScalingOperation(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default"},
 			types.ScalingOperationParams{TargetScale: 0, StepSize: 1, IntervalSeconds: 5, IsGradual: true}))
 		time.Sleep(time.Minute)
 		c.Stop()
-		require.Equal(t, 10, scalingTestScale(t, st, "default", "web"))
+		require.Equal(t, 0, scalingTestScale(t, st, "default", "web"))
 		require.True(t, noScalingOpsInProgress(t, st, "default"))
 	})
 }
 
-// An operation refused because another is running must not run after a restart.
-func TestScaling_ARefusedOperationDoesNotRunLater(t *testing.T) {
+// A second gradual request replaces the running one, and the first does not
+// come back after a restart.
+func TestScaling_ALaterGradualRequestReplacesARunningOne(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		st := store.NewTestStore()
@@ -171,7 +173,8 @@ func TestScaling_ARefusedOperationDoesNotRunLater(t *testing.T) {
 		require.NoError(t, c.Start(ctx))
 		time.Sleep(time.Minute)
 		c.Stop()
-		require.Equal(t, 5, scalingTestScale(t, st, "default", "web"))
+		require.Equal(t, 0, scalingTestScale(t, st, "default", "web"))
+		requireCancelled(t, st, 5, "superseded by a later request to scale to 0")
 	})
 }
 

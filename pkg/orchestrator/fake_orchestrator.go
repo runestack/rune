@@ -21,7 +21,8 @@ var _ Orchestrator = (*FakeOrchestrator)(nil)
 // FakeOrchestrator provides a simple fake implementation for testing
 // It implements the Orchestrator interface
 type FakeOrchestrator struct {
-	mu sync.RWMutex
+	mu         sync.RWMutex
+	scalingOps sync.Map // ns/id → types.ScalingOperation
 
 	// Fake data
 	services          map[string]*types.Service
@@ -494,7 +495,26 @@ func (fo *FakeOrchestrator) CreateScalingOperation(ctx context.Context, service 
 		// Update pointer passed in as well to reflect change in response
 		service.Scale = params.TargetScale
 	}
+	if params.ID != "" {
+		fo.SetScalingOperation(&types.ScalingOperation{ID: params.ID, Namespace: service.Namespace,
+			ServiceName: service.Name, TargetScale: params.TargetScale, Status: types.ScalingOperationStatusCompleted})
+	}
 	return nil
+}
+
+// SetScalingOperation stores op for GetScalingOperation.
+func (fo *FakeOrchestrator) SetScalingOperation(op *types.ScalingOperation) {
+	fo.scalingOps.Store(op.Namespace+"/"+op.ID, *op)
+}
+
+// GetScalingOperation implements Orchestrator interface
+func (fo *FakeOrchestrator) GetScalingOperation(ctx context.Context, namespace, id string) (*types.ScalingOperation, error) {
+	v, ok := fo.scalingOps.Load(namespace + "/" + id)
+	if !ok {
+		return nil, fmt.Errorf("scaling operation %s/%s %w", namespace, id, store.ErrNotFound)
+	}
+	op := v.(types.ScalingOperation)
+	return &op, nil
 }
 
 // GetActiveScalingOperation implements Orchestrator interface

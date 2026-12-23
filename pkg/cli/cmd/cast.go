@@ -224,11 +224,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).
 	if opts.dryRun {
 		if opts.outputJSON {
-			out := buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)
-			if moveErr != nil {
-				out.Applyable, out.Refused = false, moveErr.Error()
-			}
-			return writeCastJSON(out)
+			return writeDryRunJSON(buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil), moveErr)
 		}
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
