@@ -331,13 +331,16 @@ func (c *scalingController) cancelOperation(ctx context.Context, op *types.Scali
 		log.Str("operation_id", op.ID),
 		log.Str("service", op.ServiceName),
 		log.Str("reason", reason))
-	if cancel, ok := c.ops.LoadAndDelete(op.ID); ok {
-		cancel.(context.CancelFunc)()
-	}
 	op.Status = types.ScalingOperationStatusCancelled
 	op.EndTime = time.Now()
 	op.FailureReason = reason
-	return c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
+	if err := c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op); err != nil {
+		return err // still in progress, so its steps go on
+	}
+	if cancel, ok := c.ops.LoadAndDelete(op.ID); ok {
+		cancel.(context.CancelFunc)()
+	}
+	return nil
 }
 
 // CancelPendingStops cancels the service's unfinished operations to scale to 0.
@@ -349,22 +352,30 @@ func (c *scalingController) CancelPendingStops(ctx context.Context, namespace, s
 	if err != nil {
 		return err
 	}
+	var stops []*types.ScalingOperation
 	var stepped *types.ScalingOperation
 	for _, op := range pending {
-		if op.TargetScale != 0 {
-			continue
+		if op.TargetScale == 0 {
+			stops = append(stops, op)
+			if op.Mode == types.ScalingModeGradual {
+				stepped = op
+			}
 		}
+	}
+	// Steps are undone first: if that fails, the stop is still pending for the
+	// next restart to undo. Once undone, a stop left pending by a failed cancel
+	// finds the scale changed at its next step, and ends.
+	if stepped != nil {
+		if err := c.undoSteps(ctx, stepped); err != nil {
+			return err
+		}
+	}
+	for _, op := range stops {
 		if err := c.cancelOperation(ctx, op, "superseded by a restart"); err != nil {
 			return err
 		}
-		if op.Mode == types.ScalingModeGradual {
-			stepped = op
-		}
 	}
-	if stepped == nil {
-		return nil
-	}
-	return c.undoSteps(ctx, stepped)
+	return nil
 }
 
 // undoSteps puts a service back at its last non-zero scale after a cancelled

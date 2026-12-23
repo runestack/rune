@@ -177,3 +177,123 @@ func TestImmediateScaling_ARefusedWriteIsMadeAgain(t *testing.T) {
 		require.Equal(t, 1, scalingTestScale(t, st.TestStore, "default", "web"))
 	})
 }
+
+// refuseNext refuses the next write of one resource type, as the store does
+// when the disk fills up after the API's own check.
+type refuseNext struct {
+	*store.TestStore
+	rt atomic.Pointer[types.ResourceType]
+}
+
+func (s *refuseNext) refuse(rt types.ResourceType) { s.rt.Store(&rt) }
+
+func (s *refuseNext) refused(rt types.ResourceType) bool {
+	if p := s.rt.Load(); p != nil && *p == rt {
+		return s.rt.CompareAndSwap(p, nil)
+	}
+	return false
+}
+
+func (s *refuseNext) Update(ctx context.Context, rt types.ResourceType, ns, name string, v interface{}, opts ...store.UpdateOption) error {
+	if s.refused(rt) {
+		return fmt.Errorf("update: %w", store.ErrDiskSpace)
+	}
+	return s.TestStore.Update(ctx, rt, ns, name, v, opts...)
+}
+
+func (s *refuseNext) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	if s.refused(rt) {
+		return fmt.Errorf("update: %w", store.ErrDiskSpace)
+	}
+	return s.TestStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// startStop has a gradual 5 → 0 stand at 3.
+func startStop(t *testing.T) (*refuseNext, Controller) {
+	t.Helper()
+	ctx := context.Background()
+	st := &refuseNext{TestStore: store.NewTestStore()}
+	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(5)))
+	c := NewController(st, log.NewTestLogger())
+	require.NoError(t, c.Start(ctx))
+	scaleTo(t, c, 5, 0, true)
+	time.Sleep(6 * time.Second)
+	require.Equal(t, 3, scalingTestScale(t, st.TestStore, "default", "web"))
+	return st, c
+}
+
+// A restart whose cancel is refused leaves no stop frozen in progress.
+func TestCancelPendingStops_ARefusedCancelFreezesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, c := startStop(t)
+		st.refuse(types.ResourceTypeScalingOperation)
+		require.ErrorIs(t, c.CancelPendingStops(context.Background(), "default", "web"), store.ErrDiskSpace)
+		time.Sleep(time.Minute)
+		c.Stop()
+		var ops []types.ScalingOperation
+		require.NoError(t, st.List(context.Background(), types.ResourceTypeScalingOperation, "default", &ops))
+		require.Len(t, ops, 1)
+		require.NotEqual(t, types.ScalingOperationStatusInProgress, ops[0].Status)
+	})
+}
+
+// A restart whose undo is refused can be made again, and then brings the
+// service back.
+func TestCancelPendingStops_ARefusedUndoCanBeRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, c := startStop(t)
+		st.refuse(types.ResourceTypeService)
+		require.ErrorIs(t, c.CancelPendingStops(context.Background(), "default", "web"), store.ErrDiskSpace)
+		require.NoError(t, c.CancelPendingStops(context.Background(), "default", "web"))
+		time.Sleep(time.Minute)
+		c.Stop()
+		require.Equal(t, 5, scalingTestScale(t, st.TestStore, "default", "web"))
+		requireCancelled(t, st.TestStore, 0, "superseded by a restart")
+	})
+}
+
+// fillOnRead fills the disk when a step reads the service: after its wait for
+// space, under the lock and before its writes.
+type fillOnRead struct {
+	*store.BadgerStore
+	free  *atomic.Uint64
+	armed atomic.Bool
+}
+
+func (s *fillOnRead) Get(ctx context.Context, rt types.ResourceType, ns, name string, out interface{}) error {
+	if rt == types.ResourceTypeService && s.armed.Swap(false) {
+		s.free.Store(100)
+	}
+	return s.BadgerStore.Get(ctx, rt, ns, name, out)
+}
+
+// A step whose disk fills up under the lock leaves it instead of waiting there.
+func TestGradualScaling_SpaceRunningOutUnderTheLockHoldsNothingUp(t *testing.T) {
+	var free atomic.Uint64
+	free.Store(2000)
+	st := &fillOnRead{BadgerStore: store.OpenTestBadgerStore(t, &free), free: &free}
+	ctx := context.Background()
+	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(5)))
+	c := NewController(st, log.NewTestLogger())
+	require.NoError(t, c.Start(ctx))
+	defer c.Stop()
+	time.Sleep(200 * time.Millisecond) // recovery at the start would take the new operation for an old one
+	require.NoError(t, c.CreateScalingOperation(ctx, newestTestService(5), types.ScalingOperationParams{
+		CurrentScale: 5, TargetScale: 0, StepSize: 1, IntervalSeconds: 1, IsGradual: true}))
+	stepped := func() bool {
+		var svc types.Service
+		return st.BadgerStore.Get(ctx, types.ResourceTypeService, "default", "web", &svc) == nil && svc.Scale < 5
+	}
+	require.Eventually(t, stepped, 5*time.Second, 5*time.Millisecond)
+	st.armed.Store(true)
+	require.Eventually(t, func() bool { return !st.armed.Load() }, 5*time.Second, 5*time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() { done <- c.CancelPendingStops(ctx, "default", "web") }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the restart waited for a step's write")
+	}
+	free.Store(2000)
+}
