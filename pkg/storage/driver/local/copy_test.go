@@ -56,21 +56,52 @@ func TestIfKept(t *testing.T) {
 		"kept":        {func(string, string) error { return nil }, ""},
 		"copy failed": {func(string, string) error { return failed }, failed.Error()},
 		"deleted":     {func(snapshot, _ string) error { return deleteSnapshotTree(snapshot) }, "deleted during the restore"},
-		"replaced":    {func(snapshot, volume string) error { return snapshotTree(volume, snapshot) }, "deleted during the restore"},
+		"replaced":    {func(snapshot, volume string) error { return snapshotTree(volume, snapshot, flush) }, "deleted during the restore"},
 		"taken again": {func(snapshot, volume string) error {
-			return errors.Join(deleteSnapshotTree(snapshot), snapshotTree(volume, snapshot))
+			return errors.Join(deleteSnapshotTree(snapshot), snapshotTree(volume, snapshot, flush))
 		}, "deleted during the restore"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			snapshot, volume := filepath.Join(root, "ns", "nightly"), filepath.Join(root, "volume")
 			require.NoError(t, os.MkdirAll(volume, 0o750))
-			require.NoError(t, snapshotTree(volume, snapshot))
+			require.NoError(t, snapshotTree(volume, snapshot, flush))
 			err := ifKept(snapshot, func() error { return tc.meanwhile(snapshot, volume) })
 			if tc.want == "" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
+// The last step is to write the renames to disk.
+func TestSnapshotTree_LastFlushFails(t *testing.T) {
+	for name, old := range map[string]bool{"nothing there before": false, "older snapshot": true} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			snapshot, volume := filepath.Join(root, "ns", "nightly"), filepath.Join(root, "volume")
+			require.NoError(t, os.MkdirAll(volume, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(volume, "new"), nil, 0o600))
+			if old {
+				require.NoError(t, os.MkdirAll(snapshot, 0o750))
+				require.NoError(t, os.WriteFile(filepath.Join(snapshot, "old"), nil, 0o600))
+			}
+			failed := errors.New("no")
+			err := snapshotTree(volume, snapshot, func(dir string) error {
+				if dir == filepath.Dir(snapshot) {
+					return failed
+				}
+				return nil
+			})
+			require.ErrorIs(t, err, failed)
+			assert.NoDirExists(t, filepath.Join(root, "ns", unfinishedDir))
+			assert.NoFileExists(t, filepath.Join(snapshot, "new"))
+			if old {
+				assert.FileExists(t, filepath.Join(snapshot, "old"))
+			} else {
+				assert.NoDirExists(t, snapshot)
 			}
 		})
 	}

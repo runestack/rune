@@ -46,12 +46,12 @@ volume:
 	has("snapshot", "nightly", "Failed")
 	require.NoDirExists(t, snapshot)
 
-	// As older versions left it.
+	// Another one, whose record got lost, stays until there is a new one.
 	require.NoError(t, os.MkdirAll(snapshot, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(snapshot, "a-old"), []byte("x"), 0o600))
 	ctx.CLI.MustRun(t, "snapshot", "delete", "nightly")
 	has("snapshot", "nightly", "not found")
-	require.NoDirExists(t, snapshot)
+	require.FileExists(t, filepath.Join(snapshot, "a-old"))
 
 	require.NoError(t, os.Remove(filepath.Join(volume, "a-old")))
 	require.NoError(t, os.Remove(filepath.Join(volume, "b-locked")))
@@ -66,4 +66,8 @@ volume:
 	ctx.CLI.MustRun(t, "snapshot", "restore", "nightly", "--as", "restored")
 	has("volume", "restored", "Available")
 	require.FileExists(t, filepath.Join(volumes, "default", "restored", "new"))
+
+	require.Contains(t, ctx.CLI.MustRun(t, "snapshot", "delete", "nightly", "--abandon-storage").String(), snapshot)
+	has("snapshot", "nightly", "not found")
+	require.FileExists(t, filepath.Join(snapshot, "new"))
 }

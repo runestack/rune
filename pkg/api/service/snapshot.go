@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -23,6 +24,7 @@ const RestoreFromSnapshotParam = types.RestoreFromSnapshotParam
 // SnapshotService implements generated.SnapshotServiceServer.
 type SnapshotService struct {
 	generated.UnimplementedSnapshotServiceServer
+	store         store.Store
 	repo          *repos.SnapshotRepo
 	volRepo       *repos.VolumeRepo
 	nsRepo        *repos.NamespaceRepo
@@ -53,6 +55,7 @@ func WithSnapshotDriverConfigs(cfg map[string]map[string]any) SnapshotServiceOpt
 // NewSnapshotService constructs a SnapshotService.
 func NewSnapshotService(st store.Store, logger log.Logger, opts ...SnapshotServiceOption) *SnapshotService {
 	s := &SnapshotService{
+		store:   st,
 		repo:    repos.NewSnapshotRepo(st),
 		volRepo: repos.NewVolumeRepo(st),
 		nsRepo:  repos.NewNamespaceRepo(st),
@@ -130,8 +133,9 @@ func (s *SnapshotService) GetSnapshot(ctx context.Context, req *generated.GetSna
 		return nil, status.Errorf(codes.Internal, "get: %v", err)
 	}
 	return &generated.SnapshotResponse{
-		Snapshot: snapshotToProto(snap),
-		Status:   &generated.Status{Code: int32(codes.OK)},
+		Snapshot:          snapshotToProto(snap),
+		Status:            &generated.Status{Code: int32(codes.OK)},
+		CanAbandonStorage: true,
 	}, nil
 }
 
@@ -140,6 +144,9 @@ func (s *SnapshotService) DeleteSnapshot(ctx context.Context, req *generated.Del
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
 	ns := types.NS(req.Namespace)
+	if req.AbandonStorage {
+		return s.abandonSnapshot(ctx, ns, req.Name)
+	}
 	// The controller does the rest and then removes the record. That also goes
 	// for a snapshot without a handle: a failed one can have files on disk.
 	err := s.repo.UpdateFunc(ctx, ns, req.Name, func(snap *types.Snapshot) error {
@@ -152,6 +159,21 @@ func (s *SnapshotService) DeleteSnapshot(ctx context.Context, req *generated.Del
 		}
 		return nil, status.Errorf(codes.Internal, "update: %v", err)
 	}
+	return &generated.Status{Code: int32(codes.OK)}, nil
+}
+
+func (s *SnapshotService) abandonSnapshot(ctx context.Context, ns, name string) (*generated.Status, error) {
+	var stored types.Snapshot
+	err := s.store.DeleteFunc(ctx, types.ResourceTypeSnapshot, ns, name, &stored, func() error { return nil },
+		store.WithSource(store.EventSourceAPI))
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, status.Errorf(codes.NotFound, "snapshot not found: %s/%s", ns, name)
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "delete: %v", err)
+	}
+	s.logger.Info("Snapshot record removed; the snapshot itself stays", log.Str("namespace", ns), log.Str("name", name),
+		log.Str("driver", stored.Driver), log.Str("handle", stored.Handle))
 	return &generated.Status{Code: int32(codes.OK)}, nil
 }
 

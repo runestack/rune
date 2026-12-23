@@ -335,7 +335,7 @@ func (d *doVolumeDriver) DeleteSnapshot(ctx context.Context, opctx driver.OpCont
 		return nil
 	}
 	ctx = withToken(ctx, mergedParam(opctx.Parameters, "apiToken"))
-	if err := d.client.deleteSnapshot(ctx, string(handle)); err != nil {
+	if err := d.client.deleteSnapshot(ctx, string(handle)); err != nil && !errors.Is(err, errDONotFound) {
 		return fmt.Errorf("dovolume: deleteSnapshot %s: %w", handle, err)
 	}
 	return nil

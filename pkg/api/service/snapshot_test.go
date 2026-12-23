@@ -12,6 +12,7 @@ import (
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -312,4 +313,23 @@ func TestSnapshotService_CreateClearsClientControlledFields(t *testing.T) {
 	if stored.Handle != "" || stored.Phase == types.SnapshotPhaseReady || stored.Driver != "local" || stored.ID == "client-id" {
 		t.Fatalf("control fields stored from client: %+v", stored)
 	}
+}
+
+func TestDeleteSnapshot_AbandonStorage(t *testing.T) {
+	ctx := context.Background()
+	svc, _, st := newSnapshotTestServices(t)
+	repo := repos.NewSnapshotRepo(st)
+	req := &generated.DeleteSnapshotRequest{Name: "nightly", Namespace: "prod", AbandonStorage: true}
+	for _, phase := range []types.SnapshotPhase{types.SnapshotPhaseFailed, types.SnapshotPhaseDeleting, types.SnapshotPhaseReady} {
+		require.NoError(t, repo.Create(ctx, &types.Snapshot{Name: "nightly", Namespace: "prod", SourceVolume: "data", Handle: "snap-1", Phase: phase}))
+		got, err := svc.GetSnapshot(ctx, &generated.GetSnapshotRequest{Name: "nightly", Namespace: "prod"})
+		require.NoError(t, err)
+		require.True(t, got.CanAbandonStorage)
+		_, err = svc.DeleteSnapshot(ctx, req)
+		require.NoError(t, err)
+		_, err = repo.Get(ctx, "prod", "nightly")
+		require.ErrorIs(t, err, store.ErrNotFound)
+	}
+	_, err := svc.DeleteSnapshot(ctx, req)
+	require.Equal(t, codes.NotFound, status.Code(err))
 }

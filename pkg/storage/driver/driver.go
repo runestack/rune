@@ -104,9 +104,10 @@ type Driver interface {
 // SnapshotCleaner is implemented by a driver whose failed or interrupted
 // snapshots can leave something behind that no handle leads to.
 type SnapshotCleaner interface {
-	// DeleteFailedSnapshot removes what is left of snap, which has no handle.
-	// MUST be idempotent.
-	DeleteFailedSnapshot(ctx context.Context, snap *types.Snapshot) error
+	// DeleteFailedSnapshot removes unfinished work on snap, which has no handle.
+	// It leaves a finished snapshot of that name, which is another one, and
+	// returns where that is. MUST be idempotent.
+	DeleteFailedSnapshot(ctx context.Context, snap *types.Snapshot) (other string, err error)
 
 	// CleanUpSnapshots removes unfinished work from before runed started, and
 	// only that. It is called before the first snapshot is taken or deleted.

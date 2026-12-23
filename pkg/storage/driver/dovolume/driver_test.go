@@ -584,6 +584,13 @@ func TestDelete_Idempotent(t *testing.T) {
 	if err := d.Delete(context.Background(), driver.OpContext{}, ""); err != nil {
 		t.Fatalf("empty handle Delete: %v", err)
 	}
+	if err := d.DeleteSnapshot(context.Background(), opctx, "snap-does-not-exist"); err != nil {
+		t.Fatalf("expected idempotent DeleteSnapshot, got %v", err)
+	}
+	opctx.Parameters = nil
+	if err := d.DeleteSnapshot(context.Background(), opctx, "snap-1"); err == nil {
+		t.Fatal("DeleteSnapshot without a token must fail")
+	}
 }
 
 func TestAttachDetach(t *testing.T) {

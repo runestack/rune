@@ -285,7 +285,7 @@ func (d *managedDriver) Snapshot(ctx context.Context, opctx driver.OpContext, re
 	if err != nil {
 		return "", fmt.Errorf("local: snapshot: %w", err)
 	}
-	if err := snapshotTree(src, dst); err != nil {
+	if err := snapshotTree(src, dst, flush); err != nil {
 		return "", fmt.Errorf("local: snapshot copy %q -> %q: %w", src, dst, diskFull(err))
 	}
 	return driver.SnapshotHandle(dst), nil
@@ -307,7 +307,7 @@ func unfinished(snapshot string, elem ...string) string {
 // snapshotTree copies src to dst, so that dst is a complete copy or unchanged.
 // What is already in dst may be a good snapshot whose record got lost, so it
 // only goes once there is a new one.
-func snapshotTree(src, dst string) (err error) {
+func snapshotTree(src, dst string, flush func(dir string) error) (err error) {
 	if err := cleanUpSnapshot(dst); err != nil {
 		return err
 	}
@@ -332,7 +332,7 @@ func snapshotTree(src, dst string) (err error) {
 		return err
 	}
 	if err := flush(filepath.Dir(dst)); err != nil {
-		return err
+		return errors.Join(err, os.Rename(dst, unfinished(dst, "new"))) // for the old one to come back
 	}
 	_ = cleanUpSnapshot(dst) // the snapshot is good, whatever is left of the old one
 	return nil
@@ -369,30 +369,36 @@ func deleteSnapshotTree(dst string) error {
 		}
 		return err
 	}
-	if info.IsDir() {
-		_ = os.Chmod(dst, 0o700) // a read-only directory can't be moved
-	}
 	if err := os.MkdirAll(unfinished(dst), 0o750); err != nil {
 		return err
 	}
+	if info.IsDir() {
+		_ = os.Chmod(dst, 0o700) // a read-only directory can't be moved
+	}
 	if err := os.Rename(dst, unfinished(dst, "deleted")); err != nil {
+		if info.IsDir() {
+			_ = os.Chmod(dst, info.Mode())
+		}
 		return err
 	}
 	return cleanUpSnapshot(dst)
 }
 
 // DeleteFailedSnapshot implements driver.SnapshotCleaner.
-func (d *managedDriver) DeleteFailedSnapshot(_ context.Context, snap *types.Snapshot) error {
+func (d *managedDriver) DeleteFailedSnapshot(_ context.Context, snap *types.Snapshot) (other string, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	dir, err := d.snapshotDir(snap)
 	if err != nil {
-		return nil // nothing was ever copied under such a name
+		return "", nil // nothing was ever copied under such a name
 	}
-	if err := deleteSnapshotTree(dir); err != nil {
-		return fmt.Errorf("local: remove what is left of snapshot %q: %w", dir, err)
+	if err := cleanUpSnapshot(dir); err != nil {
+		return "", fmt.Errorf("local: remove what is left of snapshot %q: %w", dir, err)
 	}
-	return nil
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return dir, nil
 }
 
 // CleanUpSnapshots implements driver.SnapshotCleaner.

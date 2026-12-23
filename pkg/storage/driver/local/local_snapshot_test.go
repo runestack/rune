@@ -162,20 +162,52 @@ func TestCleanUpSnapshots_WithoutAny(t *testing.T) {
 	require.NoError(t, d.(driver.SnapshotCleaner).CleanUpSnapshots(context.Background()))
 }
 
+// What is under the name is another snapshot: a failed one leaves nothing there.
 func TestDeleteFailedSnapshot(t *testing.T) {
 	f := newSnapshotFixture(t)
-	cleaner := f.d.(driver.SnapshotCleaner)
-	f.write(t, f.path("nightly", "half"), "x")
-	f.write(t, f.path(".unfinished", "nightly", "new", "half"), "x")
-	f.write(t, f.path("other", "row"), "x")
-	require.NoError(t, os.Chmod(f.path("nightly"), 0o500))
-	require.NoError(t, cleaner.DeleteFailedSnapshot(context.Background(), f.snap))
-	assertFiles(t, f.root, "other")
-	require.NoError(t, cleaner.DeleteFailedSnapshot(context.Background(), f.snap), "again")
-	for _, name := range []string{"", ".", "..", ".unfinished", "../default"} {
-		require.NoError(t, cleaner.DeleteFailedSnapshot(context.Background(), &types.Snapshot{Name: name, Namespace: "default"}))
+	remove := func(snap *types.Snapshot) string {
+		t.Helper()
+		other, err := f.d.(driver.SnapshotCleaner).DeleteFailedSnapshot(context.Background(), snap)
+		require.NoError(t, err)
+		return other
 	}
-	assertFiles(t, f.root, "other")
+	for _, dir := range []string{"new", "deleted"} {
+		f.write(t, f.path(".unfinished", "nightly", dir, "half"), "x")
+	}
+	require.Empty(t, remove(f.snap))
+	assertFiles(t, f.root)
+	require.Empty(t, remove(f.snap), "again")
+
+	f.write(t, f.path("nightly", "row"), "x")
+	f.write(t, f.path(".unfinished", "nightly", "new", "half"), "x")
+	require.Equal(t, f.path("nightly"), remove(f.snap))
+	assertFiles(t, f.root, "nightly")
+	assertFiles(t, f.path("nightly"), "row")
+	for _, name := range []string{"", ".", "..", ".unfinished", "../default"} {
+		require.Empty(t, remove(&types.Snapshot{Name: name, Namespace: "default"}))
+	}
+	assertFiles(t, f.root, "nightly")
+}
+
+// If the snapshot can't be moved away, it stays as it was.
+func TestDeleteSnapshot_CannotBeMoved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can move everything")
+	}
+	f := newSnapshotFixture(t)
+	dir, err := f.take()
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(f.path(".unfinished"), 0o750))
+	require.NoError(t, os.Chmod(dir, 0o550))
+	require.NoError(t, os.Chmod(f.root, 0o500))
+	err = f.d.DeleteSnapshot(context.Background(), driver.OpContext{Snapshot: f.snap}, driver.SnapshotHandle(dir))
+	require.NoError(t, os.Chmod(f.root, 0o750))
+	require.ErrorIs(t, err, os.ErrPermission)
+	assertFiles(t, dir, "row")
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o550), info.Mode().Perm())
+	require.NoError(t, os.Chmod(dir, 0o750))
 }
 
 // A deletion that fails can be repeated, and there is never half a snapshot
