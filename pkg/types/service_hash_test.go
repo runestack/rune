@@ -75,6 +75,7 @@ var serviceHashFields = map[string]hashClass{
 	"StatusReason":       hashNone,
 	"StatusMessage":      hashNone,
 	"IngressCert":        hashNone,
+	"ExposeUnserved":     hashNone,
 	"Instances":          hashNone,
 	"Update":             hashNone,
 	"Metadata":           hashNone,
