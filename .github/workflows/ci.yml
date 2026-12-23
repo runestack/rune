@@ -82,6 +82,12 @@ jobs:
             -v "$PWD":/src -w /src public.ecr.aws/docker/library/golang:1.25 sh -c '
             apt-get -qq update && apt-get -qq install -y e2fsprogs fdisk >/dev/null &&
             go test ./pkg/storage/... ./internal/agent/volumes/... -v'
+      # Fills a disk completely, so it gets a small one of its own.
+      - name: Full disk test
+        run: |
+          docker run --rm --tmpfs /small:size=1500m -e RUNE_TEST_SMALL_DISK=/small \
+            -v "$PWD":/src -w /src public.ecr.aws/docker/library/golang:1.25 \
+            go test ./pkg/store -run SurvivesAFullDisk -count=1 -v
 
   build:
     name: Build
