@@ -244,7 +244,7 @@ rune stop api
 
 To go back to an older version, cast it again. From v0.0.1-dev.153 you can also use
 `rune release rollback <name>`; see what it would do first with `--dry-run`.
-Stop a cast that is still in progress with `rune release cancel <name>`.
+From v0.0.1-dev.154, `rune release cancel <name>` stops a cast that is still in progress.
 
 ### Validation and Quality
 

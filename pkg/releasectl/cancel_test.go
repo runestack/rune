@@ -2,6 +2,7 @@ package releasectl
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -273,4 +274,46 @@ func TestCancel_StopsACastThatWaitsForSpace(t *testing.T) {
 	_, err := c.Cancel(context.Background(), "default", "app", 0)
 	require.NoError(t, err)
 	require.EqualError(t, <-done, "cancelled by `rune release cancel`")
+}
+
+// The cast would stop keeping a volume, which takes a right of its own.
+func TestCancel_NeedsTheRightToStopKeepingAVolume(t *testing.T) {
+	f := newKeptFixture(t)
+	f.made("data-db-0", "default/db")
+	_, err := f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
+	require.NoError(t, err)
+	o := &blockingOrch{FakeOrchestrator: orchestrator.NewFakeOrchestrator(), entered: make(chan struct{}), release: make(chan struct{}), honorCtx: true}
+	f.c.orch = o
+	f.c.SetAdmission(authz.NewGate(authFunc(func(sub, resource, _ string) bool { return sub == "deployer" || resource != "volumes" })))
+	f.ctx = authctx.WithSubject(f.ctx, "deployer")
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.cast("app", nil, f.service("db", 1))
+		done <- err
+	}()
+	<-o.entered
+	_, err = f.c.Cancel(authctx.WithSubject(context.Background(), "ci"), "default", "app", 0)
+	require.ErrorIs(t, err, ErrCancelDenied)
+	close(o.release)
+	require.NoError(t, <-done)
+}
+
+type failingRollback struct{ *neverReady }
+
+func (failingRollback) DeleteService(context.Context, *types.DeletionRequest) (*types.DeletionResponse, error) {
+	return nil, errors.New("no luck")
+}
+
+func TestCancel_SaysIfTheRollbackIsIncomplete(t *testing.T) {
+	c, _ := newBlockingController(t, true)
+	o := failingRollback{&neverReady{FakeOrchestrator: orchestrator.NewFakeOrchestrator(), asked: make(chan struct{})}}
+	c.orch, c.verifyTimeout = o, time.Hour
+	spec, p := webRelease(true)
+	spec.Atomic = true
+	_, _, err := c.Cast(context.Background(), spec, p)
+	require.NoError(t, err)
+	<-o.asked
+	_, err = c.Cancel(context.Background(), "default", "app", 0)
+	require.ErrorIs(t, err, release.ErrRollbackIncomplete)
+	require.ErrorContains(t, err, "no luck")
 }
