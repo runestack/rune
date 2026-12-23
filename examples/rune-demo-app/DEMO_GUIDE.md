@@ -12,10 +12,10 @@ cd examples/rune-demo-app
 docker build -t rune-demo-app:latest .
 
 # Deploy to development environment
-rune cast environments/development.yaml
+rune cast environments/development.yaml -n development --create-namespace
 
 # Or deploy to production
-rune cast environments/production.yaml
+rune cast environments/production.yaml -n production --create-namespace
 ```
 
 ### 2. Verify Deployment
@@ -209,10 +209,10 @@ rune exec --namespace=development rune-demo-app -- curl -I http://google.com
 
 ```bash
 # Deploy to development
-rune cast environments/development.yaml
+rune cast environments/development.yaml -n development --create-namespace
 
 # Deploy to production
-rune cast environments/production.yaml
+rune cast environments/production.yaml -n production --create-namespace
 
 # Compare configurations
 diff <(rune get service rune-demo-app --namespace=development -o yaml) \

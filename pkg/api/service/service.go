@@ -898,6 +898,11 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 		return nil, status.Errorf(codes.Internal, "failed to get service: %v", err)
 	}
 
+	if service.Metadata != nil && service.Metadata.DeletionTimestamp != nil {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"service %s/%s is being deleted; wait for that to finish", namespace, req.Name)
+	}
+
 	// Track the current scale and target scale
 	currentScale := service.Scale
 	targetScale := int(req.Scale)
@@ -1261,7 +1266,10 @@ func (s *ServiceService) isScalingComplete(service *types.Service, instances []*
 	}
 
 	// Scale up/down: complete when service scale and running instances match target.
-	isComplete := service.Scale == int(targetScale) && summary.running == int(targetScale)
+	// An instance that can't be inspected keeps its last status, so the count
+	// proves nothing then.
+	isComplete := service.Scale == int(targetScale) && summary.running == int(targetScale) &&
+		service.StatusReason != types.ServiceReasonUnknown
 	s.logger.Debug("Scale up/down check",
 		log.Int("service_scale", service.Scale),
 		log.Int("target_scale", int(targetScale)),

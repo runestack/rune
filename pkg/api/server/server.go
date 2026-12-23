@@ -232,6 +232,9 @@ func (s *APIServer) Prepare() error {
 	}
 	s.portForwardService = service.NewPortForwardService(s.logger, s.orchestrator, controlPlaneAddr)
 	s.healthService = service.NewHealthService(s.store, s.runnerManager, s.logger)
+	for _, source := range s.options.Warnings {
+		s.healthService.AddWarnings(source)
+	}
 	s.secretService = service.NewSecretService(s.store, s.logger)
 	s.configService = service.NewConfigmapService(s.store, s.logger)
 	// RUNE-201: construct the shared refresh manager before AuthService so the
@@ -255,7 +258,7 @@ func (s *APIServer) Prepare() error {
 	// Stateful runeset releases (RUNESET_STATEFUL_RELEASES.md). The controller
 	// needs the live orchestrator (constructed just above) + store + logger, so
 	// it's wired here alongside the other services rather than in main.go.
-	s.releaseService = newReleaseService(s.orchestrator, s.store, s.volumeService, admissionGate, s.logger)
+	s.releaseService = newReleaseService(s.orchestrator, s.store, s.volumeService, admissionGate, s.options.preservesLocalVolumes(), s.logger)
 
 	// Native observability (RuneSight). A nil ObserveStore means the
 	// runefile [observability] block was absent or disabled; the service
@@ -338,13 +341,14 @@ func (s *APIServer) Start(node wiring.Node) error {
 // newReleaseService wires the release controller's hooks. A dropped hook
 // fails no cast, it just stops checking, so the wiring lives here, where a
 // test reaches it.
-func newReleaseService(orch orchestrator.Orchestrator, st store.Store, volumes *service.VolumeService, gate *authz.Gate, logger log.Logger) *service.ReleaseService {
+func newReleaseService(orch orchestrator.Orchestrator, st store.Store, volumes *service.VolumeService, gate *authz.Gate, preserveLocalVolumes bool, logger log.Logger) *service.ReleaseService {
 	c := releasectl.NewController(orch, st, logger)
 	// Admit the whole release up front (see Controller.SetAdmission): the
 	// orchestrator gate alone would deny mid-apply, and on --detach it
 	// would deny inside a background goroutine.
 	c.SetAdmission(gate)
 	c.SetVolumeValidator(volumes.ValidateVolume)
+	c.SetPreserveLocalVolumes(preserveLocalVolumes)
 	return service.NewReleaseService(c, st, logger)
 }
 

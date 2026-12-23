@@ -297,3 +297,22 @@ func TestDeleteService_TheAPINeverSetsAPrecondition(t *testing.T) {
 	require.NotNil(t, fake.got)
 	assert.Nil(t, fake.got.Precondition)
 }
+
+// Scaling a service that is being deleted would report success for something
+// that cannot happen.
+func TestScaleService_RefusesAServiceBeingDeleted(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	fake := orchestrator.NewFakeOrchestrator()
+	require.NoError(t, fake.CreateService(ctx, &types.Service{Name: "web", Namespace: "default", Scale: 1,
+		Metadata: &types.ServiceMetadata{DeletionTimestamp: &now}}))
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+
+	for _, scale := range []int32{0, 1, 3} {
+		_, err := svc.ScaleService(ctx, &generated.ScaleServiceRequest{Name: "web", Scale: scale})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "scale to %d: %v", scale, err)
+	}
+	got, err := fake.GetService(ctx, "default", "web")
+	require.NoError(t, err)
+	require.Equal(t, 1, got.Scale)
+}

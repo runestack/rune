@@ -54,6 +54,9 @@ type Config struct {
 	// Cache is the dataplane endpoint cache used by Resolve to
 	// answer ingress.UpstreamResolver lookups. Required.
 	Cache *dataplane.Cache
+	// NodeID is this node, for services that prefer or require a local
+	// instance.
+	NodeID string
 	// ACME is the optional certificate orchestrator. When non-nil,
 	// the controller submits a Request for every service whose
 	// Expose.TLS asks for ACME on each reconcile.
@@ -177,8 +180,8 @@ func New(cfg Config) *Controller {
 // Resolve implements ingress.UpstreamResolver. It prefers the service
 // cluster VIP (dataplane proxy) so ingress does not dial stale
 // container IPs after restarts. The dataplane cache is keyed by
-// service ID; when no VIP is assigned yet, it falls back to the first
-// healthy cached endpoint for that ID.
+// service ID; when no VIP is assigned yet, it falls back to a healthy
+// cached endpoint for that ID, chosen anew for each request.
 //
 // port is the service's port. The VIP listens on it; a container listens on
 // its targetPort. If the ingress owns either, the container is dialled: those
@@ -210,12 +213,12 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	if c.cfg.Cache == nil || svc.ID == "" {
 		return "", false
 	}
-	eps, ok := c.cfg.Cache.Healthy(svc.ID)
-	if !ok || len(eps) == 0 {
-		return "", false
+	pref := ""
+	if svc.Discovery != nil {
+		pref = svc.Discovery.LocalityPreference
 	}
-	ep := eps[0]
-	if ep.IP == "" {
+	ep, ok := c.cfg.Cache.Pick(svc.ID, pref, c.cfg.NodeID)
+	if !ok || ep.IP == "" {
 		return "", false
 	}
 	return net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(p))), true

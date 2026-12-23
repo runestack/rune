@@ -8,6 +8,7 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -50,6 +51,19 @@ func classifyInst(status types.InstanceStatus, gen int64) *types.Instance {
 		ContainerEverCreatedAt: &created,
 		Metadata:               &types.InstanceMetadata{ServiceGeneration: gen, Image: "app:v1"},
 	}
+}
+
+// Docker can be unavailable when runed starts, while its containers run.
+func TestClassify_NoRunnerIsUnknown(t *testing.T) {
+	c := NewController(store.NewTestStore(), noRunners{manager.NewTestRunnerManager(nil)}, log.NewLogger())
+	v := c.ClassifyInstance(context.Background(), classifyInst(types.InstanceStatusRunning, 3), classifySvc(3))
+	assert.Equal(t, CompatUnknown, v.Class, v.Reason)
+}
+
+type noRunners struct{ *manager.TestRunnerManager }
+
+func (noRunners) GetInstanceRunner(*types.Instance) (runner.Runner, error) {
+	return nil, errors.New("docker runner not available")
 }
 
 // A stale template on a HEALTHY instance is Outdated — serving fine, just old.
