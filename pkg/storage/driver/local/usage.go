@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -20,13 +21,16 @@ func (d *managedDriver) Usage(ctx context.Context, opctx driver.OpContext, handl
 		return 0, 0, err
 	}
 	used, err := duDir(ctx, dir)
+	if uid, ok := foreignOwner(err); ok {
+		err = fmt.Errorf("runed may not read all files of volume %s, as they belong to another user (uid %d): %w", volumeName(opctx, dir), uid, err)
+	}
 	return used, 0, err
 }
 
 // Usage implements driver.UsageReporter for the "local-host" driver. Same
 // directory-walk semantics as the managed driver — the handle is the
 // operator-owned host path.
-func (d *hostDriver) Usage(ctx context.Context, _ driver.OpContext, handle driver.VolumeHandle) (uint64, uint64, error) {
+func (d *hostDriver) Usage(ctx context.Context, opctx driver.OpContext, handle driver.VolumeHandle) (uint64, uint64, error) {
 	dir, err := filepath.EvalSymlinks(string(handle))
 	if err != nil {
 		return 0, 0, err
@@ -35,6 +39,9 @@ func (d *hostDriver) Usage(ctx context.Context, _ driver.OpContext, handle drive
 		return 0, 0, fmt.Errorf("local-host: %q is not in hostPathAllowlist: %w", handle, driver.ErrInvalidConfig)
 	}
 	used, err := duDir(ctx, dir)
+	if uid, ok := foreignOwner(err); ok {
+		err = fmt.Errorf("runed may not read all files of volume %s, as they belong to another user (uid %d): %w", volumeName(opctx, dir), uid, err)
+	}
 	return used, 0, err
 }
 
@@ -59,9 +66,15 @@ func duDir(ctx context.Context, root string) (uint64, error) {
 	}
 	var total uint64
 	var n int
-	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrPermission) && filepath.Base(path) == "lost+found" {
+			return filepath.SkipDir // the file system's own, and root's
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			return err // too small a number would look like a real one
+		}
 		if err != nil {
-			// Skip unreadable entries rather than failing the whole walk.
+			// Files come and go during the walk.
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
 			}

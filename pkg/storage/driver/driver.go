@@ -259,6 +259,8 @@ type MountOpts struct {
 type SnapshotRequest struct {
 	Handle   VolumeHandle
 	Snapshot *types.Snapshot
+	// Note is for what people should know about a snapshot that worked. It can be nil.
+	Note func(reason, message string)
 }
 
 // RestoreRequest is the input to Driver.RestoreFromSnapshot. The TARGET

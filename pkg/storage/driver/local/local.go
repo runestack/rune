@@ -230,7 +230,7 @@ func (d *managedDriver) Delete(ctx context.Context, opctx driver.OpContext, hand
 		return fmt.Errorf("local: refusing to delete: %w", err)
 	}
 	if err := os.RemoveAll(abs); err != nil {
-		return fmt.Errorf("local: rm -rf %q: %w", abs, err)
+		return fmt.Errorf("local: %w", deleteError(volumeName(opctx, abs), abs, err))
 	}
 	if opctx.Volume != nil {
 		_ = os.RemoveAll(filepath.Join(filepath.Dir(abs), restoresDir, filepath.Base(abs)))
@@ -286,8 +286,12 @@ func (d *managedDriver) Snapshot(ctx context.Context, opctx driver.OpContext, re
 	if err != nil {
 		return "", fmt.Errorf("local: snapshot: %w", err)
 	}
-	if err := snapshotTree(src, dst, flush); err != nil {
-		return "", fmt.Errorf("local: snapshot copy %q -> %q: %w", src, dst, diskFull(err))
+	owners, err := snapshotTree(src, dst, flush)
+	if err != nil {
+		return "", fmt.Errorf("local: snapshot copy %q -> %q: %w", src, dst, diskFull(snapshotError(volumeName(opctx, src), err)))
+	}
+	if note := owners.notKept(); note != "" && req.Note != nil {
+		req.Note(types.SnapshotReasonOwnersNotKept, note)
 	}
 	return driver.SnapshotHandle(dst), nil
 }
@@ -308,9 +312,9 @@ func unfinished(snapshot string, elem ...string) string {
 // snapshotTree copies src to dst, so that dst is a complete copy or unchanged.
 // What is already in dst may be a good snapshot whose record got lost, so it
 // only goes once there is a new one.
-func snapshotTree(src, dst string, flush func(dir string) error) (err error) {
+func snapshotTree(src, dst string, flush func(dir string) error) (from owners, err error) {
 	if err := cleanUpSnapshot(dst); err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -318,25 +322,26 @@ func snapshotTree(src, dst string, flush func(dir string) error) (err error) {
 		}
 	}()
 	if err := os.MkdirAll(unfinished(dst), 0o750); err != nil {
-		return err
+		return nil, err
 	}
-	if err := copyTree(src, unfinished(dst, "new")); err != nil {
-		return err
+	from, err = copyTree(src, unfinished(dst, "new"))
+	if err != nil {
+		return nil, err
 	}
 	if err := flush(unfinished(dst)); err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.Rename(dst, unfinished(dst, "old")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return nil, err
 	}
 	if err := os.Rename(unfinished(dst, "new"), dst); err != nil {
-		return err
+		return nil, err
 	}
 	if err := flush(filepath.Dir(dst)); err != nil {
-		return errors.Join(err, os.Rename(dst, unfinished(dst, "new"))) // for the old one to come back
+		return nil, errors.Join(err, os.Rename(dst, unfinished(dst, "new"))) // for the old one to come back
 	}
 	_ = cleanUpSnapshot(dst) // the snapshot is good, whatever is left of the old one
-	return nil
+	return from, nil
 }
 
 // cleanUpSnapshot removes what an interrupted snapshotTree or deleteSnapshotTree
@@ -495,7 +500,7 @@ func restoreTree(src, dst, restore string) (err error) {
 	if err := os.MkdirAll(work, 0o750); err != nil {
 		return err
 	}
-	if err := ifKept(src, func() error { return copyTree(src, data) }); err != nil {
+	if err := ifKept(src, func() error { _, err := copyTree(src, data); return err }); err != nil {
 		return err
 	}
 	if err := os.WriteFile(record, []byte(restore), 0o600); err != nil {
@@ -922,12 +927,15 @@ func pathHasPrefix(path, prefix string) bool {
 
 // copyTree recursively copies a directory tree. Used by the managed
 // driver's filesystem-level snapshot path. Intentionally simple — btrfs
-// subvolume snapshot is a future optimization.
-func copyTree(src, dst string) error {
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+// subvolume snapshot is a future optimization. The copy belongs to runed's user;
+// from is who the originals belong to.
+func copyTree(src, dst string) (from owners, err error) {
+	from = owners{}
+	err = filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
+		from.add(info)
 		rel, err := filepath.Rel(src, path)
 		if err != nil {
 			return err
@@ -946,6 +954,15 @@ func copyTree(src, dst string) error {
 			return copyFile(path, target, info.Mode().Perm())
 		}
 	})
+	return from, err
+}
+
+// volumeName is for messages.
+func volumeName(opctx driver.OpContext, dir string) string {
+	if opctx.Volume == nil {
+		return filepath.Base(dir)
+	}
+	return opctx.Volume.Namespace + "/" + opctx.Volume.Name
 }
 
 func copyFile(src, dst string, perm os.FileMode) error {
