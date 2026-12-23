@@ -39,7 +39,7 @@ docker build -t rune-demo-app:latest .
 
 ```bash
 # Deploy the service
-rune cast service.yaml
+rune cast service.yaml -n demo --create-namespace
 
 # Check service status
 rune get service rune-demo-app --namespace=demo
@@ -78,7 +78,7 @@ curl -X POST http://localhost:7863/interactive \
 
 ```bash
 # Deploy the service
-rune cast service.yaml
+rune cast service.yaml -n demo --create-namespace
 
 # List services
 rune get service --namespace=demo

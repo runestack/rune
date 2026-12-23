@@ -104,8 +104,14 @@ func TestClassifyObserved(t *testing.T) {
 		{
 			name:      "observation failure outranks a stale template generation",
 			inst:      inst(1, "app:v1"),
-			obs:       instanceObservation{brokenReason: "failed to get runner: no runner"},
+			obs:       instanceObservation{brokenReason: "instance not found in runner: gone"},
 			wantClass: CompatBroken,
+		},
+		{
+			name:      "no answer is unknown, also on an old template",
+			inst:      inst(1, "app:v1"),
+			obs:       instanceObservation{unknownReason: "failed to get runner: no runner"},
+			wantClass: CompatUnknown,
 		},
 		{
 			name:      "terminal in runner is broken even when template is outdated",
