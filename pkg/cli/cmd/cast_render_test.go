@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -93,7 +94,7 @@ func TestRenderResolvedCast_Digest_OrderIndependent(t *testing.T) {
 func TestToReleaseSpec_CarriesAdoptAndDetach(t *testing.T) {
 	dir := t.TempDir()
 	svc := filepath.Join(dir, "web.yaml")
-	writeFile(t, svc, "service:\n  name: web\n  namespace: default\n  image: nginx\n  scale: 1\n")
+	writeFile(t, svc, "service:\n  name: web\n  namespace: default\n  image: nginx\n  scale: 1\n  volumes:\n    - name: data\n      mountPath: /d\n      claim: {name: shared}\n")
 	opts := &castOptions{adopt: true, detach: true}
 	opts.namespace = "default"
 	rc, err := resolveCastSource([]string{svc}, optsNS("default", &castOptions{}))
@@ -105,4 +106,7 @@ func TestToReleaseSpec_CarriesAdoptAndDetach(t *testing.T) {
 	require.True(t, spec.Options.Adopt)
 	require.True(t, spec.Detach)
 	require.Equal(t, "web", spec.Name)
+	shared := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "shared"}
+	require.Equal(t, release.Mounted{Claimed: []types.OwnerRef{shared}}, spec.Mounts[spec.Resources[0].Ref.Key()])
+	require.Equal(t, []types.OwnerRef{shared}, spec.Options.Uses[spec.Resources[0].Ref.Key()].Volumes)
 }

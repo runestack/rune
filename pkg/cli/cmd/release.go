@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -98,11 +99,11 @@ func newReleaseGetCmd() *cobra.Command {
 				return err
 			}
 			defer api.Close()
-			rel, err := client.NewReleaseClient(api).GetRelease(ns, args[0])
+			rel, strays, err := client.NewReleaseClient(api).GetReleaseWithStrays(ns, args[0])
 			if err != nil {
 				return err
 			}
-			return renderRelease(rel, format)
+			return renderRelease(cmd.OutOrStdout(), rel, strays, format)
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
@@ -189,10 +190,11 @@ reverse dependency order, then keeps a soft 'uninstalled' tombstone record by
 default (Decision D4) so the release stays visible in 'release list --all' and
 can be reinstalled or rolled back.
 
-  --keep-volumes  keep the release's volumes. Refuses if its services made
-                  volumes that would be destroyed, or if the release is
-                  deleted already. If a delete was interrupted, repeat it
-                  with this flag
+  --keep-volumes  keep all of the release's volumes with their data, whatever
+                  their reclaimPolicy. They stay until a cast with them, or
+                  with the service that made them, is deployed, or until
+                  'rune volume delete'. If a delete was interrupted, repeat it
+                  with this flag to keep what is left
   --purge         remove the release record entirely (forget it)
 
 Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
@@ -212,7 +214,8 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 				return err
 			}
 			defer api.Close()
-			if err := client.NewReleaseClient(api).DeleteRelease(ns, name, keepVolumes, purge); err != nil {
+			kept, marked, err := client.NewReleaseClient(api).DeleteRelease(ns, name, keepVolumes, purge)
+			if err != nil {
 				return err
 			}
 			if purge {
@@ -220,14 +223,50 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 			} else {
 				fmt.Printf("Release %s/%s uninstalled (tombstone retained; use --purge to forget)\n", ns, name)
 			}
+			printKeptVolumes(os.Stdout, kept, marked)
 			return nil
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
-	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Keep the release's volumes, or refuse if that isn't possible")
+	cmd.Flags().BoolVar(&keepVolumes, "keep-volumes", false, "Keep the release's volumes with their data, whatever their reclaimPolicy")
 	cmd.Flags().BoolVar(&purge, "purge", false, "Remove the release record entirely")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm destructive operation")
 	return cmd
+}
+
+// printKeptVolumes names the volumes that a delete left. marked says if it was
+// told to keep all, and would name them.
+func printKeptVolumes(w io.Writer, kept []*types.Volume, marked bool) {
+	if len(kept) == 0 {
+		if marked {
+			fmt.Fprintln(w, "It had no volumes to keep.")
+		}
+		return
+	}
+	var ends, stays []*types.Volume
+	for _, v := range kept {
+		if v.Kept.Stays() {
+			stays = append(stays, v)
+		} else {
+			ends = append(ends, v)
+		}
+	}
+	listKeptVolumes(w, "These volumes are kept, with their data, until a cast with them, or with the service that made them, is deployed or you delete them with 'rune volume delete':", ends)
+	listKeptVolumes(w, "These volumes are kept, as they had data from before. No cast ends that while their reclaimPolicy is delete. Set it to retain and cast, or delete them with 'rune volume delete':", stays)
+}
+
+func listKeptVolumes(w io.Writer, title string, vols []*types.Volume) {
+	if len(vols) == 0 {
+		return
+	}
+	fmt.Fprintln(w, title)
+	for _, v := range vols {
+		size := ""
+		if v.Size != "" {
+			size = v.Size + ", "
+		}
+		fmt.Fprintf(w, "  - %s (%skept since %s)\n", v, size, v.Kept.SinceText())
+	}
 }
 
 // --- rollback (wired to the server stub) ---
@@ -294,17 +333,29 @@ func renderReleaseList(rels []*types.Release, format string) error {
 	}
 }
 
-func renderRelease(rel *types.Release, format string) error {
+// printRefs prints refs under title, or nothing if there are none.
+func printRefs(w io.Writer, title string, refs []types.OwnerRef) {
+	if title != "" && len(refs) > 0 {
+		fmt.Fprintln(w, title)
+	}
+	for _, ref := range refs {
+		fmt.Fprintf(w, "  %s\t%s/%s\n", ref.ResourceType, ref.Namespace, ref.Name)
+	}
+}
+
+func renderRelease(out io.Writer, rel *types.Release, strays []types.OwnerRef, format string) error {
 	if rel == nil {
 		return fmt.Errorf("nil release")
 	}
+	view := releaseView(rel)
+	view["strays"] = strays
 	switch strings.ToLower(format) {
 	case "json":
-		return writeJSON(releaseView(rel))
+		return writeJSON(view)
 	case "yaml":
-		return writeYAML(releaseView(rel))
+		return writeYAML(view)
 	case "", "table":
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		fmt.Fprintf(w, "Namespace:\t%s\n", rel.Namespace)
 		fmt.Fprintf(w, "Name:\t%s\n", rel.Name)
 		fmt.Fprintf(w, "Status:\t%s\n", rel.Status)
@@ -315,15 +366,10 @@ func renderRelease(rel *types.Release, format string) error {
 		fmt.Fprintf(w, "Created:\t%s\n", formatTime(rel.CreatedAt))
 		fmt.Fprintf(w, "Updated:\t%s\n", formatTime(rel.UpdatedAt))
 		fmt.Fprintln(w, "Owns:")
-		for _, ref := range rel.Owns {
-			fmt.Fprintf(w, "  %s\t%s/%s\n", ref.ResourceType, ref.Namespace, ref.Name)
-		}
-		if len(rel.References) > 0 {
-			fmt.Fprintln(w, "References:")
-			for _, ref := range rel.References {
-				fmt.Fprintf(w, "  %s\t%s/%s\n", ref.ResourceType, ref.Namespace, ref.Name)
-			}
-		}
+		printRefs(w, "", rel.Owns)
+		printRefs(w, "Waiting to be pruned (by the next cast or uninstall):", rel.PendingPrune)
+		printRefs(w, "Marked as this release's, but no cast or delete of it will remove them. Delete them yourself if nothing needs them:", strays)
+		printRefs(w, "References:", rel.References)
 		return w.Flush()
 	default:
 		return fmt.Errorf("unknown output format: %s", format)
@@ -371,7 +417,7 @@ func renderReleasePlan(plan *client.Plan, format string) error {
 		if err := w.Flush(); err != nil {
 			return err
 		}
-		if !plan.Applyable {
+		if adoptHelps(plan) {
 			fmt.Fprintln(os.Stderr, "\nPlan has conflicts; pass --adopt on cast to take ownership.")
 		}
 		return nil
@@ -382,16 +428,17 @@ func renderReleasePlan(plan *client.Plan, format string) error {
 
 func releaseView(rel *types.Release) map[string]interface{} {
 	return map[string]interface{}{
-		"namespace":  rel.Namespace,
-		"name":       rel.Name,
-		"status":     rel.Status,
-		"revision":   rel.Revision,
-		"rollbackOf": rel.RollbackOf,
-		"source":     rel.Source,
-		"owns":       rel.Owns,
-		"references": rel.References,
-		"createdAt":  rel.CreatedAt,
-		"updatedAt":  rel.UpdatedAt,
+		"namespace":    rel.Namespace,
+		"name":         rel.Name,
+		"status":       rel.Status,
+		"revision":     rel.Revision,
+		"rollbackOf":   rel.RollbackOf,
+		"source":       rel.Source,
+		"owns":         rel.Owns,
+		"pendingPrune": rel.PendingPrune,
+		"references":   rel.References,
+		"createdAt":    rel.CreatedAt,
+		"updatedAt":    rel.UpdatedAt,
 	}
 }
 

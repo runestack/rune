@@ -30,6 +30,8 @@ const (
 	ServiceStatus_SERVICE_STATUS_RUNNING     ServiceStatus = 2 // Service is running
 	ServiceStatus_SERVICE_STATUS_UPDATING    ServiceStatus = 3 // Service is being updated
 	ServiceStatus_SERVICE_STATUS_FAILED      ServiceStatus = 4 // Service failed to deploy or run
+	ServiceStatus_SERVICE_STATUS_STOPPING    ServiceStatus = 5 // Service has more instances than its scale
+	ServiceStatus_SERVICE_STATUS_DELETING    ServiceStatus = 6 // Service is being deleted
 )
 
 // Enum value maps for ServiceStatus.
@@ -40,6 +42,8 @@ var (
 		2: "SERVICE_STATUS_RUNNING",
 		3: "SERVICE_STATUS_UPDATING",
 		4: "SERVICE_STATUS_FAILED",
+		5: "SERVICE_STATUS_STOPPING",
+		6: "SERVICE_STATUS_DELETING",
 	}
 	ServiceStatus_value = map[string]int32{
 		"SERVICE_STATUS_UNSPECIFIED": 0,
@@ -47,6 +51,8 @@ var (
 		"SERVICE_STATUS_RUNNING":     2,
 		"SERVICE_STATUS_UPDATING":    3,
 		"SERVICE_STATUS_FAILED":      4,
+		"SERVICE_STATUS_STOPPING":    5,
+		"SERVICE_STATUS_DELETING":    6,
 	}
 )
 
@@ -4235,13 +4241,15 @@ const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x18\n" +
 	"\amessage\x18\x04 \x01(\tR\amessage\x12#\n" +
-	"\rrestart_count\x18\x05 \x01(\x05R\frestartCount*\x9f\x01\n" +
+	"\rrestart_count\x18\x05 \x01(\x05R\frestartCount*\xd9\x01\n" +
 	"\rServiceStatus\x12\x1e\n" +
 	"\x1aSERVICE_STATUS_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16SERVICE_STATUS_PENDING\x10\x01\x12\x1a\n" +
 	"\x16SERVICE_STATUS_RUNNING\x10\x02\x12\x1b\n" +
 	"\x17SERVICE_STATUS_UPDATING\x10\x03\x12\x19\n" +
-	"\x15SERVICE_STATUS_FAILED\x10\x04*a\n" +
+	"\x15SERVICE_STATUS_FAILED\x10\x04\x12\x1b\n" +
+	"\x17SERVICE_STATUS_STOPPING\x10\x05\x12\x1b\n" +
+	"\x17SERVICE_STATUS_DELETING\x10\x06*a\n" +
 	"\vScalingMode\x12\x1c\n" +
 	"\x18SCALING_MODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16SCALING_MODE_IMMEDIATE\x10\x01\x12\x18\n" +

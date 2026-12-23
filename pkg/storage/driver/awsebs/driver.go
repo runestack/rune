@@ -98,6 +98,7 @@ func (d *ebsDriver) Provision(ctx context.Context, opctx driver.OpContext, req d
 		tagRuneVolumeID: opctx.Volume.ID,
 		tagRuneNS:       opctx.Volume.Namespace,
 	}); err == nil {
+		req.Found()
 		return driver.VolumeHandle(existing.ID), nil
 	} else if errors.Is(err, errAmbiguousMatch) {
 		// Add the recovery command here, where the Rune volume's Name is in hand:
