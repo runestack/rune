@@ -1301,7 +1301,7 @@ func TestRestartService_RearmsAnInstanceWithoutAContainer(t *testing.T) {
 	next := time.Now().Add(time.Hour)
 	stalled := &types.Instance{ID: "stalled-id", Name: "stalled-0", Namespace: service.Namespace,
 		ServiceID: service.ID, ServiceName: service.Name, Status: types.InstanceStatusStalled,
-		FailureReason: "VolumeNotReady", CreateAttempts: 5, NextCreateAttemptAt: &next}
+		FailureReason: "VolumeNotReady", CreateAttempts: 5, NextCreateAttemptAt: &next, ContainerID: "left-behind"}
 	started := time.Now()
 	running := &types.Instance{ID: "running-id", Name: "running-0", Namespace: service.Namespace,
 		ServiceID: service.ID, ServiceName: service.Name, Status: types.InstanceStatusRunning,
@@ -1318,6 +1318,7 @@ func TestRestartService_RearmsAnInstanceWithoutAContainer(t *testing.T) {
 	assert.Equal(t, types.InstanceStatusFailed, got.Status, "the reconciler retries it")
 	assert.Zero(t, got.CreateAttempts)
 	assert.Nil(t, got.NextCreateAttemptAt, "due now")
+	assert.Equal(t, "left-behind", got.ContainerID, "the retry has to remove it")
 	require.NoError(t, testStore.Get(ctx, types.ResourceTypeInstance, service.Namespace, "running-id", &got))
 	assert.Equal(t, types.InstanceStatusRunning, got.Status, "one with a container is replaced as usual")
 }
