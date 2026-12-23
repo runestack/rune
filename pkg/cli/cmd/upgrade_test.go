@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -104,6 +105,7 @@ func TestWatchTimeoutDiagnosis_NamesTheHostAndDoesNotOverclaim(t *testing.T) {
 type fakeServer struct {
 	generated.UnimplementedHealthServiceServer
 	generated.UnimplementedEventServiceServer
+	generated.UnimplementedDescribeServiceServer
 	version, event string
 	staged         string // the target of the UpgradeStaged before event
 	ready          *bool
@@ -111,6 +113,31 @@ type fakeServer struct {
 	events         []*generated.Event // instead of event
 	noEvents       bool               // ListEvents fails
 	noAfterSeq     bool               // an older server: the newest events, no LastSeq
+	noNode         bool               // describing the node fails
+	noNodeEvents   bool               // listing the node's events fails
+	noLatest       bool               // listing the newest events fails
+}
+
+// fakeNode is the fake server's node. Events without a kind are its own.
+const fakeNode = "node-1"
+
+func (f *fakeServer) Describe(_ context.Context, req *generated.DescribeRequest) (*generated.DescribeResponse, error) {
+	if f.noNode || req.GetKind() != "node" || req.GetName() != "local" {
+		return nil, status.Error(codes.NotFound, "no such node")
+	}
+	return &generated.DescribeResponse{Result: &generated.DescribeResult{Kind: "Node", Name: "box",
+		Identity: []*generated.DescribeKV{{Key: "ID", Value: fakeNode}, {Key: "Address", Value: "10.0.0.1"}}}}, nil
+}
+
+// nodeEventsLike answers a read for node/<name>: its events, newest first.
+func nodeEventsLike(events []*generated.Event, req *generated.ListEventsRequest) *generated.ListEventsResponse {
+	var out []*generated.Event
+	for _, e := range events {
+		if len(out) < int(req.GetLimit()) && "node/"+fakeNode == req.GetFor() && (e.GetKind() == "" || e.GetKind() == "Node" && e.GetName() == fakeNode) {
+			out = append(out, e)
+		}
+	}
+	return &generated.ListEventsResponse{Events: out}
 }
 
 func (f *fakeServer) start(t *testing.T) (api *client.Client, stop func()) {
@@ -122,6 +149,7 @@ func (f *fakeServer) start(t *testing.T) (api *client.Client, stop func()) {
 	g := grpc.NewServer()
 	generated.RegisterHealthServiceServer(g, f)
 	generated.RegisterEventServiceServer(g, f)
+	generated.RegisterDescribeServiceServer(g, f)
 	go func() { _ = g.Serve(l) }()
 	t.Cleanup(g.Stop)
 	api, err = client.NewClient(&client.ClientOptions{Address: l.Addr().String(), DialTimeout: 10 * time.Second, CallTimeout: 10 * time.Second})
@@ -137,8 +165,11 @@ func (f *fakeServer) GetServerVersion(context.Context, *generated.GetServerVersi
 }
 
 func (f *fakeServer) ListEvents(_ context.Context, req *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
-	if f.noEvents {
+	if f.noEvents || (f.noNodeEvents && req.GetFor() != "") || (f.noLatest && req.GetFor() == "" && req.AfterSeq == nil) {
 		return nil, status.Error(codes.Unavailable, "no events")
+	}
+	if req.GetFor() != "" {
+		return nodeEventsLike(f.events, req), nil
 	}
 	if f.events != nil && f.noAfterSeq {
 		return &generated.ListEventsResponse{Events: f.events[:min(int(req.GetLimit()), len(f.events))]}, nil
@@ -295,7 +326,8 @@ func TestCheckDecided(t *testing.T) {
 	}
 }
 
-const joinFrom, joinTarget = "v0.0.1-dev.150", "v0.0.1-dev.151"
+// Releases after the last that doesn't report whether the host kept it.
+const joinFrom, joinTarget = "v0.0.1-dev.160", "v0.0.1-dev.161"
 
 func joinAt(ago time.Duration) string { return time.Now().Add(-ago).UTC().Format(time.RFC3339) }
 
@@ -309,11 +341,12 @@ func joinOutcome(seq int64, reason string, ago time.Duration) *generated.Event {
 	return &generated.Event{Seq: seq, Reason: reason, LastSeen: joinAt(ago), Message: "Server upgrade " + word + ": " + joinFrom + " -> " + joinTarget}
 }
 
-// joinNoise returns events first..last, newest first, last seen ago.
-func joinNoise(first, last int64, ago time.Duration) []*generated.Event {
+// joinNoise returns events first..last of a kind, newest first, last seen ago.
+// Of kind "", they are the node's own.
+func joinNoise(kind string, first, last int64, ago time.Duration) []*generated.Event {
 	var out []*generated.Event
 	for s := last; s >= first; s-- {
-		out = append(out, &generated.Event{Seq: s, Reason: "Started", LastSeen: joinAt(ago)})
+		out = append(out, &generated.Event{Seq: s, Kind: kind, Name: "web-1", Reason: "Started", LastSeen: joinAt(ago)})
 	}
 	return out
 }
@@ -374,7 +407,7 @@ func TestUpgrade_JoinedSeesTheHostsOutcome(t *testing.T) {
 	if done, err := joinPoll(t, since, joinTarget, []*generated.Event{joinStaging(7), older}, false); done {
 		t.Fatalf("decided from an older attempt's outcome: %v", err)
 	}
-	events := append([]*generated.Event{joinOutcome(2009, "UpgradeApplied", 0)}, joinNoise(8, 2008, 30*time.Second)...)
+	events := append([]*generated.Event{joinOutcome(2009, "UpgradeApplied", 0)}, joinNoise("Instance", 8, 2008, 30*time.Second)...)
 	if done, err := joinPoll(t, since, joinTarget, append(events, joinStaging(7), older), false); !done || err != nil {
 		t.Fatalf("the outcome pages after the staging: %v %v", done, err)
 	}
@@ -384,42 +417,87 @@ func TestUpgrade_JoinedSeesTheHostsOutcome(t *testing.T) {
 	}
 }
 
-// The staging is found however many events a restart wrote around it, and
-// where it can't be, the CLI says it can't tell rather than done.
+// The staging is found among the node's own events, however many others a
+// restart wrote, and where it can't be, the CLI says it can't tell rather than
+// done.
 func TestUpgrade_JoinFindsTheStaging(t *testing.T) {
 	older := joinOutcome(50, "UpgradeRolledBack", 2*time.Hour)
-	recent := func(first, last int64) []*generated.Event { return joinNoise(first, last, 30*time.Second) }
+	instances := func(first, last int64) []*generated.Event { return joinNoise("Instance", first, last, 30*time.Second) }
+	node := func(first, last int64, ago time.Duration) []*generated.Event { return joinNoise("", first, last, ago) }
+	cantTell := func(t *testing.T, what string, events []*generated.Event, f fakeServer) {
+		t.Helper()
+		f.events = events
+		yes := true
+		api, _ := f.start(t)
+		p := upgradePlan{target: joinTarget, server: &generated.GetServerVersionResponse{Version: joinTarget, Ready: &yes}}
+		var unknown cantTellError
+		if err := p.checkDecided(api); !errors.As(err, &unknown) || !strings.Contains(err.Error(), "rune upgrade --client") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
 
-	// 1001 events after the staging, more than one page.
-	p, err := joinCheck(t, append(recent(8, 1008), joinStaging(7), joinOutcome(5, "UpgradeRolledBack", 2*time.Hour)), false)
+	// 1001 events of other resources after the staging.
+	p, err := joinCheck(t, append(instances(8, 1008), joinStaging(7), joinOutcome(5, "UpgradeRolledBack", 2*time.Hour)), false)
 	if err != nil || !p.undecided {
 		t.Fatalf("1001 events after it: %v %v", p.undecided, err)
 	}
-
-	// More than 5000 events before it: the reading starts at the staging, by
-	// number, so the outcome is still within reach.
-	before := append(append([]*generated.Event{joinStaging(6001)}, recent(51, 6000)...), older)
-	p, err = joinCheck(t, before, false)
-	if err != nil || !p.undecided {
+	// More than 5000 before it: the outcome is read from the staging on, by number.
+	before := append(append([]*generated.Event{joinStaging(6001)}, instances(51, 6000)...), older)
+	if p, err = joinCheck(t, before, false); err != nil || !p.undecided {
 		t.Fatalf("5950 events before it: %v %v", p.undecided, err)
 	}
 	if done, err := joinPoll(t, p.since, joinTarget, append([]*generated.Event{joinOutcome(6002, "UpgradeApplied", 0)}, before...), false); !done || err != nil {
 		t.Fatalf("the outcome after 5950 events: %v %v", done, err)
 	}
 
-	// The staging lies beyond the 5000 newest, all of them recent.
-	if _, err := joinCheck(t, append(recent(2, 6000), joinStaging(1)), false); err == nil || !strings.Contains(err.Error(), "can't be told yet") {
-		t.Fatalf("beyond the window: %v", err)
+	// A staging older than any watch is decided: no join, readiness counts.
+	stale := joinStaging(7)
+	stale.LastSeen = joinAt(2 * time.Hour)
+	if p, err := joinCheck(t, []*generated.Event{stale}, false); err != nil || p.undecided {
+		t.Fatalf("a staging 2h old: %v %v", p.undecided, err)
 	}
-	// Beyond them only what is older than any watch: no upgrade in progress.
-	old := append(joinNoise(2, 6000, 2*time.Hour), joinStaging(1))
-	if p, err := joinCheck(t, old, false); err != nil || p.undecided {
+	// Beyond 1000 node events only what is older than any watch.
+	if p, err := joinCheck(t, append(node(2, 1001, 2*time.Hour), joinStaging(1)), false); err != nil || p.undecided {
 		t.Fatalf("all of it old: %v %v", p.undecided, err)
 	}
+
+	cantTell(t, "1000 recent node events", append(node(2, 1001, 30*time.Second), joinStaging(1)), fakeServer{})
+	seqless := append(node(1, 1000, 30*time.Second), joinStaging(0))
+	for _, e := range seqless {
+		e.Seq = 0
+	}
+	cantTell(t, "1000 node events without numbers", seqless, fakeServer{noAfterSeq: true})
+	unreadable := append(node(2, 1001, 30*time.Second), joinStaging(1))
+	unreadable[999].LastSeen = "soon" // the oldest read, which might be recent
+	cantTell(t, "an event whose time can't be read", unreadable, fakeServer{})
+	cantTell(t, "the node can't be named", []*generated.Event{joinStaging(7)}, fakeServer{noNode: true})
+	cantTell(t, "the node's events can't be read", []*generated.Event{joinStaging(7)}, fakeServer{noNodeEvents: true})
+	cantTell(t, "the newest event can't be read", nil, fakeServer{noLatest: true})
 
 	// A staging whose time can't be read gives no baseline to join from.
 	if _, ok := justBefore(&generated.Event{Reason: "UpgradeStaged", LastSeen: "soon"}); ok {
 		t.Fatal("joined from an unreadable time")
+	}
+}
+
+// Not being able to tell about the server doesn't hold back the CLI.
+func TestUpgradePlan_CLIGoesOn(t *testing.T) {
+	unknown := cantTellError{target: joinTarget}
+	for _, c := range []struct {
+		name                  string
+		err                   error
+		clientAtTarget, onlyS bool
+		want                  bool
+	}{
+		{"can't tell", unknown, false, false, true},
+		{"the CLI is at the target already", unknown, true, false, false},
+		{"--server", unknown, false, true, false},
+		{"another upgrade in progress", errors.New("another upgrade is in progress on the server"), false, false, false},
+	} {
+		p := upgradePlan{target: joinTarget, clientAtTarget: c.clientAtTarget}
+		if got := p.cliGoesOn(c.err, c.onlyS); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }
 
@@ -440,7 +518,7 @@ func TestUpgrade_JoinedWithoutEventNumbers(t *testing.T) {
 // Staying up is no decision while the host can still report one: a restart
 // too short for the CLI to see makes it roll back after the CLI's own wait.
 func TestServerWatch_WaitsForTheHost(t *testing.T) {
-	const from, target = "v0.0.1-dev.150", "v0.0.1-dev.151"
+	const from, target, silent = "v0.0.1-dev.160", "v0.0.1-dev.161", "v0.0.1-dev.150"
 	yes := true
 	staged := &generated.Event{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + target + " staged by admin; applying now"}
 	server := &fakeServer{version: target, ready: &yes, events: []*generated.Event{staged}}
@@ -454,17 +532,24 @@ func TestServerWatch_WaitsForTheHost(t *testing.T) {
 		t.Fatalf("the rollback: %v %v", done, err)
 	}
 
-	// A downgrade may go to a release that reports nothing.
-	server.events = []*generated.Event{{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + from + " staged by admin; applying now"}}
-	server.version = from
-	w = serverWatch{api: api, from: target, target: from, version: from, goodSince: time.Now().Add(-upgradeSettled - time.Second), cameUp: true}
-	if done, err := w.poll(t.Context(), true); !done || err != nil {
-		t.Fatalf("a downgrade that stayed up: %v %v", done, err)
+	// A release that reports nothing counts as kept once it stayed up, and one
+	// that reports is waited for, whichever way it went, and also by a run that
+	// joined and doesn't know where it came from.
+	for _, c := range []struct {
+		from, to string
+		kept     bool
+	}{{target, silent, true}, {"", silent, true}, {target, from, false}, {"", from, false}} {
+		server.events = []*generated.Event{{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + c.to + " staged by admin; applying now"}}
+		server.version = c.to
+		w = serverWatch{api: api, from: c.from, target: c.to, version: c.to, goodSince: time.Now().Add(-upgradeSettled - time.Second), cameUp: true}
+		if done, err := w.poll(t.Context(), true); done != c.kept || err != nil {
+			t.Fatalf("from %q down to %s, stayed up: %v %v", c.from, c.to, done, err)
+		}
 	}
 
 	// Without events, nobody can say.
-	server.noEvents = true
-	w = serverWatch{api: api, from: target, target: from, version: from, goodSince: time.Now().Add(-upgradeSettled - time.Second), cameUp: true}
+	server.noEvents, server.version = true, silent
+	w = serverWatch{api: api, from: target, target: silent, version: silent, goodSince: time.Now().Add(-upgradeSettled - time.Second), cameUp: true}
 	if done, err := w.poll(t.Context(), true); !done || err == nil || !strings.Contains(err.Error(), "isn't known") {
 		t.Fatalf("no events: %v %v", done, err)
 	}

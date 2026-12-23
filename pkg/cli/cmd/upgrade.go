@@ -100,6 +100,9 @@ type upgradePlan struct {
 	// the host hasn't decided yet whether to keep it. since is when that began.
 	undecided bool
 	since     eventBaseline
+	// serverUnknown: whether the host keeps the target can't be told yet; the
+	// CLI is upgraded all the same.
+	serverUnknown error
 }
 
 func runUpgrade(ctx context.Context, opts *upgradeOptions, target string) error {
@@ -189,10 +192,13 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, 
 
 	if plan.doServer && plan.serverAtTarget {
 		if err := plan.checkDecided(api); err != nil {
-			return nil, err
+			if !plan.cliGoesOn(err, opts.serverOnly) {
+				return nil, err
+			}
+			plan.serverUnknown = err
 		}
 	}
-	if (!plan.doServer || plan.serverAtTarget) && !plan.undecided && (plan.clientAtTarget || opts.serverOnly) {
+	if (!plan.doServer || plan.serverAtTarget) && !plan.undecided && plan.serverUnknown == nil && (plan.clientAtTarget || opts.serverOnly) {
 		return nil, nil // nothing to do
 	}
 	return plan, nil
@@ -201,25 +207,47 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, 
 // checkDecided finds out whether a server that already answers as the target is
 // there to stay.
 func (p *upgradePlan) checkDecided(api *client.Client) error {
-	events, complete := recentEvents(api)
+	cantTell := cantTellError{target: p.target}
+	events, complete, err := nodeEvents(api)
+	if err != nil {
+		return cantTell
+	}
 	staged, age := unfinishedUpgrade(events)
-	cantTell := fmt.Errorf("the server answers as %s, but whether the host keeps it can't be told yet; try again in a few minutes", p.target)
 	switch {
 	case staged == nil && !complete && !olderThan(events, upgradeWatchLimit):
 		return cantTell // a staging may lie before what was read
-	case staged == nil || age > 24*time.Hour:
+	case staged == nil || age > upgradeWatchLimit:
+		// The host has decided about any staging this old.
 		p.undecided = p.server.Ready != nil && !p.server.GetReady()
-		p.since = eventSeqBaseline(api)
+		var ok bool
+		if p.since, ok = eventSeqBaseline(api); !ok {
+			return cantTell
+		}
 	case strings.Contains(staged.GetMessage(), "upgrade to "+p.target+" "):
 		since, ok := justBefore(staged)
 		if !ok {
 			return cantTell
 		}
 		p.undecided, p.since = true, since
-	case age < upgradeWatchLimit:
+	default:
 		return errors.New("another upgrade is in progress on the server; wait for it, then retry")
 	}
 	return nil
+}
+
+// cliGoesOn reports whether the CLI upgrades itself although checkDecided
+// failed: when it only can't tell yet, and there is a CLI to upgrade.
+func (p *upgradePlan) cliGoesOn(err error, serverOnly bool) bool {
+	var unknown cantTellError
+	return errors.As(err, &unknown) && !p.clientAtTarget && !serverOnly
+}
+
+// cantTellError says that whether the host keeps the server's version can't
+// be told yet. It doesn't stop the CLI from upgrading itself.
+type cantTellError struct{ target string }
+
+func (e cantTellError) Error() string {
+	return fmt.Sprintf("the server answers as %s, but whether the host keeps it can't be told yet; try again in a few minutes, or upgrade only this CLI: rune upgrade --client %s", e.target, e.target)
 }
 
 func confirmUpgradePlan(plan *upgradePlan, opts *upgradeOptions) error {
@@ -262,6 +290,8 @@ func warnDowngrade(what, from, target string) {
 func executeUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, plan *upgradePlan, opts *upgradeOptions) error {
 	skipped := ""
 	switch {
+	case plan.serverUnknown != nil:
+		fmt.Printf("  server: %v\n", plan.serverUnknown)
 	case plan.undecided:
 		fmt.Printf("  server: answers as %s, but that isn't final yet; waiting\n", plan.target)
 		if err := watchServerUpgrade(ctx, api, "", plan.target, plan.since); err != nil {
@@ -290,6 +320,9 @@ func executeUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client
 		} else if err := upgradeClient(ctx, hc, plan.checksums, plan.target); err != nil {
 			return err
 		}
+	}
+	if plan.serverUnknown != nil {
+		return fmt.Errorf("the CLI is on %s now; whether the host keeps %s on the server can't be told yet, so try again in a few minutes", plan.target, plan.target)
 	}
 	if skipped != "" {
 		// Not a failure: nothing here is for this user to fix.
@@ -337,7 +370,10 @@ func upgradeServer(ctx context.Context, api *client.Client, server *generated.Ge
 	}
 
 	fmt.Printf("  server: staging %s ...\n", target)
-	since := eventSeqBaseline(api)
+	since, ok := eventSeqBaseline(api)
+	if !ok {
+		return "", errors.New("the server's events can't be read, so whether the host keeps the upgrade couldn't be told; nothing was staged. Try again")
+	}
 	ac := generated.NewAdminServiceClient(api.Conn())
 	rctx, cancel := api.ContextWithTimeout(upgradeStageTimeout)
 	defer cancel()
@@ -408,22 +444,17 @@ func classifyStageError(err error, target string) (skipped string, hard error) {
 // eventSeqBaseline records the newest event's sequence and timestamp before
 // staging, so the watch can tell this attempt's outcome from a previous one
 // without comparing a server timestamp to the local clock.
-func eventSeqBaseline(api *client.Client) eventBaseline {
-	if newest := listEvents(api, 1); len(newest) > 0 {
-		return baselineOf(newest[0])
-	}
-	return eventBaseline{}
-}
-
-// listEvents returns the server's newest events, or none if it can't.
-func listEvents(api *client.Client, limit int32) []*generated.Event {
+func eventSeqBaseline(api *client.Client) (eventBaseline, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	resp, err := generated.NewEventServiceClient(api.Conn()).ListEvents(ctx, &generated.ListEventsRequest{Limit: limit})
+	resp, err := generated.NewEventServiceClient(api.Conn()).ListEvents(ctx, &generated.ListEventsRequest{Limit: 1})
 	if err != nil {
-		return nil
+		return eventBaseline{}, false
 	}
-	return resp.GetEvents()
+	if newest := resp.GetEvents(); len(newest) > 0 {
+		return baselineOf(newest[0]), true
+	}
+	return eventBaseline{}, true
 }
 
 func baselineOf(e *generated.Event) eventBaseline {
@@ -444,29 +475,31 @@ func justBefore(staged *generated.Event) (eventBaseline, bool) {
 	return eventBaseline{lastSeen: t.Add(-time.Second).UTC().Format(time.RFC3339)}, true
 }
 
-// joinWindow is how many of the newest events are searched for an upgrade in
-// progress; a restart alone can write a thousand.
-const joinWindow int64 = 5000
-
-// recentEvents returns the newest events, up to joinWindow, oldest first where
-// the server numbers them, and whether they are all it has.
-func recentEvents(api *client.Client) ([]*generated.Event, bool) {
-	newest := listEvents(api, 1)
-	if len(newest) == 0 {
-		return nil, true
+// nodeEvents returns the newest events of the server's node, newest first, and
+// whether they are all it has. Upgrades are recorded there, among far fewer
+// events than the server's.
+func nodeEvents(api *client.Client) ([]*generated.Event, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// On a single node, "local" names whichever node it is.
+	d, err := generated.NewDescribeServiceClient(api.Conn()).Describe(ctx, &generated.DescribeRequest{Kind: "node", Name: "local"})
+	if err != nil {
+		return nil, false, err
 	}
-	if n := newest[0].GetSeq(); n > 0 {
-		start := n - joinWindow
-		if start < 0 {
-			start = 0
+	id := ""
+	for _, kv := range d.GetResult().GetIdentity() {
+		if kv.GetKey() == "ID" {
+			id = kv.GetValue()
 		}
-		if events, ok := eventsSince(api, eventBaseline{seq: start}); ok {
-			return events, start == 0
-		}
-		return nil, false
 	}
-	events := listEvents(api, 1000)
-	return events, len(events) < 1000
+	if id == "" {
+		return nil, false, errors.New("the server doesn't name its node")
+	}
+	resp, err := generated.NewEventServiceClient(api.Conn()).ListEvents(ctx, &generated.ListEventsRequest{For: "node/" + id, Limit: 1000})
+	if err != nil {
+		return nil, false, err
+	}
+	return resp.GetEvents(), len(resp.GetEvents()) < 1000, nil
 }
 
 // olderThan reports whether the oldest of events was last seen longer ago
@@ -717,15 +750,17 @@ func (w *serverWatch) diagnosis(event string) error {
 // and installing the new applier and reporting the result follow.
 const upgradeSettled = 3 * time.Minute
 
+// lastSilentRelease is the last release whose runed doesn't record whether the
+// host kept an upgrade to it.
+const lastSilentRelease = "v0.0.1-dev.153"
+
 // settled decides about a new version that answers well but has no outcome
 // yet. The host may still roll it back after a restart too short for the CLI
 // to see, so only a target that can't report its outcome counts as kept by
-// staying up: a downgrade, to a release that may have no result watcher. A
-// rune upgrade that joined one in progress doesn't know where it came from,
-// and waits for the host.
+// staying up. A build that doesn't say its version is waited for.
 func (w *serverWatch) settled(a attempt) (bool, error) {
-	older, err := upgrade.IsOlder(w.target, w.from)
-	reports := w.from == "" || (err == nil && !older)
+	newer, err := upgrade.IsOlder(lastSilentRelease, w.target)
+	reports := err != nil || newer
 	switch {
 	case a.listed && a.staged && reports, time.Since(w.goodSince) <= upgradeSettled:
 		return false, nil
