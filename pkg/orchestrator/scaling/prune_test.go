@@ -112,53 +112,58 @@ func (s *changeAfterList) ListAll(ctx context.Context, rt types.ResourceType, ou
 	return s.Update(ctx, rt, "default", s.id, &op)
 }
 
-// A refused delete on a full disk ends the sweep; the next one goes on.
+// On a full disk the sweep is refused rather than waiting, even under a
+// context that waits for space, and stops; the next sweep goes on.
 func TestPrune_AFullDiskWaitsForTheNextSweep(t *testing.T) {
 	ctx := context.Background()
-	st := store.NewTestStore()
+	var free atomic.Uint64
+	free.Store(10_000)
+	st := store.OpenTestBadgerStore(t, &free)
 	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(1)))
 	long := time.Now().Add(-3 * time.Hour)
 	for i := range 12 {
 		op := finishedOp(fmt.Sprintf("op-%02d", i), "web", "web-id", long.Add(time.Duration(i)*time.Second), long)
 		require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", op.ID, &op))
 	}
-	full := &deleteHook{TestStore: st}
-	full.full.Store(true)
-	c := NewController(full, log.NewTestLogger()).(*scalingController)
-	c.prune(ctx)
+	hook := &deleteHook{Store: st}
+	c := NewController(hook, log.NewTestLogger()).(*scalingController)
+
+	free.Store(100)
+	waiting, cancel := context.WithTimeout(store.WaitForDisk(ctx, nil), 5*time.Second)
+	defer cancel()
+	c.prune(waiting)
+	require.NoError(t, waiting.Err(), "refused, not waited for")
+	assert.Equal(t, int64(1), hook.deletes.Load(), "stopped at the first refusal")
 	assert.Equal(t, 12, countOps(t, st))
-	full.full.Store(false)
+
+	free.Store(10_000)
 	c.prune(ctx)
 	assert.Equal(t, 10, countOps(t, st))
 }
 
 type deleteHook struct {
-	*store.TestStore
-	full    atomic.Bool
+	store.Store
 	deletes atomic.Int64
 	onFirst func()
 }
 
 func (s *deleteHook) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, check func() error, opts ...store.UpdateOption) error {
-	if s.full.Load() {
-		return fmt.Errorf("delete: %w", store.ErrDiskSpace)
-	}
 	if s.deletes.Add(1) == 1 && s.onFirst != nil {
 		s.onFirst()
 	}
-	return s.TestStore.DeleteFunc(ctx, rt, ns, name, target, check, opts...)
+	return s.Store.DeleteFunc(ctx, rt, ns, name, target, check, opts...)
 }
 
-func countOps(t *testing.T, st *store.TestStore) int {
+func countOps(t *testing.T, st store.Store) int {
 	t.Helper()
 	var ops []types.ScalingOperation
 	require.NoError(t, st.ListAll(context.Background(), types.ResourceTypeScalingOperation, &ops))
 	return len(ops)
 }
 
-// At start, recovery ends the operation of a service that is gone, and the
-// sweeps after it delete it once it has been over for an hour.
-func TestScaling_SweepsAfterRecoveryAndThenHourly(t *testing.T) {
+// A sweep runs at start and then hourly: the operation of a service that is
+// gone, ended by recovery, goes once it has been over for an hour.
+func TestScaling_SweepsAtStartAndThenHourly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		st := store.NewTestStore()
@@ -200,7 +205,7 @@ func TestScaling_ASweepHoldsNothingUp(t *testing.T) {
 			require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", op.ID, &op))
 		}
 		scaled := make(chan struct{})
-		hook := &deleteHook{TestStore: st}
+		hook := &deleteHook{Store: st}
 		c := NewController(hook, log.NewTestLogger())
 		hook.onFirst = func() { // mid-sweep, a scale request must go through
 			scaleTo(t, c, 1, 3, false)

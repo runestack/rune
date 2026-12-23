@@ -28,9 +28,9 @@ var (
 )
 
 // pruneLoop deletes old finished operations now and then every pruneEvery,
-// until ctx ends. It takes no service's lock: it never touches an operation
-// in progress, and every operation ends by itself, recovery ending those of
-// a service that is gone.
+// until ctx ends. It takes no service's lock: it deletes only finished
+// operations, each only if unchanged since it was read, and nothing writes a
+// finished operation again, as every write first reads it in progress.
 func (c *scalingController) pruneLoop(ctx context.Context) {
 	ticker := time.NewTicker(pruneEvery)
 	defer ticker.Stop()
@@ -65,7 +65,7 @@ func (c *scalingController) prune(ctx context.Context) {
 			case <-time.After(pruneBatchPause):
 			}
 		}
-		err := c.deleteIfUnchanged(store.RefuseWhenFull(ctx), op)
+		gone, err := c.deleteIfUnchanged(store.RefuseWhenFull(ctx), op)
 		if errors.Is(err, store.ErrDiskSpace) || ctx.Err() != nil {
 			return // the next sweep tries again
 		}
@@ -74,22 +74,28 @@ func (c *scalingController) prune(ctx context.Context) {
 				log.Str("operation_id", op.ID), log.Err(err))
 			continue
 		}
-		deleted++
+		if gone {
+			deleted++
+		}
 	}
 	if deleted > 0 {
 		c.logger.Info("Deleted old scaling operations", log.Int("count", deleted))
 	}
 }
 
-// deleteIfUnchanged deletes op only if it is stored as it was read.
-func (c *scalingController) deleteIfUnchanged(ctx context.Context, op *types.ScalingOperation) error {
+// deleteIfUnchanged deletes op only if it is stored as it was read, and says
+// whether it did.
+func (c *scalingController) deleteIfUnchanged(ctx context.Context, op *types.ScalingOperation) (bool, error) {
 	var stored types.ScalingOperation
-	return c.store.DeleteFunc(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &stored, func() error {
-		if stored.Status != op.Status || !stored.EndTime.Equal(op.EndTime) || !stored.StartTime.Equal(op.StartTime) {
+	unchanged := false
+	err := c.store.DeleteFunc(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &stored, func() error {
+		unchanged = stored.Status == op.Status && stored.EndTime.Equal(op.EndTime) && stored.StartTime.Equal(op.StartTime)
+		if !unchanged {
 			return store.ErrSkipUpdate
 		}
 		return nil
 	})
+	return err == nil && unchanged, err
 }
 
 // prunable picks the finished operations that ended over keepFinishedFor
