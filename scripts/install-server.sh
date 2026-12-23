@@ -475,12 +475,13 @@ holder() {
     sed 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/; t; s/.*/another process/' | head -n 1 || true
 }
 
-# taken_port reads runed's errors. If the last one is about a port that is
-# still taken, it prints a sentence saying by whom.
+# taken_port reads runed's errors since it was started. If one is about a port
+# that is still taken, it prints a sentence saying by whom. Not just the last
+# error: runed may log others while it stops.
 taken_port() {
   local proto port who
   read -r proto port <<EOF
-$(tail -n 1 | sed -n 's/.*listen \([tu]\)[a-z0-9]* [^ ]*:\([0-9]*\): bind: address already in use.*/\1 \2/p')
+$(grep 'bind: address already in use' | tail -n 1 | sed -n 's/.*listen \([tu]\)[a-z0-9]* [^ ]*:\([0-9]*\): bind: address already in use.*/\1 \2/p')
 EOF
   [ -n "$port" ] || return 0
   who=$(holder "$proto" "$port")
@@ -499,8 +500,8 @@ require_runed_up() {
   # says why it is stopping.
   echo "--- runed's last errors" >&2
   local errors
-  errors=$(runed_log -o cat | tail -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 || true)
-  echo "$errors" >&2
+  errors=$(runed_log -o cat | tail -n 400 | grep -E 'ERR|FATAL|panic:' || true)
+  echo "$errors" | tail -n 5 >&2
   echo "--- last journal lines (journalctl -u runed for more)" >&2
   runed_log | tail -n 15 >&2 || true
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
