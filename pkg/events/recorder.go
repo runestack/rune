@@ -70,6 +70,8 @@ type Options struct {
 	// RingPerKey bounds the in-memory ring per (namespace, kind, name).
 	// Zero uses defaultRingPerKey.
 	RingPerKey int
+	// CheckWrite, if set, is asked before every write and can refuse it.
+	CheckWrite func() error
 }
 
 // Recorder is the EventLog implementation. Safe for concurrent use.
@@ -78,6 +80,7 @@ type Recorder struct {
 	logger log.Logger
 	ttl    time.Duration
 	ring   int
+	check  func() error
 
 	mu      sync.Mutex
 	nextSeq int64
@@ -109,6 +112,7 @@ func NewRecorder(db *badger.DB, logger log.Logger, opts Options) (*Recorder, err
 		logger: logger.WithComponent("events"),
 		ttl:    opts.TTL,
 		ring:   opts.RingPerKey,
+		check:  opts.CheckWrite,
 		cache:  make(map[cacheKey][]types.Event),
 	}
 	if err := r.restoreNextSeq(); err != nil {
@@ -214,6 +218,11 @@ func (r *Recorder) Emit(ctx context.Context, e types.Event) error {
 // persist writes the event under both indexes with the configured TTL, and
 // removes the keys of the one it replaces. Caller must hold r.mu.
 func (r *Recorder) persist(e types.Event, replaced ...[]byte) error {
+	// A refused event stays in the ring. Returning the error would make every
+	// emitter log it.
+	if r.check != nil && r.check() != nil {
+		return nil
+	}
 	payload, err := json.Marshal(e)
 	if err != nil {
 		return fmt.Errorf("marshal event: %w", err)
@@ -421,6 +430,11 @@ func (r *Recorder) SaveCursor(ctx context.Context, consumerID string, seq int64)
 	}
 	if seq < 0 {
 		return errors.New("events: cursor seq must be >= 0")
+	}
+	if r.check != nil {
+		if err := r.check(); err != nil {
+			return err
+		}
 	}
 	return r.db.Update(func(txn *badger.Txn) error {
 		return txn.Set([]byte(cursorKeyPrefix+consumerID), encodeSeq(seq))

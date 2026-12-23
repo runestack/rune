@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,6 +230,29 @@ func TestCleanupServiceVolumesKeepsWhatAnotherServiceNeeds(t *testing.T) {
 			require.Contains(t, seen.messages[0], "Volume data-db-0: kept, though service default/db, which made it, was deleted: "+tc.who+" needs it")
 		})
 	}
+}
+
+// The service comes while the teardown waits for space.
+func TestCleanupServiceVolumesLooksAfterAFullDisk(t *testing.T) {
+	ctx, cancel := store.WithCancelWaitingForDisk(context.Background())
+	defer cancel()
+	ts := store.NewTestStore()
+	var free atomic.Uint64
+	free.Store(100)
+	ts.SetDiskGuard(store.NewTestDiskGuard(&free))
+	db := beingDeleted(t, ts)
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data-db-0", ownedVolume("data-db-0")))
+	r := &Reconciler{logger: log.NewLogger(), store: ts}
+	done := make(chan error, 1)
+	go func() { done <- r.cleanupServiceVolumes(ctx, db, false) }()
+	time.Sleep(50 * time.Millisecond)
+	web := &types.Service{Name: "web", Namespace: "default", Volumes: []types.VolumeMount{{Name: "d", Claim: &types.VolumeClaim{Name: "data-db-0"}}}}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeService, "default", "web", web))
+	free.Store(2000)
+	require.NoError(t, <-done)
+	var got types.Volume
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data-db-0", &got))
+	require.True(t, got.Kept.Needed)
 }
 
 // Its running instance is no reason to wait: the volume stays.
