@@ -1857,3 +1857,27 @@ func TestSubsystem_StoreErrorDoesNotRelease(t *testing.T) {
 type flakyEmptyStore struct{ flakyGetStore }
 
 func (flakyEmptyStore) ListAll(context.Context, types.ResourceType, interface{}) error { return nil }
+
+// A volume whose device is the host's own disk is never mounted for services,
+// nor detached.
+func TestSubsystem_RefusesTheHostsDisk(t *testing.T) {
+	for _, at := range []func(root string) string{
+		func(string) string { return "/" },
+		func(root string) string { return filepath.Dir(root) }, // where runed keeps its data
+	} {
+		sub, _, drv := newSubsystem(t, "node-a")
+		vol := boundVolume("data-db-0", "prod", "data-db-0", "node-a")
+		dev := mountinfo.Dev{Major: 8, Minor: 1}
+		where := at(sub.cfg.MountRoot)
+		sub.cfg.MountTable = fakeMountTable{
+			stacks: map[string][]mountinfo.Dev{where: {dev}},
+			devs:   map[string]mountinfo.Dev{"/dev/" + vol.Handle: dev},
+		}
+		err := sub.reconcile(context.Background(), vol)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "mounted at "+where+", which holds the host's or runed's own files")
+		_, d, m, _ := drv.snapshot()
+		assert.Zero(t, m, "mounted")
+		assert.Zero(t, d, "detached")
+	}
+}
