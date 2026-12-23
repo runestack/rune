@@ -3,7 +3,9 @@ package instance
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -212,4 +214,54 @@ func TestRepublishLocalInstances_KeepsTheTableWhenARunnerCannotList(t *testing.T
 
 	f.c.republishLocalInstances(f.ctx)
 	assert.Nil(t, pub.last)
+}
+
+// Docker hanging after the first list doesn't hold up runed's start, and
+// what is published stays as it was.
+func TestMarkStoppedWhileDown_DoesNotWaitForAHangingDocker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newDownFixture(t)
+		f.seed(t, "1", types.InstanceStatusStopped)
+		f.seed(t, "2", types.InstanceStatusRunning, func(i *types.Instance) { i.Metadata.ContainerIP = "" })
+		hang := &hangingIP{TestRunner: f.docker}
+		rm := manager.NewTestRunnerManager(nil)
+		rm.SetDockerRunner(hang)
+		rm.SetProcessRunner(runner.NewTestRunner())
+		f.c = NewController(f.st, rm, log.NewTestLogger(), WithNodeID("node-1"))
+		pub := &bothPublisher{capturePublisher: &capturePublisher{}}
+		f.c.SetEndpointPublisher(pub, "node-1")
+
+		start := time.Now()
+		changed, told, err := f.c.MarkStoppedWhileDown(f.ctx, f.since)
+		require.NoError(t, err)
+		require.True(t, told)
+		require.Len(t, changed, 1)
+		assert.Equal(t, types.InstanceStatusPending, f.status(t, "1"))
+		assert.LessOrEqual(t, time.Since(start), StoppedWhileDownListTimeout+time.Second)
+		assert.True(t, hang.asked.Load(), "it asked Docker for an address")
+		assert.Zero(t, pub.calls, "an endpoint set without the running instance")
+		assert.Zero(t, pub.tables, "an identity table without the running instance")
+	})
+}
+
+// hangingIP is a Docker that lists but never says a container's address.
+type hangingIP struct {
+	*runner.TestRunner
+	asked atomic.Bool
+}
+
+func (r *hangingIP) InstanceIP(ctx context.Context, _ *types.Instance) (string, error) {
+	r.asked.Store(true)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+type bothPublisher struct {
+	*capturePublisher
+	tables int
+}
+
+func (p *bothPublisher) PublishLocalInstances(context.Context, string, map[string]types.InstanceIdentity) error {
+	p.tables++
+	return nil
 }

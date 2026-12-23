@@ -50,11 +50,16 @@ func (c *Controller) MarkStoppedWhileDown(ctx context.Context, since time.Time) 
 	}
 
 	changed, err = c.markAllStoppedWhileDown(ctx, all, listed, since, listedAt)
+	// These ask Docker again, and runed doesn't open its API until they are
+	// done. Run out of time, they publish nothing: the dataplane keeps what it
+	// has until the reconciler publishes.
+	pubCtx, cancel := context.WithTimeout(ctx, StoppedWhileDownListTimeout)
+	defer cancel()
 	for _, svc := range changed {
-		c.republishService(ctx, svc)
+		c.republishService(pubCtx, svc)
 	}
 	if len(changed) > 0 {
-		c.republishLocalInstances(ctx)
+		c.republishLocalInstances(pubCtx)
 	}
 	return changed, true, err
 }

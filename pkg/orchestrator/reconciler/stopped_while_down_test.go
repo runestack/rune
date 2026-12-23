@@ -240,7 +240,7 @@ func TestStart_ChecksOnceDockerAnswers(t *testing.T) {
 				return false
 			}
 		}
-		return true
+		return len(eps.published()) > 0 // published after the records are written
 	}, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, []publishedSet{{}}, eps.published())
 }
@@ -258,9 +258,11 @@ func TestStart_AFullDiskHoldsNothingUp(t *testing.T) {
 	defer func() { cancel(); r.wg.Wait() }()
 
 	r.checkStoppedWhileDown(ctx, time.Now())
+	time.Sleep(50 * time.Millisecond) // the retries are refused too
 	for _, inst := range liveInstances(t, ctx, st) {
 		assert.Equal(t, types.InstanceStatusRunning, inst.Status, "on a full disk")
 	}
+	full.armed.Store(false)
 	require.Eventually(t, func() bool {
 		for _, inst := range liveInstances(t, ctx, st) {
 			if inst.Status != types.InstanceStatusPending {
@@ -271,14 +273,14 @@ func TestStart_AFullDiskHoldsNothingUp(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
-// refuseInstances refuses the first instance write for space.
+// refuseInstances refuses instance writes for space while armed.
 type refuseInstances struct {
 	*store.TestStore
 	armed atomic.Bool
 }
 
 func (s *refuseInstances) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
-	if rt == types.ResourceTypeInstance && s.armed.Swap(false) {
+	if rt == types.ResourceTypeInstance && s.armed.Load() {
 		return fmt.Errorf("update instance: %w", store.ErrDiskSpace)
 	}
 	return s.TestStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
