@@ -1192,18 +1192,18 @@ func (sc *serviceController) ownedVolumeNames(ctx context.Context, service *type
 }
 
 // keptVolumesWarning names the service's volumes that its deletion leaves,
-// because they are kept on purpose.
+// because they are kept.
 func (sc *serviceController) keptVolumesWarning(ctx context.Context, service *types.Service) []string {
 	var kept []string
 	for _, v := range sc.ownedVolumes(ctx, service) {
 		if v.Kept != nil {
-			kept = append(kept, fmt.Sprintf("%s (since %s)", v.Name, v.Kept.SinceText()))
+			kept = append(kept, fmt.Sprintf("%s (%s)", v.Name, v.KeptText()))
 		}
 	}
 	if len(kept) == 0 {
 		return nil
 	}
-	return []string{"these volumes are kept on purpose, so they stay: " + strings.Join(kept, ", ") +
+	return []string{"these volumes stay: " + strings.Join(kept, ", ") +
 		". 'rune volume delete' deletes one"}
 }
 

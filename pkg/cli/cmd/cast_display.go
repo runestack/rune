@@ -171,14 +171,21 @@ func classSuffix(rt string) string {
 }
 
 // planHasConfirmable reports whether a plan contains changes that require an
-// explicit confirm (prune or adopt) before applying (C5).
+// explicit confirm before applying: a prune, an adopt, or the end of keeping a
+// volume (C5).
 func planHasConfirmable(plan *client.Plan) bool {
 	for _, ch := range plan.Changes {
 		if ch.Action == "prune" || ch.Action == "adopt" {
 			return true
 		}
 	}
-	return false
+	return planEndsKeep(plan)
+}
+
+// planEndsKeep reports whether the plan takes volumes into use that someone chose
+// to keep, so that deleting the release can destroy them again.
+func planEndsKeep(plan *client.Plan) bool {
+	return slices.ContainsFunc(plan.Changes, func(ch client.PlannedChange) bool { return len(ch.EndsKeep) > 0 })
 }
 
 // planHasPrune reports whether the plan prunes anything (destructive).
@@ -205,10 +212,10 @@ func showNewPlan(w io.Writer, rcl *client.ReleaseClient, spec release.ReleaseSpe
 }
 
 // confirmApply prompts the operator to confirm a plan before applying. It is
-// skipped (returns true) when --yes is set, when stdin is not a TTY (CI), or
-// when the plan needs no confirmation. Only plans containing prune/adopt prompt.
+// skipped (returns true) when --yes is set, or when the plan needs no
+// confirmation. A detached cast can't prune, so it asks only about kept volumes.
 func confirmApply(plan *client.Plan, opts *castOptions) (bool, error) {
-	if opts.yes || opts.detach {
+	if opts.yes || opts.detach && !planEndsKeep(plan) {
 		return true, nil
 	}
 	if !planHasConfirmable(plan) {
@@ -217,7 +224,7 @@ func confirmApply(plan *client.Plan, opts *castOptions) (bool, error) {
 	// Non-interactive (CI / piped): refuse rather than hang, since the plan is
 	// destructive and we have no way to ask.
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		return false, fmt.Errorf("plan requires confirmation (it prunes or adopts resources) but stdin is not a terminal; re-run with --yes to proceed")
+		return false, fmt.Errorf("plan requires confirmation (it prunes or adopts resources, or uses volumes that were kept) but stdin is not a terminal; re-run with --yes to proceed")
 	}
 	fmt.Fprint(os.Stderr, "\nApply this plan? Only 'yes' will be accepted: ")
 	line, err := readLine(os.Stdin)
@@ -242,13 +249,15 @@ type castJSONOutput struct {
 }
 
 type castJSONChange struct {
-	Action       string   `json:"action"`
-	ResourceType string   `json:"resourceType"`
-	Namespace    string   `json:"namespace"`
-	Name         string   `json:"name"`
-	Conflict     string   `json:"conflict,omitempty"`
-	Owner        string   `json:"owner,omitempty"`
-	Notes        []string `json:"notes,omitempty"`
+	Action       string `json:"action"`
+	ResourceType string `json:"resourceType"`
+	Namespace    string `json:"namespace"`
+	Name         string `json:"name"`
+	Conflict     string `json:"conflict,omitempty"`
+	Owner        string `json:"owner,omitempty"`
+	// EndsKeep names the volumes that are no longer kept after this.
+	EndsKeep []string `json:"endsKeep,omitempty"`
+	Notes    []string `json:"notes,omitempty"`
 }
 
 type castJSONResource struct {
@@ -269,6 +278,10 @@ func buildCastJSON(releaseName, namespace string, dryRun bool, plan *client.Plan
 	if plan != nil {
 		out.Applyable = plan.Applyable
 		for _, ch := range plan.Changes {
+			var ends []string
+			for _, v := range ch.EndsKeep {
+				ends = append(ends, v.Namespace+"/"+v.Name)
+			}
 			out.Plan = append(out.Plan, castJSONChange{
 				Action:       ch.Action,
 				ResourceType: ch.ResourceType,
@@ -276,6 +289,7 @@ func buildCastJSON(releaseName, namespace string, dryRun bool, plan *client.Plan
 				Name:         ch.Name,
 				Conflict:     ch.Conflict,
 				Owner:        ch.Owner,
+				EndsKeep:     ends,
 				Notes:        ch.Notes,
 			})
 			out.Counts[ch.Action]++

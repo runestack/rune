@@ -233,7 +233,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		OnKept: func(vols []*types.Volume) {
 			for _, v := range vols {
 				out.KeptVolumes = append(out.KeptVolumes, &generated.KeptVolume{
-					Namespace: v.Namespace, Name: v.Name, Since: v.Kept.Since.Format(time.RFC3339),
+					Namespace: v.Namespace, Name: v.Name, Size: v.Size, Since: v.Kept.Since.Format(time.RFC3339),
 				})
 			}
 		},
@@ -295,17 +295,15 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 	}
 	for _, m := range p.GetMounts() {
 		if spec.Mounts == nil {
-			spec.Mounts, spec.Options.Uses = map[string][]types.OwnerRef{}, map[string]release.Uses{}
+			spec.Mounts, spec.Options.Uses = map[string]release.Mounted{}, map[string]release.Uses{}
 		}
 		key := protoToOwnerRef(m.GetService()).Key()
-		for _, v := range m.GetVolumes() {
-			spec.Mounts[key] = append(spec.Mounts[key], protoToOwnerRef(v))
-		}
-		uses := release.Uses{Volumes: spec.Mounts[key], Templates: map[string]types.ReclaimPolicy{}}
+		mounted := release.Mounted{Claimed: protoToOwnerRefs(m.GetVolumes()), Made: protoToOwnerRefs(m.GetMade())}
+		uses := release.Uses{Volumes: mounted.Claimed, Templates: map[string]types.ReclaimPolicy{}}
 		for mount, policy := range m.GetTemplates() {
 			uses.Templates[mount] = types.ReclaimPolicy(policy)
 		}
-		spec.Options.Uses[key] = uses
+		spec.Mounts[key], spec.Options.Uses[key] = mounted, uses
 	}
 	return spec, nil
 }
@@ -322,6 +320,8 @@ func protoToExpectedPlan(p *generated.Plan) *release.Plan {
 			Ref:    protoToOwnerRef(ch.GetRef()),
 			Action: protoToAction(ch.GetAction()),
 			Owner:  ch.GetOwner(),
+
+			EndsKeep: protoToOwnerRefs(ch.GetEndsKeep()),
 		})
 	}
 	return out
@@ -441,6 +441,14 @@ func protoToOwnerRef(p *generated.OwnerRef) types.OwnerRef {
 	}
 }
 
+func protoToOwnerRefs(refs []*generated.OwnerRef) []types.OwnerRef {
+	var out []types.OwnerRef
+	for _, p := range refs {
+		out = append(out, protoToOwnerRef(p))
+	}
+	return out
+}
+
 func toProtoRelease(r *types.Release) *generated.Release {
 	if r == nil {
 		return nil
@@ -518,6 +526,9 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 			Action: toProtoAction(ch.Action),
 			Notes:  ch.Notes,
 			Owner:  ch.Owner,
+		}
+		for _, v := range ch.EndsKeep {
+			pc.EndsKeep = append(pc.EndsKeep, toProtoOwnerRef(v))
 		}
 		if ch.Conflict != nil {
 			pc.ConflictReason = ch.Conflict.Reason

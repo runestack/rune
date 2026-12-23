@@ -57,6 +57,9 @@ type PlannedChange struct {
 	Conflict *Conflict
 	// Owner is the release an adopted resource belongs to now, if any.
 	Owner string
+	// EndsKeep lists volumes that someone chose to keep, and that this change
+	// takes into use: once the cast is deployed, their reclaim policy applies.
+	EndsKeep []types.OwnerRef
 	// Notes are human-readable caveats about the change, e.g. parts of a
 	// service update that running instances only pick up when replaced.
 	Notes []string
@@ -80,9 +83,9 @@ type Plan struct {
 // ReturnedVolume is a volume that goes with the service that made it again.
 type ReturnedVolume struct {
 	Volume, Service types.OwnerRef
-	// Policy is what the service's claimTemplate says, or empty if the service
-	// has none for the volume any more. The volume then keeps its own.
-	Policy types.ReclaimPolicy
+	// Retain means that the service's claimTemplate says so, and the volume takes
+	// that. Otherwise it keeps its own reclaim policy.
+	Retain bool
 }
 
 // Touched lists all that the plan writes: the changes, and the returned volumes
@@ -100,7 +103,7 @@ func (p *Plan) Touched() []PlannedChange {
 func (p *Plan) Same(other *Plan) bool {
 	return p.Revision == other.Revision && p.CreatedAt.Unix() == other.CreatedAt.Unix() &&
 		slices.EqualFunc(p.Changes, other.Changes, func(a, b PlannedChange) bool {
-			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner
+			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner && slices.Equal(a.EndsKeep, b.EndsKeep)
 		})
 }
 
@@ -301,7 +304,7 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 			}
 			if desiredKeys[state.MadeBy.Key()] {
 				policy, _ := opts.template(state.MadeBy, ref)
-				plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: state.MadeBy, Policy: policy})
+				plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: state.MadeBy, Retain: policy == types.ReclaimPolicyRetain})
 				continue
 			}
 			plan.Changes = append(plan.Changes, PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, desired, opts)})

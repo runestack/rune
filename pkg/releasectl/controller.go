@@ -157,7 +157,11 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 // and the notes describe stored state.
 func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
 	notes := c.serviceNotes(ctx, p)
-	kept := c.keptNotes(ctx, refsOf(p.Volumes), c.keptMounts(ctx, p.Services))
+	mounts, err := c.keptMounts(ctx, p.Services)
+	if err != nil {
+		return nil, nil, err
+	}
+	kept := c.keptNotes(ctx, refsOf(p.Volumes), mounts)
 	started := time.Now()
 	rel, plan, err := c.cast(ctx, spec, p)
 	if err == nil {
@@ -179,6 +183,13 @@ func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 func (c *Controller) admitter(p Payloads) release.Admit {
 	return func(ctx context.Context, plan *release.Plan) error {
 		if err := c.admitPlan(ctx, plan); err != nil {
+			return err
+		}
+		mounts, err := c.keptMounts(ctx, p.Services)
+		if err != nil {
+			return err
+		}
+		if err := c.findEndsKeep(ctx, plan, mounts, c.admission.AdmitReleaseChanges); err != nil {
 			return err
 		}
 		// Only the plan's own changes, each already admitted: a payload the

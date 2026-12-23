@@ -23,7 +23,7 @@ func TestDeleteRelease_KeepVolumes(t *testing.T) {
 	_, err := s.Cast(ctx, webCastRequest(t, false))
 	require.NoError(t, err)
 	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", "data-web-0",
-		&types.Volume{Name: "data-web-0", Namespace: "default", OwnerService: "default/web", ReclaimPolicy: types.ReclaimPolicyDelete}))
+		&types.Volume{Name: "data-web-0", Namespace: "default", OwnerService: "default/web", Size: "10Gi", ReclaimPolicy: types.ReclaimPolicyDelete}))
 	got, err := s.GetRelease(ctx, &generated.GetReleaseRequest{Namespace: "default", Name: "app"})
 	require.NoError(t, err)
 	require.True(t, got.CanKeepVolumes)
@@ -35,6 +35,7 @@ func TestDeleteRelease_KeepVolumes(t *testing.T) {
 	require.Len(t, resp.KeptVolumes, 1)
 	require.Equal(t, "default/data-web-0", resp.KeptVolumes[0].Namespace+"/"+resp.KeptVolumes[0].Name)
 	require.Equal(t, v.Kept.Since.Format("2006-01-02T15:04:05Z07:00"), resp.KeptVolumes[0].Since)
+	require.Equal(t, "10Gi", resp.KeptVolumes[0].Size)
 
 	// The CLI prints the message of this code as it is.
 	_, err = s.DeleteRelease(ctx, &generated.DeleteReleaseRequest{Namespace: "default", Name: "app", KeepVolumes: true})
@@ -65,5 +66,5 @@ func TestProtoToSpec_Uses(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[string]release.Uses{svc.Key(): {Volumes: []types.OwnerRef{shared},
 		Templates: map[string]types.ReclaimPolicy{"data": types.ReclaimPolicyDelete}}}, spec.Options.Uses)
-	require.Equal(t, []types.OwnerRef{shared}, spec.Mounts[svc.Key()])
+	require.Equal(t, release.Mounted{Claimed: []types.OwnerRef{shared}}, spec.Mounts[svc.Key()])
 }

@@ -19,6 +19,8 @@ func TestSpecToProto_ReturnsTheShownPlan(t *testing.T) {
 				Ref:    &generated.OwnerRef{ResourceType: "service", Namespace: "prod", Name: "web"},
 				Action: generated.Action(n),
 				Owner:  "prod/other",
+
+				EndsKeep: []*generated.OwnerRef{{ResourceType: "volume", Namespace: "prod", Name: "data-web-0"}},
 			})
 		}
 	}

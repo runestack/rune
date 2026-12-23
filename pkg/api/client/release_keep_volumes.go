@@ -77,7 +77,7 @@ func protoToKeptVolumes(kept []*generated.KeptVolume) []*types.Volume {
 	var out []*types.Volume
 	for _, k := range kept {
 		since, _ := time.Parse(time.RFC3339, k.GetSince())
-		out = append(out, &types.Volume{Namespace: k.GetNamespace(), Name: k.GetName(), Kept: &types.VolumeKept{Since: since}})
+		out = append(out, &types.Volume{Namespace: k.GetNamespace(), Name: k.GetName(), Size: k.GetSize(), Kept: &types.VolumeKept{Since: since}})
 	}
 	return out
 }

@@ -87,12 +87,12 @@ func (c *Controller) addStamped(ctx context.Context, rel *types.Release, makers,
 	return more, nil
 }
 
-// keep marks vols as kept on purpose, and returns those that still exist.
-// leftover is for VolumeKept.Leftover of those that no release declares.
+// keep marks vols as kept, and returns those that still exist. leftover is for
+// VolumeKept.Leftover.
 func (c *Controller) keep(ctx context.Context, vols []*types.Volume, leftover bool) ([]*types.Volume, error) {
 	var out []*types.Volume
 	for _, v := range vols {
-		stored, err := c.volumes.Keep(ctx, v.Namespace, v.Name, leftover && v.OwnedBy == nil)
+		stored, err := c.volumes.Keep(ctx, v.Namespace, v.Name, leftover)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}
@@ -143,15 +143,21 @@ func (a *applier) endKeep(ctx context.Context, plan *release.Plan) {
 	}
 	// Only what the plan names: the caller's rights were checked for that, and
 	// not for the rest of the payload.
+	asked := map[types.OwnerRef]bool{}
+	for _, ch := range plan.Changes {
+		for _, ref := range ch.EndsKeep {
+			asked[ref] = true
+		}
+	}
 	for _, ch := range plan.Changes {
 		var err error
 		switch {
 		case ch.Action == release.ActionPrune:
 		case ch.Ref.ResourceType == types.ResourceTypeVolume:
 			// The apply has already put the file's policy into the mark.
-			err = a.endKeepOf(ctx, ch.Ref.Namespace, ch.Ref.Name, nil)
+			_, err = a.endKeepOf(ctx, ch.Ref, asked, nil)
 		case ch.Ref.ResourceType == types.ResourceTypeService:
-			err = a.endKeepOfService(ctx, ch.Ref)
+			err = a.endKeepOfService(ctx, ch.Ref, asked)
 		}
 		if err != nil {
 			a.c.log.Warn("Kept volumes stay marked after the cast", log.Str("resource", ch.Ref.Key()), log.Err(err))
@@ -168,18 +174,18 @@ func (a *applier) giveBackReturned(ctx context.Context, r release.ReturnedVolume
 	if err != nil {
 		return err
 	}
-	_, err = a.giveBack(ctx, v, svc, r.Policy)
+	_, err = a.giveBack(ctx, v, svc)
 	return err
 }
 
 // endKeepOfService is endKeep for what the service's replicas have from a
 // claimTemplate. A service that is being deleted has promised to leave them.
-func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef) error {
+func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef, asked map[types.OwnerRef]bool) error {
 	svc, err := a.c.orch.GetService(ctx, ref.Namespace, ref.Name)
 	if err != nil {
 		return err
 	}
-	if svc.Metadata != nil && svc.Metadata.DeletionTimestamp != nil {
+	if beingDeleted(svc) {
 		return nil
 	}
 	vols, err := a.c.listVolumes(ctx, svc.Namespace)
@@ -187,28 +193,53 @@ func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef) erro
 		return err
 	}
 	var errs []error
+	ended := map[*types.Volume]*types.VolumeKept{}
 	for _, v := range vols {
 		tmpl := svc.TemplateFor(v.Name)
 		if tmpl == nil {
 			continue
 		}
-		goes, err := a.giveBack(ctx, v, svc, "")
+		goes, err := a.giveBack(ctx, v, svc)
 		if err == nil && v.Kept != nil {
-			policy := &tmpl.ReclaimPolicy
 			if !goes { // then the template doesn't decide on it either
-				policy = nil
+				tmpl = nil
 			}
-			err = a.endKeepOf(ctx, v.Namespace, v.Name, policy)
+			ended[v], err = a.endKeepOf(ctx, refOf(v), asked, tmpl)
 		}
 		errs = append(errs, err)
+	}
+	return errors.Join(append(errs, a.keepIfDeleted(ctx, ref, ended))...)
+}
+
+// keepIfDeleted marks the volumes again if the service's deletion began while
+// their marks ended: it may have promised to leave them. The teardown gets to
+// the volumes only after the containers have stopped.
+func (a *applier) keepIfDeleted(ctx context.Context, service types.OwnerRef, ended map[*types.Volume]*types.VolumeKept) error {
+	svc, err := a.c.orch.GetService(ctx, service.Namespace, service.Name)
+	if err != nil && !isAbsent(err) {
+		a.c.log.Warn("Cannot tell whether the service is being deleted, so its volumes stay kept", log.Str("service", service.Key()), log.Err(err))
+	}
+	if err == nil && !beingDeleted(svc) {
+		return nil
+	}
+	var errs []error
+	for v, mark := range ended {
+		if mark != nil {
+			_, err := a.c.keep(ctx, []*types.Volume{v}, mark.Leftover)
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
 
+func beingDeleted(svc *types.Service) bool {
+	return svc.Metadata != nil && svc.Metadata.DeletionTimestamp != nil
+}
+
 // giveBack lets v go with svc again, which made it and has it from a
 // claimTemplate, once no release declares it any more. Otherwise nothing would
-// ever delete it. It reports whether v goes with svc. A policy replaces v's own.
-func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Service, policy types.ReclaimPolicy) (bool, error) {
+// ever delete it. It reports whether v goes with svc.
+func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Service) (bool, error) {
 	if v.OwnedBy == nil || v.OwnerService != svc.Namespace+"/"+svc.Name {
 		return v.MadeBy(svc.Namespace + "/" + svc.Name), nil
 	}
@@ -216,19 +247,18 @@ func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Serv
 	if err != nil {
 		return false, err
 	}
-	ref := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
 	for _, rel := range releases {
 		// One that is neither deployed nor deleted may go back to a revision
 		// with the volume, which its record doesn't list then.
 		settled := rel.Status == types.ReleaseStatusDeployed || rel.Status == types.ReleaseStatusUninstalled ||
 			rel.Name == a.stamp.Release && rel.Namespace == a.stamp.Namespace // it is a's to settle
-		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Owns, ref)) {
+		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Owns, refOf(v))) {
 			return false, nil
 		}
 	}
 	next := deepCopy(v)
 	next.OwnedBy = nil
-	next.ReclaimPolicy = cmp.Or(policy, v.ReclaimPolicy)
+	next.TakeRetain(svc.TemplateAtAnyScale(v.Name))
 	err = a.c.volumes.UpdateIf(ctx, next, func(cur *types.Volume) error {
 		if !cur.UpdatedAt.Equal(v.UpdatedAt) {
 			return fmt.Errorf("volume %s changed meanwhile", v)
@@ -238,12 +268,21 @@ func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Serv
 	return err == nil, err
 }
 
-func (a *applier) endKeepOf(ctx context.Context, namespace, name string, policy *types.ReclaimPolicy) error {
-	err := a.c.volumes.EndKeep(ctx, namespace, name, policy)
+// endKeepOf removes the volume's mark and returns it, unless someone chose to
+// keep the volume and the cast wasn't asked about it. tmpl is nil if no
+// claimTemplate decides on the volume.
+func (a *applier) endKeepOf(ctx context.Context, ref types.OwnerRef, asked map[types.OwnerRef]bool, tmpl *types.VolumeClaimTemplate) (*types.VolumeKept, error) {
+	ended, err := a.c.volumes.EndKeep(ctx, ref.Namespace, ref.Name, func(v *types.Volume) bool {
+		if !v.Kept.Leftover && !asked[ref] {
+			return false
+		}
+		v.TakeRetain(tmpl)
+		return true
+	})
 	if errors.Is(err, store.ErrNotFound) {
-		return nil
+		return nil, nil
 	}
-	return err
+	return ended, err
 }
 
 // giveBackDropped gives the services of rel, which is being deleted, the volumes
@@ -269,7 +308,7 @@ func (a *applier) giveBackDropped(ctx context.Context, rel *types.Release) error
 		vols, err := a.c.listVolumes(ctx, svc.Namespace)
 		errs = append(errs, err)
 		for _, v := range vols {
-			_, err := a.giveBack(ctx, v, svc, "")
+			_, err := a.giveBack(ctx, v, svc)
 			errs = append(errs, err)
 		}
 	}
@@ -280,64 +319,116 @@ func refsOf(vols map[string]*types.Volume) []types.OwnerRef {
 	var out []types.OwnerRef
 	for _, v := range vols {
 		if v != nil {
-			out = append(out, types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name})
+			out = append(out, refOf(v))
 		}
 	}
 	return out
 }
 
-// keptMounts lists, by service key, the kept volumes that services mount. It
-// goes by the volumes that exist, as a scale can be any number.
-func (c *Controller) keptMounts(ctx context.Context, services map[string]*types.Service) map[string][]types.OwnerRef {
-	out := map[string][]types.OwnerRef{}
+func refOf(v *types.Volume) types.OwnerRef {
+	return types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
+}
+
+// findEndsKeep fills in EndsKeep of the plan's changes, and checks with admit
+// that the caller may do that to the volumes. A mark that nobody asked for is
+// left out, or a failed cast would stand in the way of the next one.
+func (c *Controller) findEndsKeep(ctx context.Context, plan *release.Plan, mounts map[string]release.Mounted,
+	admit func(context.Context, []release.PlannedChange) error) error {
+	var changes []release.PlannedChange
+	for i := range plan.Changes {
+		ch := &plan.Changes[i]
+		var refs []types.OwnerRef
+		switch {
+		case ch.Action == release.ActionPrune:
+		case ch.Ref.ResourceType == types.ResourceTypeVolume:
+			refs = []types.OwnerRef{ch.Ref}
+		case ch.Ref.ResourceType == types.ResourceTypeService:
+			refs = mounts[ch.Ref.Key()].Made
+		}
+		for _, ref := range refs {
+			v, err := c.volumes.Get(ctx, ref.Namespace, ref.Name)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if v.Kept != nil && !v.Kept.Leftover {
+				ch.EndsKeep = append(ch.EndsKeep, ref)
+				changes = append(changes, release.PlannedChange{Ref: ref, Action: release.ActionUpdate})
+			}
+		}
+		slices.SortFunc(ch.EndsKeep, func(a, b types.OwnerRef) int { return strings.Compare(a.Key(), b.Key()) })
+	}
+	if err := admit(ctx, changes); err != nil {
+		return fmt.Errorf("this cast uses volumes that are kept, and ends that: %w", err)
+	}
+	return nil
+}
+
+// keptMounts says, by service key, which kept volumes services mount. It goes by
+// the volumes that exist, as a scale can be any number.
+func (c *Controller) keptMounts(ctx context.Context, services map[string]*types.Service) (map[string]release.Mounted, error) {
+	out := map[string]release.Mounted{}
 	for key, svc := range services {
 		if svc == nil {
 			continue
 		}
 		vols, err := c.listVolumes(ctx, svc.Namespace)
 		if err != nil {
-			c.log.Warn("Cannot tell which kept volumes the service uses", log.Str("service", key), log.Err(err))
+			return nil, err
 		}
+		var mounted release.Mounted
 		for _, v := range vols {
 			if v.Kept != nil && svc.TemplateFor(v.Name) != nil {
-				out[key] = append(out[key], types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name})
+				mounted.Made = append(mounted.Made, refOf(v))
 			}
 		}
 		for _, m := range svc.Volumes {
 			if m.Claim != nil {
 				ns, name := m.Claim.Volume(svc.Namespace)
-				out[key] = append(out[key], types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: types.NS(ns), Name: name})
+				mounted.Claimed = append(mounted.Claimed, types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: types.NS(ns), Name: name})
 			}
 		}
+		out[key] = mounted
 	}
-	return out
+	return out, nil
 }
 
-// keptNotes says, by resource key, which volumes of a cast are kept on purpose:
-// declared ones, and those its services mount, unless the caller may not read
-// them.
-func (c *Controller) keptNotes(ctx context.Context, declared []types.OwnerRef, mounts map[string][]types.OwnerRef) map[string][]string {
-	mayRead := func(ref types.OwnerRef) bool {
-		return c.admission.AdmitReleaseReads(ctx, []release.PlannedChange{{Ref: ref, Action: release.ActionUpdate}}) == nil
-	}
+// keptNotes says, by resource key, which volumes of a cast are kept: declared
+// ones, and those its services mount, unless the caller may not read them.
+func (c *Controller) keptNotes(ctx context.Context, declared []types.OwnerRef, mounts map[string]release.Mounted) map[string][]string {
 	notes := map[string][]string{}
 	for _, ref := range declared {
-		if since := c.keptSince(ctx, ref); since != "" {
-			notes[ref.Key()] = []string{"kept since " + since + "; this cast uses it"}
+		if v := c.keptVolume(ctx, ref); v != nil {
+			notes[ref.Key()] = []string{"kept " + v.Kept.Why() + "; this cast uses it, so once it is deployed, its reclaimPolicy applies again"}
 		}
 	}
-	for key, refs := range mounts {
+	list := func(refs []types.OwnerRef, policy bool) string {
 		var kept []string
 		for _, ref := range refs {
-			if slices.Contains(declared, ref) || !mayRead(ref) {
+			if slices.Contains(declared, ref) ||
+				c.admission.AdmitReleaseReads(ctx, []release.PlannedChange{{Ref: ref, Action: release.ActionUpdate}}) != nil {
 				continue
 			}
-			if since := c.keptSince(ctx, ref); since != "" {
-				kept = append(kept, fmt.Sprintf("%s/%s (since %s)", ref.Namespace, ref.Name, since))
+			v := c.keptVolume(ctx, ref)
+			if v == nil {
+				continue
 			}
+			about := v.KeptText()
+			if policy {
+				about += ", reclaimPolicy " + string(cmp.Or(v.OwnReclaimPolicy(), types.ReclaimPolicyRetain))
+			}
+			kept = append(kept, fmt.Sprintf("%s (%s)", v, about))
 		}
-		if len(kept) > 0 {
-			notes[key] = []string{"uses volumes that were kept, with their data: " + strings.Join(kept, ", ")}
+		return strings.Join(kept, ", ")
+	}
+	for key, m := range mounts {
+		if made := list(m.Made, true); made != "" {
+			notes[key] = append(notes[key], "uses kept volumes, with their data; once this is deployed, their reclaimPolicy applies again: "+made)
+		}
+		if claimed := list(m.Claimed, false); claimed != "" {
+			notes[key] = append(notes[key], "uses volumes that are kept, and stay so: "+claimed)
 		}
 	}
 	return notes
@@ -352,8 +443,8 @@ func (c *Controller) noteKeptPrunes(ctx context.Context, plan *release.Plan) {
 		if ch.Action != release.ActionPrune || ch.Ref.ResourceType != types.ResourceTypeVolume {
 			continue
 		}
-		if since := c.keptSince(ctx, ch.Ref); since != "" {
-			plan.Changes[i].Notes = append(plan.Changes[i].Notes, "kept since "+since+", so it stays")
+		if v := c.keptVolume(ctx, ch.Ref); v != nil {
+			plan.Changes[i].Notes = append(plan.Changes[i].Notes, "kept "+v.Kept.Why()+", so it stays")
 		}
 	}
 }
@@ -366,8 +457,8 @@ func noteReturned(plan *release.Plan) {
 	}
 	for _, r := range plan.Returned {
 		note := fmt.Sprintf("volume %s/%s isn't declared any more; it stays, and goes with this service from now on", r.Volume.Namespace, r.Volume.Name)
-		if r.Policy != "" {
-			note += fmt.Sprintf(", with the claimTemplate's reclaimPolicy, %s", r.Policy)
+		if r.Retain {
+			note += ", with the claimTemplate's reclaimPolicy, retain"
 		}
 		for i := range plan.Changes {
 			if ch := &plan.Changes[i]; ch.Ref == r.Service {
@@ -377,11 +468,11 @@ func noteReturned(plan *release.Plan) {
 	}
 }
 
-// keptSince is "" for a volume that isn't kept on purpose, or can't be read.
-func (c *Controller) keptSince(ctx context.Context, ref types.OwnerRef) string {
+// keptVolume is nil for a volume that isn't kept, or can't be read.
+func (c *Controller) keptVolume(ctx context.Context, ref types.OwnerRef) *types.Volume {
 	v, err := c.volumes.Get(ctx, ref.Namespace, ref.Name)
 	if err != nil || v.Kept == nil {
-		return ""
+		return nil
 	}
-	return v.Kept.SinceText()
+	return v
 }

@@ -64,19 +64,22 @@ func TestCast_AVolumeGoesBackToTheServiceThatMadeIt(t *testing.T) {
 		return func(s *types.Service) { s.Volumes[0].ClaimTemplate.ReclaimPolicy = p }
 	}
 	for name, tc := range map[string]struct {
-		change       func(*types.Service)
-		note, policy types.ReclaimPolicy
+		change         func(*types.Service)
+		declared, want types.ReclaimPolicy
 	}{
 		"mounted":          {func(*types.Service) {}, types.ReclaimPolicyDelete, types.ReclaimPolicyDelete},
-		"retain":           {template(types.ReclaimPolicyRetain), types.ReclaimPolicyRetain, types.ReclaimPolicyRetain},
-		"default policy":   {template(""), types.ReclaimPolicyRetain, types.ReclaimPolicyRetain},
+		"retain":           {template(types.ReclaimPolicyRetain), types.ReclaimPolicyDelete, types.ReclaimPolicyRetain},
+		"default policy":   {template(""), types.ReclaimPolicyDelete, types.ReclaimPolicyRetain},
+		"declared retain":  {template(types.ReclaimPolicyDelete), types.ReclaimPolicyRetain, types.ReclaimPolicyRetain},
 		"paused":           {func(s *types.Service) { s.Scale = 0 }, types.ReclaimPolicyDelete, types.ReclaimPolicyDelete},
-		"template dropped": {func(s *types.Service) { s.Volumes = nil }, "", types.ReclaimPolicyDelete},
+		"template dropped": {func(s *types.Service) { s.Volumes = nil }, types.ReclaimPolicyDelete, types.ReclaimPolicyDelete},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newKeptFixture(t)
 			f.made("data-db-0", "default/db")
-			_, err := f.cast("app", adopting, f.service("db", 1), declaredVolume("data-db-0"))
+			declared := declaredVolume("data-db-0")
+			declared.ReclaimPolicy = tc.declared
+			_, err := f.cast("app", adopting, f.service("db", 1), declared)
 			require.NoError(t, err)
 			require.NotNil(t, f.volume("data-db-0").OwnedBy)
 
@@ -85,8 +88,8 @@ func TestCast_AVolumeGoesBackToTheServiceThatMadeIt(t *testing.T) {
 			shown := f.preview("app", svc)
 			require.False(t, shown.HasPrune())
 			note := "volume default/data-db-0 isn't declared any more; it stays, and goes with this service from now on"
-			if tc.note != "" {
-				note += ", with the claimTemplate's reclaimPolicy, " + string(tc.note)
+			if tc.want != tc.declared {
+				note += ", with the claimTemplate's reclaimPolicy, retain"
 			}
 			require.Contains(t, notesOf(shown, svcRef("default", "db")), note)
 
@@ -96,7 +99,7 @@ func TestCast_AVolumeGoesBackToTheServiceThatMadeIt(t *testing.T) {
 			v := f.volume("data-db-0")
 			require.NotNil(t, v)
 			require.True(t, v.MadeBy("default/db"))
-			require.Equal(t, tc.policy, v.ReclaimPolicy)
+			require.Equal(t, tc.want, v.ReclaimPolicy)
 			require.Equal(t, []types.OwnerRef{svcRef("default", "db")}, f.release("app").Owns)
 		})
 	}

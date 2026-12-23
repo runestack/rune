@@ -78,14 +78,46 @@ func TestMountedVolumes(t *testing.T) {
 	ref := func(namespace, name string) OwnerRef {
 		return OwnerRef{ResourceType: ResourceTypeVolume, Namespace: namespace, Name: name}
 	}
-	require.Equal(t, []OwnerRef{ref("a", "data-db-0"), ref("a", "data-db-1"), ref("a", "shared"), ref("b", "other")}, s.MountedVolumes())
+	claimed, made := s.MountedVolumes()
+	require.Equal(t, []OwnerRef{ref("a", "shared"), ref("b", "other")}, claimed)
+	require.Equal(t, []OwnerRef{ref("a", "data-db-0"), ref("a", "data-db-1")}, made)
 	require.Same(t, tmpl, s.TemplateFor("data-db-1"))
 	for _, other := range []string{"data-db-2", "data-db--1", "data-db-+1", "data-db-01", "data-db-", "data-db", "data-d-0", "x-db-0", "shared", "tmp-db-0"} {
 		require.Nil(t, s.TemplateFor(other), other)
+		require.Equal(t, other == "data-db-2", s.TemplateAtAnyScale(other) != nil, other)
 	}
 	s.Scale = 0
-	require.Equal(t, []OwnerRef{ref("a", "shared"), ref("b", "other")}, s.MountedVolumes(), "a paused service still needs what it claims")
+	claimed, made = s.MountedVolumes()
+	require.Equal(t, []OwnerRef{ref("a", "shared"), ref("b", "other")}, claimed, "a paused service still needs what it claims")
+	require.Empty(t, made)
 	require.Nil(t, s.TemplateFor("data-db-0"))
+	require.Same(t, tmpl, s.TemplateAtAnyScale("data-db-0"))
+}
+
+func TestVolumeTakeRetain(t *testing.T) {
+	for _, own := range []ReclaimPolicy{ReclaimPolicyRetain, ReclaimPolicyDelete} {
+		for _, tmpl := range []*VolumeClaimTemplate{nil, {}, {ReclaimPolicy: ReclaimPolicyRetain}, {ReclaimPolicy: ReclaimPolicyDelete}} {
+			want := own
+			if tmpl != nil && tmpl.ReclaimPolicy != ReclaimPolicyDelete {
+				want = ReclaimPolicyRetain
+			}
+			v := &Volume{ReclaimPolicy: own}
+			v.TakeRetain(tmpl)
+			require.Equal(t, &Volume{ReclaimPolicy: want}, v)
+			v = &Volume{ReclaimPolicy: own}
+			v.Keep(time.Now())
+			v.TakeRetain(tmpl)
+			v.EndKeep()
+			require.Equal(t, want, v.ReclaimPolicy)
+		}
+	}
+}
+
+func TestVolumeKeptText(t *testing.T) {
+	v := &Volume{Size: "10Gi", Kept: &VolumeKept{Since: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}}
+	require.Equal(t, "10Gi, kept on purpose since 2026-01-02 03:04 UTC", v.KeptText())
+	v.Size, v.Kept.Leftover = "", true
+	require.Equal(t, "kept since 2026-01-02 03:04 UTC, as it has data from before", v.KeptText())
 }
 
 func TestVolumeMadeBy(t *testing.T) {

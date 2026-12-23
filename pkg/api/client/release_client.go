@@ -58,7 +58,10 @@ type PlannedChange struct {
 	Conflict     string
 	// Owner is the release an adopted resource belongs to now, if any.
 	Owner string
-	Notes []string
+	// EndsKeep lists volumes that someone chose to keep and that the change takes
+	// into use. Their reclaim policy applies once the cast is deployed.
+	EndsKeep []types.OwnerRef
+	Notes    []string
 }
 
 // Plan is the render-friendly projection of a reconcile plan (diff).
@@ -246,6 +249,8 @@ func (p *Plan) Expected() *release.Plan {
 			Ref:    types.OwnerRef{ResourceType: types.ResourceType(ch.ResourceType), Namespace: ch.Namespace, Name: ch.Name},
 			Action: release.Action(ch.Action),
 			Owner:  ch.Owner,
+
+			EndsKeep: ch.EndsKeep,
 		})
 	}
 	return out
@@ -345,16 +350,14 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		})
 	}
 	for _, d := range spec.Resources {
-		vols, templates := spec.Mounts[d.Ref.Key()], spec.Options.Uses[d.Ref.Key()].Templates
-		if len(vols) == 0 && len(templates) == 0 {
+		mounted, templates := spec.Mounts[d.Ref.Key()], spec.Options.Uses[d.Ref.Key()].Templates
+		if len(mounted.Claimed)+len(mounted.Made)+len(templates) == 0 {
 			continue
 		}
-		m := &generated.ServiceMounts{Service: ownerRefToProto(d.Ref), Templates: map[string]string{}}
+		m := &generated.ServiceMounts{Service: ownerRefToProto(d.Ref), Volumes: ownerRefsToProto(mounted.Claimed),
+			Made: ownerRefsToProto(mounted.Made), Templates: map[string]string{}}
 		for mount, policy := range templates {
 			m.Templates[mount] = string(policy)
-		}
-		for _, v := range vols {
-			m.Volumes = append(m.Volumes, ownerRefToProto(v))
 		}
 		out.Mounts = append(out.Mounts, m)
 	}
@@ -381,6 +384,8 @@ func expectedPlanToProto(p *release.Plan) *generated.Plan {
 			},
 			Action: actionToProto(string(ch.Action)),
 			Owner:  ch.Owner,
+
+			EndsKeep: ownerRefsToProto(ch.EndsKeep),
 		})
 	}
 	return out
@@ -549,6 +554,14 @@ func ownerRefToProto(r types.OwnerRef) *generated.OwnerRef {
 	return &generated.OwnerRef{ResourceType: string(r.ResourceType), Namespace: r.Namespace, Name: r.Name}
 }
 
+func ownerRefsToProto(refs []types.OwnerRef) []*generated.OwnerRef {
+	var out []*generated.OwnerRef
+	for _, r := range refs {
+		out = append(out, ownerRefToProto(r))
+	}
+	return out
+}
+
 func protoToOwnerRef(p *generated.OwnerRef) types.OwnerRef {
 	return types.OwnerRef{
 		ResourceType: types.ResourceType(p.GetResourceType()),
@@ -580,6 +593,9 @@ func protoToPlan(p *generated.Plan) *Plan {
 			pc.ResourceType = ref.GetResourceType()
 			pc.Namespace = ref.GetNamespace()
 			pc.Name = ref.GetName()
+		}
+		for _, v := range ch.GetEndsKeep() {
+			pc.EndsKeep = append(pc.EndsKeep, protoToOwnerRef(v))
 		}
 		out.Changes = append(out.Changes, pc)
 	}

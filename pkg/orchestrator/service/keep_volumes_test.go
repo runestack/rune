@@ -41,7 +41,7 @@ func TestDeleteService_KeepVolumes(t *testing.T) {
 			}
 			assert.Equal(t, []types.FinalizerType{types.FinalizerTypeInstanceCleanup, step, types.FinalizerTypeServiceDeregister}, steps)
 			require.Len(t, resp.Warnings, 1)
-			assert.Contains(t, resp.Warnings[0], "kept on purpose, so they stay: data-db-1 (since 2026-01-02 03:04 UTC). ")
+			assert.Contains(t, resp.Warnings[0], "these volumes stay: data-db-1 (kept on purpose since 2026-01-02 03:04 UTC). ")
 		}
 		var got types.Service
 		require.NoError(t, st.Get(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, &got))

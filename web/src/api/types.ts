@@ -108,8 +108,10 @@ export interface Volume {
   svc: string;
   mode: string;
   age: string;
-  // When it was marked as kept on purpose, or empty.
+  // When it was marked as kept, or empty.
   keptSince: string;
+  // Rune marked it by itself, as it has data from before.
+  keptLeftover: boolean;
 }
 export interface StorageClass {
   name: string;

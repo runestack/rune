@@ -119,8 +119,8 @@ func nextRollNotes(stored, rendered *types.Service) []string {
 // name, so those volumes keep what they were created with, whatever the
 // template now says. stored is the service before this cast, or nil: a
 // template it already had was noted when it changed, and repeating that on
-// every later cast would bury the note. Kept volumes do take the template's
-// policy, once a cast is deployed, so that is said for an old template too.
+// every later cast would bury the note. What happens to the policy of kept
+// volumes once this cast is deployed is said for an old template too.
 func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []string {
 	var notes []string
 	for _, m := range svc.Volumes {
@@ -133,7 +133,7 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 			continue
 		}
 		var sizes []string
-		otherDiff, keptTakePolicy := false, false
+		otherDiff, keptTakeRetain, keptStayRetain := false, false, false
 		for _, v := range existing {
 			if v.Size != m.ClaimTemplate.Size && !slices.Contains(sizes, v.Size) {
 				sizes = append(sizes, v.Size)
@@ -142,8 +142,9 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 			// under its resolved name.
 			classDiffers := m.ClaimTemplate.StorageClassName != "" && v.StorageClassName != m.ClaimTemplate.StorageClassName
 			policyDiffers := cmp.Or(v.OwnReclaimPolicy(), types.ReclaimPolicyRetain) != cmp.Or(m.ClaimTemplate.ReclaimPolicy, types.ReclaimPolicyRetain)
-			if policyDiffers && v.Kept != nil && !v.Kept.Leftover {
-				policyDiffers, keptTakePolicy = false, true
+			if policyDiffers && v.Kept != nil {
+				stays := v.OwnReclaimPolicy() != types.ReclaimPolicyDelete
+				policyDiffers, keptTakeRetain, keptStayRetain = false, keptTakeRetain || !stays, keptStayRetain || stays
 			}
 			if classDiffers || policyDiffers || v.AccessMode != m.ClaimTemplate.AccessMode ||
 				!maps.Equal(v.Parameters, m.ClaimTemplate.Parameters) {
@@ -161,9 +162,11 @@ func claimTemplateNotes(stored, svc *types.Service, vols []*types.Volume) []stri
 			notes = append(notes, fmt.Sprintf(
 				"volume %s: the claim template change applies only to replicas without a volume yet", m.Name))
 		}
-		if keptTakePolicy {
-			notes = append(notes, fmt.Sprintf("volume %s: volumes that were kept get its reclaimPolicy, %s, unless a release declares them",
-				m.Name, cmp.Or(m.ClaimTemplate.ReclaimPolicy, types.ReclaimPolicyRetain)))
+		if keptTakeRetain {
+			notes = append(notes, fmt.Sprintf("volume %s: volumes that were kept get its reclaimPolicy, retain, unless a release declares them", m.Name))
+		}
+		if keptStayRetain {
+			notes = append(notes, fmt.Sprintf("volume %s: volumes that were kept with reclaimPolicy retain stay that way, though the claimTemplate says %s", m.Name, m.ClaimTemplate.ReclaimPolicy))
 		}
 	}
 	return notes
