@@ -532,29 +532,10 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 	defer cancel()
 	resp, err := generated.NewHealthServiceClient(w.api.Conn()).GetServerVersion(pctx, &generated.GetServerVersionRequest{})
 	if err != nil {
-		w.version, w.goodSince = "", time.Time{}
-		if w.downSince.IsZero() {
-			w.downSince = time.Now()
-		}
-		if w.silentSince.IsZero() {
-			w.silentSince = time.Now()
-		}
+		w.silent()
 		return false, nil
 	}
-	if !w.silentSince.IsZero() {
-		w.downFor += time.Since(w.silentSince)
-		w.silentSince = time.Time{}
-	}
-	w.version, w.ready = upgrade.SanitizeServerDetail(resp.GetVersion()), resp.Ready == nil || resp.GetReady()
-	if w.version == w.from && !w.ready {
-		w.restarted = true
-	}
-	good := w.version == w.target && w.ready
-	if !good {
-		w.goodSince = time.Time{}
-	} else if w.goodSince.IsZero() {
-		w.sawTarget()
-	}
+	good := w.answered(resp)
 	back := w.restarted && w.version == w.from && w.ready
 	var a attempt
 	if good || checkEvents || back {
@@ -569,15 +550,51 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 	if event != "" && !applied {
 		return true, w.diagnosis(event)
 	}
-	// A restart while staging leaves nothing to apply, and no outcome will come.
-	if back && a.listed && !a.staged {
-		if w.unstaged++; w.unstaged >= 3 {
-			return true, fmt.Errorf("the server restarted before it had staged %s, so nothing changed. Retry:  rune upgrade %s", w.target, w.target)
-		}
-	} else {
-		w.unstaged = 0
+	return w.notStaged(back, a)
+}
+
+// silent notes a look at which the server didn't answer.
+func (w *serverWatch) silent() {
+	w.version, w.goodSince = "", time.Time{}
+	if w.downSince.IsZero() {
+		w.downSince = time.Now()
 	}
-	return false, nil
+	if w.silentSince.IsZero() {
+		w.silentSince = time.Now()
+	}
+}
+
+// answered notes an answer, and reports whether it is the new version, ready.
+func (w *serverWatch) answered(resp *generated.GetServerVersionResponse) bool {
+	if !w.silentSince.IsZero() {
+		w.downFor += time.Since(w.silentSince)
+		w.silentSince = time.Time{}
+	}
+	w.version, w.ready = upgrade.SanitizeServerDetail(resp.GetVersion()), resp.Ready == nil || resp.GetReady()
+	if w.version == w.from && !w.ready {
+		w.restarted = true
+	}
+	good := w.version == w.target && w.ready
+	if !good {
+		w.goodSince = time.Time{}
+	} else if w.goodSince.IsZero() {
+		w.sawTarget()
+	}
+	return good
+}
+
+// notStaged ends the watch once the old version, back after a restart, has
+// nothing staged: a restart while staging leaves nothing to apply, and no
+// outcome will come.
+func (w *serverWatch) notStaged(back bool, a attempt) (bool, error) {
+	if !back || !a.listed || a.staged {
+		w.unstaged = 0
+		return false, nil
+	}
+	if w.unstaged++; w.unstaged < 3 {
+		return false, nil
+	}
+	return true, fmt.Errorf("the server restarted before it had staged %s, so nothing changed. Retry:  rune upgrade %s", w.target, w.target)
 }
 
 func (w *serverWatch) progress() {
