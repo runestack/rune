@@ -199,6 +199,11 @@ type ProvisionRequest struct {
 	// Drivers that need the original string can read OpContext.Volume.Size.
 	SizeBytes int64
 
+	// FoundExisting, if set, is for a driver to call when it takes over storage
+	// that is there already instead of making it. An earlier attempt for the same
+	// volume may have made it, which a driver can't always tell.
+	FoundExisting func()
+
 	// Topology is the topology constraint the controller selected for this
 	// provision (the chosen TopologySelector after intersecting
 	// StorageClass.AllowedTopologies with node availability). Empty means
@@ -208,6 +213,13 @@ type ProvisionRequest struct {
 	// Deadline is a soft deadline for the operation. Drivers should respect
 	// ctx.Done() but may use this for finer-grained internal timeouts.
 	Deadline time.Time
+}
+
+// Found calls FoundExisting.
+func (r ProvisionRequest) Found() {
+	if r.FoundExisting != nil {
+		r.FoundExisting()
+	}
 }
 
 // MountOpts is the input to Driver.Mount. The Volume lives on the
