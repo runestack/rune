@@ -88,6 +88,22 @@ func TestDescribe_Instance_IP(t *testing.T) {
 	}
 }
 
+func TestDescribe_Instance_InitSteps(t *testing.T) {
+	svc, st := newDescribeTestService(t)
+	putInstance(t, st, &types.Instance{
+		ID: "i-1", Name: "db-0", Namespace: "prod", Status: types.InstanceStatusRunning,
+		InitStates: []types.InitStepState{
+			{Name: "format", Status: types.InitStepStatusSkipped, Message: "the volume holds data"},
+			{Name: "seed", Status: types.InitStepStatusSucceeded},
+		},
+	})
+	resp, err := svc.Describe(context.Background(), &generated.DescribeRequest{Kind: "instance", Name: "db-0", Namespace: "prod"})
+	require.NoError(t, err)
+	require.Len(t, resp.Result.Sections, 1)
+	assert.Equal(t, "Init steps", resp.Result.Sections[0].Title)
+	assert.Equal(t, []string{"format: Skipped, the volume holds data", "seed: Succeeded"}, resp.Result.Sections[0].Lines)
+}
+
 func TestDescribe_Instance_VolumeMountResolved(t *testing.T) {
 	svc, st := newDescribeTestService(t)
 	require.NoError(t, st.Create(context.Background(), types.ResourceTypeVolume, "shared", "flo-data-flo-0",
