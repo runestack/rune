@@ -139,12 +139,21 @@ check "the block is not empty" test -s "$work/install-server.sh.block"
 echo "--- install-server.sh with no flags leaves a running server"
 wipe; run install-server.sh
 check "exits zero" test "$rc" -eq 0
+cp "$out" "$work/first-install.out"
 check "wrote $runefile" test -s "$runefile"
 check "this build knows every key and value" lints "$runefile"
 check "role is worker" grep -q '^role = "worker"' "$runefile"
 check "root owns the binaries" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 check "runed can create service VIPs" has_net_admin
+check "says how to log in" grep -qF "rune admin bootstrap --out-file ~/.rune/token" "$work/first-install.out"
+check "doesn't warn about the CLI config" not grep -qF "CLI config not found" "$work/first-install.out"
+# The lines as printed, run by a user who isn't root, then a call that needs the token.
+id -u op >/dev/null 2>&1 || useradd -m op
+grep '^  [mr]' "$work/first-install.out" | sed 's/^  //' > ~op/login.sh; chown op ~op/login.sh
+check "prints three login lines" test "$(wc -l < ~op/login.sh)" -eq 3
+check "its login lines work" "${ns[@]}" su - op -c "sh -e login.sh && rune admin token list" > /dev/null
+check "the token is the user's alone" test "$(stat -c '%U %a' ~op/.rune/token)" = "op 600"
 
 echo "--- install-server.sh re-run keeps the runefile and restarts runed"
 echo '# operator edit' >> "$runefile"
@@ -159,6 +168,7 @@ check "runed can't start on root's files" not stays_up
 mkdir "$data/mounts/disk" "$work/disk"; mount --bind "$work/disk" "$data/mounts/disk" # as older versions did
 before=$(pid); change_owners; PATH=.:$PATH run install-server.sh
 check "exits zero" test "$rc" -eq 0
+check "doesn't repeat the login steps" not said "rune admin bootstrap"
 check "left a mounted disk to root" test "$(stat -c %U "$data/mounts/disk")" = root
 umount "$data/mounts/disk"; rmdir "$data/mounts/disk"
 check "root owns the binaries and backups" roots "$dest"/{rune,runed,.rune.bak,.runed.bak}
