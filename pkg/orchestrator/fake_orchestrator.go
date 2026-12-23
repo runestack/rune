@@ -474,16 +474,6 @@ func (fo *FakeOrchestrator) StopService(ctx context.Context, namespace, serviceN
 	return nil
 }
 
-// RestartInstance implements Orchestrator interface
-func (fo *FakeOrchestrator) RestartInstance(ctx context.Context, namespace, instanceID string) error {
-	return nil
-}
-
-// StopInstance implements Orchestrator interface
-func (fo *FakeOrchestrator) StopInstance(ctx context.Context, namespace, instanceID string) error {
-	return nil
-}
-
 // CreateScalingOperation implements Orchestrator interface
 func (fo *FakeOrchestrator) CreateScalingOperation(ctx context.Context, service *types.Service, params types.ScalingOperationParams) error {
 	// For fake implementation, immediately apply the target scale
