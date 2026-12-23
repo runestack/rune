@@ -2,6 +2,7 @@ package volume
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -24,7 +25,24 @@ type restoreFixture struct {
 	ctx       context.Context
 	st        *store.TestStore
 	row       string
-	restoring func() // runs before each restore
+	restoring func()                      // runs before each restore
+	writing   func(context.Context) error // runs before each write of the controller, which fails with its error
+	c         Controller
+	log       *log.TestLogger
+}
+
+type hookedStore struct {
+	*store.TestStore
+	f *restoreFixture
+}
+
+func (s hookedStore) UpdateFunc(ctx context.Context, resourceType types.ResourceType, namespace, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	if s.f.writing != nil {
+		if err := s.f.writing(ctx); err != nil {
+			return err
+		}
+	}
+	return s.TestStore.UpdateFunc(ctx, resourceType, namespace, name, target, mutate, opts...)
 }
 
 type hookedLocal struct {
@@ -56,10 +74,12 @@ func newRestoreFixture(t *testing.T) *restoreFixture {
 	require.NoError(t, os.WriteFile(filepath.Join(snap, "row"), []byte("old"), 0o600))
 	require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeSnapshot, "default", "s1", &types.Snapshot{
 		Name: "s1", Namespace: "default", Phase: types.SnapshotPhaseReady, Driver: name, Handle: snap}))
-	c, err := NewController(Options{Store: f.st, Logger: log.NewLogger(), ReclaimRetryInterval: 50 * time.Millisecond})
+	f.log = log.NewTestLogger()
+	f.c, err = NewController(Options{Store: hookedStore{f.st, f}, Logger: f.log, ReclaimRetryInterval: 50 * time.Millisecond})
 	require.NoError(t, err)
-	require.NoError(t, c.Start(f.ctx))
-	t.Cleanup(func() { _ = c.Stop() })
+	f.c.(*volumeController).logger = f.log
+	require.NoError(t, f.c.Start(f.ctx))
+	t.Cleanup(func() { _ = f.c.Stop() })
 	return f
 }
 
@@ -168,5 +188,45 @@ func TestRestore_WaitsForTheDeleteOfAnEarlierVolume(t *testing.T) {
 
 	require.NoError(t, f.st.Delete(f.ctx, types.ResourceTypeInstance, "default", "i1"))
 	f.waitFor(types.VolumeStatusAvailable)
+	f.requireRow("old")
+}
+
+// The copy itself can fill the disk.
+func TestRestore_FullDisk(t *testing.T) {
+	start := func(t *testing.T) (*restoreFixture, *atomic.Uint64) {
+		var free atomic.Uint64
+		f, guard := newRestoreFixture(t), store.NewTestDiskGuard(&free)
+		f.restoring = func() {
+			free.Store(100)
+			f.writing = guard.AwaitWrite
+		}
+		f.create(types.ReclaimPolicyDelete, "")
+		require.Eventually(t, func() bool { _, err := os.Stat(f.row); return err == nil }, 5*time.Second, time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, types.VolumeStatusProvisioning, loadVolume(t, f.st, "default", "db").Status)
+		return f, &free
+	}
+	t.Run("is recorded once there is space", func(t *testing.T) {
+		f, free := start(t)
+		free.Store(2000)
+		require.NotEmpty(t, f.waitFor(types.VolumeStatusAvailable).Handle)
+		f.requireRow("old")
+	})
+	t.Run("runed stops first", func(t *testing.T) {
+		f, _ := start(t)
+		require.NoError(t, f.c.Stop())
+		f.requireRow("old")
+		require.True(t, f.log.AssertLoggedWithField(log.ErrorLevel, "could not record it", "handle", filepath.Dir(f.row)))
+	})
+}
+
+// Badger's own errors can say "not found" too. The volume is still there then.
+func TestRestore_KeepsTheCopyIfTheStoreFails(t *testing.T) {
+	f := newRestoreFixture(t)
+	f.restoring = func() {
+		f.writing = func(context.Context) error { return errors.New("value log file 3 not found") }
+	}
+	f.create(types.ReclaimPolicyDelete, "")
+	require.Eventually(t, func() bool { return f.log.AssertLogged(log.ErrorLevel, "could not record it") }, 5*time.Second, time.Millisecond)
 	f.requireRow("old")
 }

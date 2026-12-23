@@ -210,6 +210,8 @@ func (s *AuthService) Refresh(ctx context.Context, req *generated.RefreshRequest
 		return nil, status.Error(codes.Unauthenticated, "refresh token reuse detected; session revoked")
 	case session.ResultInvalid:
 		return nil, status.Error(codes.Unauthenticated, "invalid refresh token")
+	case session.ResultNoSpace:
+		return nil, status.Error(codes.ResourceExhausted, "cannot renew the login: the server's disk is full; free some space on it and try again")
 	default:
 		return nil, status.Error(codes.Internal, "refresh failed")
 	}
