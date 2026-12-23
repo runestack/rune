@@ -36,6 +36,8 @@ func TestPTermStatusLabelVolumePhases(t *testing.T) {
 		{"Running", green},
 		{"Deploying", yellow},
 		{"Stopping", yellow},
+		{"Initializing", yellow},
+		{"Terminating", yellow},
 		{"Deleting", yellow},
 		{"Error", red},
 	}

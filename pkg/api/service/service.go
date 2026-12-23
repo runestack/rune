@@ -1374,8 +1374,9 @@ func summarizeInstances(instances []*types.Instance) instanceSummary {
 			out.running++
 			out.live++
 		case types.InstanceStatusPending,
-			types.InstanceStatusStarting,
-			types.InstanceStatusCreated:
+			types.InstanceStatusCreated,
+			types.InstanceStatusInitializing,
+			types.InstanceStatusStarting:
 			out.pending++
 			out.live++
 		case types.InstanceStatusFailed:

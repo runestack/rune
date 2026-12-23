@@ -269,7 +269,7 @@ func bucketInstances(insts []*types.Instance) (ready map[string]int, total int, 
 			if inst.IsReady() {
 				ready[inst.ServiceName]++
 			}
-		case types.InstanceStatusStarting, types.InstanceStatusPending, types.InstanceStatusCreated:
+		case types.InstanceStatusStarting, types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusInitializing:
 			states.Starting++
 		case types.InstanceStatusFailed:
 			states.Failed++
@@ -283,7 +283,7 @@ func bucketInstances(insts []*types.Instance) (ready map[string]int, total int, 
 }
 
 // instanceStateCounts buckets non-deleted instances by status for the
-// summary. Starting folds in Pending/Created (all "coming up" states).
+// summary. Starting folds in Pending, Created and Initializing (all "coming up" states).
 type instanceStateCounts struct {
 	Running     int `json:"running" yaml:"running"`
 	Starting    int `json:"starting" yaml:"starting"`
