@@ -148,12 +148,12 @@ func TestCastNamespace(t *testing.T) {
 		asBefore(t, "default", app...)
 		want := "cast with -n default --override-namespace"
 		refused(t, want, append([]string{"cast"}, app...)...)
-		res := cli.MustRun(t, append([]string{"cast", "--dry-run", "-o", "json"}, app...)...)
+		res := cli.Run(t, append([]string{"cast", "--dry-run", "-o", "json"}, app...)...)
 		var out struct {
 			Applyable bool
 			Refused   string
 		}
-		if err := json.Unmarshal([]byte(res.Stdout), &out); err != nil || out.Applyable || !strings.Contains(out.Refused, want) {
+		if err := json.Unmarshal([]byte(res.Stdout), &out); err != nil || res.Succeeded() || out.Applyable || !strings.Contains(out.Refused, want) {
 			t.Errorf("dry run as JSON: %v\n%s", err, res)
 		}
 		cli.MustRun(t, append([]string{"cast", "-n", "default", "--override-namespace"}, app...)...)
