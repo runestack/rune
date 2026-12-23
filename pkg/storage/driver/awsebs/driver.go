@@ -84,11 +84,29 @@ func (d *ebsDriver) Provision(ctx context.Context, opctx driver.OpContext, req d
 		return "", err
 	}
 
-	// Idempotency / adopt: if a volume already carries this Rune volume's
-	// id tag, reuse it (and its data) rather than creating a duplicate —
-	// the same recovery path do-volume gets via DO's name-uniqueness 409.
-	if existing, err := d.client.volumeByTag(ctx, tagRuneVolumeID, opctx.Volume.ID); err == nil {
+	// Idempotency / adopt: reuse a volume that already carries this Rune
+	// volume's id tag, rather than creating a duplicate — the same recovery
+	// path do-volume gets via DO's name-uniqueness 409. Match on the namespace
+	// tag as well as the id: the id can be the bare service-volume name, which is
+	// only unique within a namespace, so the two tags together identify one Rune
+	// volume. Every Rune-created EBS volume has carried rune.io/namespace since
+	// the driver's first commit, so a single Rune-made volume always matches; a
+	// volume without the tag was not created by Rune and is not adopted. If two
+	// volumes share the id and namespace (e.g. a retried create left a
+	// duplicate), the match is ambiguous and refused rather than guessed.
+	if existing, err := d.client.volumeByTags(ctx, map[string]string{
+		tagRuneVolumeID: opctx.Volume.ID,
+		tagRuneNS:       opctx.Volume.Namespace,
+	}); err == nil {
 		return driver.VolumeHandle(existing.ID), nil
+	} else if errors.Is(err, errAmbiguousMatch) {
+		// Add the recovery command here, where the Rune volume's Name is in hand:
+		// the id tag echoed by the match can be a UUID, so it would name no volume
+		// in the command.
+		return "", fmt.Errorf("%w. A retried provision can leave a second, empty volume; the one still "+
+			"attached to an instance shows State \"in-use\". Confirm which holds your data, remove or retag "+
+			"the other in AWS, then run `rune volume retry-provision %s -n %s`",
+			err, opctx.Volume.Name, opctx.Volume.Namespace)
 	} else if !errors.Is(err, errNotFound) {
 		return "", fmt.Errorf("awsebs: lookup existing volume by tag: %w", err)
 	}
