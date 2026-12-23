@@ -212,6 +212,11 @@ func TestCancel_NeverHitsTheNextCast(t *testing.T) {
 	}
 	_, err := c.Cancel(ctx, "default", "app", 0)
 	require.EqualError(t, err, "revision 1 of default/app was deployed before it could be cancelled")
+	select {
+	case err := <-second:
+		t.Fatalf("the next cast ended too: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
 	close(next.release)
 	require.NoError(t, <-second)
 	require.Equal(t, types.ReleaseStatusDeployed, releaseStatus(t, c))
