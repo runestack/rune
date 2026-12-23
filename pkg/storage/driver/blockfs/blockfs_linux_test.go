@@ -184,9 +184,6 @@ func TestLinux_RefusalWithoutTakeover(t *testing.T) {
 	require.NoError(t, os.Chown(dev, 0, 65534))
 	require.NoError(t, os.Chmod(dev, 0o660))
 	asRuned(t, "refusal", dev)
-	var st unix.Stat_t
-	require.NoError(t, unix.Stat(dev, &st))
-	assert.Equal(t, uint32(0), st.Uid, "not taken over")
 }
 
 // asRuned runs TestLinux_AsRunedHelper as uid and gid 65534 with CAP_CHOWN.
@@ -227,7 +224,13 @@ func TestLinux_AsRunedHelper(t *testing.T) {
 		require.NoError(t, EnsureFormatted(context.Background(), "test", dev, "ext4"))
 	case "refusal":
 		calls := 0
-		err := withDevice(dev, func() error { calls++; return fmt.Errorf("open %s: %w", dev, os.ErrPermission) })
+		err := withDevice(dev, func() error {
+			calls++
+			var st unix.Stat_t
+			require.NoError(t, unix.Stat(dev, &st))
+			assert.Equal(t, uint32(0), st.Uid, "not taken over")
+			return fmt.Errorf("open %s: %w", dev, os.ErrPermission)
+		})
 		require.ErrorIs(t, err, os.ErrPermission)
 		assert.Equal(t, 1, calls, "not retried")
 		assert.NotContains(t, err.Error(), "changed back")

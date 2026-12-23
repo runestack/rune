@@ -34,8 +34,8 @@ func MountPoints(dev Dev) ([]string, error) {
 	return parseMountPoints(f, dev, btrfsMembers)
 }
 
-// btrfsMembers returns the device a btrfs file system was mounted from and
-// all of its devices, which the kernel lists in sysfs for a mounted one.
+// btrfsMembers returns the device a btrfs mount's source names and all of the
+// file system's devices, which the kernel lists in sysfs for a mounted one.
 func btrfsMembers(source string) (Dev, []Dev) {
 	src, err := DeviceOf(source)
 	if err != nil {
