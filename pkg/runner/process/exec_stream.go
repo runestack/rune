@@ -39,14 +39,21 @@ type ProcessExecStream struct {
 	exitErr       error
 	wg            sync.WaitGroup
 	doneCh        chan struct{}
+	endedAt       atomic.Int64 // UnixNano when the command ended, 0 before
 	// tty records that the client asked for a terminal. The process
 	// runner has no PTY, so Ctrl-D must be turned into end-of-input here.
 	tty bool
 }
 
-// outputAfterExit is how long output is still read once the command has
-// ended, the same as Docker allows.
-const outputAfterExit = 2 * time.Second
+// A child left running in the background can hold the output pipes open
+// after the command has ended. The output then ends once none has come for
+// outputIdleAfterExit, and at the latest outputAfterExitLimit after the
+// command, so a child that keeps writing can't hold the session open.
+// What is already in the pipe is still read, however slow the reader.
+var (
+	outputIdleAfterExit  = 2 * time.Second
+	outputAfterExitLimit = 30 * time.Second
+)
 
 // NewProcessExecStream creates a new ProcessExecStream.
 func NewProcessExecStream(
@@ -158,10 +165,12 @@ func NewProcessExecStream(
 		// Write parked on a full stdin pipe (a grandchild holding it,
 		// not reading) returns then rather than at Close.
 		closeFiles(stream.stdin)
-		// A child left running in the background can hold the output pipes
-		// open long after the command has ended. As Docker does, its output
-		// gets a moment and then the stream ends.
-		time.AfterFunc(outputAfterExit, func() { closeFiles(stream.stdout, stream.stderr) })
+		ended := time.Now()
+		stream.endedAt.Store(ended.UnixNano())
+		// Wake a read that started while the command still ran.
+		for _, f := range []*os.File{stream.stdout, stream.stderr} {
+			_ = f.SetReadDeadline(ended.Add(outputIdleAfterExit))
+		}
 
 		stream.exitCodeMutex.Lock()
 		defer stream.exitCodeMutex.Unlock()
@@ -223,12 +232,33 @@ func (s *ProcessExecStream) Read(p []byte) (n int, err error) {
 		return 0, fmt.Errorf("exec stream is closed")
 	}
 
-	return s.stdout.Read(p)
+	return s.readOutput(s.stdout, p)
 }
+
+// readOutput reads one of the output pipes, with the limits described at
+// outputIdleAfterExit once the command has ended.
+func (s *ProcessExecStream) readOutput(f *os.File, p []byte) (int, error) {
+	if ended := s.endedAt.Load(); ended != 0 {
+		deadline := time.Now().Add(outputIdleAfterExit)
+		if limit := time.Unix(0, ended).Add(outputAfterExitLimit); deadline.After(limit) {
+			deadline = limit
+		}
+		_ = f.SetReadDeadline(deadline)
+	}
+	n, err := f.Read(p)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+type stderrReader struct{ s *ProcessExecStream }
+
+func (r stderrReader) Read(p []byte) (int, error) { return r.s.readOutput(r.s.stderr, p) }
 
 // Stderr provides access to the standard error stream of the process.
 func (s *ProcessExecStream) Stderr() io.Reader {
-	return s.stderr
+	return stderrReader{s}
 }
 
 // ResizeTerminal resizes the terminal (if TTY was enabled).

@@ -424,14 +424,50 @@ func TestProcessExecStream_CloseStdinEndsInput(t *testing.T) {
 // A child left running in the background keeps the output pipe open. The
 // stream still ends soon after the command does.
 func TestProcessExecStream_OutputEndsAfterExit(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	stream := startProcess(t, "sleep 30 & echo hi; exit 3")
+	got, code := readAllWithin(t, stream, 10*time.Second)
+	require.Equal(t, "hi\n", got)
+	require.Equal(t, 3, code)
+}
+
+// What is already in the pipe still arrives, however slow the reader.
+func TestProcessExecStream_SlowReaderGetsAllOutput(t *testing.T) {
+	stream := startProcess(t, "head -c 16000 /dev/zero; exit 3")
+	select {
+	case <-stream.doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the command did not end")
+	}
+	time.Sleep(3 * outputIdleAfterExit / 2)
+	got, code := readAllWithin(t, stream, 10*time.Second)
+	require.Len(t, got, 16000)
+	require.Equal(t, 3, code)
+}
+
+// A child that keeps writing can't hold the stream open past the limit.
+func TestProcessExecStream_OutputLimitAfterExit(t *testing.T) {
+	old := outputAfterExitLimit
+	outputAfterExitLimit = time.Second
+	t.Cleanup(func() { outputAfterExitLimit = old })
+	stream := startProcess(t, "(while :; do echo x; sleep 0.1; done) & exit 3")
+	_, code := readAllWithin(t, stream, 10*time.Second)
+	require.Equal(t, 3, code)
+}
+
+func startProcess(t *testing.T, script string) *ProcessExecStream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
 	stream, err := NewProcessExecStream(ctx, "test", runner.ExecOptions{
-		Command: []string{"sh", "-c", "sleep 30 & echo hi; exit 3"},
+		Command: []string{"sh", "-c", script},
 	}, log.NewLogger())
 	require.NoError(t, err)
-	defer stream.Close()
+	t.Cleanup(func() { stream.Close() })
+	return stream
+}
 
+func readAllWithin(t *testing.T, stream *ProcessExecStream, limit time.Duration) (string, int) {
+	t.Helper()
 	out := make(chan string, 1)
 	go func() {
 		b, _ := io.ReadAll(stream)
@@ -439,11 +475,11 @@ func TestProcessExecStream_OutputEndsAfterExit(t *testing.T) {
 	}()
 	select {
 	case got := <-out:
-		require.Equal(t, "hi\n", got)
-	case <-time.After(10 * time.Second):
+		code, err := stream.ExitCode()
+		require.NoError(t, err)
+		return got, code
+	case <-time.After(limit):
 		t.Fatal("the output never ended")
+		return "", 0
 	}
-	code, err := stream.ExitCode()
-	require.NoError(t, err)
-	require.Equal(t, 3, code)
 }
