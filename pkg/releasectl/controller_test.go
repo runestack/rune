@@ -314,6 +314,9 @@ func assertUninstallRefusedThenRepeat(t *testing.T, reason string) {
 	if !strings.Contains(err.Error(), reason) {
 		t.Fatalf("error %q should carry the gate reason %q", err.Error(), reason)
 	}
+	if !strings.Contains(err.Error(), scrref.Key()) {
+		t.Fatalf("error %q should name the blocked secret %q", err.Error(), scrref.Key())
+	}
 	if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr != nil {
 		t.Fatalf("service should remain after a refusal: %v", gerr)
 	}
@@ -335,6 +338,39 @@ func assertUninstallRefusedThenRepeat(t *testing.T, reason string) {
 	}
 	if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr == nil {
 		t.Fatal("service should have been pruned on the repeat")
+	}
+}
+
+// The uninstall refusal names every blocked secret it owns, so the operator
+// knows exactly which to delete by name before repeating.
+func TestUninstall_RefusalNamesEveryBlockedSecret(t *testing.T) {
+	c, _, gate := newGatedController(t)
+	ctx := context.Background()
+	sref := svcRef("default", "web")
+	creds := secretRef("default", "creds")
+	token := secretRef("default", "token")
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: creds}, {Ref: token}}}
+	payloads := Payloads{
+		Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
+		Secrets: map[string]*types.Secret{
+			creds.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}},
+			token.Key(): {Name: "token", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}},
+		},
+	}
+	if _, _, err := c.Cast(ctx, spec, payloads); err != nil {
+		t.Fatalf("cast: %v", err)
+	}
+	gate.Set(false, "the secret master key is missing")
+
+	err := c.Uninstall(ctx, "default", "app", UninstallOptions{})
+	if err == nil {
+		t.Fatal("uninstall should refuse while the key is blocked")
+	}
+	for _, ref := range []types.OwnerRef{creds, token} {
+		if !strings.Contains(err.Error(), ref.Key()) {
+			t.Fatalf("error %q should name the blocked secret %q", err.Error(), ref.Key())
+		}
 	}
 }
 

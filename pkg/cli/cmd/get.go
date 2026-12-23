@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 
@@ -577,13 +578,9 @@ func handleSecretGet(cmd *cobra.Command, opts *getOptions, resourceName string) 
 		}
 	}
 
-	// The server explains anything it couldn't fully return — a locked key, a
-	// wrong key for some records, or damaged records — and those are distinct
-	// cases, so print its message as-is on stderr rather than forcing one wording
-	// onto all of them. stdout (table/json/yaml) stays just the resources.
-	if lockReason != "" {
-		fmt.Fprintf(os.Stderr, "note: %s\n", lockReason)
-	}
+	// stdout (table/json/yaml) stays just the resources; the server's own
+	// explanation goes to stderr.
+	printSecretListNote(os.Stderr, lockReason)
 
 	// Apply limit if specified
 	if opts.limit > 0 && len(secrets) > opts.limit {
@@ -591,6 +588,18 @@ func handleSecretGet(cmd *cobra.Command, opts *getOptions, resourceName string) 
 	}
 
 	return outputResource(secrets, opts)
+}
+
+// printSecretListNote surfaces the server's explanation for data it couldn't
+// fully return — a locked key, a wrong key for some records, or damaged records.
+// Those are distinct cases, so the server's message is printed as-is rather than
+// forced into one "locked" wording. Nothing is printed when there's nothing to
+// explain.
+func printSecretListNote(w io.Writer, reason string) {
+	if reason == "" {
+		return
+	}
+	fmt.Fprintf(w, "note: %s\n", reason)
 }
 
 // handleConfigmapGet handles get operations for configs

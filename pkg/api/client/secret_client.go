@@ -205,10 +205,13 @@ func (s *SecretClient) ListSecrets(namespace string, labelSelector string, field
 	return secrets, err
 }
 
-// ListSecretsWithLockReason is ListSecrets plus the store's lock reason. When the
-// master key is unusable the server still returns every secret by name with an OK
-// status and puts the reason in Status.Message; plain ListSecrets drops it, so the
-// listing gives no hint the data is locked. reason is "" when nothing is locked.
+// ListSecretsWithLockReason is ListSecrets plus the server's status message for
+// the listing. The server always returns every secret by its name with an OK
+// status; when some data can't be read it explains why in Status.Message — the
+// store is locked (the master key is unusable), some records can't be decrypted
+// with the current key, and/or some records are damaged. Plain ListSecrets drops
+// that message, so the listing gives no hint data is missing. reason is "" when
+// the server reported nothing to explain.
 func (s *SecretClient) ListSecretsWithLockReason(namespace string, labelSelector string, fieldSelector string) ([]*types.Secret, string, error) {
 	s.logger.Debug("Listing secrets", log.Str("namespace", namespace))
 

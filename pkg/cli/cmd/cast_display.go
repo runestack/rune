@@ -114,7 +114,13 @@ func printPlanNotes(w io.Writer, plan *client.Plan) {
 				fmt.Fprintln(w)
 				printed = true
 			}
-			fmt.Fprintf(w, "  %s %s/%s: %s\n", format.Dim("⚠"), ch.ResourceType, ch.Name, n)
+			// Qualify with the namespace so two same-named resources in different
+			// namespaces (e.g. a "creds" secret in each) don't read alike.
+			ref := ch.ResourceType + "/" + ch.Name
+			if ch.Namespace != "" {
+				ref = ch.ResourceType + " " + ch.Namespace + "/" + ch.Name
+			}
+			fmt.Fprintf(w, "  %s %s: %s\n", format.Dim("⚠"), ref, n)
 		}
 	}
 }

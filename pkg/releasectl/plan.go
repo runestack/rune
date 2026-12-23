@@ -52,7 +52,7 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 		return nil, err
 	}
 	if len(blocked) > 0 {
-		note := fmt.Sprintf("would be refused: the secret master key is unusable (%s); the cast won't delete this until the key is restored", c.secrets.KeyBlockedReason())
+		note := fmt.Sprintf("would be refused: %s (%s); the cast won't delete this until the key is restored", types.SecretKeyUnusableNote, c.secrets.KeyBlockedReason())
 		blockedSet := make(map[string]bool, len(blocked))
 		for _, k := range blocked {
 			blockedSet[k] = true

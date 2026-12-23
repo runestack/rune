@@ -203,8 +203,8 @@ func refuseKeyBlockedSecretPrune(plan *client.Plan) error {
 			continue
 		}
 		for _, n := range ch.Notes {
-			if strings.Contains(n, "master key is unusable") {
-				secrets = append(secrets, ch.Name)
+			if strings.Contains(n, types.SecretKeyUnusableNote) {
+				secrets = append(secrets, ch.Namespace+"/"+ch.Name)
 				break
 			}
 		}
