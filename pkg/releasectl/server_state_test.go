@@ -409,7 +409,7 @@ func TestDataLoss_NamesEveryVolumeTheSnapshotFirst(t *testing.T) {
 	assert.Regexp(t, `^the data of data-web-0 is kept, .*snapshot.*Before you cast it again, remove rune.io/restoreFromSnapshot.*`+
 		`; also, the data of cache-web-0, tmp-web-0 is deleted`, why)
 	assert.NotContains(t, why, "logs-web-0")
-	assert.NotContains(t, why, "start with empty volumes")
+	assert.NotContains(t, why, "start without it")
 
 	// Without the snapshot, casting it again is what to do.
 	require.NoError(t, c.orch.UpdateServiceFunc(ctx, "default", "web", func(s *types.Service) error {

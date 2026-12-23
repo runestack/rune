@@ -66,7 +66,7 @@ func (c *Controller) dataLoss(ctx context.Context, ref types.OwnerRef) (string, 
 	if len(deleted) > 0 {
 		s := fmt.Sprintf("the data of %s is deleted with it (reclaimPolicy: delete)", strings.Join(deleted, ", "))
 		if len(refilled) == 0 {
-			s += ". Cast it again to start with empty volumes. To keep the data of a snapshot, first run " +
+			s += ". Cast it again to start without it. To keep the data of a snapshot, first run " +
 				"`rune snapshot restore <snapshot> -n " + ref.Namespace + " --as <volume> --storage-class <its class>` for each volume"
 		}
 		why = append(why, s)
