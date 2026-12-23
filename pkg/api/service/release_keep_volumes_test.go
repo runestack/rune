@@ -43,6 +43,23 @@ func TestDeleteRelease_KeepVolumes(t *testing.T) {
 	require.Regexp(t, "^this command deleted nothing: release default/app is deleted already", status.Convert(err).Message())
 }
 
+// The CLI prints the message of this code as it is, too.
+func TestDeleteRelease_RefusesIfAnotherServiceNeedsAVolume(t *testing.T) {
+	ctx := context.Background()
+	st, orch := store.NewTestStore(), orchestrator.NewFakeOrchestrator()
+	s := NewReleaseService(releasectl.NewController(orch, st, log.NewTestLogger()), st, log.NewTestLogger())
+	_, err := s.Cast(ctx, webCastRequest(t, false))
+	require.NoError(t, err)
+	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", "data-web-0",
+		&types.Volume{Name: "data-web-0", Namespace: "default", OwnerService: "default/web", ReclaimPolicy: types.ReclaimPolicyDelete}))
+	require.NoError(t, orch.CreateService(ctx, &types.Service{Name: "report", Namespace: "default",
+		Volumes: []types.VolumeMount{{Name: "data", Claim: &types.VolumeClaim{Name: "data-web-0"}}}}))
+	_, err = s.DeleteRelease(ctx, &generated.DeleteReleaseRequest{Namespace: "default", Name: "app"})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, "other services need volumes of this release, so nothing was deleted: service default/report needs volume default/data-web-0. "+
+		"Delete the release with --keep-volumes, or delete what needs them first", status.Convert(err).Message())
+}
+
 func TestPlan_NamesKeptVolumesOfTheMounts(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewTestStore()

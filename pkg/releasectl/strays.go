@@ -59,7 +59,7 @@ func (c *Controller) Strays(ctx context.Context, rel *types.Release) ([]types.Ow
 	}
 	for i := range volumes {
 		v := &volumes[i]
-		used := slices.ContainsFunc(services, func(s *types.Service) bool { return needs(s, v) })
+		used := slices.ContainsFunc(services, func(s *types.Service) bool { return s.NeedsVolume(v) })
 		if v.Kept == nil && !used && !madeByOneOf(v, known) {
 			add(types.ResourceTypeVolume, v.Namespace, v.Name, v.OwnedBy)
 		}

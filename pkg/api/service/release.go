@@ -252,7 +252,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		if authz.IsDenied(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
-		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, types.ErrVolumesNotKept) {
+		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, types.ErrVolumesNotKept) || errors.Is(err, types.ErrVolumesNeeded) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
 		if errors.Is(err, release.ErrReleaseConflict) {

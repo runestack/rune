@@ -243,8 +243,24 @@ func printKeptVolumes(w io.Writer, kept []*types.Volume, marked bool) {
 		}
 		return
 	}
-	fmt.Fprintln(w, "These volumes are kept, with their data, until a cast with them, or with the service that made them, is deployed or you delete them with 'rune volume delete':")
+	var ends, stays []*types.Volume
 	for _, v := range kept {
+		if v.Kept.Stays() {
+			stays = append(stays, v)
+		} else {
+			ends = append(ends, v)
+		}
+	}
+	listKeptVolumes(w, "These volumes are kept, with their data, until a cast with them, or with the service that made them, is deployed or you delete them with 'rune volume delete':", ends)
+	listKeptVolumes(w, "These volumes are kept, as they had data from before. No cast ends that while their reclaimPolicy is delete. Set it to retain and cast, or delete them with 'rune volume delete':", stays)
+}
+
+func listKeptVolumes(w io.Writer, title string, vols []*types.Volume) {
+	if len(vols) == 0 {
+		return
+	}
+	fmt.Fprintln(w, title)
+	for _, v := range vols {
 		size := ""
 		if v.Size != "" {
 			size = v.Size + ", "

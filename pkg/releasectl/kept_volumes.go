@@ -179,6 +179,11 @@ func (a *applier) giveBackReturned(ctx context.Context, r release.ReturnedVolume
 	if err != nil {
 		return err
 	}
+	if svc.TemplateAtAnyScale(v.Name) != nil {
+		if v, err = a.c.volumes.SetMaker(ctx, v.Namespace, v.Name, svc.Namespace+"/"+svc.Name); err != nil {
+			return err
+		}
+	}
 	_, err = a.giveBack(ctx, v, svc)
 	return err
 }
@@ -365,12 +370,10 @@ func refOf(v *types.Volume) types.OwnerRef {
 	return types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: v.Namespace, Name: v.Name}
 }
 
-// findEndsKeep fills in EndsKeep of the plan's changes, and checks with admit
-// that the caller may do that to the volumes. A mark that nobody asked for is
-// left out, or a failed cast would stand in the way of the next one.
-func (c *Controller) findEndsKeep(ctx context.Context, plan *release.Plan, mounts map[string]release.Mounted,
-	admit func(context.Context, []release.PlannedChange) error) error {
-	var changes []release.PlannedChange
+// findEndsKeep fills in EndsKeep of the plan's changes, with the volumes that
+// pass filter. A mark that nobody asked for is left out, or a failed cast would
+// stand in the way of the next one.
+func (c *Controller) findEndsKeep(ctx context.Context, plan *release.Plan, mounts map[string]release.Mounted, filter func(types.OwnerRef) bool) error {
 	for i := range plan.Changes {
 		ch := &plan.Changes[i]
 		var refs []types.OwnerRef
@@ -385,6 +388,9 @@ func (c *Controller) findEndsKeep(ctx context.Context, plan *release.Plan, mount
 			})
 		}
 		for _, ref := range refs {
+			if !filter(ref) {
+				continue
+			}
 			v, err := c.volumes.Get(ctx, ref.Namespace, ref.Name)
 			if errors.Is(err, store.ErrNotFound) {
 				continue
@@ -394,12 +400,26 @@ func (c *Controller) findEndsKeep(ctx context.Context, plan *release.Plan, mount
 			}
 			if v.Kept != nil && !v.Kept.Leftover {
 				ch.EndsKeep = append(ch.EndsKeep, ref)
-				changes = append(changes, release.PlannedChange{Ref: ref, Action: release.ActionUpdate})
 			}
 		}
 		slices.SortFunc(ch.EndsKeep, func(a, b types.OwnerRef) int { return strings.Compare(a.Key(), b.Key()) })
 	}
-	if err := admit(ctx, changes); err != nil {
+	return nil
+}
+
+func (c *Controller) mayRead(ctx context.Context, ref types.OwnerRef) bool {
+	return c.admission.AdmitReleaseReads(ctx, []release.PlannedChange{{Ref: ref, Action: release.ActionUpdate}}) == nil
+}
+
+// admitEndsKeep checks that the caller may end the marks that the cast ends.
+func (c *Controller) admitEndsKeep(ctx context.Context, plan *release.Plan) error {
+	var changes []release.PlannedChange
+	for _, ch := range plan.Changes {
+		for _, ref := range ch.EndsKeep {
+			changes = append(changes, release.PlannedChange{Ref: ref, Action: release.ActionUpdate})
+		}
+	}
+	if err := c.admission.AdmitReleaseChanges(ctx, changes); err != nil {
 		return fmt.Errorf("this cast uses volumes that are kept, and ends that: %w", err)
 	}
 	return nil
@@ -453,8 +473,7 @@ func (c *Controller) keptNotes(ctx context.Context, declared []types.OwnerRef, m
 	list := func(refs []types.OwnerRef, policy bool) string {
 		var kept []string
 		for _, ref := range refs {
-			if slices.Contains(declared, ref) ||
-				c.admission.AdmitReleaseReads(ctx, []release.PlannedChange{{Ref: ref, Action: release.ActionUpdate}}) != nil {
+			if slices.Contains(declared, ref) || !c.mayRead(ctx, ref) {
 				continue
 			}
 			v := c.keptVolume(ctx, ref)

@@ -2,9 +2,12 @@ package releasectl
 
 import (
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/api/authctx"
 	"github.com/runestack/rune/pkg/authz"
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/orchestrator/reconciler"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -276,4 +279,68 @@ func TestStrays_ReadsTheReleaseAgain(t *testing.T) {
 	got, err = f.c.Strays(f.ctx, before)
 	require.NoError(t, err)
 	require.Empty(t, got, "nor if it is gone")
+}
+
+// teardown runs what the server does once services are deleted. The fake
+// orchestrator has them outside the store.
+func (f *keptFixture) teardown(deleted *types.Service, others ...*types.Service) {
+	f.t.Helper()
+	now := time.Now()
+	deleted.Metadata = &types.ServiceMetadata{DeletionTimestamp: &now, Finalizers: []types.FinalizerType{types.FinalizerTypeVolumeCleanup}}
+	for _, svc := range append(others, deleted) {
+		require.NoError(f.t, f.st.Create(f.ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc))
+	}
+	require.NoError(f.t, reconciler.New(f.st, nil, nil, log.NewTestLogger()).SyncService(f.ctx, deleted.Namespace+"/"+deleted.Name))
+}
+
+// The volume goes back to its service, which is then deleted, but another release
+// has a paused service that needs it.
+func TestCast_KeepsADroppedVolumeThatAnotherReleaseNeeds(t *testing.T) {
+	for name, needed := range map[string]bool{"needed": true, "not needed": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newKeptFixture(t)
+			f.made("data-old-0", "default/old")
+			old := f.service("old", 1)
+			_, err := f.cast("app", adopting, f.service("db", 1), old, declaredVolume("data-old-0"))
+			require.NoError(t, err)
+			f.castThatFails("app", nil, f.service("db", 1), old)
+			paused := claiming("web", "data-old-0")
+			paused.Scale = 0
+			if !needed {
+				paused.Volumes = nil
+			}
+			_, err = f.cast("other", nil, paused)
+			require.NoError(t, err)
+
+			plan, err := f.cast("app", nil, f.service("db", 1))
+			require.NoError(t, err)
+			f.teardown(f.service("old", 1), deepCopy(paused))
+			if !needed {
+				require.Nil(t, f.volume("data-old-0"))
+				return
+			}
+			require.Equal(t, []string{"data-old-0"}, f.marked("data-old-0"))
+			require.Equal(t, []string{"volume default/data-old-0 stays: service default/web of release default/other needs it"}, notesOf(plan, svcRef("default", "old")))
+		})
+	}
+}
+
+// Deleting the release deletes what a failed cast left, too.
+func TestUninstall_RefusesForAPendingVolumeThatIsNeeded(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, f.service("db", 1), claiming("own", "shared"), declaredVolume("shared"))
+	require.NoError(t, err)
+	f.castThatFails("app", nil, f.service("db", 1))
+	require.Contains(t, f.release("app").PendingPrune, volRef("shared"))
+	_, err = f.cast("other", nil, claiming("web", "shared"))
+	require.NoError(t, err)
+	_, err = f.uninstall("app", false)
+	require.ErrorIs(t, err, types.ErrVolumesNeeded)
+	require.ErrorContains(t, err, "service default/web of release default/other needs volume default/shared.")
+
+	_, err = f.uninstall("other", false)
+	require.NoError(t, err)
+	_, err = f.uninstall("app", false)
+	require.NoError(t, err)
+	require.Nil(t, f.volume("shared"))
 }
