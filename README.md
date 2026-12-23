@@ -95,7 +95,8 @@ bin/rune version
 rune upgrade            # the server your CLI is connected to, then the CLI
 ```
 
-It rolls back if the new server doesn't stay up. A server that was last installed or
+It rolls back if the new server doesn't stay up: the old version is back, and what
+services wrote meanwhile is kept. A server that was last installed or
 upgraded with v0.0.1-dev.152 or older needs the script below first, once.
 Going back to an older version needs root's permission on the host; the command is printed.
 

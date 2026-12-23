@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 func pendingPath() string   { return filepath.Join(stateDir, "pending.json") }
@@ -83,8 +84,10 @@ func makeStateDir() error {
 }
 
 // lockState takes the lock that the applier, a resume and the installers use,
-// so that only one of them replaces files. It goes with the process.
-func lockState() error {
+// so that only one of them replaces files. It goes with the process. Unless
+// told to wait, it gives up after lockPatience with errLocked: an installer
+// holds it for minutes, and the CLI is waiting to hear why nothing happens.
+func lockState(wait bool) error {
 	if err := makeStateDir(); err != nil {
 		return err
 	}
@@ -93,8 +96,24 @@ func lockState() error {
 		return err
 	}
 	stateLock = f // keep it open
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+	if wait {
+		return syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+	}
+	for end := time.Now().Add(lockPatience); ; time.Sleep(lockPatience / 10) {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return err
+		}
+		if time.Now().After(end) {
+			return errLocked
+		}
+	}
 }
+
+// lockPatience is long enough for a resume at boot that has nothing to do.
+var lockPatience = 10 * time.Second
+
+var errLocked = errors.New("another upgrade, or an installer such as upgrade-server.sh, is working on this host right now; nothing was changed. Retry once it has finished")
 
 var stateLock *os.File
 

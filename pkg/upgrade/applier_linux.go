@@ -77,7 +77,7 @@ func logf(format string, args ...any) {
 // Apply runs one upgrade end to end. The returned error is for the exit code;
 // what runed and the CLI see is the result file, written on every path.
 func (a *Applier) Apply(ctx context.Context) error {
-	p, err := a.begin()
+	p, err := a.begin(false)
 	if err != nil {
 		a.dropStaged()
 		return record("failed", "", "", err)
@@ -122,7 +122,7 @@ func (a *Applier) Apply(ctx context.Context) error {
 
 // Resume finishes or undoes an upgrade that a reboot or a crash cut short.
 func (a *Applier) Resume(ctx context.Context) error {
-	p, err := a.begin()
+	p, err := a.begin(true)
 	if err != nil {
 		return record("failed", "", "", err)
 	}
@@ -147,14 +147,14 @@ func (a *Applier) Resume(ctx context.Context) error {
 
 // begin takes the lock, clears what an earlier run left, and returns the
 // unfinished upgrade, if there is one.
-func (a *Applier) begin() (*pending, error) {
+func (a *Applier) begin(wait bool) (*pending, error) {
 	if err := os.MkdirAll(resultDir, 0o755); err != nil {
 		return nil, err
 	}
 	if err := checkRootOwned(resultDir); err != nil {
 		return nil, err
 	}
-	if err := lockState(); err != nil {
+	if err := lockState(wait); err != nil {
 		return nil, err
 	}
 	// Only now: until it has the lock, another run may be using the directory.
@@ -234,6 +234,11 @@ func (a *Applier) prepare(ctx context.Context, m *Manifest, tarball string) (p *
 
 	newRune, newRuned, err := a.verifyAndUnpack(ctx, m, tarball)
 	if err != nil {
+		return p, "", err
+	}
+	// Run as root, like the applier: it's the release's own runed, by its
+	// checksum, and it only parses its flags.
+	if err := checkRuns(ctx, m.Version, newRuned, "-version"); err != nil {
 		return p, "", err
 	}
 	if p.RunedSHA, err = SHA256File(newRuned); err != nil {

@@ -496,7 +496,7 @@ func watchServerUpgrade(ctx context.Context, api *client.Client, fromVersion, ta
 		case <-time.After(watchInterval):
 		}
 	}
-	return w.diagnosis(latestTerminalUpgradeEvent(api, since))
+	return w.diagnosis(readAttempt(api, since, target).outcome)
 }
 
 const watchInterval = 2 * time.Second
@@ -516,6 +516,11 @@ type serverWatch struct {
 	cameUp                 bool // the new version has been ready
 	// goodSince is since when the new version has answered without a break.
 	goodSince time.Time
+	// restarted: the old version answered as still starting, so runed has
+	// restarted since the staging began. unstaged counts looks since then that
+	// found the old version ready and nothing staged.
+	restarted bool
+	unstaged  int
 }
 
 // poll asks the server once, and reports whether the outcome is known. While
@@ -541,16 +546,21 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 		w.silentSince = time.Time{}
 	}
 	w.version, w.ready = upgrade.SanitizeServerDetail(resp.GetVersion()), resp.Ready == nil || resp.GetReady()
+	if w.version == w.from && !w.ready {
+		w.restarted = true
+	}
 	good := w.version == w.target && w.ready
 	if !good {
 		w.goodSince = time.Time{}
 	} else if w.goodSince.IsZero() {
 		w.sawTarget()
 	}
-	event := ""
-	if good || checkEvents {
-		event = latestTerminalUpgradeEvent(w.api, w.since)
+	back := w.restarted && w.version == w.from && w.ready
+	var a attempt
+	if good || checkEvents || back {
+		a = readAttempt(w.api, w.since, w.target)
 	}
+	event := a.outcome
 	applied := strings.HasPrefix(event, eventApplied)
 	if good && (applied || (event == "" && time.Since(w.goodSince) > upgradeSettled)) {
 		printWatchSuccess(w.target, w.downFor, event)
@@ -558,6 +568,14 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 	}
 	if event != "" && !applied {
 		return true, w.diagnosis(event)
+	}
+	// A restart while staging leaves nothing to apply, and no outcome will come.
+	if back && a.listed && !a.staged {
+		if w.unstaged++; w.unstaged >= 3 {
+			return true, fmt.Errorf("the server restarted before it had staged %s, so nothing changed. Retry:  rune upgrade %s", w.target, w.target)
+		}
+	} else {
+		w.unstaged = 0
 	}
 	return false, nil
 }
@@ -641,29 +659,63 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 	case lastVersion == target && !lastReady:
 		return fmt.Errorf("the server runs %s but hasn't finished starting, and the host hasn't decided about it — on %s check: journalctl -u runed -u runed-upgrade -n 80", target, host)
 	case lastVersion == fromVersion && strings.Contains(terminalEvent, "rolled-back"):
-		return fmt.Errorf("server rolled back to %s — see: journalctl -u runed-upgrade on %s\n(%s)", fromVersion, host, terminalEvent)
+		return fmt.Errorf("server rolled back to %s; what services wrote meanwhile is kept — see: journalctl -u runed-upgrade on %s\n(%s)", fromVersion, host, terminalEvent)
 	case lastVersion == fromVersion && terminalEvent == "":
 		return fmt.Errorf("server still reports %s and no apply outcome was recorded — on %s check: journalctl -u runed-upgrade -n 80, then systemctl status runed-upgrade.path", fromVersion, host)
 	case lastVersion == fromVersion:
 		return fmt.Errorf("server still reports %s (%s) — see journalctl -u runed-upgrade on %s", fromVersion, terminalEvent, host)
+	case terminalEvent != "":
+		return fmt.Errorf("the host didn't apply %s, and the server now reports %q — see journalctl -u runed-upgrade on %s\n(%s)", target, lastVersion, host, terminalEvent)
 	default:
 		return fmt.Errorf("the server isn't answering as expected, and it's taking too long — on %s check: systemctl status runed, then journalctl -u runed -u runed-upgrade -n 80", host)
 	}
 }
 
-// latestTerminalUpgradeEvent returns this attempt's apply outcome ("" when
-// none yet). The window is generous because a restart is the noisiest
-// moment on the box — every instance reconcile emits — and the outcome
-// must not be crowded out by them.
-func latestTerminalUpgradeEvent(api *client.Client, since eventBaseline) string {
-	for _, e := range listEvents(api, 50) {
-		// Not a previous attempt's outcome; see eventBaseline for why sequence
-		// alone is not enough.
-		if isUpgradeOutcome(e) && since.newerThan(e.GetSeq(), e.GetLastSeen()) {
-			return upgrade.SanitizeServerDetail(e.GetReason() + ": " + e.GetMessage())
+// attempt is what the server's events say about this upgrade.
+type attempt struct {
+	listed  bool   // the events could be read
+	staged  bool   // this attempt's UpgradeStaged is among them
+	outcome string // its outcome, "" if none yet
+}
+
+// readAttempt finds this attempt's outcome. It counts only after this
+// attempt's UpgradeStaged, and only if it names this target or no version:
+// a runed that restarts reports the last result it saw, which may be another
+// attempt's. The window is generous because a restart is the noisiest moment
+// on the box, and the outcome must not be crowded out.
+func readAttempt(api *client.Client, since eventBaseline, target string) attempt {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	resp, err := generated.NewEventServiceClient(api.Conn()).ListEvents(ctx, &generated.ListEventsRequest{Limit: 50})
+	if err != nil {
+		return attempt{}
+	}
+	a := attempt{listed: true}
+	var staged eventBaseline
+	for _, e := range resp.GetEvents() {
+		if e.GetReason() == "UpgradeStaged" && since.newerThan(e.GetSeq(), e.GetLastSeen()) &&
+			strings.Contains(e.GetMessage(), " to "+target+" staged") {
+			a.staged, staged = true, baselineOf(e)
+			break
 		}
 	}
-	return ""
+	for _, e := range resp.GetEvents() { // newest first
+		switch {
+		case !since.newerThan(e.GetSeq(), e.GetLastSeen()):
+		case e.GetReason() == "UpgradeNotStaged" && !a.staged,
+			isUpgradeOutcome(e) && a.staged && staged.newerThan(e.GetSeq(), e.GetLastSeen()) && namesTarget(e.GetMessage(), target):
+			a.outcome = upgrade.SanitizeServerDetail(e.GetReason() + ": " + e.GetMessage())
+			return a
+		}
+	}
+	return a
+}
+
+// namesTarget: an outcome's message names "from -> to" once the applier knew
+// the version.
+func namesTarget(msg, target string) bool {
+	_, to, ok := strings.Cut(msg, " -> ")
+	return !ok || to == target || strings.HasPrefix(to, target+" ")
 }
 
 // postRestartSweep names the services that did not come back after the

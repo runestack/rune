@@ -105,6 +105,7 @@ type fakeServer struct {
 	generated.UnimplementedHealthServiceServer
 	generated.UnimplementedEventServiceServer
 	version, event string
+	staged         string // the target of the UpgradeStaged before event
 	ready          *bool
 	down           bool
 	events         []*generated.Event // instead of event
@@ -140,7 +141,8 @@ func (f *fakeServer) ListEvents(context.Context, *generated.ListEventsRequest) (
 	if f.event == "" {
 		return &generated.ListEventsResponse{}, nil
 	}
-	return &generated.ListEventsResponse{Events: []*generated.Event{{Seq: 1, Reason: f.event}}}, nil
+	return &generated.ListEventsResponse{Events: []*generated.Event{{Seq: 2, Reason: f.event},
+		{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + f.staged + " staged by admin; applying now"}}}, nil
 }
 
 // Success is only what the host has decided, or, from a release that has no
@@ -166,8 +168,17 @@ func TestServerWatch(t *testing.T) {
 		{"rolled back", &fakeServer{version: from, ready: &yes, event: "UpgradeRolledBack"}, 0, true, "UpgradeRolledBack"},
 		{"failed", &fakeServer{version: from, ready: &yes, event: "UpgradeFailed"}, 0, true, "UpgradeFailed"},
 		{"given up on, but still answering", &fakeServer{version: target, ready: &yes, event: "UpgradeRolledBack"}, long, true, "gave up on"},
+		{"another attempt's outcome", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
+			{Seq: 2, Reason: "UpgradeRolledBack", Message: "Server upgrade rolled-back: " + from + " -> v0.0.1-dev.152"},
+			{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + target + " staged by admin; applying now"}}}, 0, false, ""},
+		{"an outcome with nothing staged", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
+			{Seq: 2, Reason: "UpgradeFailed", Message: "Server upgrade failed: " + from + " -> " + target}}}, 0, false, ""},
+		{"refused while staging", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
+			{Seq: 2, Reason: "UpgradeNotStaged", Message: "host-not-ready: the disk is full"}}}, 0, true, "disk is full"},
+		{"failed before the version was known", &fakeServer{version: from, ready: &yes, event: "UpgradeFailed"}, 0, true, "UpgradeFailed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			c.server.staged = target
 			api, stop := c.server.start(t)
 			if c.server.down {
 				stop()
@@ -229,6 +240,31 @@ func TestCheckDecided(t *testing.T) {
 				t.Errorf("undecided %v, %v", p.undecided, err)
 			}
 		})
+	}
+}
+
+// A runed that restarts while staging comes back with nothing to apply, and
+// no outcome will follow.
+func TestServerWatch_RestartWhileStaging(t *testing.T) {
+	const from, target = "v0.0.1-dev.150", "v0.0.1-dev.151"
+	yes, no := true, false
+	server := &fakeServer{version: from, ready: &no, events: []*generated.Event{
+		{Seq: 1, Reason: "UpgradeRolledBack", Message: "Server upgrade rolled-back: v0.0.1-dev.149 -> " + target}}}
+	api, _ := server.start(t)
+	w := serverWatch{api: api, from: from, target: target, since: eventBaseline{seq: 0}}
+	if done, err := w.poll(t.Context(), false); done || err != nil {
+		t.Fatalf("still starting: %v %v", done, err)
+	}
+	server.ready = &yes
+	var err error
+	for i := 0; i < 3; i++ {
+		var done bool
+		if done, err = w.poll(t.Context(), false); done != (i == 2) {
+			t.Fatalf("look %d: done %v, %v", i, done, err)
+		}
+	}
+	if err == nil || !strings.Contains(err.Error(), "restarted before it had staged") {
+		t.Fatalf("got %v", err)
 	}
 }
 

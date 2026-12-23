@@ -105,10 +105,17 @@ func (h *host) write(t *testing.T, p, text string) {
 // checksum. Its runed is a script that notes how it was called.
 func (h *host) stage(t *testing.T, version string, hasApplier bool) {
 	t.Helper()
-	runed := "#!/bin/sh\n# runed " + version + "\necho \"$@\" >> " + h.path("calls") + "\n"
+	runed := "#!/bin/sh\n# runed " + version + "\n" +
+		"[ \"$1\" = -version ] && { echo 'Rune " + version + " (test) - now linux/test'; exit 0; }\n" +
+		"echo \"$@\" >> " + h.path("calls") + "\n"
 	if hasApplier {
 		runed += "# " + string(applierMarker) + "\n"
 	}
+	h.stageRuned(t, version, runed)
+}
+
+func (h *host) stageRuned(t *testing.T, version, runed string) {
+	t.Helper()
 	tarball := filepath.Join(h.StagingDir, tarballName)
 	f, err := os.Create(tarball)
 	if err != nil {
@@ -445,6 +452,20 @@ func TestApply_Refuses(t *testing.T) {
 		break_ func(t *testing.T, h *host)
 		want   string
 	}{
+		"an installer that holds the lock": {after, func(t *testing.T, h *host) {
+			setVar(t, &lockPatience, 20*time.Millisecond)
+			must(t, os.MkdirAll(stateDir, 0o700))
+			f, err := os.OpenFile(filepath.Join(stateDir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+			must(t, err)
+			t.Cleanup(func() { f.Close() })
+			must(t, syscall.Flock(int(f.Fd()), syscall.LOCK_EX))
+		}, "another upgrade, or an installer such as upgrade-server.sh, is working on this host"},
+		"a runed that can't run here": {after, func(t *testing.T, h *host) {
+			h.stageRuned(t, after, "\x7fELF built for another machine "+string(applierMarker))
+		}, "doesn't run here"},
+		"a runed that says it's another version": {after, func(t *testing.T, h *host) {
+			h.stageRuned(t, after, "#!/bin/sh\necho 'Rune "+before+" (test)'\n# "+string(applierMarker)+"\n")
+		}, "doesn't say it is " + after},
 		"a tarball that isn't the release's": {after, func(t *testing.T, h *host) {
 			f, err := os.OpenFile(filepath.Join(h.StagingDir, tarballName), os.O_APPEND|os.O_WRONLY, 0)
 			if err != nil {
@@ -585,7 +606,7 @@ func TestResume(t *testing.T) {
 		h := newHost(t)
 		h.write(t, "etc/allow-downgrade", older)
 		h.stage(t, older, true)
-		if _, err := h.begin(); err != nil {
+		if _, err := h.begin(false); err != nil {
 			t.Fatal(err)
 		}
 		m, tarball, err := h.consume()
@@ -656,7 +677,7 @@ func TestResume(t *testing.T) {
 	t.Run("killed before there was a record", func(t *testing.T) {
 		h := newHost(t)
 		h.stage(t, after, true)
-		_, err := h.begin()
+		_, err := h.begin(false)
 		must(t, err)
 		stateLock.Close()
 		must(t, h.Resume(t.Context())) // still staged, so it starts again
@@ -665,7 +686,7 @@ func TestResume(t *testing.T) {
 			t.Error("a result before the upgrade has run")
 		}
 
-		_, err = h.begin()
+		_, err = h.begin(false)
 		must(t, err)
 		_, _, err = h.consume()
 		must(t, err)

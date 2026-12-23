@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -49,7 +50,7 @@ func TestSelfUpdate_DoesNotFollowAPlantedLink(t *testing.T) {
 	noErr(t, os.Symlink(victim, filepath.Join(dir, ".rune.new")))
 	setVar(t, &ownPath, func() (string, error) { return exe, nil })
 
-	tarball := cliTarball(t, "new")
+	tarball := cliTarball(t, newCLI)
 	sum := sha256.Sum256(tarball)
 	hc := &http.Client{Transport: serveFiles{CLIAsset(runtime.GOOS, runtime.GOARCH): tarball}}
 	if _, err := SelfUpdate(t.Context(), hc, "v0.0.1-dev.999", hex.EncodeToString(sum[:])); err != nil {
@@ -59,7 +60,7 @@ func TestSelfUpdate_DoesNotFollowAPlantedLink(t *testing.T) {
 	if b, _ := os.ReadFile(victim); string(b) != "untouched" {
 		t.Errorf("the planted link's target was written: %q", b)
 	}
-	if b, _ := os.ReadFile(exe); string(b) != "new" {
+	if b, _ := os.ReadFile(exe); string(b) != newCLI {
 		t.Errorf("the binary wasn't replaced: %q", b)
 	}
 	if fi, err := os.Stat(exe); err != nil || fi.Mode().Perm() != 0o755 {
@@ -68,6 +69,34 @@ func TestSelfUpdate_DoesNotFollowAPlantedLink(t *testing.T) {
 	left, _ := filepath.Glob(filepath.Join(dir, ".rune.new-*"))
 	if len(left) != 0 {
 		t.Errorf("left behind: %v", left)
+	}
+}
+
+const newCLI = "#!/bin/sh\necho 'Client:'; echo '  Version:    v0.0.1-dev.999'\n"
+
+// A release built for another machine, or for another version, must leave the
+// old binary in place.
+func TestSelfUpdate_RefusesWhatDoesntRun(t *testing.T) {
+	for _, c := range []struct{ name, binary, want string }{
+		{"another machine's", "\x7fELF built for another machine", "doesn't run here"},
+		{"another version's", "#!/bin/sh\necho '  Version:    v0.0.1-dev.998'\n", "doesn't say it is v0.0.1-dev.999"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			exe := filepath.Join(dir, "rune")
+			noErr(t, os.WriteFile(exe, []byte("old"), 0o755))
+			setVar(t, &ownPath, func() (string, error) { return exe, nil })
+			tarball := cliTarball(t, c.binary)
+			sum := sha256.Sum256(tarball)
+			hc := &http.Client{Transport: serveFiles{CLIAsset(runtime.GOOS, runtime.GOARCH): tarball}}
+			_, err := SelfUpdate(t.Context(), hc, "v0.0.1-dev.999", hex.EncodeToString(sum[:]))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got %v, want %q", err, c.want)
+			}
+			if b, _ := os.ReadFile(exe); string(b) != "old" {
+				t.Errorf("the binary was replaced: %q", b)
+			}
+		})
 	}
 }
 

@@ -7,8 +7,12 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
+	"time"
 )
 
 // ErrBinaryNotWritable means the CLI cannot replace its own binary — a
@@ -72,6 +76,9 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 	if err := untarBinary(tarPath, "rune", newBin); err != nil {
 		return exe, err
 	}
+	if err := checkRuns(ctx, tag, newBin, "version", "--client"); err != nil {
+		return exe, err
+	}
 
 	// A new file with a name nobody can guess: the directory may be writable by
 	// others, and a link planted under a fixed name would redirect the write.
@@ -92,4 +99,22 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 		return exe, err
 	}
 	return exe, nil
+}
+
+// checkRuns runs a new binary's version command before it replaces anything,
+// so that a release built for another machine, or one that says it is another
+// version, is refused while the old binary is still in place.
+func checkRuns(ctx context.Context, version, path string, args ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...) // #nosec G204 -- a binary whose checksum the release vouched for
+	cmd.Dir = filepath.Dir(path)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("the new %s doesn't run here, so nothing was replaced: %w", filepath.Base(path), err)
+	}
+	if !slices.Contains(strings.Fields(string(out)), version) {
+		return fmt.Errorf("the new %s doesn't say it is %s, so nothing was replaced: %q", filepath.Base(path), version, firstLine(strings.TrimSpace(string(out))))
+	}
+	return nil
 }
