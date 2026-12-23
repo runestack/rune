@@ -39,9 +39,12 @@ func TestCast_RefusesToMove(t *testing.T) {
 	// As sent by a client that puts everything in the release's namespace.
 	spec, p = webIn("default")
 	spec.FileNamespaces = false
+	plan, err := c.Plan(ctx, spec)
+	require.NoError(t, err)
+	require.Contains(t, plan.Changes[0].Notes[0], "move it here from prod")
 	_, _, err = c.Cast(ctx, spec, p)
 	require.ErrorIs(t, err, release.ErrMoves)
-	for _, want := range []string{"service web: prod → default", "too old", "--move"} {
+	for _, want := range []string{"service web: prod → default", "too old", "update rune and cast with --move"} {
 		require.ErrorContains(t, err, want)
 	}
 	stillInProd(t, c)

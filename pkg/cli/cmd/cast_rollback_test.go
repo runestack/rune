@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"testing"
@@ -409,4 +410,19 @@ func TestReleaseCommands_LookWhereCastPutsTheRelease(t *testing.T) {
 			require.Equal(t, tc.want, releaseNamespace(tc.flag))
 		}
 	}
+}
+
+func TestApproveRollback_Moves(t *testing.T) {
+	plan := func(action string) *client.Plan {
+		return &client.Plan{Applyable: true, Namespace: "default", Changes: []client.PlannedChange{
+			{Action: action, ResourceType: "volume", Name: "data", Namespace: "default"},
+			{Action: "prune", ResourceType: "volume", Name: "data", Namespace: "prod"},
+		}}
+	}
+	err := approveRollback(io.Discard, "app", "default", plan("create"), nil, &castOptions{yes: true}, false)
+	require.ErrorContains(t, err, "volume data: prod → default")
+	require.ErrorContains(t, err, "--move")
+	require.NoError(t, approveRollback(io.Discard, "app", "default", plan("create"), nil, &castOptions{yes: true, move: true}, false))
+	require.NoError(t, approveRollback(io.Discard, "app", "default", plan("update"), nil, &castOptions{yes: true}, false),
+		"the release has it in both now, so only one goes")
 }

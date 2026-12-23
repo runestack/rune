@@ -187,7 +187,21 @@ func (s *ReleaseSpec) refuseMoves(plan *Plan) error {
 	}
 	return fmt.Errorf("%w:\n  - %s\nThe old ones would be deleted, and their data isn't moved.\n"+
 		"If you didn't change the namespace, your rune is probably too old to read the one in the file: "+
-		"update it to the server's version and cast again.\nTo move them, cast with --move", ErrMoves, strings.Join(moves, "\n  - "))
+		"update it to the server's version and cast again.\nTo move them, update rune and cast with --move", ErrMoves, strings.Join(moves, "\n  - "))
+}
+
+// NoteMoves notes on plan what refuseMoves would refuse. It's for the preview of
+// a client that ignores the namespaces in files, as that doesn't check it either.
+func (s *ReleaseSpec) NoteMoves(plan *Plan) {
+	if s.Move || s.FileNamespaces {
+		return
+	}
+	for i, from := range plan.movedFrom(false) {
+		if len(from) > 0 {
+			plan.Changes[i].Notes = append(plan.Changes[i].Notes, "this would move it here from "+strings.Join(from, " and ")+
+				", which is refused without --move (rune has that since v0.0.1-dev.154)")
+		}
+	}
 }
 
 // Prepare runs the 3-way plan, validates it (admit when non-nil, the expected
