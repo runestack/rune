@@ -13,15 +13,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// inEmptyNetwork runs the test in a network namespace of its own.
+// inEmptyNetwork runs the test in a network namespace of its own. Without
+// root it skips; RUNE_REQUIRE_NETNS, set in CI's root job, makes that a
+// failure.
 func inEmptyNetwork(t *testing.T) {
 	t.Helper()
+	skip := t.Skipf
+	if os.Getenv("RUNE_REQUIRE_NETNS") != "" {
+		skip = t.Fatalf
+	}
 	if os.Getuid() != 0 {
-		t.Skip("needs root, for a network namespace")
+		skip("needs root, for a network namespace")
 	}
 	runtime.LockOSThread() // never unlocked: the thread ends with the test
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skipf("no network namespace: %v", err)
+		skip("no network namespace: %v", err)
 	}
 }
 

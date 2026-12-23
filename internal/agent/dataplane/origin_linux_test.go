@@ -15,14 +15,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestNodeNetworks(t *testing.T) {
+// inOwnNetwork runs the test in a network namespace of its own. Without root
+// it skips; RUNE_REQUIRE_NETNS, set in CI's root job, makes that a failure.
+func inOwnNetwork(t *testing.T) {
+	t.Helper()
+	skip := t.Skipf
+	if os.Getenv("RUNE_REQUIRE_NETNS") != "" {
+		skip = t.Fatalf
+	}
 	if os.Getuid() != 0 {
-		t.Skip("needs root, for a network namespace")
+		skip("needs root, for a network namespace")
 	}
 	runtime.LockOSThread() // never unlocked: the thread ends with the test
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skipf("no network namespace: %v", err)
+		skip("no network namespace: %v", err)
 	}
+}
+
+func TestNodeNetworks(t *testing.T) {
+	inOwnNetwork(t)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -166,13 +177,7 @@ func TestNodeNetworks_InterruptedLook(t *testing.T) {
 }
 
 func TestNodeNetworks_WhileContainersComeAndGo(t *testing.T) {
-	if os.Getuid() != 0 {
-		t.Skip("needs root, for a network namespace")
-	}
-	runtime.LockOSThread() // never unlocked: the thread ends with the test
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skipf("no network namespace: %v", err)
-	}
+	inOwnNetwork(t)
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE) // for use from another thread
 	if err != nil {
 		t.Fatal(err)
