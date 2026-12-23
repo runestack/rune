@@ -18,8 +18,12 @@ func fake(t *testing.T, statErr error, r probeResult) *int {
 func fakeZero(t *testing.T, statErr error, r probeResult, zero bool, zeroErr error) *int {
 	t.Helper()
 	formats := 0
-	oldProbe, oldStat, oldMkfs, oldZero := probeFunc, statFunc, mkfsFunc, zeroFunc
-	t.Cleanup(func() { probeFunc, statFunc, mkfsFunc, zeroFunc = oldProbe, oldStat, oldMkfs, oldZero })
+	oldProbe, oldStat, oldMkfs, oldZero, oldWith, oldUsed := probeFunc, statFunc, mkfsFunc, zeroFunc, withDeviceFunc, mountedOrHeldFunc
+	t.Cleanup(func() {
+		probeFunc, statFunc, mkfsFunc, zeroFunc, withDeviceFunc, mountedOrHeldFunc = oldProbe, oldStat, oldMkfs, oldZero, oldWith, oldUsed
+	})
+	withDeviceFunc = func(_ string, op func() error) error { return op() }
+	mountedOrHeldFunc = func(string) (bool, error) { return false, nil }
 	zeroFunc = func(string) (bool, error) { return zero, zeroErr }
 	statFunc = func(string) error { return statErr }
 	probeFunc = func(context.Context, string) probeResult { return r }

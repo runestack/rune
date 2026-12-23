@@ -336,23 +336,6 @@ require_runed_up() {
   runed_log | tail -n 15 >&2 || true
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
 }
-
-# ensure_disk_group gives runed the disk group if its unit runs it as a user
-# without it. Block devices are root:disk 0660, and runed opens a cloud disk
-# to check and format it before mounting it. A drop-in, so that a unit someone
-# changed stays as it is; systemd adds its groups to the unit's.
-ensure_disk_group() {
-  local user groups
-  user=$(systemctl show -p User runed 2>/dev/null | cut -d= -f2)
-  case "$user" in "" | root) return 0 ;; esac
-  groups=$(systemctl show -p SupplementaryGroups runed 2>/dev/null | cut -d= -f2)
-  case " $groups " in *" disk "*) return 0 ;; esac
-  getent group disk >/dev/null || return 0
-  mkdir -p /etc/systemd/system/runed.service.d
-  printf '[Service]\nSupplementaryGroups=disk\n' > /etc/systemd/system/runed.service.d/disk.conf
-  systemctl daemon-reload
-  log "Gave runed the disk group, for block volumes: /etc/systemd/system/runed.service.d/disk.conf"
-}
 # <<< runed checks
 
 # check_runefile refuses before anything changes: runed exits without a
@@ -556,7 +539,6 @@ main() {
   swap_binaries
   # The unit first: whether runed needs a file capability depends on it.
   refresh_unit
-  ensure_disk_group
   if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed"; fi
   warn_if_unit_missing_ambient
   start_service

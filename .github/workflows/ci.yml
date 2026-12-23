@@ -122,6 +122,7 @@ jobs:
         run: |
           make build
           go test -c -o bin/dovolume.test ./pkg/storage/driver/dovolume
+          go test -c -o bin/blockfs.test ./pkg/storage/driver/blockfs
       - name: Install, re-install, fail and upgrade
         run: sudo RUNE_INSTALL_TEST=1 scripts/test_install.sh bin
 

@@ -276,12 +276,9 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 UNIT
 cp "$work/old.service" /etc/systemd/system/runed.service
-mkdir -p /etc/systemd/system/runed.service.d # as upgrade-server.sh leaves it
-printf '[Service]\nSupplementaryGroups=disk\n' > /etc/systemd/system/runed.service.d/disk.conf; systemctl daemon-reload
 run install.sh
 check "exits zero" test "$rc" -eq 0
 check "runed can create service VIPs" has_net_admin
-rm -r /etc/systemd/system/runed.service.d; systemctl daemon-reload
 
 echo "--- install-server.sh keeps that old unit if a drop-in made it work"
 cp "$work/old.service" /etc/systemd/system/runed.service; mkdir -p /etc/systemd/system/runed.service.d
@@ -506,41 +503,39 @@ check "root owns what it put back" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 
 echo "--- runed's unit can format and mount a cloud disk"
-# The driver's own code, run with the unit's user, groups and capabilities, on
+# The drivers' own code, run with the unit's user, groups and capabilities, on
 # a device that is root:disk 0660 like a cloud disk. Built by CI next to the
-# binaries: go test -c -o bin/dovolume.test ./pkg/storage/driver/dovolume
-as_runed() { # as_runed <supplementary groups> <command...>
-  local groups=$1; shift
+# binaries: go test -c -o bin/dovolume.test ./pkg/storage/driver/dovolume, and
+# the same for ./pkg/storage/driver/blockfs.
+as_runed() { # as_runed <supplementary groups> <device> <command...>
+  local groups=$1 dev=$2; shift 2
   systemd-run --quiet --wait --pipe --collect -p User=rune -p Group=rune -p "SupplementaryGroups=$groups" \
     -p "AmbientCapabilities=$(systemctl show -p AmbientCapabilities --value runed)" \
     -p "CapabilityBoundingSet=$(systemctl show -p CapabilityBoundingSet --value runed)" \
-    -E RUNE_TEST_BLOCK_DEVICE="$disk" -E RUNE_TEST_MOUNT_DIR="$work/mnt" "$@"
+    -E RUNE_TEST_BLOCK_DEVICE="$dev" -E RUNE_TEST_MOUNT_DIR="$work/mnt" "$@"
 }
 mounts_disk() { # mounts_disk <supplementary groups>
-  as_runed "$1" "$work/dovolume.test" -test.run TestDevice_MountWithTheServiceRights -test.v > "$out" 2>&1 && said "--- PASS"
+  as_runed "$1" "$disk" "$work/dovolume.test" -test.run TestDevice_MountWithTheServiceRights -test.v > "$out" 2>&1 && said "--- PASS"
 }
+blank_disk() { # a new root:disk 0660 loop device in $disk
+  truncate -s 64M "$work/disk.img"; disk=$(losetup -f --show "$work/disk.img")
+  chown root:disk "$disk"; chmod 0660 "$disk"
+}
+owned_as_before() { test "$(stat -c %U:%G:%a "$disk")" = root:disk:660; }
 wipe; run install-server.sh
-check "the unit gives runed the disk group" grep -q '^SupplementaryGroups=docker disk$' /etc/systemd/system/runed.service
-cp "$bins/dovolume.test" "$work/" && chmod 0755 "$work" "$work/dovolume.test"
+groups=$(systemctl show -p SupplementaryGroups --value runed)
+check "the unit gives runed no disk group" not grep -qw disk <<< "$groups"
+cp "$bins/dovolume.test" "$bins/blockfs.test" "$work/" && chmod 0755 "$work" "$work"/{dovolume,blockfs}.test
 mkdir -p "$work/mnt" && chown rune:rune "$work/mnt"
-truncate -s 64M "$work/disk.img"; disk=$(losetup -f --show "$work/disk.img")
-chown root:disk "$disk"; chmod 0660 "$disk"
-check "without the disk group it can't open the disk" eval 'not mounts_disk docker && said "Permission denied"'
-check "with the unit's groups it can" mounts_disk "$(systemctl show -p SupplementaryGroups --value runed)"
-losetup -d "$disk"
-
-echo "--- both scripts give an older unit the disk group, and leave the unit as it is"
-for s in upgrade-server.sh install-server.sh; do
-  wipe; run install-server.sh
-  sed -i 's/^SupplementaryGroups=docker disk$/SupplementaryGroups=docker/' /etc/systemd/system/runed.service
-  echo '# operator edit' >> /etc/systemd/system/runed.service; systemctl daemon-reload; systemctl restart runed
-  unit=$(sum /etc/systemd/system/runed.service)
-  run "$s"
-  check "$s exits zero" test "$rc" -eq 0
-  check "$s added the group" grep -qw disk <(systemctl show -p SupplementaryGroups --value runed)
-  check "$s kept the unit" test "$(sum /etc/systemd/system/runed.service)" = "$unit"
-  check "$s: runed has the group" grep -qw "$(getent group disk | cut -d: -f3)" <(awk '/^Groups/' "/proc/$(pid)/status")
-done
+blank_disk
+check "it formats and mounts a blank disk, and mounts it again" mounts_disk "$groups"
+check "the disk is root's again" owned_as_before
+check "with the disk group, as the workaround gave it, it still can" mounts_disk "$groups disk"
+losetup -d "$disk"; rm -f "$work/disk.img"
+blank_disk
+check "it formats a disk whose owner is set back between two opens" eval 'as_runed "$groups" "$disk" "$work/blockfs.test" -test.run TestDevice_OwnerSetBack -test.v > "$out" 2>&1 && said "--- PASS"'
+check "and gives that one back too" owned_as_before
+losetup -d "$disk"; rm -f "$work/disk.img"
 
 wipe; rm -rf "$work"
 echo "=== $pass passed, $fail failed"
