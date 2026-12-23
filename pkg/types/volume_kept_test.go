@@ -60,10 +60,10 @@ func TestCarryVolumeKept(t *testing.T) {
 	}
 
 	left := kept(ReclaimPolicyRetain)
-	left.Kept.Leftover = true
+	left.Kept.Leftover, left.Kept.Found = true, true
 	v := &Volume{}
 	CarryVolumeKept(left, v)
-	require.True(t, v.Kept.Leftover)
+	require.True(t, v.Kept.Leftover && v.Kept.Found)
 
 	require.True(t, left.Keep(time.Now()), "someone chooses to keep it now")
 	require.Equal(t, kept(ReclaimPolicyRetain).Kept, left.Kept)
