@@ -53,6 +53,44 @@ func WarnLegacyAllScopedPolicies(ctx context.Context, st store.Store, logger log
 	}
 }
 
+// seedAndWarn seeds the built-in namespaces and policies, then warns about any
+// policy or namespace still tied to the literal name "all" (or "*"), which no
+// longer grants or addresses anything. Split out of Prepare so the sequence —
+// in particular, that the warnings run at startup — is testable without
+// standing up the orchestrator and runners.
+func seedAndWarn(ctx context.Context, st store.Store, logger log.Logger) error {
+	if err := SeedBuiltinNamespaces(ctx, st); err != nil {
+		logger.Error("Failed to seed builtin namespaces", log.Err(err))
+		return err
+	}
+	if err := SeedBuiltinPolicies(ctx, st); err != nil {
+		logger.Error("Failed to seed builtin policies", log.Err(err))
+		return err
+	}
+	WarnLegacyAllScopedPolicies(ctx, st, logger)
+	WarnLegacyAllNamespaces(ctx, st, logger)
+	return nil
+}
+
+// WarnLegacyAllNamespaces logs a warning for a namespace literally named "all"
+// or "*". Either could be created before those names were reserved, and can no
+// longer be addressed on its own — the store reads both as every namespace — so
+// it should be deleted. Creating one is refused going forward.
+func WarnLegacyAllNamespaces(ctx context.Context, st store.Store, logger log.Logger) {
+	nr := repos.NewNamespaceRepo(st)
+	namespaces, err := nr.List(ctx)
+	if err != nil {
+		logger.Warn("Could not scan namespaces for reserved wildcard names", log.Err(err))
+		return
+	}
+	for _, ns := range namespaces {
+		if ns.Name == "all" || ns.Name == "*" {
+			logger.Warn("Namespace has a reserved wildcard name and can no longer be addressed on its own; delete it",
+				log.Str("namespace", ns.Name))
+		}
+	}
+}
+
 // SeedBuiltinPolicies ensures the built-in policies exist (idempotent).
 func SeedBuiltinPolicies(ctx context.Context, st store.Store) error {
 	pr := repos.NewPolicyRepo(st)

@@ -155,21 +155,11 @@ func (s *APIServer) Prepare() error {
 
 	s.logger.Info("Starting Rune Server")
 
-	// Seed built-in namespaces (idempotent)
-	if err := SeedBuiltinNamespaces(context.Background(), s.store); err != nil {
-		s.logger.Error("Failed to seed builtin namespaces", log.Err(err))
+	// Seed the built-ins (idempotent) and warn about any legacy "all"-named
+	// policy or namespace.
+	if err := seedAndWarn(context.Background(), s.store, s.logger); err != nil {
 		return err
 	}
-
-	// Seed built-in policies (idempotent)
-	if err := SeedBuiltinPolicies(context.Background(), s.store); err != nil {
-		s.logger.Error("Failed to seed builtin policies", log.Err(err))
-		return err
-	}
-
-	// Warn about any pre-existing policy still scoped to the literal namespace
-	// "all", which no longer grants anything.
-	WarnLegacyAllScopedPolicies(context.Background(), s.store, s.logger)
 
 	// Initialize the runner manager
 	if err := s.runnerManager.Initialize(); err != nil {

@@ -51,3 +51,62 @@ func TestNamespaceCreate_ReservesAllAndStar(t *testing.T) {
 		t.Fatalf("Create rejected a valid namespace: %v", err)
 	}
 }
+
+// A namespace that was created as "all" before the name was reserved must stay
+// updatable and deletable, so an operator can clean it up. Only Create refuses
+// the name; the built-ins (system/default) stay protected everywhere.
+func TestNamespaceUpdateDelete_AllowLegacyAllName(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	r := NewNamespaceRepo(st)
+
+	// Plant a namespace named "all" through the raw store (Create refuses it now).
+	if err := st.Create(ctx, types.ResourceTypeNamespace, "system", "all", &types.Namespace{Name: "all"}); err != nil {
+		t.Fatalf("plant legacy namespace: %v", err)
+	}
+
+	if err := r.Update(ctx, &types.Namespace{Name: "all"}); err != nil {
+		t.Fatalf("Update of a legacy \"all\" namespace should be allowed: %v", err)
+	}
+	if err := r.Delete(ctx, "all"); err != nil {
+		t.Fatalf("Delete of a legacy \"all\" namespace should be allowed: %v", err)
+	}
+
+	// The built-ins remain protected.
+	for _, name := range []string{"system", "default"} {
+		if err := r.Delete(ctx, name); err == nil {
+			t.Fatalf("Delete accepted built-in namespace %q", name)
+		}
+	}
+}
+
+// Reconciling or editing a policy that already carries a legacy "all" rule must
+// not fail: only a NEWLY introduced "all"-scoped rule is refused on update.
+func TestPolicyUpdate_ToleratesPreexistingAllRule(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	r := NewPolicyRepo(st)
+
+	// Plant a policy with an "all"-scoped rule directly (Create would refuse it).
+	if err := st.Create(ctx, types.ResourceTypePolicy, "system", "legacy", &types.Policy{
+		Name: "legacy", Rules: []types.PolicyRule{{Resource: "secrets", Verbs: []string{"get"}, Namespace: "all"}},
+	}); err != nil {
+		t.Fatalf("plant legacy policy: %v", err)
+	}
+
+	// Updating it while keeping the legacy rule (and adding a valid one) is fine.
+	if err := r.Update(ctx, &types.Policy{Name: "legacy", Rules: []types.PolicyRule{
+		{Resource: "secrets", Verbs: []string{"get"}, Namespace: "all"},
+		{Resource: "services", Verbs: []string{"get"}, Namespace: "*"},
+	}}); err != nil {
+		t.Fatalf("Update should tolerate a pre-existing \"all\" rule: %v", err)
+	}
+
+	// But a NEW "all" rule, on a resource that had none, is still refused.
+	if err := r.Update(ctx, &types.Policy{Name: "legacy", Rules: []types.PolicyRule{
+		{Resource: "secrets", Verbs: []string{"get"}, Namespace: "all"},
+		{Resource: "volumes", Verbs: []string{"get"}, Namespace: "all"},
+	}}); err == nil {
+		t.Fatal("Update accepted a newly introduced \"all\" rule")
+	}
+}

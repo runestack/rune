@@ -83,8 +83,13 @@ func (r *NamespaceRepo) Update(ctx context.Context, ns *types.Namespace) error {
 		return fmt.Errorf("invalid namespace: name is required")
 	}
 
-	// Validate namespace name
-	if err := r.validateNamespaceName(ns.Name); err != nil {
+	// Built-ins can't be modified, but a namespace that happens to be named
+	// "all"/"*" (creatable before those names were reserved) must stay editable
+	// so it can be cleaned up — only Create refuses those names.
+	if r.isBuiltinNamespace(ns.Name) {
+		return fmt.Errorf("cannot modify reserved namespace: %s", ns.Name)
+	}
+	if err := utils.ValidateDNS1123Name(ns.Name); err != nil {
 		return err
 	}
 
@@ -100,8 +105,9 @@ func (r *NamespaceRepo) Delete(ctx context.Context, name string) error {
 		return fmt.Errorf("namespace name is required")
 	}
 
-	// Check if namespace is reserved
-	if r.isReservedNamespace(name) {
+	// Only the built-ins are undeletable. A legacy namespace named "all"/"*"
+	// must be deletable so an operator can remove it.
+	if r.isBuiltinNamespace(name) {
 		return fmt.Errorf("cannot delete reserved namespace: %s", name)
 	}
 
@@ -139,16 +145,28 @@ func (r *NamespaceRepo) validateNamespaceName(name string) error {
 	return utils.ValidateDNS1123Name(name)
 }
 
-// isReservedNamespace checks if the namespace name is reserved. "all" and "*"
-// are reserved because the store reads them as "every namespace"
+// isReservedNamespace reports the names that cannot be given to a new namespace.
+// "all" and "*" are reserved because the store reads them as "every namespace"
 // (store.IsAllNamespaces): a real namespace by either name could never be
 // addressed on its own, and a grant scoped to it would span the whole store.
+// This set guards Create only; Update and Delete use isBuiltinNamespace so a
+// namespace already named "all"/"*" can still be removed.
 func (r *NamespaceRepo) isReservedNamespace(name string) bool {
-	reserved := []string{"system", "default", "all", "*"}
-	for _, reservedName := range reserved {
-		if name == reservedName {
-			return true
-		}
+	switch name {
+	case "system", "default", "all", "*":
+		return true
+	}
+	return false
+}
+
+// isBuiltinNamespace reports the always-present namespaces that can never be
+// modified or deleted. Unlike the create-time reserved set it excludes "all"
+// and "*": those are refused as new names but a pre-existing one must be
+// editable and deletable.
+func (r *NamespaceRepo) isBuiltinNamespace(name string) bool {
+	switch name {
+	case "system", "default":
+		return true
 	}
 	return false
 }
