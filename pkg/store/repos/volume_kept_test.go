@@ -90,3 +90,26 @@ func TestVolumeRepo_SetMaker(t *testing.T) {
 		require.Equal(t, "default/db", v.OwnerService, "the first one stays")
 	}
 }
+
+func TestVolumeRepo_KeepNeeded(t *testing.T) {
+	ctx := context.Background()
+	r := NewVolumeRepo(store.NewTestStore())
+	require.NoError(t, r.Create(ctx, &types.Volume{Name: "data", Namespace: "default", StorageClassName: "a"}))
+	v, err := r.KeepNeeded(ctx, "default", "data")
+	require.NoError(t, err)
+	require.True(t, v.Kept.Leftover && v.Kept.Needed)
+
+	v, err = r.Keep(ctx, "default", "data", false)
+	require.NoError(t, err)
+	require.False(t, v.Kept.Leftover || v.Kept.Needed, "now someone chose it")
+	v, err = r.KeepNeeded(ctx, "default", "data")
+	require.NoError(t, err)
+	require.False(t, v.Kept.Leftover || v.Kept.Needed, "it stays chosen")
+
+	require.NoError(t, r.Create(ctx, &types.Volume{Name: "old", Namespace: "default", StorageClassName: "a"}))
+	_, err = r.Keep(ctx, "default", "old", true)
+	require.NoError(t, err)
+	v, err = r.KeepNeeded(ctx, "default", "old")
+	require.NoError(t, err)
+	require.False(t, v.Kept.Needed, "the first reason stays")
+}
