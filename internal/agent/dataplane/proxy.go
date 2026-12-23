@@ -568,7 +568,7 @@ func (l *listener) handleTCP(client net.Conn) {
 // defaultIdleAtStop is how long a connection may carry nothing once runed
 // stops. An idle connection, such as one kept in a pool, would otherwise hold
 // up the stop for the whole drain, and every service is unreachable meanwhile.
-var defaultIdleAtStop = 2 * time.Second
+var defaultIdleAtStop = 4 * time.Second
 
 // closeWhenIdle calls end once none of conns has carried data for limit,
 // unless the client spoke last: then it is probably waiting for an answer,
