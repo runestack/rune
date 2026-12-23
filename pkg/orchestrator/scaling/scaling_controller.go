@@ -701,13 +701,15 @@ func (c *scalingController) writeStep(ctx context.Context, op *types.ScalingOper
 
 // recordStartScale stores the scale a gradual operation's first step will
 // find. The request read the service before older requests were applied, so
-// what it saw may be out of date.
+// what it saw may be out of date. It is the current scale too: recovery after
+// a crash before that step judges the operation by it.
 func (c *scalingController) recordStartScale(ctx context.Context, op *types.ScalingOperation, scale int) error {
-	if op.StartScale == scale {
+	if op.StartScale == scale && op.CurrentScale == scale {
 		return nil
 	}
 	return c.store.UpdateFunc(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op, func() error {
 		op.StartScale = scale
+		op.CurrentScale = scale
 		return nil
 	})
 }
