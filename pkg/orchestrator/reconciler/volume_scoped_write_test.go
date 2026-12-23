@@ -137,12 +137,17 @@ func TestCleanupServiceVolumesLeavesAnotherServicesUserBound(t *testing.T) {
 	assert.Equal(t, "node-a", v.BoundNode)
 }
 
+func cleaningVolumes() *types.ServiceMetadata {
+	now := time.Now()
+	return &types.ServiceMetadata{DeletionTimestamp: &now, Finalizers: []types.FinalizerType{types.FinalizerTypeVolumeCleanup}}
+}
+
 // Deleting a service must not delete a volume it owns while another
 // service's instance uses it: the agent would unmount it under that instance.
 func TestCleanupServiceVolumesKeepsAnOwnedVolumeInUse(t *testing.T) {
 	ctx := context.Background()
 	ts := store.NewTestStore()
-	svc := &types.Service{Name: "db", Namespace: "default", Status: types.ServiceStatusDeleted}
+	svc := &types.Service{Name: "db", Namespace: "default", Status: types.ServiceStatusDeleted, Metadata: cleaningVolumes()}
 	require.NoError(t, ts.Create(ctx, types.ResourceTypeService, "default", svc.Name, svc))
 	vol := &types.Volume{ID: "v-4", Name: "data-db-0", Namespace: "default", Handle: "/data/db",
 		Status: types.VolumeStatusAvailable, OwnerService: "default/db",
@@ -205,7 +210,7 @@ func TestCleanupServiceVolumesKeepsAnOwnedVolumeBoundMidPass(t *testing.T) {
 func TestCleanupServiceVolumesDeletesTheFreeOwnedVolumes(t *testing.T) {
 	ctx := context.Background()
 	ts := store.NewTestStore()
-	svc := &types.Service{Name: "db", Namespace: "default", Status: types.ServiceStatusDeleted,
+	svc := &types.Service{Name: "db", Namespace: "default", Status: types.ServiceStatusDeleted, Metadata: cleaningVolumes(),
 		StatusReason: types.ServiceReasonUpdateStalled, StatusMessage: "left from before the delete"}
 	require.NoError(t, ts.Create(ctx, types.ResourceTypeService, "default", svc.Name, svc))
 	busy := &types.Volume{ID: "v-6", Name: "data-db-0", Namespace: "default", Handle: "/data/db0",

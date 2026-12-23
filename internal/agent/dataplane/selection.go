@@ -27,7 +27,7 @@ const (
 // selection is reserved for a future iteration where Endpoint.Metadata
 // carries an explicit "weight". For now all healthy endpoints are
 // equally weighted.
-func selectEndpoint(healthy []types.Endpoint, pref string, localNodeID string, rng *rand.Rand) (types.Endpoint, bool) {
+func selectEndpoint(healthy []types.Endpoint, pref string, localNodeID string) (types.Endpoint, bool) {
 	if len(healthy) == 0 {
 		return types.Endpoint{}, false
 	}
@@ -37,16 +37,22 @@ func selectEndpoint(healthy []types.Endpoint, pref string, localNodeID string, r
 		if len(local) == 0 {
 			return types.Endpoint{}, false
 		}
-		return pick(local, rng), true
+		return pick(local), true
 	case LocalityPreferLocal:
 		local := filterLocal(healthy, localNodeID)
 		if len(local) > 0 {
-			return pick(local, rng), true
+			return pick(local), true
 		}
-		return pick(healthy, rng), true
+		return pick(healthy), true
 	default: // LocalityNone or unknown
-		return pick(healthy, rng), true
+		return pick(healthy), true
 	}
+}
+
+// Pick chooses a healthy endpoint of serviceID, as the service's VIP would.
+func (c *Cache) Pick(serviceID, pref, localNodeID string) (types.Endpoint, bool) {
+	healthy, _ := c.Healthy(serviceID)
+	return selectEndpoint(healthy, pref, localNodeID)
 }
 
 func filterLocal(eps []types.Endpoint, nodeID string) []types.Endpoint {
@@ -62,10 +68,8 @@ func filterLocal(eps []types.Endpoint, nodeID string) []types.Endpoint {
 	return out
 }
 
-func pick(eps []types.Endpoint, rng *rand.Rand) types.Endpoint {
-	if rng == nil {
-		// Defensive default; callers always pass a seeded rng.
-		return eps[0]
-	}
-	return eps[rng.Intn(len(eps))]
+// pick runs on every connection's own goroutine. The package-level source is
+// safe for that; a rand.Rand is not.
+func pick(eps []types.Endpoint) types.Endpoint {
+	return eps[rand.Intn(len(eps))] //nolint:gosec // G404: load balancing, not security
 }

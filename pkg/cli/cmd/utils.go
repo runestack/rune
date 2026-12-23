@@ -245,9 +245,10 @@ func buildClientOptions(addressOverride string) *client.ClientOptions {
 func applyTLSOptions(opts *client.ClientOptions, rawTarget string) {
 	opts.UseTLS, opts.TLSPinSHA256, opts.TLSCertFile = tlsDecision(rawTarget,
 		viper.GetString("contexts.default.server"),
-		viper.GetBool("contexts.default.tls"),
+		contextTLSFlag(),
 		viper.GetString("contexts.default.caFingerprint"),
-		viper.GetString("contexts.default.caFile"))
+		viper.GetString("contexts.default.caFile"),
+		true)
 }
 
 // tlsDecision resolves the transport TLS settings for dialing rawTarget given
@@ -256,29 +257,53 @@ func applyTLSOptions(opts *client.ClientOptions, rawTarget string) {
 // context's own server — a pin is bound to one host, so a different target is
 // never dialed with it. Shared by the ambient-context path (applyTLSOptions)
 // and login's per-target-context dials.
-func tlsDecision(rawTarget, ctxServer string, ctxTLS bool, ctxPin, ctxCAFile string) (useTLS bool, pin, caFile string) {
+// allowLoopbackPlaintext must be false for the login path: a login dials, then
+// stores the target as the context, so a plaintext dial there would persist a
+// `tls: true` context pointing at an address it can only reach in clear, and
+// every later command fails. Login therefore always dials a TLS-asking context
+// over TLS. The loopback carve-out is for
+// ordinary dials only, where a local plaintext tunnel is dialed, not stored.
+func tlsDecision(rawTarget, ctxServer string, ctxTLS bool, ctxPin, ctxCAFile string, allowLoopbackPlaintext bool) (useTLS bool, pin, caFile string) {
 	same := sameServerAddr(rawTarget, ctxServer)
-	// A stored grpcs:// (or https://) server means TLS even if the tls field was
-	// never set — older `login` encoded TLS only in the scheme. Honour it so an
-	// --api-server override to the same host (no scheme) is not downgraded.
-	ctxTLS = ctxTLS || schemeIsTLS(ctxServer)
-	useTLS = same && ctxTLS
-	// A pin or CA on the context's own server implies TLS: it is meaningless
-	// over plaintext, and the client reads it only under TLS, so without this a
-	// caFingerprint set by hand (the obvious way to pin from the runed log)
-	// would be silently ignored and credentials sent in clear. There is no
-	// legitimate pinned-but-plaintext dial. Scoped to the same server, since a
-	// pin is bound to one host and never travels to an override target.
-	if same && (ctxPin != "" || ctxCAFile != "") {
-		useTLS = true
-	}
-	if schemeIsTLS(rawTarget) {
-		useTLS = true
-	}
+	// The context "asks for TLS" through any of its signals, whichever source it
+	// came from: an explicit tls:, a stored grpcs:///https:// server (older `login`
+	// encoded TLS only in the scheme), or a pin/CA — a pin/CA is meaningless over
+	// plaintext and the client reads it only under TLS.
+	ctxAsksTLS := ctxTLS || schemeIsTLS(ctxServer) || ctxPin != "" || ctxCAFile != ""
+	// The context's TLS applies to its own server; a grpcs://
+	// target turns TLS on for any host. A pin/CA is applied only to that same
+	// server, since a pin is bound to one host and never travels to an override.
+	base := (same && ctxAsksTLS) || schemeIsTLS(rawTarget)
 	if same {
 		pin, caFile = ctxPin, ctxCAFile
 	}
+	// A context that asks for TLS is never dialed in plaintext, whatever the
+	// address form — including an --api-server override to a different host.
+	useTLS = base
+	if ctxAsksTLS {
+		useTLS = true
+	}
+	// One exception, for ordinary dials only, and it only holds back that new
+	// forcing: an explicit plaintext scheme (grpc://, http://) to loopback stays
+	// plaintext so a local tunnel keeps working. Gated on !base, so a target
+	// already dialed over TLS stays TLS — the exception never turns TLS into plaintext.
+	if allowLoopbackPlaintext && !base && schemeIsPlaintext(rawTarget) && isLoopbackAddress(ensureDefaultGRPCPort(rawTarget)) {
+		useTLS = false
+	}
 	return useTLS, pin, caFile
+}
+
+// schemeIsPlaintext reports whether a server value carries an explicit plaintext
+// scheme (grpc:// or http://), matched case-insensitively. A bare host:port has
+// no scheme and is not "explicit".
+func schemeIsPlaintext(server string) bool {
+	if u, err := url.Parse(server); err == nil {
+		switch strings.ToLower(u.Scheme) {
+		case "grpc", "http":
+			return true
+		}
+	}
+	return false
 }
 
 // loginDialOptions builds the dial options for a login target, using the
@@ -295,11 +320,11 @@ func loginDialOptions(server string, tctx Context, tok string) *client.ClientOpt
 	o.Address = ensureDefaultGRPCPort(server)
 	o.Token = tok
 	o.DialTimeout = loginDialTimeout
-	o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile)
-	serverChanged := tctx.Server != "" && !sameServerAddr(server, tctx.Server)
-	if serverChanged && (tctx.TLS || tctx.CAFingerprint != "" || tctx.CAFile != "" || schemeIsTLS(tctx.Server)) {
-		o.UseTLS = true
-	}
+	// tlsDecision now forces TLS whenever the target context asks for it — by
+	// explicit tls, a pin/CA, or a grpcs:// server — for any address, so a login
+	// to a changed host is never sent in clear. No separate server-changed force
+	// is needed.
+	o.UseTLS, o.TLSPinSHA256, o.TLSCertFile = tlsDecision(server, tctx.Server, tctx.TLS, tctx.CAFingerprint, tctx.CAFile, false)
 	return o
 }
 
@@ -461,8 +486,42 @@ func loginConnectError(server, contextName, credFlags string, enrollOrRefresh, c
 			"then `rune context trust %s` to pin it (or pass a CA you trust): %w",
 			server, contextName, server, credFlags, contextName, err)
 	default:
+		// Don't suggest grpc:// here: login forces TLS for a context that asks
+		// for it, including to loopback, and ignores a grpc:// scheme — so the
+		// hint would only send the operator in a circle. The grpc:// way out is
+		// named on an ordinary dial (dialWithLoopbackHint), which honours it.
 		return fmt.Errorf("failed to connect to server %s: %w", server, err)
 	}
+}
+
+// contextAsksTLS reports whether the current context (mirrored into viper) asks
+// for TLS by any signal: an explicit tls, a grpcs:///https:// server, or a pin/CA.
+func contextAsksTLS() bool {
+	return contextTLSFlag() ||
+		schemeIsTLS(viper.GetString("contexts.default.server")) ||
+		viper.GetString("contexts.default.caFingerprint") != "" ||
+		viper.GetString("contexts.default.caFile") != ""
+}
+
+// contextTLSFlag reports whether the context's tls value means TLS. It starts
+// from viper.GetBool and only ever adds to it, so it can never read as off a
+// value GetBool already covers: bool true, "true"/"t"/"1",
+// and an integer like `tls: 1`. On top of that it accepts YAML's yes/on/y,
+// which GetBool (via its strconv parse) treats as false — on the
+// no-current-context path that read decides the dial, so a TLS context must not
+// fall through to a plaintext one.
+func contextTLSFlag() bool {
+	const key = "contexts.default.tls"
+	if viper.GetBool(key) {
+		return true
+	}
+	if s, ok := viper.Get(key).(string); ok {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "yes", "on", "y":
+			return true
+		}
+	}
+	return false
 }
 
 // shellSingleQuote wraps s so it pastes into a POSIX shell as a single
@@ -494,7 +553,18 @@ func newAPIClient(addressOverride string, tokenOverride string) (*client.Client,
 		opts.Token = tokenOverride
 	}
 	warnIfPlaintextCredential(opts)
-	return client.NewClient(opts)
+	return dialWithLoopbackHint(opts)
+}
+
+// dialWithLoopbackHint opens the client and, when a TLS dial to loopback fails,
+// names the grpc:// way out — a TLS context now forces TLS even to loopback, so a
+// local plaintext tunnel would otherwise fail opaquely.
+func dialWithLoopbackHint(opts *client.ClientOptions) (*client.Client, error) {
+	c, err := client.NewClient(opts)
+	if err != nil && opts.UseTLS && isLoopbackAddress(opts.Address) {
+		return nil, fmt.Errorf("%w (if %s is a local plaintext tunnel, dial it as grpc://%s)", err, opts.Address, opts.Address)
+	}
+	return c, err
 }
 
 // newDefaultClient creates a new client using buildClientOptions with optional address and token overrides.
@@ -504,7 +574,7 @@ func createAPIClient(opts *cmdOptions) (*client.Client, error) {
 		clientOpts.Token = opts.tokenOverride
 	}
 	warnIfPlaintextCredential(clientOpts)
-	return client.NewClient(clientOpts)
+	return dialWithLoopbackHint(clientOpts)
 }
 
 // resolveResourceType resolves a resource type from user input to a canonical type
@@ -657,4 +727,24 @@ func formatAge(t time.Time) string {
 	}
 	years := int(duration.Hours() / 24 / 365)
 	return fmt.Sprintf("%dy", years)
+}
+
+// readLine reads up to and including the next newline, and nothing after it:
+// the rest of stdin can be for someone else, such as a script that bash reads
+// from the same input.
+func readLine(in io.Reader) (string, error) {
+	var line strings.Builder
+	b := make([]byte, 1)
+	for {
+		n, err := in.Read(b)
+		if n > 0 {
+			line.WriteByte(b[0])
+			if b[0] == '\n' {
+				return line.String(), nil
+			}
+		}
+		if err != nil {
+			return line.String(), err
+		}
+	}
 }

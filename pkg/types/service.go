@@ -255,6 +255,10 @@ type ServiceMetadata struct {
 	// transition). This gate is what makes the record provably outlive its
 	// instances and volumes — orphans become impossible by construction.
 	Finalizers []FinalizerType `json:"finalizers,omitempty" yaml:"finalizers,omitempty"`
+
+	// DeletingVolumes is set before the teardown deletes the first volume.
+	// Until then, the service can still be brought back with its data.
+	DeletingVolumes bool `json:"deletingVolumes,omitempty" yaml:"deletingVolumes,omitempty"`
 }
 
 // ServicePort represents a port exposed by a service.
@@ -280,6 +284,21 @@ type ServicePort struct {
 	HostPort int `json:"hostPort,omitempty" yaml:"hostPort,omitempty"`
 }
 
+// containerPort returns the port the container listens on: targetPort, or
+// port if that's unset.
+func (p ServicePort) containerPort() int {
+	if p.TargetPort != 0 {
+		return p.TargetPort
+	}
+	return p.Port
+}
+
+// sameProtocol reports whether p and other are both UDP or both TCP, which
+// is the default.
+func (p ServicePort) sameProtocol(other ServicePort) bool {
+	return strings.EqualFold(p.Protocol, "udp") == strings.EqualFold(other.Protocol, "udp")
+}
+
 // ServiceExpose defines how a service is exposed externally.
 type ServiceExpose struct {
 	// Port or port name to expose
@@ -303,7 +322,8 @@ type ServiceExpose struct {
 	AllowCIDRs []string `json:"allowCidrs,omitempty" yaml:"allowCidrs,omitempty"`
 
 	// ClientCert requires a trusted client certificate (mTLS) on inbound
-	// TLS connections, verified at the ingress handshake. The primary
+	// TLS connections: the ingress requests one at the handshake and
+	// verifies it per request against this service's CA. The primary
 	// origin-lockdown control — strongest when the CA is account-specific
 	// (not a CDN's shared origin-pull CA).
 	ClientCert *ExposeClientCert `json:"clientCert,omitempty" yaml:"clientCert,omitempty"`
@@ -826,6 +846,12 @@ func (s *Service) Validate() error {
 		if s.Expose.Port == "" {
 			return NewValidationError("expose port is required")
 		}
+		// The exposed port must reference a declared port, as cast requires. This
+		// runs when a service is created (CreateService and cast), not on the
+		// update or read paths, so it cannot refuse a service already in the store.
+		if s.exposePort() == nil {
+			return NewValidationError("expose.port must reference a declared service port by name or number")
+		}
 	}
 
 	// Validate volume mounts (RUNE-070).
@@ -836,6 +862,11 @@ func (s *Service) Validate() error {
 	// Cross-mount lint: shared mountPaths, system-path blocklist, RWO+scale>1.
 	owner := fmt.Sprintf("service %q", s.Name)
 	if err := ValidateMountPathConflicts(owner, s.Scale, s.Volumes, s.SecretMounts, s.ConfigmapMounts); err != nil {
+		return err
+	}
+
+	// Secret/configmap projection keys and paths must stay inside the mount dir.
+	if err := ValidateMountProjections(s.SecretMounts, s.ConfigmapMounts); err != nil {
 		return err
 	}
 
@@ -855,6 +886,27 @@ func (s *Service) Validate() error {
 		return err
 	}
 
+	return nil
+}
+
+// exposePort resolves Expose.Port against the declared ports by name or number,
+// scanning in declaration order so a numeric match on an earlier port wins over
+// a name match on a later one. Returns nil when nothing matches (including when
+// no ports are declared). Mirrors ServiceSpec.portByNameOrNumber.
+func (s *Service) exposePort() *ServicePort {
+	if s.Expose == nil {
+		return nil
+	}
+	ref := s.Expose.Port
+	for i := range s.Ports {
+		p := &s.Ports[i]
+		if p.Name == ref {
+			return p
+		}
+		if n, err := strconv.Atoi(ref); err == nil && n == p.Port {
+			return p
+		}
+	}
 	return nil
 }
 

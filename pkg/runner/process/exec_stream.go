@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/runner"
@@ -38,10 +39,34 @@ type ProcessExecStream struct {
 	exitErr       error
 	wg            sync.WaitGroup
 	doneCh        chan struct{}
+	endedAt       atomic.Int64 // UnixNano when the command ended, 0 before
+	pastLimit     atomic.Int64 // bytes read after outputAfterExitLimit
+	cutOff        atomic.Bool  // output was dropped at outputPastLimitMax
+	cutOffTold    atomic.Bool
+	stdoutEnded   chan struct{}
+	stdoutOnce    sync.Once
 	// tty records that the client asked for a terminal. The process
 	// runner has no PTY, so Ctrl-D must be turned into end-of-input here.
 	tty bool
 }
+
+// A child left running in the background can hold the output pipes open
+// after the command has ended. The output then ends once none has come for
+// outputIdleAfterExit, or outputAfterExitLimit after the command. What is
+// in the pipe by then is still read, up to outputPastLimitMax, so a child
+// that keeps writing can't hold the session open; output dropped there is
+// reported on stderr.
+var (
+	outputIdleAfterExit  = 2 * time.Second
+	outputAfterExitLimit = 30 * time.Second
+	outputPastLimitMax   = int64(1 << 20)
+)
+
+// pastLimitPoll is how long a read after the limit waits for data. What is
+// already in the pipe comes at once.
+const pastLimitPoll = 10 * time.Millisecond
+
+const cutOffNote = "rune: output cut off: something the command left running is still writing\n"
 
 // NewProcessExecStream creates a new ProcessExecStream.
 func NewProcessExecStream(
@@ -107,16 +132,17 @@ func NewProcessExecStream(
 
 	// Create the exec stream
 	stream := &ProcessExecStream{
-		ctx:        execCtx,
-		cancel:     cancel,
-		cmd:        cmd,
-		instanceID: instanceID,
-		logger:     logger.WithComponent("process-exec-stream"),
-		stdin:      stdinW,
-		stdout:     stdoutR,
-		stderr:     stderrR,
-		doneCh:     make(chan struct{}),
-		tty:        options.TTY,
+		ctx:         execCtx,
+		cancel:      cancel,
+		cmd:         cmd,
+		instanceID:  instanceID,
+		logger:      logger.WithComponent("process-exec-stream"),
+		stdin:       stdinW,
+		stdout:      stdoutR,
+		stderr:      stderrR,
+		doneCh:      make(chan struct{}),
+		stdoutEnded: make(chan struct{}),
+		tty:         options.TTY,
 	}
 
 	// Start the command
@@ -153,6 +179,12 @@ func NewProcessExecStream(
 		// Write parked on a full stdin pipe (a grandchild holding it,
 		// not reading) returns then rather than at Close.
 		closeFiles(stream.stdin)
+		ended := time.Now()
+		stream.endedAt.Store(ended.UnixNano())
+		// Wake a read that started while the command still ran.
+		for _, f := range []*os.File{stream.stdout, stream.stderr} {
+			_ = f.SetReadDeadline(ended.Add(outputIdleAfterExit))
+		}
 
 		stream.exitCodeMutex.Lock()
 		defer stream.exitCodeMutex.Unlock()
@@ -200,18 +232,81 @@ func (s *ProcessExecStream) Write(p []byte) (n int, err error) {
 	return s.stdin.Write(p)
 }
 
+// CloseStdin closes the write end of the process's stdin pipe.
+func (s *ProcessExecStream) CloseStdin() error {
+	if err := s.stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
 // Read reads data from the standard output of the process.
 func (s *ProcessExecStream) Read(p []byte) (n int, err error) {
 	if s.closed.Load() {
 		return 0, fmt.Errorf("exec stream is closed")
 	}
 
-	return s.stdout.Read(p)
+	n, err = s.readOutput(s.stdout, p)
+	if err != nil {
+		s.stdoutOnce.Do(func() { close(s.stdoutEnded) })
+	}
+	return n, err
+}
+
+// readOutput reads one of the output pipes, with the limits described at
+// outputIdleAfterExit once the command has ended.
+func (s *ProcessExecStream) readOutput(f *os.File, p []byte) (int, error) {
+	ended := s.endedAt.Load()
+	if ended == 0 {
+		return f.Read(p)
+	}
+	limit := time.Unix(0, ended).Add(outputAfterExitLimit)
+	if deadline := time.Now().Add(outputIdleAfterExit); deadline.Before(limit) {
+		_ = f.SetReadDeadline(deadline)
+		n, err := f.Read(p)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return n, io.EOF
+		}
+		return n, err
+	}
+	// Past the limit: take what is in the pipe and stop at the first read
+	// that finds nothing.
+	if s.pastLimit.Load() >= outputPastLimitMax {
+		s.cutOff.Store(true)
+		return 0, io.EOF
+	}
+	_ = f.SetReadDeadline(time.Now().Add(pastLimitPoll))
+	n, err := f.Read(p)
+	s.pastLimit.Add(int64(n))
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+type stderrReader struct{ s *ProcessExecStream }
+
+// Read ends stderr only after stdout, so that a note on output cut off
+// there still goes out.
+func (r stderrReader) Read(p []byte) (int, error) {
+	s := r.s
+	n, err := s.readOutput(s.stderr, p)
+	if err == nil || n > 0 {
+		return n, err
+	}
+	select {
+	case <-s.stdoutEnded:
+	case <-s.ctx.Done():
+	}
+	if s.cutOff.Load() && s.cutOffTold.CompareAndSwap(false, true) {
+		return copy(p, cutOffNote), nil
+	}
+	return 0, err
 }
 
 // Stderr provides access to the standard error stream of the process.
 func (s *ProcessExecStream) Stderr() io.Reader {
-	return s.stderr
+	return stderrReader{s}
 }
 
 // ResizeTerminal resizes the terminal (if TTY was enabled).

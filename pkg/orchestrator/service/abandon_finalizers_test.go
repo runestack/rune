@@ -26,9 +26,14 @@ func (l *eventCapture) Emit(_ context.Context, e types.Event) error {
 func (l *eventCapture) ListByResource(context.Context, string, string, string, int) ([]types.Event, error) {
 	return nil, nil
 }
-func (l *eventCapture) ListSince(context.Context, int64, int) ([]types.Event, error) { return nil, nil }
-func (l *eventCapture) LoadCursor(context.Context, string) (int64, error)            { return 0, nil }
-func (l *eventCapture) SaveCursor(context.Context, string, int64) error              { return nil }
+func (l *eventCapture) ListLatest(context.Context, string, int) ([]types.Event, int64, error) {
+	return nil, 0, nil
+}
+func (l *eventCapture) ListSince(context.Context, string, int64, int) ([]types.Event, int64, error) {
+	return nil, 0, nil
+}
+func (l *eventCapture) LoadCursor(context.Context, string) (int64, error) { return 0, nil }
+func (l *eventCapture) SaveCursor(context.Context, string, int64) error   { return nil }
 
 func TestAbandonFinalizers_RejectedUnlessBeingDeleted(t *testing.T) {
 	ctx, testStore, _, _, controller := setupTestServiceController(t)

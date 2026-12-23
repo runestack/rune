@@ -6,9 +6,12 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/containerd/errdefs"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -32,13 +35,27 @@ const (
 
 	// CompatOutdated — the instance is serving fine, it is just running an
 	// older template. Replacement is voluntary, so it is what the update
-	// budget governs (Phase 4). Until then, callers treat it exactly as they
-	// treated `false`.
+	// budget governs.
 	CompatOutdated
+
+	// CompatStale — the instance matches the spec and runs, but on node
+	// settings it can only pick up by being recreated (see
+	// runner.SettingsChecker). Nobody asked for that replacement, so leaving
+	// the instance alone is always allowed.
+	CompatStale
+
+	// CompatUnknown — the runner could not say whether the instance runs, for
+	// example because Docker is restarting. Replacing it could destroy a
+	// healthy instance, so the only right thing to do is to ask again later.
+	CompatUnknown
 )
 
+// ErrUnknownState is why an instance of class CompatUnknown is not updated.
+var ErrUnknownState = errors.New("can't tell whether the instance is running")
+
 // CompatVerdict carries the class plus the human-facing reason that has
-// always been logged and surfaced in events.
+// always been logged and surfaced in events. A CompatOK with a reason is an
+// instance that ought to be replaced, but could not be started again.
 type CompatVerdict struct {
 	Class  CompatClass
 	Reason string
@@ -49,11 +66,17 @@ type CompatVerdict struct {
 func (v CompatVerdict) Compatible() bool { return v.Class == CompatOK }
 
 // instanceObservation is what observeInstance learned from the runner.
-// brokenReason, when non-empty, means observation itself failed (no runner,
-// or the instance is unknown to it) — classified CompatBroken as-is.
+// brokenReason, when non-empty, means the runner doesn't have the instance —
+// classified CompatBroken as-is. unknownReason, when non-empty, means the
+// runner gave no answer.
+//
+// staleReason, when non-empty, means the instance runs but with settings the
+// node has outgrown (see runner.SettingsChecker).
 type instanceObservation struct {
-	status       types.InstanceStatus
-	brokenReason string
+	status        types.InstanceStatus
+	brokenReason  string
+	unknownReason string
+	staleReason   string
 }
 
 // preClassifyInstance is the store-only prefix of classification: the checks
@@ -110,20 +133,33 @@ func preClassifyInstance(instance *types.Instance, service *types.Service) (v Co
 // container's IP. An unpersisted heal leaves probes timing out against
 // the dead container's address, the restart-churn loop PR #155 broke.
 func (c *Controller) observeInstance(ctx context.Context, instance *types.Instance) instanceObservation {
-	runner, err := c.runnerManager.GetInstanceRunner(instance)
+	r, err := c.runnerManager.GetInstanceRunner(instance)
 	if err != nil {
-		return instanceObservation{brokenReason: fmt.Sprintf("failed to get runner: %v", err)}
+		return instanceObservation{unknownReason: fmt.Sprintf("failed to get runner: %v", err)}
 	}
 
 	prevContainerID := instance.ContainerID
-	status, err := runner.Status(ctx, instance)
-	if err != nil {
+	status, err := r.Status(ctx, instance)
+	if errdefs.IsNotFound(err) {
 		return instanceObservation{brokenReason: fmt.Sprintf("instance not found in runner: %v", err)}
+	}
+	if err != nil {
+		return instanceObservation{unknownReason: fmt.Sprintf("failed to get its status from the runner: %v", err)}
 	}
 	if instance.ContainerID != prevContainerID {
 		c.persistHealedContainerMapping(ctx, instance)
 	}
-	return instanceObservation{status: status}
+	obs := instanceObservation{status: status}
+	if checker, ok := r.(runner.SettingsChecker); ok && status == types.InstanceStatusRunning {
+		stale, err := checker.StaleSettings(ctx, instance)
+		if err != nil {
+			// Unknown is not stale; the next reconcile asks again.
+			c.logger.Debug("Could not check instance settings",
+				log.Str("instance", instance.ID), log.Err(err))
+		}
+		obs.staleReason = stale
+	}
+	return obs
 }
 
 // classifyObserved is the pure remainder of classification: given the
@@ -140,6 +176,9 @@ func (c *Controller) observeInstance(ctx context.Context, instance *types.Instan
 func classifyObserved(instance *types.Instance, service *types.Service, obs instanceObservation, logger log.Logger) CompatVerdict {
 	if obs.brokenReason != "" {
 		return CompatVerdict{CompatBroken, obs.brokenReason}
+	}
+	if obs.unknownReason != "" {
+		return CompatVerdict{CompatUnknown, obs.unknownReason}
 	}
 
 	// Alive in the store but terminal in the runner.
@@ -237,6 +276,11 @@ func classifyObserved(instance *types.Instance, service *types.Service, obs inst
 		}
 	}
 
+	// Last, so that a template change is rolled out as the update it is.
+	if obs.staleReason != "" {
+		return CompatVerdict{CompatStale, obs.staleReason}
+	}
+
 	return CompatVerdict{CompatOK, ""}
 }
 
@@ -249,14 +293,35 @@ func (c *Controller) ClassifyInstance(ctx context.Context, instance *types.Insta
 		return v
 	}
 	obs := c.observeInstance(ctx, instance)
-	return classifyObserved(instance, service, obs, c.logger)
+	v := classifyObserved(instance, service, obs, c.logger)
+	if v.Class == CompatStale {
+		if err := c.canRecreate(ctx, service, instance); err != nil {
+			return CompatVerdict{CompatOK, fmt.Sprintf("%s; a new one could not start: %v", v.Reason, err)}
+		}
+	}
+	return v
 }
 
-// IsInstanceCompatibleWithService is the boolean view of ClassifyInstance,
-// kept for callers that only need "does this need action" — the reconciler's
-// ensure* loops, which still delete outdated instances themselves until the
-// update budget lands in Phase 4.
-func (c *Controller) IsInstanceCompatibleWithService(ctx context.Context, instance *types.Instance, service *types.Service) (bool, string) {
-	v := c.ClassifyInstance(ctx, instance, service)
-	return v.Compatible(), v.Reason
+// canRecreate returns what a replacement for a running instance would lack to
+// start, nil for nothing. The instance already has it all, so its
+// secret or config can have been deleted since, and its volumes may not be
+// mounted as far as the agent knows: while runed starts, or while a cloud
+// API rejects its token.
+func (c *Controller) canRecreate(ctx context.Context, service *types.Service, instance *types.Instance) error {
+	if service.RestartPolicy == types.RestartPolicyNever {
+		return errors.New("its restart policy is Never")
+	}
+	if _, err := c.prepareEnvVars(ctx, service, instance); err != nil {
+		return err
+	}
+	// Resolving a volume binds it, so leave those to volumesMounted.
+	files := *service
+	files.Volumes = nil
+	if err := c.resolveMounts(ctx, &files, &types.Instance{Namespace: instance.Namespace}); err != nil {
+		return err
+	}
+	if !c.mounts.volumesMounted(ctx, service, instance) {
+		return errors.New("its volumes are not mounted, as is normal just after runed starts")
+	}
+	return nil
 }

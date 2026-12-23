@@ -576,15 +576,13 @@ func TestRestartAfterHealthCheckFailure(t *testing.T) {
 	// rather than sleeping a fixed duration so the test tolerates scheduling
 	// delays under load.
 	//
-	// Verify the new tombstone+replace flow fired: the original instance
-	// was Stopped (preserved as tombstone) and *some* replacement was
-	// Started. The replacement has a fresh UUID, so we check by count
-	// rather than by ID equality.
+	// The replacement is the reconciler's to create.
 	require.Eventually(t, func() bool {
-		return slices.Contains(testRunner.GetStoppedInstances(), instance.ID) &&
-			len(testRunner.GetStartedInstances()) > 0
-	}, 10*time.Second, 100*time.Millisecond,
-		"original instance should be stopped and a replacement started")
+		stored, err := testStore.GetInstanceByID(ctx, "default", instance.ID)
+		return err == nil && stored.Status == types.InstanceStatusFailed
+	}, 10*time.Second, 100*time.Millisecond)
+	assert.Contains(t, testRunner.GetStoppedInstances(), instance.ID)
+	assert.Empty(t, testRunner.GetStartedInstances())
 }
 
 // TestNoHealthCheckService tests adding an instance with no health check configured
@@ -747,4 +745,42 @@ func TestHealthControllerNilContext(t *testing.T) {
 	// Remove the instance
 	err = controller.RemoveInstance("test-instance")
 	assert.NoError(t, err)
+}
+
+// An instance can be removed and added again. Loops left from before would
+// probe it too, and reach its failure threshold sooner.
+func TestStopsTheLoopsOfAnInstanceItDrops(t *testing.T) {
+	for name, drop := range map[string]func(*healthController) error{
+		"removed": func(c *healthController) error { return c.RemoveInstance("i") },
+		"restarted": func(c *healthController) error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.restartInstanceWithBackoff("i", c.instances["i"])
+		},
+	} {
+		t.Run(name, func(t *testing.T) { testLoopsStop(t, drop) })
+	}
+}
+
+func testLoopsStop(t *testing.T, drop func(*healthController) error) {
+	ctx, _, _, controller := setupHealthController(t)
+	require.NoError(t, controller.Start(ctx))
+	hc := controller.(*healthController)
+	probe := &types.Probe{Type: "http", Path: "/", Port: 1, InitialDelaySeconds: 3600}
+	service := &types.Service{ID: "s", Name: "s", Namespace: "default",
+		Health: &types.HealthCheck{Liveness: probe, Readiness: probe}}
+	instance := &types.Instance{ID: "i", Name: "i", Namespace: "default", Status: types.InstanceStatusRunning}
+	for range 2 {
+		require.NoError(t, controller.AddInstance(service, instance))
+		time.Sleep(100 * time.Millisecond) // until they run
+		require.NoError(t, drop(hc))
+	}
+	stopped := make(chan struct{})
+	go func() { hc.wg.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("its loops are still running")
+	}
+	require.NoError(t, controller.Stop())
 }

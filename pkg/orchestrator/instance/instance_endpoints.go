@@ -158,12 +158,8 @@ func (c *Controller) republishService(ctx context.Context, service *types.Servic
 			log.Err(err))
 		return
 	}
-	// The endpoint set carries only the service's primary (first)
-	// port. That is sufficient because each dataplane VIP listener
-	// derives its own target port from the service spec (see
-	// openListener) rather than from the endpoint — the endpoint just
-	// needs to advertise the container IP. Multi-port services are
-	// therefore routed correctly without per-port endpoint entries.
+	// Port is only the service's first port. Traffic is sent to the port
+	// Endpoint.TargetPortFor picks from the instance's own Ports.
 	primaryPort := 0
 	primaryProto := "TCP"
 	if len(service.Ports) > 0 {
@@ -191,8 +187,13 @@ func (c *Controller) republishService(ctx context.Context, service *types.Servic
 		if nodeID != "" {
 			md["node_id"] = nodeID
 		}
+		var ports []types.ServicePort
+		if inst.Metadata != nil {
+			ports = inst.Metadata.Ports
+		}
 		eps = append(eps, types.Endpoint{
 			InstanceID: inst.ID,
+			Ports:      ports,
 			IP:         ip,
 			Port:       primaryPort,
 			Protocol:   primaryProto,
@@ -234,8 +235,8 @@ func (c *Controller) republishService(ctx context.Context, service *types.Servic
 func endpointsSignature(eps []types.Endpoint) string {
 	parts := make([]string, 0, len(eps))
 	for _, ep := range eps {
-		parts = append(parts, fmt.Sprintf("%s|%s|%d|%s|%t",
-			ep.InstanceID, ep.IP, ep.Port, ep.Protocol, ep.Healthy))
+		parts = append(parts, fmt.Sprintf("%s|%s|%d|%s|%t|%v",
+			ep.InstanceID, ep.IP, ep.Port, ep.Protocol, ep.Healthy, ep.Ports))
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ",")
@@ -281,7 +282,15 @@ func (c *Controller) republishLocalInstances(ctx context.Context) {
 	if publisher == nil || nodeID == "" {
 		return
 	}
-	running, err := c.CollectRunningInstances(ctx)
+	// Held from the listing to the publish, so that an older listing never
+	// replaces a newer one and drops a container that has started since.
+	select {
+	case c.localInstancesTurn <- struct{}{}:
+		defer func() { <-c.localInstancesTurn }()
+	case <-ctx.Done():
+		return
+	}
+	running, _, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		c.logger.Warn("republishLocalInstances: collectRunning failed", log.Err(err))
 		return

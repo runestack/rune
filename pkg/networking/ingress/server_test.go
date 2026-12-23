@@ -60,6 +60,7 @@ func TestServer_ChallengeServed(t *testing.T) {
 	store.Put("tok-123", "key-auth-value")
 	certs := NewCertLoader(acme.NewMemCertStore())
 	sub, err := New(Config{
+		TakeConn:         takeNone,
 		Router:           r,
 		Challenges:       store,
 		Certs:            certs,
@@ -114,6 +115,7 @@ func TestServer_ProxyByHost(t *testing.T) {
 	})
 
 	sub, err := New(Config{
+		TakeConn:         takeNone,
 		Router:           r,
 		Challenges:       NewMemChallengeStore(),
 		Certs:            NewCertLoader(acme.NewMemCertStore()),
@@ -148,6 +150,7 @@ func TestServer_ProxyByHost(t *testing.T) {
 
 func TestServer_NoRoute_404(t *testing.T) {
 	sub, err := New(Config{
+		TakeConn:         takeNone,
 		Router:           NewRouter(),
 		Challenges:       NewMemChallengeStore(),
 		Certs:            NewCertLoader(acme.NewMemCertStore()),
@@ -192,6 +195,7 @@ func TestServer_TLSHotReload(t *testing.T) {
 	})
 
 	sub, err := New(Config{
+		TakeConn:         takeNone,
 		Router:           r,
 		Challenges:       NewMemChallengeStore(),
 		Certs:            loader,

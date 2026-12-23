@@ -71,6 +71,129 @@ func TestRegistryAdmin_AddListGetUpdateRemove(t *testing.T) {
 	}
 }
 
+// List and Get must never echo a credential back: an operator who put an
+// inline password or token in the runefile sees a mask, with no reveal option.
+func TestRegistryAdmin_ListAndGetRedactSecrets(t *testing.T) {
+	viper.Reset()
+	defer viper.Reset()
+	viper.Set("docker.registries", []map[string]any{{
+		"name":     "inline",
+		"registry": "reg.example.com",
+		"auth": map[string]any{
+			"type":     "basic",
+			"username": "alice",
+			"password": "s3cr3t-pass",
+			"token":    "s3cr3t-token",
+			"data":     map[string]any{"password": "inline-data-secret"},
+		},
+	}})
+	svc := NewAdminService(store.NewTestStoreWithOptions(store.StoreOptions{}), log.GetDefaultLogger())
+	ctx := context.Background()
+
+	check := func(a *generated.RegistryAuthConfig) {
+		if a.GetUsername() != "alice" {
+			t.Fatalf("username should stay visible, got %q", a.GetUsername())
+		}
+		if a.GetPassword() == "s3cr3t-pass" || a.GetPassword() == "" {
+			t.Fatalf("password not redacted: %q", a.GetPassword())
+		}
+		if a.GetToken() == "s3cr3t-token" || a.GetToken() == "" {
+			t.Fatalf("token not redacted: %q", a.GetToken())
+		}
+		if a.GetData()["password"] == "inline-data-secret" {
+			t.Fatalf("inline data secret not redacted: %q", a.GetData()["password"])
+		}
+	}
+
+	lr, err := svc.ListRegistries(ctx, &generated.ListRegistriesRequest{})
+	if err != nil || len(lr.GetRegistries()) != 1 {
+		t.Fatalf("list: err=%v n=%d", err, len(lr.GetRegistries()))
+	}
+	check(lr.GetRegistries()[0].GetAuth())
+
+	gr, err := svc.GetRegistry(ctx, &generated.GetRegistryRequest{Name: "inline"})
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	check(gr.GetRegistry().GetAuth())
+}
+
+// A partial update must not drop a stored credential, and the redaction mask a
+// list/get returns must never be written back as the real secret.
+func TestRegistryAdmin_UpdatePreservesSecretAndRejectsMask(t *testing.T) {
+	viper.Reset()
+	defer viper.Reset()
+	viper.Set("docker.registries", []map[string]any{{
+		"name":     "reg",
+		"registry": "reg.example.com",
+		"auth":     map[string]any{"type": "basic", "username": "alice", "password": "real-pass"},
+	}})
+	svc := NewAdminService(store.NewTestStoreWithOptions(store.StoreOptions{}), log.GetDefaultLogger())
+	ctx := context.Background()
+
+	// Rotate only the username, sending no password: the stored one must survive.
+	_, err := svc.UpdateRegistry(ctx, &generated.UpdateRegistryRequest{Registry: &generated.RegistryConfig{
+		Name: "reg", Registry: "reg.example.com",
+		Auth: &generated.RegistryAuthConfig{Username: "alice2"},
+	}})
+	if err != nil {
+		t.Fatalf("update username: %v", err)
+	}
+	// Simulate a list -> update round-trip: the caller echoes back the masked
+	// password. It must be treated as unchanged, not stored as the literal mask.
+	_, err = svc.UpdateRegistry(ctx, &generated.UpdateRegistryRequest{Registry: &generated.RegistryConfig{
+		Name: "reg", Registry: "reg.example.com",
+		Auth: &generated.RegistryAuthConfig{Username: "alice2", Password: redactedMask},
+	}})
+	if err != nil {
+		t.Fatalf("update round-trip: %v", err)
+	}
+
+	var regs []map[string]any
+	if err := viper.UnmarshalKey("docker.registries", &regs); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	auth := regs[0]["auth"].(map[string]any)
+	if auth["password"] != "real-pass" {
+		t.Fatalf("password should be preserved and unmasked, got %q", auth["password"])
+	}
+	if auth["username"] != "alice2" {
+		t.Fatalf("username rotation not applied, got %q", auth["username"])
+	}
+}
+
+// Add and Update refuse a fromSecret with no usable credential now (ECR/GCP
+// excepted — they can pull through the node's role), so a typo'd or empty
+// reference is caught at write time rather than failing pulls later. This only
+// guards the admin path; a fromSecret written straight into the runefile is not
+// checked.
+func TestRegistryAdmin_RefusesUnresolvableFromSecret(t *testing.T) {
+	viper.Reset()
+	defer viper.Reset()
+	viper.Set("docker.registries", []map[string]any{})
+	svc := NewAdminService(store.NewTestStoreWithOptions(store.StoreOptions{
+		KEKBytes:     []byte("0123456789abcdef0123456789abcdef"),
+		SecretLimits: store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256},
+	}), log.GetDefaultLogger())
+	ctx := context.Background()
+
+	_, err := svc.AddRegistry(ctx, &generated.AddRegistryRequest{Registry: &generated.RegistryConfig{
+		Name: "reg", Registry: "reg.example.com",
+		Auth: &generated.RegistryAuthConfig{FromSecret: "nope"},
+	}})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("add: want FailedPrecondition, got %v", err)
+	}
+
+	_, err = svc.UpdateRegistry(ctx, &generated.UpdateRegistryRequest{Registry: &generated.RegistryConfig{
+		Name: "reg", Registry: "reg.example.com",
+		Auth: &generated.RegistryAuthConfig{FromSecret: "nope"},
+	}})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("update: want FailedPrecondition, got %v", err)
+	}
+}
+
 func TestRegistryAdmin_BootstrapAuth_Normalize(t *testing.T) {
 	viper.Reset()
 	defer viper.Reset()

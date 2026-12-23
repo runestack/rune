@@ -26,8 +26,8 @@ import (
 
 // Orchestrator interface - main entry point (simplified)
 type Orchestrator interface {
-	// Lifecycle
-	Start(ctx context.Context) error
+	// Start wires node in and begins reconciling, which creates containers.
+	Start(ctx context.Context, node wiring.Node) error
 	Stop() error
 
 	// Service operations
@@ -95,22 +95,9 @@ type Orchestrator interface {
 	GetActiveScalingOperation(ctx context.Context, namespace, serviceName string) (*types.ScalingOperation, error)
 	GetScalingOperation(ctx context.Context, namespace, id string) (*types.ScalingOperation, error)
 
-	// SetEndpointPublisher wires the networking data plane (RUNE-063).
-	// Optional; nil-safe. LATE-BOUND: runed calls this on a live
-	// orchestrator after agent identity exists — safe while reconciles
-	// run (the instance controller swaps the pair atomically).
-	SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string)
-
 	// BindsVolumes reports whether instance creates bind the volumes they
-	// mount to this node, which they do once SetEndpointPublisher has
-	// given them a node identity.
+	// mount to this node, which they do when Start was given a node ID.
 	BindsVolumes() bool
-
-	// SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)
-	// into the instance controller. Optional; nil-safe. LATE-BOUND: a
-	// not-ready stub is wired at construction and runed swaps in the
-	// real subsystem on a live orchestrator after start.
-	SetMountResolver(resolver wiring.MountResolver)
 
 	// SetAdmission installs the payload-admission gate applied to
 	// CreateService/UpdateService. Optional; a nil gate disables
@@ -209,18 +196,6 @@ type OrchestratorOptions struct {
 	// pkg/storage/driverparams.
 	StorageSecretLookup driverparams.SecretLookup
 
-	// InitialMountResolver, if set, is installed on the InstanceController
-	// before the orchestrator's first reconcile tick. cmd/runed passes a
-	// never-ready stub here so the period between orchestrator start and
-	// the agent-side volumes Subsystem registering its real resolver is
-	// treated as "transient — retry" rather than falling back to using
-	// Volume.Handle as the bind source (which would be a UUID for cloud
-	// drivers). Without this option set, the controller starts with no
-	// resolver and uses the dev/test Handle-fallback path — correct for
-	// in-process tests, wrong for production where the agent is racing
-	// to come up.
-	InitialMountResolver wiring.MountResolver
-
 	// NodeID is this machine's identity (agent.Identity().NodeID). The
 	// instance controller stamps it onto every instance it creates, so
 	// Instance.NodeID, Volume.BoundNode and the observability stream
@@ -266,7 +241,7 @@ func NewOrchestrator(options OrchestratorOptions) (Orchestrator, error) {
 
 	// Create controllers first (needed for finalizer system). The event
 	// log is a construction-time dependency (RUNE-311 Phase 3); the
-	// endpoint publisher and mount resolver stay late-bound setters.
+	// endpoint publisher and mount resolver arrive with Start.
 	var icOpts []instancectl.Option
 	if options.EventLog != nil {
 		icOpts = append(icOpts, instancectl.WithEventLog(options.EventLog))
@@ -280,9 +255,6 @@ func NewOrchestrator(options OrchestratorOptions) (Orchestrator, error) {
 		options.Logger,
 		icOpts...,
 	)
-	if options.InitialMountResolver != nil {
-		instanceController.SetMountResolver(options.InitialMountResolver)
-	}
 
 	healthController := health.NewController(
 		options.Logger,
@@ -354,8 +326,19 @@ func NewOrchestrator(options OrchestratorOptions) (Orchestrator, error) {
 	}, nil
 }
 
-// Start starts the orchestrator and all its components
-func (o *orchestrator) Start(ctx context.Context) error {
+// wire hands the node's settings to whoever creates instances with them.
+func (o *orchestrator) wire(node wiring.Node) {
+	o.instanceController.SetEndpointPublisher(node.Publisher, node.ID)
+	if node.Mounts != nil {
+		o.instanceController.SetMountResolver(node.Mounts)
+	}
+	if len(node.DNSServers) > 0 {
+		o.runnerManager.SetDNSInjection(node.DNSServers, node.DNSSearch)
+	}
+}
+
+// Start wires node in, then starts the orchestrator and all its components.
+func (o *orchestrator) Start(ctx context.Context, node wiring.Node) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
@@ -364,6 +347,9 @@ func (o *orchestrator) Start(ctx context.Context) error {
 	}
 
 	o.logger.Info("Starting orchestrator")
+
+	// Before anything below can create a container.
+	o.wire(node)
 
 	// Create context for background operations
 	o.ctx, o.cancel = context.WithCancel(ctx)
@@ -791,29 +777,17 @@ func (o *orchestrator) GetActiveScalingOperation(ctx context.Context, namespace,
 	return o.scalingController.GetActiveOperation(ctx, namespace, serviceName)
 }
 
-// SetEndpointPublisher wires the networking data plane (RUNE-063)
-// to the underlying instance controller.
-func (o *orchestrator) SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string) {
-	o.instanceController.SetEndpointPublisher(publisher, nodeID)
-}
-
 // BindsVolumes reports whether the instance controller binds volumes.
 func (o *orchestrator) BindsVolumes() bool {
 	return o.instanceController.BindsVolumes()
 }
 
-// SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)
-// to the underlying instance controller.
-// SetAdmission installs the payload-admission gate. Late-bound like the
-// other Set* wiring because the orchestrator can be constructed before
-// (or independently of) the API server that knows whether authentication
-// is enabled. A nil gate leaves admission off.
+// SetAdmission installs the payload-admission gate. Late-bound because the
+// orchestrator can be constructed before (or independently of) the API
+// server that knows whether authentication is enabled. A nil gate leaves
+// admission off.
 func (o *orchestrator) SetAdmission(gate *authz.Gate) {
 	o.admission = gate
-}
-
-func (o *orchestrator) SetMountResolver(resolver wiring.MountResolver) {
-	o.instanceController.SetMountResolver(resolver)
 }
 
 // Compile-time proof the real controller satisfies the facade's slice.

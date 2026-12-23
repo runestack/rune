@@ -14,13 +14,15 @@ import (
 
 // vipHost puts service VIPs on this node's loopback.
 type vipHost interface {
+	// holdRange keeps connections to VIPs that aren't there on this node.
+	holdRange() error
 	add(net.IP) error
 	remove(net.IP)
 }
 
 // reconcileServicesFromStore registers VIP listeners for every
-// non-deleted service in the store. Called at dataplane start and on
-// each service watch event.
+// non-deleted service in the store, and the policy alone for one still
+// being torn down. Called at dataplane start.
 func (s *Subsystem) reconcileServicesFromStore(ctx context.Context) error {
 	if s.cfg.Store == nil {
 		return nil
@@ -32,7 +34,8 @@ func (s *Subsystem) reconcileServicesFromStore(ctx context.Context) error {
 	for i := range services {
 		svc := services[i]
 		if svc.Status == types.ServiceStatusDeleted {
-			continue // still being torn down
+			s.unregisterServiceDataplane(&svc)
+			continue
 		}
 		if err := s.reconcileOneService(ctx, &svc, false); err != nil {
 			s.log.Warn("Initial service dataplane reconcile failed",
@@ -107,7 +110,8 @@ func (s *Subsystem) handleServiceWatchEvent(ctx context.Context, ev store.WatchE
 		if !ok || svc == nil {
 			return
 		}
-		if svc.Status == types.ServiceStatusDeleted {
+		svc, live := s.currentService(ctx, svc)
+		if !live {
 			s.unregisterServiceDataplane(svc)
 			return
 		}
@@ -118,6 +122,35 @@ func (s *Subsystem) handleServiceWatchEvent(ctx context.Context, ev store.WatchE
 				log.Err(err))
 		}
 	}
+}
+
+// currentService returns an event's service as it is stored now, and whether
+// it should still be served. The store emits after it commits, so an update
+// made just before a delete can arrive once the service is gone, and nothing
+// would undo registering it then.
+func (s *Subsystem) currentService(ctx context.Context, svc *types.Service) (current *types.Service, live bool) {
+	if s.cfg.Store == nil {
+		return svc, svc.Status != types.ServiceStatusDeleted
+	}
+	// A service leaves the store once its cleanup has finished, whatever the
+	// event's copy says is left.
+	gone := *svc
+	gone.Metadata = nil
+	var stored types.Service
+	err := s.cfg.Store.Get(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, &stored)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return &gone, false
+	case err != nil:
+		s.log.Warn("Failed to read a changed service; using the event's copy",
+			log.Str("namespace", svc.Namespace),
+			log.Str("service", svc.Name),
+			log.Err(err))
+		return svc, svc.Status != types.ServiceStatusDeleted
+	case stored.ID != svc.ID:
+		return &gone, false
+	}
+	return &stored, stored.Status != types.ServiceStatusDeleted
 }
 
 func (s *Subsystem) reconcileOneService(ctx context.Context, svc *types.Service, backfillStore bool) error {
@@ -208,10 +241,7 @@ func (s *Subsystem) registerServiceDataplane(svc *types.Service) error {
 	oldVIP, wasRegistered := s.svcRegistered[svc.ID]
 	if wasRegistered && oldVIP != newVIP {
 		s.svcRegMu.Unlock()
-		s.UnregisterService(svc.ID)
-		if oldVIP != "" && s.cfg.Mode == ModeProduction {
-			s.vipHost.remove(net.ParseIP(oldVIP))
-		}
+		s.closeListeners(svc.ID, oldVIP)
 		s.svcRegMu.Lock()
 		delete(s.svcRegistered, svc.ID)
 	}
@@ -267,9 +297,7 @@ func (s *Subsystem) unregisterServiceDataplane(svc *types.Service) {
 		return
 	}
 	s.closeServiceVIP(svc.ID)
-	// The service is actually going away (not just being rebuilt), so
-	// this is the one place policy state should be dropped.
-	s.dropPolicy(svc.ID)
+	s.retirePolicy(svc)
 }
 
 // closeServiceVIP closes the service's listeners and takes its VIP off this
@@ -280,8 +308,15 @@ func (s *Subsystem) closeServiceVIP(serviceID string) {
 	delete(s.svcRegistered, serviceID)
 	s.svcRegMu.Unlock()
 
-	s.UnregisterService(serviceID)
-	if vip != "" && s.cfg.Mode == ModeProduction {
-		s.vipHost.remove(net.ParseIP(vip))
-	}
+	s.closeListeners(serviceID, vip)
+}
+
+// closeListeners closes the service's listeners, and takes its VIP off this
+// node once their connections have drained.
+func (s *Subsystem) closeListeners(serviceID, vip string) {
+	s.proxy.Unregister(serviceID, func() {
+		if vip != "" && s.cfg.Mode == ModeProduction {
+			s.vipHost.remove(net.ParseIP(vip))
+		}
+	})
 }

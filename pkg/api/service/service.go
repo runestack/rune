@@ -1314,7 +1314,10 @@ func (s *ServiceService) isScalingComplete(service *types.Service, instances []*
 	}
 
 	// Scale up/down: complete when service scale and running instances match target.
-	isComplete := service.Scale == int(targetScale) && summary.running == int(targetScale)
+	// An instance that can't be inspected keeps its last status, so the count
+	// proves nothing then.
+	isComplete := service.Scale == int(targetScale) && summary.running == int(targetScale) &&
+		service.StatusReason != types.ServiceReasonUnknown
 	s.logger.Debug("Scale up/down check",
 		log.Int("service_scale", service.Scale),
 		log.Int("target_scale", int(targetScale)),

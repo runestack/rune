@@ -406,6 +406,9 @@ func (s *ServiceClient) ScaleServiceWithRequest(req *generated.ScaleServiceReque
 // with errors.Is: other failures can carry "not found" in their text.
 var ErrNotFound = errors.New("not found")
 
+// ErrPermissionDenied is wrapped by every error for a server PermissionDenied answer.
+var ErrPermissionDenied = errors.New("permission denied")
+
 // convertGRPCError converts a gRPC error to a more user-friendly error message.
 func convertGRPCError(operation string, err error) error {
 	statusErr, ok := status.FromError(err)
@@ -424,7 +427,7 @@ func convertGRPCError(operation string, err error) error {
 	case codes.FailedPrecondition:
 		return fmt.Errorf("failed precondition: %s", statusErr.Message())
 	case codes.PermissionDenied:
-		return fmt.Errorf("permission denied: %s", statusErr.Message())
+		return fmt.Errorf("%w: %s", ErrPermissionDenied, statusErr.Message())
 	case codes.Unauthenticated:
 		return fmt.Errorf("unauthenticated: %s", statusErr.Message())
 	case codes.ResourceExhausted:

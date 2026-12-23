@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -66,21 +65,22 @@ func TestBindVolumeKeepsConcurrentOwnedBy(t *testing.T) {
 	require.NotNil(t, v.OwnedBy, "the concurrent OwnedBy stamp must survive the bind")
 }
 
-// Stamping InitializedFor must not undo a write that landed after it was read.
-func TestMarkVolumesInitializedKeepsConcurrentOwnedBy(t *testing.T) {
+// Recording an initialization must not undo a write that landed after it was read.
+func TestRecordInitKeepsConcurrentOwnedBy(t *testing.T) {
 	ts := store.NewTestStore()
 	putVolume(t, ts, "default", "data", "/var/lib/rune/volumes/default/data", types.VolumeStatusAvailable)
 	ic := NewController(&interleavingStore{Store: ts, before: stampOwnedBy(t, ts, "default", "data")},
 		manager.NewTestRunnerManager(nil), log.NewLogger())
 	inst := &types.Instance{Name: "api-0", Namespace: "default", Metadata: &types.InstanceMetadata{
-		VolumeMounts: []types.ResolvedVolumeMount{{Name: "data", MountPath: "/data", VolumeName: "data"}},
+		VolumeMounts: []types.ResolvedVolumeMount{{Name: "data", MountPath: "/data", VolumeName: "data", Source: t.TempDir()}},
 	}}
 
-	ic.markVolumesInitialized(context.Background(), inst, types.InitStep{Name: "seed"}, "default/svc-1")
+	_, err := ic.beginInit(context.Background(), &types.Service{ID: "svc-1", Name: "web", Namespace: "default",
+		InitSteps: []types.InitStep{{Name: "format"}}}, inst)
+	require.NoError(t, err)
 
 	var v types.Volume
 	require.NoError(t, ts.Get(context.Background(), types.ResourceTypeVolume, "default", "data", &v))
-	assert.Contains(t, v.InitializedFor, "default/svc-1")
-	assert.WithinDuration(t, time.Now(), v.InitializedFor["default/svc-1"], time.Minute)
+	assert.Contains(t, v.Initializing["default/web"].Dirs, ".")
 	require.NotNil(t, v.OwnedBy, "the concurrent OwnedBy stamp must survive")
 }

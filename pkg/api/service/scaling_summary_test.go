@@ -171,3 +171,17 @@ func TestIsScalingComplete_ScaleUpReady(t *testing.T) {
 	)
 	assert.True(t, complete)
 }
+
+// While Docker gives no answer, records keep saying Running, also that of an
+// old instance which an update has yet to replace.
+func TestIsScalingComplete_NotWhileTheStateIsUnknown(t *testing.T) {
+	s := testService()
+	in := []*types.Instance{inst("a", types.InstanceStatusRunning), inst("b", types.InstanceStatusRunning)}
+	svc := &types.Service{Scale: 2, Status: types.ServiceStatusDeploying, StatusReason: types.ServiceReasonUnknown}
+	complete, _ := s.isScalingComplete(svc, in, summarizeInstances(in), 2)
+	assert.False(t, complete)
+
+	svc.StatusReason = ""
+	complete, _ = s.isScalingComplete(svc, in, summarizeInstances(in), 2)
+	assert.True(t, complete)
+}

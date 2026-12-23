@@ -341,9 +341,8 @@ func TestRetryCreateInstance_RemoveFailureKeepsRecordedID(t *testing.T) {
 	assert.Equal(t, "container-2", storedOnly(ctx, t, testStore).ContainerID)
 }
 
-// An operator restart resets the attempt budget even when the old
-// container cannot be removed, so the record is not straight back to Stalled.
-func TestRestartInstance_RemoveFailureStillResetsAttempts(t *testing.T) {
+// Any other restart leaves the backoff of an instance without a container alone.
+func TestRestartInstance_OnlyAnOperatorResetsAttempts(t *testing.T) {
 	ctx, testStore, controller, _, r := setupStartFailing(t)
 	rec := storedOnly(ctx, t, testStore)
 	require.NoError(t, testStore.UpdateFunc(ctx, types.ResourceTypeInstance, "default", rec.ID, &rec, func() error {
@@ -352,13 +351,15 @@ func TestRestartInstance_RemoveFailureStillResetsAttempts(t *testing.T) {
 		rec.NextCreateAttemptAt = nil
 		return nil
 	}))
-	r.removeErr = assert.AnError
 
-	_ = controller.RestartInstance(ctx, &rec, RestartReasonManual)
+	require.NoError(t, controller.RestartInstance(ctx, &rec, RestartReasonHealthCheckFailure))
+	assert.Equal(t, types.InstanceStatusStalled, storedOnly(ctx, t, testStore).Status)
+	require.NoError(t, controller.RestartInstance(ctx, &rec, RestartReasonManual))
 	got := storedOnly(ctx, t, testStore)
-	assert.Equal(t, 1, got.CreateAttempts)
+	assert.Zero(t, got.CreateAttempts)
 	assert.Equal(t, types.InstanceStatusFailed, got.Status)
-	assert.Equal(t, "container-1", got.ContainerID)
+	assert.Equal(t, "container-1", got.ContainerID, "the retry has to remove it")
+	assert.Equal(t, 1, r.created)
 }
 
 // The running check must not leak a label-healed container's IP onto the
@@ -388,4 +389,50 @@ func TestRetryCreateInstance_ContainerStartingAfterCheckIsKept(t *testing.T) {
 	got := storedOnly(ctx, t, testStore)
 	assert.Equal(t, "container-1", got.ContainerID)
 	assert.Equal(t, "PreviousContainerRemoveFailed", got.FailureReason)
+}
+
+// The spec can change between a failed create and its retry. The container is
+// created from the new one, so the record must describe the new one too.
+func TestRetryCreateInstance_FollowsTheCurrentSpec(t *testing.T) {
+	ctx, testStore, controller, service, _ := setupStartFailing(t)
+
+	changed := *service
+	changed.Ports = []types.ServicePort{{Name: "http", Port: 80, TargetPort: 4000}}
+	changed.Expose = &types.ServiceExpose{Port: "http", Host: "new.example.com"}
+	changed.Labels = map[string]string{"version": "2"}
+	changed.Resources = types.Resources{Memory: types.ResourceLimit{Limit: "64Mi"}}
+	changed.SecurityContext = &types.SecurityContext{Privileged: true}
+
+	rec := storedOnly(ctx, t, testStore)
+	require.Error(t, controller.RetryCreateInstance(ctx, &changed, &rec))
+	got := storedOnly(ctx, t, testStore)
+	assert.Equal(t, changed.Ports, got.Metadata.Ports)
+	assert.Equal(t, changed.Expose, got.Metadata.Expose)
+	assert.Equal(t, changed.Labels, got.Labels)
+	assert.Equal(t, &changed.Resources, got.Resources)
+	assert.Equal(t, changed.SecurityContext, got.SecurityContext)
+
+	// What the spec no longer has goes away.
+	bare := *service
+	bare.Ports, bare.Expose, bare.Labels, bare.SecurityContext = nil, nil, nil, nil
+	bare.Resources = types.Resources{}
+	require.Error(t, controller.RetryCreateInstance(ctx, &bare, &got))
+	got = storedOnly(ctx, t, testStore)
+	assert.Empty(t, got.Metadata.Ports)
+	assert.Nil(t, got.Metadata.Expose)
+	assert.Empty(t, got.Labels)
+	assert.Equal(t, &bare.Resources, got.Resources)
+	assert.Nil(t, got.SecurityContext)
+}
+
+func TestRetryCreateInstance_RunningContainerKeepsItsPorts(t *testing.T) {
+	ctx, testStore, controller, service, r := setupStartFailing(t)
+	r.running["container-1"] = true
+	rec := storedOnly(ctx, t, testStore)
+	require.Empty(t, rec.Metadata.Ports)
+
+	changed := *service
+	changed.Ports = []types.ServicePort{{Name: "http", Port: 80, TargetPort: 4000}}
+	require.Error(t, controller.RetryCreateInstance(ctx, &changed, &rec))
+	assert.Empty(t, storedOnly(ctx, t, testStore).Metadata.Ports)
 }

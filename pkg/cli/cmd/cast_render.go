@@ -71,6 +71,11 @@ func (r *renderedRelease) lint() error {
 			}
 		}
 	}
+	if r.namespace != "" {
+		if err := utils.ValidateDNS1123Name(r.namespace); err != nil {
+			errs = append(errs, fmt.Sprintf("the release's namespace %q is invalid: %v", r.namespace, err))
+		}
+	}
 	for _, s := range r.payloads.services {
 		check("service", s.Namespace, s.Name)
 		// Services carry a richer schema; reuse the same Validate the server runs
@@ -186,6 +191,12 @@ func renderCastBytes(rc *resolvedCast, opts *castOptions) ([][]byte, error) {
 // renderRunesetRelease renders a runeset directory into a renderedRelease,
 // reusing the manifest/values/casts pipeline from cast_runeset.go.
 func renderRunesetRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease, error) {
+	return renderRunesetValues(rc, opts, nil)
+}
+
+// renderRunesetValues is renderRunesetRelease with the merged values already
+// known; nil merges them from the runeset and opts.
+func renderRunesetValues(rc *resolvedCast, opts *castOptions, values map[string]interface{}) (*renderedRelease, error) {
 	root := rc.runesetRoot
 	mf, err := types.ParseRunesetManifest(filepath.Join(root, "runeset.yaml"))
 	if err != nil {
@@ -199,15 +210,17 @@ func renderRunesetRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease
 	if !utils.IsDirectory(castsDir) {
 		return nil, fmt.Errorf("runeset %s missing required 'casts/' directory", root)
 	}
-	mergedValues, err := mergeRunesetValuesTemplated(mf, root, ctx.GetValues(), opts)
-	if err != nil {
-		return nil, err
+	if values == nil {
+		values, err = mergeRunesetValuesTemplated(mf, root, ctx.GetValues(), opts)
+		if err != nil {
+			return nil, err
+		}
 	}
 	castFiles, err := gatherRunesetCasts(castsDir)
 	if err != nil {
 		return nil, err
 	}
-	rendered, err := renderRunesetCasts(root, castFiles, mergedValues, ctx.GetValues())
+	rendered, err := renderRunesetCasts(root, castFiles, values, ctx.GetValues())
 	if err != nil {
 		return nil, err
 	}
@@ -215,14 +228,14 @@ func renderRunesetRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease
 	out := &renderedRelease{
 		namespace: ctx.Namespace,
 		manifest:  mf,
-		values:    mergedValues,
+		values:    values,
 		payloads:  newCastPayloads(),
 	}
 	names := make([]string, len(castFiles))
 	for i := range castFiles {
 		names[i] = filepath.Base(castFiles[i])
 	}
-	if err := collectRenderedCasts(out, rendered, names, ctx.Namespace); err != nil {
+	if err := collectRenderedCasts(out, rendered, names, opts.overrideNamespace); err != nil {
 		return nil, err
 	}
 	out.digest = digestRendered(rendered)
@@ -258,7 +271,7 @@ func renderInlineRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease,
 		rendered = append(rendered, b)
 		names = append(names, filepath.Base(fp))
 	}
-	if err := collectRenderedCasts(out, rendered, names, ns); err != nil {
+	if err := collectRenderedCasts(out, rendered, names, opts.overrideNamespace); err != nil {
 		return nil, err
 	}
 	out.digest = digestRendered(rendered)
@@ -268,17 +281,27 @@ func renderInlineRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease,
 // collectRenderedCasts parses each rendered castfile, lints it, and extracts the
 // concrete resources into the renderedRelease's desired-ref set and payloads.
 // Lint errors are aggregated and returned together (line-numbered, per file).
-func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []string, namespace string) error {
+// Resources that don't name a namespace go in the release's, or all do with override.
+func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []string, override bool) error {
 	var lintErrs []string
 	for i, b := range rendered {
 		name := names[i]
-		cf, err := types.ParseCastFileFromBytes(b, namespace)
+		cf, err := types.ParseCastFileFromBytes(b, out.namespace)
 		if err != nil {
 			return fmt.Errorf("failed to parse %s: %w", name, err)
+		}
+		if override {
+			cf.SetNamespace(out.namespace)
 		}
 		if errs := cf.Lint(); len(errs) > 0 {
 			for _, le := range errs {
 				lintErrs = append(lintErrs, fmt.Sprintf("%s: %s", name, le.Error()))
+			}
+			continue
+		}
+		if errs := unresolvedNamespaces(cf); len(errs) > 0 {
+			for _, e := range errs {
+				lintErrs = append(lintErrs, name+": "+e)
 			}
 			continue
 		}
