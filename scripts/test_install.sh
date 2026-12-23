@@ -139,12 +139,21 @@ check "the block is not empty" test -s "$work/install-server.sh.block"
 echo "--- install-server.sh with no flags leaves a running server"
 wipe; run install-server.sh
 check "exits zero" test "$rc" -eq 0
+cp "$out" "$work/first-install.out"
 check "wrote $runefile" test -s "$runefile"
 check "this build knows every key and value" lints "$runefile"
 check "role is worker" grep -q '^role = "worker"' "$runefile"
 check "root owns the binaries" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 check "runed can create service VIPs" has_net_admin
+check "says how to log in" grep -qF "rune admin bootstrap --api-server grpc://localhost:7863 --out-file ~/.rune/token" "$work/first-install.out"
+check "doesn't warn about the CLI config" not grep -qE "CLI config not found|No primary user" "$work/first-install.out"
+# The lines as printed, run by a user who isn't root, then a call that needs the token.
+id -u op >/dev/null 2>&1 || useradd -m op
+sed -n '/To log in, run this/{n;p;n;p;n;p;}' "$work/first-install.out" | sed 's/^  //' > ~op/login.sh; chown op ~op/login.sh
+check "prints three login lines" test "$(wc -l < ~op/login.sh)" -eq 3
+check "its login lines work" "${ns[@]}" su - op -c "sh -e login.sh && rune admin token list" > /dev/null
+check "the token is the user's alone" test "$(stat -c '%U %a' ~op/.rune/token)" = "op 600"
 
 echo "--- install-server.sh re-run keeps the runefile and restarts runed"
 echo '# operator edit' >> "$runefile"
@@ -159,6 +168,7 @@ check "runed can't start on root's files" not stays_up
 mkdir "$data/mounts/disk" "$work/disk"; mount --bind "$work/disk" "$data/mounts/disk" # as older versions did
 before=$(pid); change_owners; PATH=.:$PATH run install-server.sh
 check "exits zero" test "$rc" -eq 0
+check "doesn't repeat the login steps" not said "rune admin bootstrap"
 check "left a mounted disk to root" test "$(stat -c %U "$data/mounts/disk")" = root
 umount "$data/mounts/disk"; rmdir "$data/mounts/disk"
 check "root owns the binaries and backups" roots "$dest"/{rune,runed,.rune.bak,.runed.bak}
@@ -174,6 +184,25 @@ check "runefile untouched" grep -q '^# operator edit' "$runefile"
 check "runed restarted" test "$(pid)" != "$before"
 run install-server.sh --edge
 check "says which flags it ignored" said "only shape a new runefile: --edge."
+
+echo "--- install-server.sh says how to log in after a first try that failed, on runed's port"
+# The port is in the runefile the first try wrote; the retry doesn't name it.
+wipe; use=$silent run install-server.sh --grpc-port 7870
+check "the first try fails" test "$rc" -ne 0
+run install-server.sh
+check "the retry exits zero" test "$rc" -eq 0
+check "bootstrap goes to runed's port" said "rune admin bootstrap --api-server grpc://localhost:7870 --out-file ~/.rune/token"
+check "and the login" said "rune login local --server localhost:7870 --token-file ~/.rune/token"
+rm -rf ~op/.rune; sed -n '/To log in, run this/{n;p;n;p;n;p;}' "$out" | sed 's/^  //' > ~op/login.sh
+check "its login lines work for a user whose CLI asks for TLS elsewhere" "${ns[@]}" su - op -c \
+  "mkdir -p ~/.rune && printf 'current-context: far\ncontexts:\n  far:\n    server: grpcs://far.invalid:7863\n    tls: true\n' > ~/.rune/config.yaml && sh -e login.sh && rune admin token list" > /dev/null
+
+echo "--- install-server.sh sends a server with TLS to the docs instead"
+wipe; mkdir -p /etc/rune; printf 'data_dir = "/var/lib/rune"\n[server.tls]\nenabled = true\n' > "$runefile"
+run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "says it serves TLS" said "runed serves gRPC over TLS"
+check "prints no plaintext login steps" not said "rune admin bootstrap"
 
 echo "--- install-server.sh fails when runed cannot start"
 wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install-server.sh
