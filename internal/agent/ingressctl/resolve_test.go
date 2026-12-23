@@ -133,3 +133,51 @@ func TestResolve_IgnoresStaleNameKeyedCache(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "10.96.0.14:3000", target)
 }
+
+type fakeTargets struct {
+	target string
+	ok     bool
+	asked  []bool // checkPolicy of each call
+}
+
+func (f *fakeTargets) IngressTarget(serviceID string, port int, checkPolicy bool) (string, bool) {
+	f.asked = append(f.asked, checkPolicy)
+	return f.target, f.ok
+}
+
+// The dataplane chooses for each request, and applies the policy except on the
+// ingress's own ports.
+func TestResolve_AsksTheDataplane(t *testing.T) {
+	st := store.NewTestStore()
+	seedService(t, st, types.Service{
+		ID: "svc-1", Namespace: "prod", Name: "docs",
+		Ports:     []types.ServicePort{{Name: "http", Port: 3000}, {Name: "web", Port: 8080, TargetPort: 80}},
+		Discovery: &types.ServiceDiscovery{VIP: "10.96.0.14"},
+	})
+	cache := dataplane.NewCache()
+	cache.Set("svc-1", []types.Endpoint{{IP: "172.17.0.3", Healthy: true}})
+	for _, tc := range []struct {
+		name        string
+		port        int
+		ok          bool
+		checkPolicy bool
+		want        string
+	}{
+		{"its choice", 3000, true, true, "172.17.0.9:3000"},
+		{"its refusal", 3000, false, true, ""},
+		{"a targetPort the ingress owns", 8080, true, false, "172.17.0.9:3000"},
+		{"no listener on a port the ingress owns", 8080, false, false, "172.17.0.3:80"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targets := &fakeTargets{target: "172.17.0.9:3000", ok: tc.ok}
+			if !tc.ok {
+				targets.target = ""
+			}
+			c := New(Config{Store: st, Cache: cache, Targets: targets, ReservedHostPorts: []int{80, 443}})
+			target, ok := c.Resolve("prod", "docs", tc.port)
+			assert.Equal(t, tc.want, target)
+			assert.Equal(t, tc.want != "", ok)
+			assert.Equal(t, []bool{tc.checkPolicy}, targets.asked)
+		})
+	}
+}
