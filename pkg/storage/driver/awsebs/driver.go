@@ -435,6 +435,15 @@ func (d *ebsDriver) volumeTags(v *runetypes.Volume) map[string]string {
 	}
 }
 
+// DescribeDisk implements driver.DiskDescriber.
+func (d *ebsDriver) DescribeDisk(opctx driver.OpContext) string {
+	s := fmt.Sprintf("an EBS volume with the tags %s=%s and %s=%s", tagRuneVolumeID, opctx.Volume.ID, tagRuneNS, opctx.Volume.Namespace)
+	if az, err := resolveAZ(opctx, driver.ProvisionRequest{}); err == nil {
+		s += " in " + az
+	}
+	return s
+}
+
 func (d *ebsDriver) snapshotTags(v *runetypes.Volume, s *runetypes.Snapshot) map[string]string {
 	return map[string]string{
 		"Name":          ebsName(d.cfg.VolumeNamePrefix, s.Namespace, s.Name) + "-snap",

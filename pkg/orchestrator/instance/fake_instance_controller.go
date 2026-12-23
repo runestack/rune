@@ -394,6 +394,11 @@ func (c *FakeController) SetMountResolver(_ MountResolver) {}
 // SetEventLog is a no-op on the fake.
 func (c *FakeController) SetEventLog(_ events.EventLog) {}
 
+// MarkStoppedWhileDown finds nothing on the fake.
+func (c *FakeController) MarkStoppedWhileDown(context.Context, time.Time) ([]*types.Service, bool, error) {
+	return nil, true, nil
+}
+
 func (c *FakeController) CollectRunningInstances(ctx context.Context) (map[string]*RunningInstance, []types.RunnerType, error) {
 	instances := make(map[string]*RunningInstance)
 	for id, instance := range c.instances {

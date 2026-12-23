@@ -121,11 +121,13 @@ func (c *scalingController) Start(ctx context.Context) error {
 		c.watchScalingOperations()
 	}()
 
-	// Recover any in-progress scaling operations that might have been interrupted by a server restart
+	// Recover any in-progress scaling operations that might have been
+	// interrupted by a server restart, then delete old finished ones.
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
 		c.recoverInProgressOperations(c.ctx, interrupted)
+		c.pruneLoop(c.ctx)
 	}()
 
 	return nil
@@ -187,6 +189,11 @@ func (c *scalingController) watchScalingOperations() {
 
 // Process a scaling operation event
 func (c *scalingController) processScalingOperationEvent(ctx context.Context, event store.WatchEvent) {
+	// Only a new operation is acted on. A delete's record is no operation on
+	// Badger, which sends it as a map.
+	if event.Type != store.WatchEventCreated {
+		return
+	}
 	scalingOp, ok := event.Resource.(*types.ScalingOperation)
 	if !ok {
 		c.logger.Error("Failed to convert event resource to ScalingOperation",
@@ -195,7 +202,7 @@ func (c *scalingController) processScalingOperationEvent(ctx context.Context, ev
 	}
 
 	// For newly created operations, start the scaling process
-	if event.Type == store.WatchEventCreated && scalingOp.Status == types.ScalingOperationStatusInProgress {
+	if scalingOp.Status == types.ScalingOperationStatusInProgress {
 		c.logger.Info("Processing new scaling operation",
 			log.Str("service", scalingOp.ServiceName),
 			log.Str("operation_id", scalingOp.ID),
@@ -236,6 +243,9 @@ func (c *scalingController) startLocked(ctx context.Context, created *types.Scal
 		// scale read here is the one the first step must find.
 		var service types.Service
 		err := c.store.Get(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &service)
+		if err == nil {
+			err = c.recordStartScale(ctx, &op, service.Scale)
+		}
 		if err == nil {
 			err = c.startGradualScaling(ctx, &op, service.Scale)
 		}
@@ -413,6 +423,7 @@ func (c *scalingController) CreateScalingOperation(ctx context.Context, service 
 		ServiceName:  service.Name,
 		ServiceID:    service.ID,
 		CurrentScale: params.CurrentScale,
+		StartScale:   params.CurrentScale,
 		TargetScale:  params.TargetScale,
 		StepSize:     params.StepSize,
 		Interval:     params.IntervalSeconds,
@@ -663,12 +674,12 @@ func (c *scalingController) writeStep(ctx context.Context, op *types.ScalingOper
 		}
 		// Persist the restart-restore hint. Use the OPERATION's endpoints, not
 		// the intermediate step: a gradual 5→0 must remember 5 (what the user
-		// had), not the 1 of its final non-zero step; a gradual up/down to N>0
-		// remembers N.
+		// had), not the 1 of its final non-zero step, also when it resumes
+		// after a restart of runed; a gradual up/down to N>0 remembers N.
 		if op.TargetScale > 0 {
 			fresh.Metadata.LastNonZeroScale = op.TargetScale
-		} else if op.CurrentScale > 0 {
-			fresh.Metadata.LastNonZeroScale = op.CurrentScale
+		} else if from := startScale(op); from > 0 {
+			fresh.Metadata.LastNonZeroScale = from
 		}
 		fresh.Scale = next
 		// Each step is a new desired scale; bump Generation so the reconciler
@@ -677,6 +688,28 @@ func (c *scalingController) writeStep(ctx context.Context, op *types.ScalingOper
 		fresh.Metadata.UpdatedAt = time.Now()
 		return nil
 	}, store.WithOrchestrator())
+}
+
+// recordStartScale stores the scale a gradual operation's first step will
+// find. The request read the service before older requests were applied, so
+// what it saw may be out of date.
+func (c *scalingController) recordStartScale(ctx context.Context, op *types.ScalingOperation, scale int) error {
+	if op.StartScale == scale {
+		return nil
+	}
+	return c.store.UpdateFunc(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op, func() error {
+		op.StartScale = scale
+		return nil
+	})
+}
+
+// startScale is the scale op was asked for at. An operation stored before
+// that was recorded has only the scale its last step began from.
+func startScale(op *types.ScalingOperation) int {
+	if op.StartScale > 0 {
+		return op.StartScale
+	}
+	return op.CurrentScale
 }
 
 // completeOperation marks a scaling operation as completed

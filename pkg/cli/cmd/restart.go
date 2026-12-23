@@ -125,6 +125,16 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 		// "timed out" — the reason was in the service record the whole time.
 		// Best-effort: a failed lookup just means no narration this tick.
 		if svc, serr := serviceClient.GetService(namespace, serviceName); serr == nil && svc != nil {
+			next, changed, err := restartScale(svc, scale, namespace)
+			if err != nil {
+				renderer.finish(false, "stopped")
+				return err
+			}
+			if next != scale {
+				scale = next
+				renderer.setTarget(scale)
+				renderer.note(changed)
+			}
 			if svc.StatusReason == types.ServiceReasonUpdateStalled {
 				renderer.finish(false, "stalled")
 				msg := svc.StatusMessage
@@ -205,6 +215,20 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 
 		<-ticker.C
 	}
+}
+
+// restartScale is how many replacements the wait counts: the service's scale
+// now, which a request during the restart may have changed. A stop ends the
+// wait, as no replacement will come; changed says what a new scale is.
+func restartScale(svc *types.Service, waiting int, namespace string) (scale int, changed string, err error) {
+	switch svc.Scale {
+	case 0:
+		return 0, "", fmt.Errorf("restart of %s ended: the service was stopped while it restarted — "+
+			"run `rune restart %s -n %s` to start it", svc.Name, svc.Name, namespace)
+	case waiting:
+		return waiting, "", nil
+	}
+	return svc.Scale, fmt.Sprintf("%s was scaled to %d while it restarted; waiting for %d", svc.Name, svc.Scale, svc.Scale), nil
 }
 
 // restartProblems summarizes non-Running replacement instances for the

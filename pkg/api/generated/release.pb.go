@@ -1087,6 +1087,129 @@ func (x *PlanRequest) GetSpec() *ReleaseSpec {
 	return nil
 }
 
+type CancelReleaseRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Name      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Namespace string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	// Cancel only this revision. 0 is whichever is in progress.
+	Revision      int32 `protobuf:"varint,3,opt,name=revision,proto3" json:"revision,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelReleaseRequest) Reset() {
+	*x = CancelReleaseRequest{}
+	mi := &file_pkg_api_proto_release_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelReleaseRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelReleaseRequest) ProtoMessage() {}
+
+func (x *CancelReleaseRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_api_proto_release_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelReleaseRequest.ProtoReflect.Descriptor instead.
+func (*CancelReleaseRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *CancelReleaseRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CancelReleaseRequest) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+func (x *CancelReleaseRequest) GetRevision() int32 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+type CancelReleaseResponse struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Revision int32                  `protobuf:"varint,1,opt,name=revision,proto3" json:"revision,omitempty"`
+	// The cast was atomic, and all of its changes were undone.
+	RolledBack bool `protobuf:"varint,2,opt,name=rolled_back,json=rolledBack,proto3" json:"rolled_back,omitempty"`
+	// It had changed nothing yet, not even the release.
+	Unrecorded    bool `protobuf:"varint,3,opt,name=unrecorded,proto3" json:"unrecorded,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelReleaseResponse) Reset() {
+	*x = CancelReleaseResponse{}
+	mi := &file_pkg_api_proto_release_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelReleaseResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelReleaseResponse) ProtoMessage() {}
+
+func (x *CancelReleaseResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_api_proto_release_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelReleaseResponse.ProtoReflect.Descriptor instead.
+func (*CancelReleaseResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *CancelReleaseResponse) GetRevision() int32 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *CancelReleaseResponse) GetRolledBack() bool {
+	if x != nil {
+		return x.RolledBack
+	}
+	return false
+}
+
+func (x *CancelReleaseResponse) GetUnrecorded() bool {
+	if x != nil {
+		return x.Unrecorded
+	}
+	return false
+}
+
 type PlanResponse struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Plan   *Plan                  `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
@@ -1099,7 +1222,7 @@ type PlanResponse struct {
 
 func (x *PlanResponse) Reset() {
 	*x = PlanResponse{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[12]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1111,7 +1234,7 @@ func (x *PlanResponse) String() string {
 func (*PlanResponse) ProtoMessage() {}
 
 func (x *PlanResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[12]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1124,7 +1247,7 @@ func (x *PlanResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanResponse.ProtoReflect.Descriptor instead.
 func (*PlanResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{12}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *PlanResponse) GetPlan() *Plan {
@@ -1160,7 +1283,7 @@ type ListReleasesRequest struct {
 
 func (x *ListReleasesRequest) Reset() {
 	*x = ListReleasesRequest{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[13]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1172,7 +1295,7 @@ func (x *ListReleasesRequest) String() string {
 func (*ListReleasesRequest) ProtoMessage() {}
 
 func (x *ListReleasesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[13]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1185,7 +1308,7 @@ func (x *ListReleasesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReleasesRequest.ProtoReflect.Descriptor instead.
 func (*ListReleasesRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{13}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ListReleasesRequest) GetNamespace() string {
@@ -1212,7 +1335,7 @@ type ListReleasesResponse struct {
 
 func (x *ListReleasesResponse) Reset() {
 	*x = ListReleasesResponse{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[14]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1224,7 +1347,7 @@ func (x *ListReleasesResponse) String() string {
 func (*ListReleasesResponse) ProtoMessage() {}
 
 func (x *ListReleasesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[14]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1237,7 +1360,7 @@ func (x *ListReleasesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReleasesResponse.ProtoReflect.Descriptor instead.
 func (*ListReleasesResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{14}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ListReleasesResponse) GetReleases() []*Release {
@@ -1265,7 +1388,7 @@ type GetReleaseRequest struct {
 
 func (x *GetReleaseRequest) Reset() {
 	*x = GetReleaseRequest{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[15]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1277,7 +1400,7 @@ func (x *GetReleaseRequest) String() string {
 func (*GetReleaseRequest) ProtoMessage() {}
 
 func (x *GetReleaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[15]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1290,7 +1413,7 @@ func (x *GetReleaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetReleaseRequest.ProtoReflect.Descriptor instead.
 func (*GetReleaseRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{15}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *GetReleaseRequest) GetName() string {
@@ -1330,7 +1453,7 @@ type ReleaseResponse struct {
 
 func (x *ReleaseResponse) Reset() {
 	*x = ReleaseResponse{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[16]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1342,7 +1465,7 @@ func (x *ReleaseResponse) String() string {
 func (*ReleaseResponse) ProtoMessage() {}
 
 func (x *ReleaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[16]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1355,7 +1478,7 @@ func (x *ReleaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{16}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ReleaseResponse) GetRelease() *Release {
@@ -1396,7 +1519,7 @@ type HistoryRequest struct {
 
 func (x *HistoryRequest) Reset() {
 	*x = HistoryRequest{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[17]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1408,7 +1531,7 @@ func (x *HistoryRequest) String() string {
 func (*HistoryRequest) ProtoMessage() {}
 
 func (x *HistoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[17]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1421,7 +1544,7 @@ func (x *HistoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryRequest.ProtoReflect.Descriptor instead.
 func (*HistoryRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{17}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *HistoryRequest) GetName() string {
@@ -1449,7 +1572,7 @@ type HistoryResponse struct {
 
 func (x *HistoryResponse) Reset() {
 	*x = HistoryResponse{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[18]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1461,7 +1584,7 @@ func (x *HistoryResponse) String() string {
 func (*HistoryResponse) ProtoMessage() {}
 
 func (x *HistoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[18]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1474,7 +1597,7 @@ func (x *HistoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryResponse.ProtoReflect.Descriptor instead.
 func (*HistoryResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{18}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *HistoryResponse) GetRevisions() []*Release {
@@ -1508,7 +1631,7 @@ type DeleteReleaseRequest struct {
 
 func (x *DeleteReleaseRequest) Reset() {
 	*x = DeleteReleaseRequest{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[19]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1520,7 +1643,7 @@ func (x *DeleteReleaseRequest) String() string {
 func (*DeleteReleaseRequest) ProtoMessage() {}
 
 func (x *DeleteReleaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[19]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1533,7 +1656,7 @@ func (x *DeleteReleaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteReleaseRequest.ProtoReflect.Descriptor instead.
 func (*DeleteReleaseRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{19}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *DeleteReleaseRequest) GetName() string {
@@ -1579,7 +1702,7 @@ type DeleteReleaseResponse struct {
 
 func (x *DeleteReleaseResponse) Reset() {
 	*x = DeleteReleaseResponse{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[20]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1591,7 +1714,7 @@ func (x *DeleteReleaseResponse) String() string {
 func (*DeleteReleaseResponse) ProtoMessage() {}
 
 func (x *DeleteReleaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[20]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1604,7 +1727,7 @@ func (x *DeleteReleaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteReleaseResponse.ProtoReflect.Descriptor instead.
 func (*DeleteReleaseResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{20}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DeleteReleaseResponse) GetCode() int32 {
@@ -1647,7 +1770,7 @@ type KeptVolume struct {
 
 func (x *KeptVolume) Reset() {
 	*x = KeptVolume{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[21]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1659,7 +1782,7 @@ func (x *KeptVolume) String() string {
 func (*KeptVolume) ProtoMessage() {}
 
 func (x *KeptVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[21]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1672,7 +1795,7 @@ func (x *KeptVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KeptVolume.ProtoReflect.Descriptor instead.
 func (*KeptVolume) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{21}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *KeptVolume) GetNamespace() string {
@@ -1718,7 +1841,7 @@ type RevealReleaseValuesRequest struct {
 
 func (x *RevealReleaseValuesRequest) Reset() {
 	*x = RevealReleaseValuesRequest{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[22]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1730,7 +1853,7 @@ func (x *RevealReleaseValuesRequest) String() string {
 func (*RevealReleaseValuesRequest) ProtoMessage() {}
 
 func (x *RevealReleaseValuesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[22]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1743,7 +1866,7 @@ func (x *RevealReleaseValuesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevealReleaseValuesRequest.ProtoReflect.Descriptor instead.
 func (*RevealReleaseValuesRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{22}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *RevealReleaseValuesRequest) GetName() string {
@@ -1779,7 +1902,7 @@ type RevealReleaseValuesResponse struct {
 
 func (x *RevealReleaseValuesResponse) Reset() {
 	*x = RevealReleaseValuesResponse{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[23]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1791,7 +1914,7 @@ func (x *RevealReleaseValuesResponse) String() string {
 func (*RevealReleaseValuesResponse) ProtoMessage() {}
 
 func (x *RevealReleaseValuesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[23]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1804,7 +1927,7 @@ func (x *RevealReleaseValuesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevealReleaseValuesResponse.ProtoReflect.Descriptor instead.
 func (*RevealReleaseValuesResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{23}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *RevealReleaseValuesResponse) GetValuesJson() string {
@@ -1834,7 +1957,7 @@ type RollbackReleaseRequest struct {
 
 func (x *RollbackReleaseRequest) Reset() {
 	*x = RollbackReleaseRequest{}
-	mi := &file_pkg_api_proto_release_proto_msgTypes[24]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1846,7 +1969,7 @@ func (x *RollbackReleaseRequest) String() string {
 func (*RollbackReleaseRequest) ProtoMessage() {}
 
 func (x *RollbackReleaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_proto_release_proto_msgTypes[24]
+	mi := &file_pkg_api_proto_release_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1859,7 +1982,7 @@ func (x *RollbackReleaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RollbackReleaseRequest.ProtoReflect.Descriptor instead.
 func (*RollbackReleaseRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{24}
+	return file_pkg_api_proto_release_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *RollbackReleaseRequest) GetName() string {
@@ -1994,7 +2117,18 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x04plan\x18\x02 \x01(\v2\x0e.rune.api.PlanR\x04plan\x12(\n" +
 	"\x06status\x18\x03 \x01(\v2\x10.rune.api.StatusR\x06status\"8\n" +
 	"\vPlanRequest\x12)\n" +
-	"\x04spec\x18\x01 \x01(\v2\x15.rune.api.ReleaseSpecR\x04spec\"{\n" +
+	"\x04spec\x18\x01 \x01(\v2\x15.rune.api.ReleaseSpecR\x04spec\"d\n" +
+	"\x14CancelReleaseRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
+	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1a\n" +
+	"\brevision\x18\x03 \x01(\x05R\brevision\"t\n" +
+	"\x15CancelReleaseResponse\x12\x1a\n" +
+	"\brevision\x18\x01 \x01(\x05R\brevision\x12\x1f\n" +
+	"\vrolled_back\x18\x02 \x01(\bR\n" +
+	"rolledBack\x12\x1e\n" +
+	"\n" +
+	"unrecorded\x18\x03 \x01(\bR\n" +
+	"unrecorded\"{\n" +
 	"\fPlanResponse\x12\"\n" +
 	"\x04plan\x18\x01 \x01(\v2\x0e.rune.api.PlanR\x04plan\x12(\n" +
 	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x12\x1d\n" +
@@ -2055,7 +2189,7 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\rACTION_UPDATE\x10\x02\x12\x10\n" +
 	"\fACTION_PRUNE\x10\x03\x12\x10\n" +
 	"\fACTION_ADOPT\x10\x04\x12\x14\n" +
-	"\x10ACTION_REFERENCE\x10\x052\xd2\x04\n" +
+	"\x10ACTION_REFERENCE\x10\x052\xa4\x05\n" +
 	"\x0eReleaseService\x125\n" +
 	"\x04Cast\x12\x15.rune.api.CastRequest\x1a\x16.rune.api.CastResponse\x125\n" +
 	"\x04Plan\x12\x15.rune.api.PlanRequest\x1a\x16.rune.api.PlanResponse\x12M\n" +
@@ -2064,7 +2198,8 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"GetRelease\x12\x1b.rune.api.GetReleaseRequest\x1a\x19.rune.api.ReleaseResponse\x12>\n" +
 	"\aHistory\x12\x18.rune.api.HistoryRequest\x1a\x19.rune.api.HistoryResponse\x12P\n" +
 	"\rDeleteRelease\x12\x1e.rune.api.DeleteReleaseRequest\x1a\x1f.rune.api.DeleteReleaseResponse\x12G\n" +
-	"\bRollback\x12 .rune.api.RollbackReleaseRequest\x1a\x19.rune.api.ReleaseResponse\x12b\n" +
+	"\bRollback\x12 .rune.api.RollbackReleaseRequest\x1a\x19.rune.api.ReleaseResponse\x12P\n" +
+	"\rCancelRelease\x12\x1e.rune.api.CancelReleaseRequest\x1a\x1f.rune.api.CancelReleaseResponse\x12b\n" +
 	"\x13RevealReleaseValues\x12$.rune.api.RevealReleaseValuesRequest\x1a%.rune.api.RevealReleaseValuesResponseB-Z+github.com/runestack/rune/pkg/api/generatedb\x06proto3"
 
 var (
@@ -2080,7 +2215,7 @@ func file_pkg_api_proto_release_proto_rawDescGZIP() []byte {
 }
 
 var file_pkg_api_proto_release_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_pkg_api_proto_release_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_pkg_api_proto_release_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_pkg_api_proto_release_proto_goTypes = []any{
 	(Action)(0),                         // 0: rune.api.Action
 	(*OwnerRef)(nil),                    // 1: rune.api.OwnerRef
@@ -2095,25 +2230,27 @@ var file_pkg_api_proto_release_proto_goTypes = []any{
 	(*CastRequest)(nil),                 // 10: rune.api.CastRequest
 	(*CastResponse)(nil),                // 11: rune.api.CastResponse
 	(*PlanRequest)(nil),                 // 12: rune.api.PlanRequest
-	(*PlanResponse)(nil),                // 13: rune.api.PlanResponse
-	(*ListReleasesRequest)(nil),         // 14: rune.api.ListReleasesRequest
-	(*ListReleasesResponse)(nil),        // 15: rune.api.ListReleasesResponse
-	(*GetReleaseRequest)(nil),           // 16: rune.api.GetReleaseRequest
-	(*ReleaseResponse)(nil),             // 17: rune.api.ReleaseResponse
-	(*HistoryRequest)(nil),              // 18: rune.api.HistoryRequest
-	(*HistoryResponse)(nil),             // 19: rune.api.HistoryResponse
-	(*DeleteReleaseRequest)(nil),        // 20: rune.api.DeleteReleaseRequest
-	(*DeleteReleaseResponse)(nil),       // 21: rune.api.DeleteReleaseResponse
-	(*KeptVolume)(nil),                  // 22: rune.api.KeptVolume
-	(*RevealReleaseValuesRequest)(nil),  // 23: rune.api.RevealReleaseValuesRequest
-	(*RevealReleaseValuesResponse)(nil), // 24: rune.api.RevealReleaseValuesResponse
-	(*RollbackReleaseRequest)(nil),      // 25: rune.api.RollbackReleaseRequest
-	nil,                                 // 26: rune.api.RenderedPayloads.ServicesEntry
-	nil,                                 // 27: rune.api.RenderedPayloads.SecretsEntry
-	nil,                                 // 28: rune.api.RenderedPayloads.ConfigmapsEntry
-	nil,                                 // 29: rune.api.RenderedPayloads.VolumesEntry
-	nil,                                 // 30: rune.api.ServiceMounts.TemplatesEntry
-	(*Status)(nil),                      // 31: rune.api.Status
+	(*CancelReleaseRequest)(nil),        // 13: rune.api.CancelReleaseRequest
+	(*CancelReleaseResponse)(nil),       // 14: rune.api.CancelReleaseResponse
+	(*PlanResponse)(nil),                // 15: rune.api.PlanResponse
+	(*ListReleasesRequest)(nil),         // 16: rune.api.ListReleasesRequest
+	(*ListReleasesResponse)(nil),        // 17: rune.api.ListReleasesResponse
+	(*GetReleaseRequest)(nil),           // 18: rune.api.GetReleaseRequest
+	(*ReleaseResponse)(nil),             // 19: rune.api.ReleaseResponse
+	(*HistoryRequest)(nil),              // 20: rune.api.HistoryRequest
+	(*HistoryResponse)(nil),             // 21: rune.api.HistoryResponse
+	(*DeleteReleaseRequest)(nil),        // 22: rune.api.DeleteReleaseRequest
+	(*DeleteReleaseResponse)(nil),       // 23: rune.api.DeleteReleaseResponse
+	(*KeptVolume)(nil),                  // 24: rune.api.KeptVolume
+	(*RevealReleaseValuesRequest)(nil),  // 25: rune.api.RevealReleaseValuesRequest
+	(*RevealReleaseValuesResponse)(nil), // 26: rune.api.RevealReleaseValuesResponse
+	(*RollbackReleaseRequest)(nil),      // 27: rune.api.RollbackReleaseRequest
+	nil,                                 // 28: rune.api.RenderedPayloads.ServicesEntry
+	nil,                                 // 29: rune.api.RenderedPayloads.SecretsEntry
+	nil,                                 // 30: rune.api.RenderedPayloads.ConfigmapsEntry
+	nil,                                 // 31: rune.api.RenderedPayloads.VolumesEntry
+	nil,                                 // 32: rune.api.ServiceMounts.TemplatesEntry
+	(*Status)(nil),                      // 33: rune.api.Status
 }
 var file_pkg_api_proto_release_proto_depIdxs = []int32{
 	2,  // 0: rune.api.Release.source:type_name -> rune.api.ReleaseSource
@@ -2121,10 +2258,10 @@ var file_pkg_api_proto_release_proto_depIdxs = []int32{
 	1,  // 2: rune.api.Release.owns:type_name -> rune.api.OwnerRef
 	1,  // 3: rune.api.Release.references:type_name -> rune.api.OwnerRef
 	1,  // 4: rune.api.Release.pending_prune:type_name -> rune.api.OwnerRef
-	26, // 5: rune.api.RenderedPayloads.services:type_name -> rune.api.RenderedPayloads.ServicesEntry
-	27, // 6: rune.api.RenderedPayloads.secrets:type_name -> rune.api.RenderedPayloads.SecretsEntry
-	28, // 7: rune.api.RenderedPayloads.configmaps:type_name -> rune.api.RenderedPayloads.ConfigmapsEntry
-	29, // 8: rune.api.RenderedPayloads.volumes:type_name -> rune.api.RenderedPayloads.VolumesEntry
+	28, // 5: rune.api.RenderedPayloads.services:type_name -> rune.api.RenderedPayloads.ServicesEntry
+	29, // 6: rune.api.RenderedPayloads.secrets:type_name -> rune.api.RenderedPayloads.SecretsEntry
+	30, // 7: rune.api.RenderedPayloads.configmaps:type_name -> rune.api.RenderedPayloads.ConfigmapsEntry
+	31, // 8: rune.api.RenderedPayloads.volumes:type_name -> rune.api.RenderedPayloads.VolumesEntry
 	2,  // 9: rune.api.ReleaseSpec.source:type_name -> rune.api.ReleaseSource
 	3,  // 10: rune.api.ReleaseSpec.manifest:type_name -> rune.api.RunesetManifest
 	1,  // 11: rune.api.ReleaseSpec.resources:type_name -> rune.api.OwnerRef
@@ -2134,7 +2271,7 @@ var file_pkg_api_proto_release_proto_depIdxs = []int32{
 	1,  // 15: rune.api.ServiceMounts.service:type_name -> rune.api.OwnerRef
 	1,  // 16: rune.api.ServiceMounts.volumes:type_name -> rune.api.OwnerRef
 	1,  // 17: rune.api.ServiceMounts.made:type_name -> rune.api.OwnerRef
-	30, // 18: rune.api.ServiceMounts.templates:type_name -> rune.api.ServiceMounts.TemplatesEntry
+	32, // 18: rune.api.ServiceMounts.templates:type_name -> rune.api.ServiceMounts.TemplatesEntry
 	1,  // 19: rune.api.PlannedChange.ref:type_name -> rune.api.OwnerRef
 	0,  // 20: rune.api.PlannedChange.action:type_name -> rune.api.Action
 	1,  // 21: rune.api.PlannedChange.ends_keep:type_name -> rune.api.OwnerRef
@@ -2142,37 +2279,39 @@ var file_pkg_api_proto_release_proto_depIdxs = []int32{
 	6,  // 23: rune.api.CastRequest.spec:type_name -> rune.api.ReleaseSpec
 	4,  // 24: rune.api.CastResponse.release:type_name -> rune.api.Release
 	9,  // 25: rune.api.CastResponse.plan:type_name -> rune.api.Plan
-	31, // 26: rune.api.CastResponse.status:type_name -> rune.api.Status
+	33, // 26: rune.api.CastResponse.status:type_name -> rune.api.Status
 	6,  // 27: rune.api.PlanRequest.spec:type_name -> rune.api.ReleaseSpec
 	9,  // 28: rune.api.PlanResponse.plan:type_name -> rune.api.Plan
-	31, // 29: rune.api.PlanResponse.status:type_name -> rune.api.Status
+	33, // 29: rune.api.PlanResponse.status:type_name -> rune.api.Status
 	4,  // 30: rune.api.ListReleasesResponse.releases:type_name -> rune.api.Release
-	31, // 31: rune.api.ListReleasesResponse.status:type_name -> rune.api.Status
+	33, // 31: rune.api.ListReleasesResponse.status:type_name -> rune.api.Status
 	4,  // 32: rune.api.ReleaseResponse.release:type_name -> rune.api.Release
-	31, // 33: rune.api.ReleaseResponse.status:type_name -> rune.api.Status
+	33, // 33: rune.api.ReleaseResponse.status:type_name -> rune.api.Status
 	1,  // 34: rune.api.ReleaseResponse.strays:type_name -> rune.api.OwnerRef
 	4,  // 35: rune.api.HistoryResponse.revisions:type_name -> rune.api.Release
-	31, // 36: rune.api.HistoryResponse.status:type_name -> rune.api.Status
-	22, // 37: rune.api.DeleteReleaseResponse.kept_volumes:type_name -> rune.api.KeptVolume
-	31, // 38: rune.api.RevealReleaseValuesResponse.status:type_name -> rune.api.Status
+	33, // 36: rune.api.HistoryResponse.status:type_name -> rune.api.Status
+	24, // 37: rune.api.DeleteReleaseResponse.kept_volumes:type_name -> rune.api.KeptVolume
+	33, // 38: rune.api.RevealReleaseValuesResponse.status:type_name -> rune.api.Status
 	10, // 39: rune.api.ReleaseService.Cast:input_type -> rune.api.CastRequest
 	12, // 40: rune.api.ReleaseService.Plan:input_type -> rune.api.PlanRequest
-	14, // 41: rune.api.ReleaseService.ListReleases:input_type -> rune.api.ListReleasesRequest
-	16, // 42: rune.api.ReleaseService.GetRelease:input_type -> rune.api.GetReleaseRequest
-	18, // 43: rune.api.ReleaseService.History:input_type -> rune.api.HistoryRequest
-	20, // 44: rune.api.ReleaseService.DeleteRelease:input_type -> rune.api.DeleteReleaseRequest
-	25, // 45: rune.api.ReleaseService.Rollback:input_type -> rune.api.RollbackReleaseRequest
-	23, // 46: rune.api.ReleaseService.RevealReleaseValues:input_type -> rune.api.RevealReleaseValuesRequest
-	11, // 47: rune.api.ReleaseService.Cast:output_type -> rune.api.CastResponse
-	13, // 48: rune.api.ReleaseService.Plan:output_type -> rune.api.PlanResponse
-	15, // 49: rune.api.ReleaseService.ListReleases:output_type -> rune.api.ListReleasesResponse
-	17, // 50: rune.api.ReleaseService.GetRelease:output_type -> rune.api.ReleaseResponse
-	19, // 51: rune.api.ReleaseService.History:output_type -> rune.api.HistoryResponse
-	21, // 52: rune.api.ReleaseService.DeleteRelease:output_type -> rune.api.DeleteReleaseResponse
-	17, // 53: rune.api.ReleaseService.Rollback:output_type -> rune.api.ReleaseResponse
-	24, // 54: rune.api.ReleaseService.RevealReleaseValues:output_type -> rune.api.RevealReleaseValuesResponse
-	47, // [47:55] is the sub-list for method output_type
-	39, // [39:47] is the sub-list for method input_type
+	16, // 41: rune.api.ReleaseService.ListReleases:input_type -> rune.api.ListReleasesRequest
+	18, // 42: rune.api.ReleaseService.GetRelease:input_type -> rune.api.GetReleaseRequest
+	20, // 43: rune.api.ReleaseService.History:input_type -> rune.api.HistoryRequest
+	22, // 44: rune.api.ReleaseService.DeleteRelease:input_type -> rune.api.DeleteReleaseRequest
+	27, // 45: rune.api.ReleaseService.Rollback:input_type -> rune.api.RollbackReleaseRequest
+	13, // 46: rune.api.ReleaseService.CancelRelease:input_type -> rune.api.CancelReleaseRequest
+	25, // 47: rune.api.ReleaseService.RevealReleaseValues:input_type -> rune.api.RevealReleaseValuesRequest
+	11, // 48: rune.api.ReleaseService.Cast:output_type -> rune.api.CastResponse
+	15, // 49: rune.api.ReleaseService.Plan:output_type -> rune.api.PlanResponse
+	17, // 50: rune.api.ReleaseService.ListReleases:output_type -> rune.api.ListReleasesResponse
+	19, // 51: rune.api.ReleaseService.GetRelease:output_type -> rune.api.ReleaseResponse
+	21, // 52: rune.api.ReleaseService.History:output_type -> rune.api.HistoryResponse
+	23, // 53: rune.api.ReleaseService.DeleteRelease:output_type -> rune.api.DeleteReleaseResponse
+	19, // 54: rune.api.ReleaseService.Rollback:output_type -> rune.api.ReleaseResponse
+	14, // 55: rune.api.ReleaseService.CancelRelease:output_type -> rune.api.CancelReleaseResponse
+	26, // 56: rune.api.ReleaseService.RevealReleaseValues:output_type -> rune.api.RevealReleaseValuesResponse
+	48, // [48:57] is the sub-list for method output_type
+	39, // [39:48] is the sub-list for method input_type
 	39, // [39:39] is the sub-list for extension type_name
 	39, // [39:39] is the sub-list for extension extendee
 	0,  // [0:39] is the sub-list for field type_name
@@ -2190,7 +2329,7 @@ func file_pkg_api_proto_release_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_api_proto_release_proto_rawDesc), len(file_pkg_api_proto_release_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   30,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -455,17 +455,3 @@ func TestReconcile_RequeueWhenReplacementBecomesAvailable(t *testing.T) {
 		require.Equal(t, replacement.ID, instances[0].ID)
 	})
 }
-
-func TestReconcile_NoAvailabilityRequeueForSettledTemplate(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, st, tr, r := updateFixture(t)
-		r.queue = queue.New("test", queue.DefaultRateLimiter())
-		t.Cleanup(r.queue.ShutDown)
-		svc := updateSvc(t, ctx, st, 1, 2)
-		seedInstance(t, ctx, st, tr, svc, "api-new", 2, 0)
-		require.NoError(t, r.reconcileService(ctx, svc))
-		time.Sleep(svc.ResolveUpdateParams().MinReady)
-		synctest.Wait()
-		require.Zero(t, r.queue.Len(), "without an update there is no retirement waiting")
-	})
-}

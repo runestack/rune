@@ -84,5 +84,7 @@ func TestCast_RecordsItsResultOnceThereIsSpaceAgain(t *testing.T) {
 			rel, err := c.releases.GetByName(ctx, "default", "app")
 			return err == nil && rel.Status != types.ReleaseStatusPending
 		}, 10*time.Second, 20*time.Millisecond, "detach=%v", detach)
+		// The store closes with the test, and the cast still uses it.
+		require.Eventually(t, func() bool { return c.locks.current("default", "app") == nil }, 10*time.Second, 20*time.Millisecond)
 	}
 }

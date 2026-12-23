@@ -173,6 +173,21 @@ message PlanRequest {
   ReleaseSpec spec = 1;
 }
 
+message CancelReleaseRequest {
+  string name = 1;
+  string namespace = 2;
+  // Cancel only this revision. 0 is whichever is in progress.
+  int32 revision = 3;
+}
+
+message CancelReleaseResponse {
+  int32 revision = 1;
+  // The cast was atomic, and all of its changes were undone.
+  bool rolled_back = 2;
+  // It had changed nothing yet, not even the release.
+  bool unrecorded = 3;
+}
+
 message PlanResponse {
   Plan plan = 1;
   Status status = 2;
@@ -292,6 +307,9 @@ service ReleaseService {
   // Unimplemented: it requires re-rendering historical source, which lands
   // with the cast PR.
   rpc Rollback(RollbackReleaseRequest) returns (ReleaseResponse);
+  // CancelRelease stops the cast of a release that is in progress, and returns
+  // once it has recorded itself failed, and rolled back if it was atomic.
+  rpc CancelRelease(CancelReleaseRequest) returns (CancelReleaseResponse);
 
   // RevealReleaseValues returns a revision's merged value set. Gated on
   // releases:reveal, which no builtin policy below admin grants — values can

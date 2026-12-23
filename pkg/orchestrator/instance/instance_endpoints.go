@@ -210,6 +210,12 @@ func (c *Controller) republishService(ctx context.Context, service *types.Servic
 	// would still append a no-op mutation to the OrderedLog per service
 	// per tick. The signature is recorded only after a successful
 	// publish so a failed publish is retried on the next tick.
+	if ctx.Err() != nil { // some endpoints may be missing from the set
+		c.logger.Warn("republishService: ran out of time",
+			log.Str("service", service.Name),
+			log.Err(ctx.Err()))
+		return
+	}
 	sig := endpointsSignature(eps)
 	c.publishedMu.Lock()
 	prev, seen := c.lastPublished[service.ID]
@@ -290,9 +296,16 @@ func (c *Controller) republishLocalInstances(ctx context.Context) {
 	case <-ctx.Done():
 		return
 	}
-	running, _, err := c.CollectRunningInstances(ctx)
+	running, unknown, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		c.logger.Warn("republishLocalInstances: collectRunning failed", log.Err(err))
+		return
+	}
+	// Without a runner's containers the table would replace the one
+	// published, and drop every identity it holds.
+	if len(unknown) > 0 {
+		c.logger.Warn("Not republishing local instances: a runner could not list its containers",
+			log.Any("runners", unknown))
 		return
 	}
 	table := make(map[string]types.InstanceIdentity, len(running))
@@ -309,6 +322,10 @@ func (c *Controller) republishLocalInstances(ctx context.Context) {
 			Service:    ri.Instance.ServiceName,
 			Namespace:  ri.Instance.Namespace,
 		}
+	}
+	if ctx.Err() != nil { // some addresses may be missing from the table
+		c.logger.Warn("Not republishing local instances: ran out of time", log.Err(ctx.Err()))
+		return
 	}
 	if err := publisher.PublishLocalInstances(ctx, nodeID, table); err != nil {
 		c.logger.Warn("republishLocalInstances: publish failed", log.Err(err))
