@@ -273,8 +273,7 @@ func (s *ServiceService) ListServices(ctx context.Context, req *generated.ListSe
 
 	s.logger.Debug("Found services", log.Int("count", len(services)))
 
-	// Convert to protobuf messages and apply filtering
-	protoServices := make([]*generated.Service, 0, len(services))
+	kept := make([]*types.Service, 0, len(services))
 	for _, service := range services {
 		// Apply selector filtering (both labels and fields)
 		if !matchSelectors(service, req.LabelSelector, req.FieldSelector) {
@@ -297,16 +296,14 @@ func (s *ServiceService) ListServices(ctx context.Context, req *generated.ListSe
 					service.Instances = append(service.Instances, *inst)
 				}
 			}
-			enrichEmbeddedUsage(ctx, s.runnerManager, service.Instances, s.logger)
 		}
+		kept = append(kept, service)
+	}
+	enrichServicesUsage(ctx, s.runnerManager, kept, s.logger)
 
-		protoService := s.toProto(service)
-		if err != nil {
-			s.logger.Error("Failed to convert service to proto", log.Err(err))
-			continue
-		}
-
-		protoServices = append(protoServices, protoService)
+	protoServices := make([]*generated.Service, 0, len(kept))
+	for _, service := range kept {
+		protoServices = append(protoServices, s.toProto(service))
 	}
 
 	s.logger.Debug("Found proto services", log.Int("count", len(protoServices)))
