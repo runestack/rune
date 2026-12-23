@@ -215,10 +215,16 @@ func (v *Volume) KeptText() string {
 	return v.Size + ", kept " + v.Kept.Why()
 }
 
-// Keep marks v as kept on purpose, and reports whether it wasn't already.
+// Keep marks v as kept on purpose, also one that Rune has marked by itself, and
+// reports whether it wasn't already.
 func (v *Volume) Keep(at time.Time) bool {
 	if v.Kept != nil {
-		return false
+		changed := v.Kept.Leftover
+		v.Kept.Leftover = false
+		if changed {
+			v.UpdatedAt = at
+		}
+		return changed
 	}
 	v.Kept = &VolumeKept{Since: at, ReclaimPolicy: v.ReclaimPolicy}
 	v.ReclaimPolicy = ReclaimPolicyRetain

@@ -131,6 +131,7 @@ func TestVolumeService_ShowsAndCarriesTheMark(t *testing.T) {
 	list, err := svc.ListVolumes(ctx, &generated.ListVolumesRequest{Namespace: "ns"})
 	require.NoError(t, err)
 	require.Equal(t, want.String(), list.Volumes[0].Kept.String())
+	require.True(t, volumeToProto(&types.Volume{Kept: &types.VolumeKept{Leftover: true}}).Kept.Leftover)
 
 	// What was read can be written back, and no write ends the mark.
 	got.Volume.Size = "2Gi"
