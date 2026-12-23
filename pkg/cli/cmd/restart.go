@@ -180,7 +180,7 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 				// it holds the slot and the reconciler will not retry it, so
 				// the replacement never gets created. It carries the OLD
 				// generation, so the fresh-instance check above never sees it
-				// and the wait used to print "0/N replaced and ready" until
+				// and the wait would print "0/N replaced and ready" until
 				// the timeout expired. Surface it and give up promptly. (A
 				// stale Failed instance is genuinely mid-retry — leave it.)
 				if inst.Status == types.InstanceStatusStalled {
@@ -191,13 +191,16 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 
 		if len(stuck) > 0 {
 			renderer.finish(false, "stalled")
-			return fmt.Errorf("restart cannot proceed: %s never got a container and remain stalled, "+
-				"so the replacement cannot be created. Either the instance exhausted its create "+
-				"attempts again (check `rune describe service %s -n %s` for the reason — an unpullable "+
-				"image or rejected registry credential is the usual cause), or this server predates "+
-				"the restart re-arm fix, in which case `rune scale %s 0 -n %s && rune scale %s 1 -n %s` "+
-				"clears the slot",
-				strings.Join(stuck, ", "), serviceName, namespace, serviceName, namespace, serviceName, namespace)
+			// The restart re-arms stalled instances, but not one whose last
+			// create attempt was still running when it looked, nor one
+			// whose re-arm failed to save; restarting again re-arms both.
+			// A server old enough to lack the re-arm sends Stalled as
+			// Pending, so it never gets here.
+			return fmt.Errorf("restart cannot proceed: %s used up its create attempts and is stalled, "+
+				"so its replacement cannot be created. Check `rune describe service %s -n %s` for the reason "+
+				"(an unpullable image or a rejected registry credential is the usual cause), fix it, and run "+
+				"`rune restart %s -n %s` again",
+				strings.Join(stuck, ", "), serviceName, namespace, serviceName, namespace)
 		}
 
 		// "pending" is everything still standing between us and a converged

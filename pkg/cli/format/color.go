@@ -165,7 +165,7 @@ func PTermStatusLabel(status string) string {
 	// volume whose claim went away and is awaiting reclaim — in flight, not
 	// an error.
 	case "pending", "waiting", "starting", "initializing", "updating", "deploying",
-		"provisioning", "released", "stopping", "deleting":
+		"provisioning", "released", "stopping", "terminating", "deleting":
 		return pterm.NewStyle(pterm.FgYellow, pterm.Bold).Sprint(status)
 	// "stalled" means progress stopped and an operator must intervene, so it
 	// reads like a failure rather than a healthy state.
