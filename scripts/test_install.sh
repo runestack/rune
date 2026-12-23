@@ -561,7 +561,9 @@ echo "--- a power cut at any moment leaves complete binaries"
 mkdir "$work/sync"; unit=/etc/systemd/system/runed.service
 cat > "$work/sync/sync" <<EOF
 #!/bin/sh
-[ "\$1" != -f ] || [ ! -e "$work/sync/old-coreutils" ] || exit 1
+want="-f $dest /etc/systemd/system $runefile /var/lib/rune"
+if [ -e "$work/sync/old-coreutils" ]; then want=""; [ "\$1" != -f ] || exit 1; fi
+[ "\$*" = "\$want" ] || echo "called as: sync \$*" >> "$work/sync/log"
 is() {
   if [ ! -e "$dest/\$1" ]; then echo none
   elif cmp -s "$dest/\$1" "$work/new/\$2"; then echo new
@@ -634,12 +636,30 @@ check "exits non-zero" test "$rc" -ne 0
 check "runed is still the old one" cmp -s "$dest/runed" "$work/old/runed"
 check "and still running" test "$(pid)" = "$before"
 
-echo "--- upgrade-server.sh repairs a host with empty binaries, and keeps their backups"
-systemctl stop runed; for b in rune runed; do cp "$work/old/$b" "$dest/.$b.bak"; : > "$dest/$b"; done
-systemctl start runed; run upgrade-server.sh
+echo "--- upgrade-server.sh rolls back without room for copies, and says so if it can't"
+mkdir "$work/stuck"
+printf '#!/bin/sh\ncase "$*" in *".bak %s/"*.new) exit 1 ;; esac\nexec /usr/bin/install "$@"\n' "$dest" > "$work/stuck/install"
+printf '#!/bin/sh\ncase "$*" in *.runed.new*) exit 1 ;; *.bak*) [ ! -e %s/stuck/all ] || exit 1 ;; esac\nexec /usr/bin/mv "$@"\n' "$work" > "$work/stuck/mv"
+chmod +x "$work/stuck"/*
+PATH=$work/stuck:$PATH run upgrade-server.sh # fails with the new rune already in place
+check "exits non-zero" test "$rc" -ne 0
+check "put the old binaries back" eval 'cmp -s "$work/old/rune" "$dest/rune" && cmp -s "$work/old/runed" "$dest/runed"'
+check "says so" said "Rolled back to previous state"
+touch "$work/stuck/all"; PATH=$work/stuck:$PATH run upgrade-server.sh
+check "says that it failed, and where the backups are" said "The rollback failed. What is left of the previous version is in: $dest/.runed.bak $dest/.rune.bak"
+check "doesn't claim it worked" not said "Rolled back to previous state"
+
+echo "--- upgrade-server.sh repairs a host with empty files, and keeps their backups"
+empty() { # as a power cut could leave them
+  systemctl stop runed; for b in "$@"; do : > "$b"; done; systemctl daemon-reload
+}
+old_build; cp "$work/old/rune" "$dest/.rune.bak"; cp "$work/old/runed" "$dest/.runed.bak"; cp "$unit" "$work/old/unit"; cp "$unit" "$unit.bak"
+empty "$dest/rune" "$dest/runed" "$unit"; run upgrade-server.sh --refresh-unit
 check "exits zero" test "$rc" -eq 0
 check "runed stays up" stays_up
-check "the backups are the old binaries" eval 'cmp -s "$work/old/rune" "$dest/.rune.bak" && cmp -s "$work/old/runed" "$dest/.runed.bak"'
+check "the backups are the old files" eval 'cmp -s "$work/old/rune" "$dest/.rune.bak" && cmp -s "$work/old/runed" "$dest/.runed.bak" && cmp -s "$work/old/unit" "$unit.bak"'
+empty "$dest"/{rune,runed,.rune.bak,.runed.bak}; use=$silent run upgrade-server.sh
+check "doesn't restore an empty backup" test -s "$dest/runed" -a -s "$dest/rune"
 
 echo "--- upgrade-server.sh rolls back a build that crash-loops"
 wipe; run install-server.sh; change_owners

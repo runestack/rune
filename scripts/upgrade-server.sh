@@ -109,29 +109,40 @@ ensure_root() {
 # Cleanup runs on every exit. On failure (non-zero exit) it also restores
 # the backups so the operator isn't left with a half-upgraded host.
 cleanup() {
-  local rc=$?
+  local rc=$? failed=""
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
 
-  if [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -f "$BACKUP_RUNED" ]; then
+  if [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -s "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
-    [ -f "$BACKUP_RUNE" ] || BACKUP_RUNE=""
-    replace_binaries ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED" || true
+    [ -s "$BACKUP_RUNE" ] || BACKUP_RUNE=""
+    if ! replace_binaries ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED"; then
+      to_disk # no room for copies, so the backups themselves
+      mv -f "$BACKUP_RUNED" "$BIN_DIR/runed" || failed=1
+      [ -z "$BACKUP_RUNE" ] || mv -f "$BACKUP_RUNE" "$BIN_DIR/rune" || failed=1
+    fi
     # Restore the previous unit if --refresh-unit had already swapped
     # it. Skip if we never got that far. daemon-reload is cheap to call
     # again even when the unit didn't actually change.
     if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ]; then
-      replace_unit "$BACKUP_UNIT" || true
+      if replace_unit "$BACKUP_UNIT"; then
+        log "Restored previous systemd unit from $BACKUP_UNIT"
+      else
+        failed=1
+      fi
       systemctl daemon-reload || true
-      log "Restored previous systemd unit from $BACKUP_UNIT"
     fi
     if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
     to_disk || true
     if [ "$SKIP_RESTART" != true ]; then
       systemctl restart "$SERVICE_NAME" || true
     fi
-    log "Rolled back to previous state; service restart attempted."
+    if [ -n "$failed" ]; then
+      log "⚠️  The rollback failed. What is left of the previous version is in: $BACKUP_RUNED${BACKUP_RUNE:+ $BACKUP_RUNE}${BACKUP_UNIT:+ $BACKUP_UNIT}"
+    else
+      log "Rolled back to previous state; service restart attempted."
+    fi
   fi
   exit "$rc"
 }
@@ -522,7 +533,7 @@ refresh_unit() {
     die "--refresh-unit: 'runed print-systemd' failed"
   fi
 
-  if [ -f "$UNIT_PATH" ]; then
+  if [ -s "$UNIT_PATH" ]; then
     BACKUP_UNIT="${UNIT_PATH}.bak"
     cp -p "$UNIT_PATH" "$BACKUP_UNIT"
     log "Backed up current unit to $BACKUP_UNIT"
