@@ -70,6 +70,9 @@ message Release {
   // rollback_of is the revision this one restored, or 0 if it isn't a rollback.
   // Without it the next rollback would return to the version this one left.
   int32 rollback_of = 15;
+  // pending_prune is what an unfinished cast still had to remove. The next cast
+  // or uninstall does.
+  repeated OwnerRef pending_prune = 16;
 }
 
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()
@@ -190,6 +193,7 @@ message ListReleasesResponse {
 message GetReleaseRequest {
   string name = 1;
   string namespace = 2;
+  bool strays = 3; // also look for ReleaseResponse.strays
 }
 
 message ReleaseResponse {
@@ -198,6 +202,9 @@ message ReleaseResponse {
   // GetRelease sets it if this server's DeleteRelease can keep all volumes.
   // Others destroy those that services made from a claimTemplate.
   bool can_keep_volumes = 3;
+  // GetRelease lists them if asked: resources that carry this release's name as
+  // their owner, but that no cast or delete of it will touch.
+  repeated OwnerRef strays = 4;
 }
 
 message HistoryRequest {

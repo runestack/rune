@@ -217,6 +217,12 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		operation = uuid.New().String()
 	}
 
+	applies, prunes := splitForExecution(plan)
+	var pending []types.OwnerRef
+	for _, c := range prunes {
+		pending = append(pending, c.Ref)
+	}
+
 	// Record intent up front so a crash — or the async detach handoff — is
 	// recoverable.
 	rel := &types.Release{
@@ -231,6 +237,7 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		RenderedDigest: spec.RenderedDigest,
 		RollbackOf:     spec.RollbackOf,
 		Owns:           owns,
+		PendingPrune:   pending,
 		References:     refs,
 	}
 	if found && current.ID != "" {
@@ -239,8 +246,6 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	if err := recs.Save(ctx, rel, expect); err != nil {
 		return &PreparedCast{Plan: plan}, err
 	}
-
-	applies, prunes := splitForExecution(plan)
 
 	exec := &execution{
 		spec: spec, recs: recs, rel: rel, prev: prev, owns: owns,
@@ -285,6 +290,7 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 			return e.fail(ctx, applier, done, err)
 		}
 	}
+	e.rel.PendingPrune = nil
 	e.rel.Status = types.ReleaseStatusDeployed
 	if err := e.recs.Save(ctx, e.rel, e.rel.Revision); err != nil {
 		return e.rel, err
@@ -314,8 +320,9 @@ func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedCha
 			// failed record's owned set reflect that reality.
 			if e.prev != nil {
 				e.rel.Owns, e.rel.References = e.prev.Owns, e.prev.References
+				e.rel.PendingPrune = e.prev.PendingPrune
 			} else {
-				e.rel.Owns, e.rel.References = nil, nil
+				e.rel.Owns, e.rel.References, e.rel.PendingPrune = nil, nil, nil
 			}
 			cause = fmt.Errorf("%w (atomic: this revision's changes were rolled back)", cause)
 		}

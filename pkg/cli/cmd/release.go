@@ -99,11 +99,11 @@ func newReleaseGetCmd() *cobra.Command {
 				return err
 			}
 			defer api.Close()
-			rel, err := client.NewReleaseClient(api).GetRelease(ns, args[0])
+			rel, strays, err := client.NewReleaseClient(api).GetReleaseWithStrays(ns, args[0])
 			if err != nil {
 				return err
 			}
-			return renderRelease(rel, format)
+			return renderRelease(cmd.OutOrStdout(), rel, strays, format)
 		},
 	}
 	addReleaseNamespaceFlag(cmd, &ns)
@@ -333,17 +333,29 @@ func renderReleaseList(rels []*types.Release, format string) error {
 	}
 }
 
-func renderRelease(rel *types.Release, format string) error {
+// printRefs prints refs under title, or nothing if there are none.
+func printRefs(w io.Writer, title string, refs []types.OwnerRef) {
+	if title != "" && len(refs) > 0 {
+		fmt.Fprintln(w, title)
+	}
+	for _, ref := range refs {
+		fmt.Fprintf(w, "  %s\t%s/%s\n", ref.ResourceType, ref.Namespace, ref.Name)
+	}
+}
+
+func renderRelease(out io.Writer, rel *types.Release, strays []types.OwnerRef, format string) error {
 	if rel == nil {
 		return fmt.Errorf("nil release")
 	}
+	view := releaseView(rel)
+	view["strays"] = strays
 	switch strings.ToLower(format) {
 	case "json":
-		return writeJSON(releaseView(rel))
+		return writeJSON(view)
 	case "yaml":
-		return writeYAML(releaseView(rel))
+		return writeYAML(view)
 	case "", "table":
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		fmt.Fprintf(w, "Namespace:\t%s\n", rel.Namespace)
 		fmt.Fprintf(w, "Name:\t%s\n", rel.Name)
 		fmt.Fprintf(w, "Status:\t%s\n", rel.Status)
@@ -354,15 +366,10 @@ func renderRelease(rel *types.Release, format string) error {
 		fmt.Fprintf(w, "Created:\t%s\n", formatTime(rel.CreatedAt))
 		fmt.Fprintf(w, "Updated:\t%s\n", formatTime(rel.UpdatedAt))
 		fmt.Fprintln(w, "Owns:")
-		for _, ref := range rel.Owns {
-			fmt.Fprintf(w, "  %s\t%s/%s\n", ref.ResourceType, ref.Namespace, ref.Name)
-		}
-		if len(rel.References) > 0 {
-			fmt.Fprintln(w, "References:")
-			for _, ref := range rel.References {
-				fmt.Fprintf(w, "  %s\t%s/%s\n", ref.ResourceType, ref.Namespace, ref.Name)
-			}
-		}
+		printRefs(w, "", rel.Owns)
+		printRefs(w, "Waiting to be pruned (by the next cast or uninstall):", rel.PendingPrune)
+		printRefs(w, "Marked as this release's, but no cast or delete of it will remove them. Delete them yourself if nothing needs them:", strays)
+		printRefs(w, "References:", rel.References)
 		return w.Flush()
 	default:
 		return fmt.Errorf("unknown output format: %s", format)
@@ -421,16 +428,17 @@ func renderReleasePlan(plan *client.Plan, format string) error {
 
 func releaseView(rel *types.Release) map[string]interface{} {
 	return map[string]interface{}{
-		"namespace":  rel.Namespace,
-		"name":       rel.Name,
-		"status":     rel.Status,
-		"revision":   rel.Revision,
-		"rollbackOf": rel.RollbackOf,
-		"source":     rel.Source,
-		"owns":       rel.Owns,
-		"references": rel.References,
-		"createdAt":  rel.CreatedAt,
-		"updatedAt":  rel.UpdatedAt,
+		"namespace":    rel.Namespace,
+		"name":         rel.Name,
+		"status":       rel.Status,
+		"revision":     rel.Revision,
+		"rollbackOf":   rel.RollbackOf,
+		"source":       rel.Source,
+		"owns":         rel.Owns,
+		"pendingPrune": rel.PendingPrune,
+		"references":   rel.References,
+		"createdAt":    rel.CreatedAt,
+		"updatedAt":    rel.UpdatedAt,
 	}
 }
 

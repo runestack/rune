@@ -104,3 +104,26 @@ func TestCast_KeptVolumesAreInThePlan(t *testing.T) {
 	_, err = s.Cast(ctx, req)
 	require.NoError(t, err)
 }
+
+func TestGetRelease_Strays(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	s := NewReleaseService(releasectl.NewController(orchestrator.NewFakeOrchestrator(), st, log.NewTestLogger()), st, log.NewTestLogger())
+	_, err := s.Cast(ctx, webCastRequest(t, false))
+	require.NoError(t, err)
+	require.NoError(t, st.Create(ctx, types.ResourceTypeConfigmap, "default", "old",
+		&types.Configmap{Name: "old", Namespace: "default", OwnedBy: &types.OwnedBy{Release: "app", Namespace: "default"}}))
+	for _, ask := range []bool{false, true} {
+		got, err := s.GetRelease(ctx, &generated.GetReleaseRequest{Namespace: "default", Name: "app", Strays: ask})
+		require.NoError(t, err)
+		if !ask {
+			require.Empty(t, got.Strays)
+			continue
+		}
+		require.Len(t, got.Strays, 1)
+		require.Equal(t, "old", got.Strays[0].Name)
+	}
+	pending := toProtoRelease(&types.Release{Name: "app", PendingPrune: []types.OwnerRef{{Name: "old"}}}).PendingPrune
+	require.Len(t, pending, 1)
+	require.Equal(t, "old", pending[0].Name)
+}

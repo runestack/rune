@@ -52,19 +52,21 @@ func (c *Controller) findOtherUsers(ctx context.Context, plan *release.Plan) err
 			ch.Conflict = release.VolumeNeeded(v.OwnedBy, user)
 		}
 	}
-	return c.noteNeeded(ctx, makers, services, planned)
+	return c.noteNeeded(ctx, plan, makers, services, planned)
 }
 
 // noteNeeded notes on each service that the plan deletes which of its volumes
 // stay, as another service needs them.
-func (c *Controller) noteNeeded(ctx context.Context, makers []*release.PlannedChange, services []*types.Service, planned map[types.OwnerRef]bool) error {
+func (c *Controller) noteNeeded(ctx context.Context, plan *release.Plan, makers []*release.PlannedChange, services []*types.Service, planned map[types.OwnerRef]bool) error {
 	for _, ch := range makers {
 		vols, err := c.listVolumes(ctx, ch.Ref.Namespace)
 		if err != nil {
 			return err
 		}
 		for _, v := range vols {
-			if v.Kept != nil || !v.MadeBy(ch.Ref.Namespace+"/"+ch.Ref.Name) || !c.mayRead(ctx, refOf(v)) {
+			// One that still has the release's stamp goes back to the service first.
+			goes := v.OwnerService == ch.Ref.Namespace+"/"+ch.Ref.Name && (v.OwnedBy == nil || v.OwnedBy.IsRelease(plan.Release, plan.Namespace))
+			if v.Kept != nil || !goes || !c.mayRead(ctx, refOf(v)) {
 				continue
 			}
 			if user := c.neededBy(ctx, v, services, planned); user != "" {
@@ -100,16 +102,17 @@ func (c *Controller) refuseIfNeeded(ctx context.Context, rel *types.Release, vol
 	if err != nil {
 		return err
 	}
+	ours := rel.Cleanup()
 	goes, makers := map[types.OwnerRef]bool{}, map[string]bool{}
 	for _, svc := range services {
 		ref := types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: svc.Namespace, Name: svc.Name}
-		if slices.Contains(rel.Owns, ref) && svc.Metadata != nil && svc.Metadata.OwnedBy.IsRelease(rel.Name, rel.Namespace) {
+		if slices.Contains(ours, ref) && svc.Metadata != nil && svc.Metadata.OwnedBy.IsRelease(rel.Name, rel.Namespace) {
 			goes[ref], makers[ref.Namespace+"/"+ref.Name] = true, true
 		}
 	}
 	var needed []string
 	for _, v := range vols {
-		if v.Kept != nil || !slices.Contains(rel.Owns, refOf(v)) && !makers[v.OwnerService] {
+		if v.Kept != nil || !slices.Contains(ours, refOf(v)) && !makers[v.OwnerService] {
 			continue // it stays anyway
 		}
 		if user := c.neededBy(ctx, v, services, goes); user != "" {

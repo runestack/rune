@@ -33,7 +33,7 @@ func (c *Controller) listVolumes(ctx context.Context, namespace string) ([]*type
 // are in more.
 func (c *Controller) volumesOf(ctx context.Context, rel *types.Release) (vols []*types.Volume, more []types.OwnerRef, err error) {
 	declared, makers, namespaces := map[string]bool{}, map[string]bool{}, map[string]bool{rel.Namespace: true}
-	for _, ref := range rel.Owns {
+	for _, ref := range rel.Cleanup() {
 		switch ref.ResourceType {
 		case types.ResourceTypeVolume:
 			declared[ref.Namespace+"/"+ref.Name] = true
@@ -300,7 +300,7 @@ func (a *applier) giveBack(ctx context.Context, v *types.Volume, svc *types.Serv
 		// with the volume, which its record doesn't list then.
 		settled := rel.Status == types.ReleaseStatusDeployed || rel.Status == types.ReleaseStatusUninstalled ||
 			rel.Name == a.stamp.Release && rel.Namespace == a.stamp.Namespace // it is a's to settle
-		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Owns, refOf(v))) {
+		if v.OwnedBy.IsRelease(rel.Name, rel.Namespace) && (!settled || slices.Contains(rel.Cleanup(), refOf(v))) {
 			return false, nil
 		}
 	}
@@ -333,32 +333,25 @@ func (a *applier) endKeepOf(ctx context.Context, ref types.OwnerRef, asked map[t
 	return ended, err
 }
 
-// giveBackDropped gives the services of rel, which is being deleted, the volumes
-// that rel declared for a while and that a failed cast dropped from its record.
-// Otherwise nothing would delete them.
-func (a *applier) giveBackDropped(ctx context.Context, rel *types.Release) error {
+// giveBackDropped gives a service that is about to be deleted the volumes that
+// its release declared for a while and that a failed cast dropped from the
+// record. Otherwise nothing would delete them.
+func (a *applier) giveBackDropped(ctx context.Context, service types.OwnerRef) error {
+	svc, err := a.c.orch.GetService(ctx, service.Namespace, service.Name)
+	if isAbsent(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	vols, err := a.c.listVolumes(ctx, svc.Namespace)
+	if err != nil {
+		return err
+	}
 	var errs []error
-	for _, ref := range rel.Owns {
-		if ref.ResourceType != types.ResourceTypeService {
-			continue
-		}
-		svc, err := a.c.orch.GetService(ctx, ref.Namespace, ref.Name)
-		if isAbsent(err) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if svc.Metadata == nil || !svc.Metadata.OwnedBy.IsRelease(rel.Name, rel.Namespace) {
-			continue // it stays, and so do its volumes
-		}
-		vols, err := a.c.listVolumes(ctx, svc.Namespace)
+	for _, v := range vols {
+		_, err := a.giveBack(ctx, v, svc)
 		errs = append(errs, err)
-		for _, v := range vols {
-			_, err := a.giveBack(ctx, v, svc)
-			errs = append(errs, err)
-		}
 	}
 	return errors.Join(errs...)
 }

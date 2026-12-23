@@ -249,20 +249,22 @@ func isSharedClusterKind(rt types.ResourceType) bool {
 //   - A desired resource whose live stamp is this release's → ActionUpdate.
 //   - A desired resource that exists live but isn't ours → ActionAdopt if opts.Adopt,
 //     else a Conflict.
-//   - A resource in current.Owns no longer desired → ActionPrune, unless it now
-//     belongs to someone else, which is dropped from the release untouched.
+//   - A resource in current.Owns or current.PendingPrune that isn't desired →
+//     ActionPrune, unless it now belongs to someone else, which is dropped from
+//     the release untouched.
 //   - A volume that would be pruned but that a service of the cast made → goes back
 //     to that service. One that a service only mounts → Conflict.
 func BuildPlan(releaseName, namespace string, desired []DesiredResource, current *types.Release, live LiveLookup, opts Options) (*Plan, error) {
 	plan := &Plan{Release: releaseName, Namespace: namespace}
 
-	// Index the previous revision's owned set.
+	// Index what the previous revisions left behind.
+	ours := current.Cleanup()
 	owned := map[string]bool{}
 	if current != nil {
 		plan.Revision, plan.CreatedAt = current.Revision, current.CreatedAt
-		for _, ref := range current.Owns {
-			owned[ref.Key()] = true
-		}
+	}
+	for _, ref := range ours {
+		owned[ref.Key()] = true
 	}
 
 	desiredKeys := map[string]bool{}
@@ -307,25 +309,27 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 
 	// Prune: previously owned, no longer desired. Shared kinds are never owned,
 	// so they never reach here.
-	if current != nil {
-		for _, ref := range current.Owns {
-			if desiredKeys[ref.Key()] {
-				continue
-			}
-			state, err := live.Lookup(ref)
-			if err != nil {
-				return nil, err
-			}
-			if state.Exists && !state.OwnedBy.IsRelease(releaseName, namespace) {
-				continue
-			}
-			if maker := makerOf(ref, state, desired, opts); desiredKeys[maker.Key()] {
-				policy, _ := opts.template(maker, ref)
-				plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: maker, Retain: policy == types.ReclaimPolicyRetain})
-				continue
-			}
-			plan.Changes = append(plan.Changes, PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, desired, opts)})
+	for _, ref := range ours {
+		if desiredKeys[ref.Key()] {
+			continue
 		}
+		state, err := live.Lookup(ref)
+		if err != nil {
+			return nil, err
+		}
+		if state.Exists && !state.OwnedBy.IsRelease(releaseName, namespace) {
+			continue
+		}
+		if maker := makerOf(ref, state, desired, opts); desiredKeys[maker.Key()] {
+			policy, _ := opts.template(maker, ref)
+			plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: maker, Retain: policy == types.ReclaimPolicyRetain})
+			continue
+		}
+		prune := PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, desired, opts)}
+		if slices.Contains(current.PendingPrune, ref) {
+			prune.Notes = []string{"left over from an earlier cast that didn't finish"}
+		}
+		plan.Changes = append(plan.Changes, prune)
 	}
 
 	return plan, nil
