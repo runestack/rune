@@ -564,19 +564,26 @@ func handleSecretGet(cmd *cobra.Command, opts *getOptions, resourceName string) 
 
 	// Otherwise, list secrets based on the namespace flag
 	var secrets []*types.Secret
+	var lockReason string
 	var err error
 
 	if opts.allNamespaces {
 		// List secrets across all namespaces using the asterisk wildcard
-		secrets, err = secretClient.ListSecrets("*", opts.labelSelector, opts.fieldSelector)
+		secrets, lockReason, err = secretClient.ListSecretsWithLockReason("*", opts.labelSelector, opts.fieldSelector)
 		if err != nil {
 			return fmt.Errorf("failed to list secrets across all namespaces: %w", err)
 		}
 	} else {
-		secrets, err = secretClient.ListSecrets(opts.namespace, opts.labelSelector, opts.fieldSelector)
+		secrets, lockReason, err = secretClient.ListSecretsWithLockReason(opts.namespace, opts.labelSelector, opts.fieldSelector)
 		if err != nil {
 			return fmt.Errorf("failed to list secrets: %w", err)
 		}
+	}
+
+	// The master key is unusable: names are listed but their data is not. Say so
+	// on stderr, leaving stdout (table/json/yaml) as just the resources.
+	if lockReason != "" {
+		fmt.Fprintf(os.Stderr, "note: secret data is locked and not shown — %s\n", lockReason)
 	}
 
 	// Apply limit if specified

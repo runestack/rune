@@ -201,6 +201,15 @@ func (s *SecretClient) DeleteSecret(namespace, name string) error {
 
 // ListSecrets lists secrets in a namespace.
 func (s *SecretClient) ListSecrets(namespace string, labelSelector string, fieldSelector string) ([]*types.Secret, error) {
+	secrets, _, err := s.ListSecretsWithLockReason(namespace, labelSelector, fieldSelector)
+	return secrets, err
+}
+
+// ListSecretsWithLockReason is ListSecrets plus the store's lock reason. When the
+// master key is unusable the server still returns every secret by name with an OK
+// status and puts the reason in Status.Message; plain ListSecrets drops it, so the
+// listing gives no hint the data is locked. reason is "" when nothing is locked.
+func (s *SecretClient) ListSecretsWithLockReason(namespace string, labelSelector string, fieldSelector string) ([]*types.Secret, string, error) {
 	s.logger.Debug("Listing secrets", log.Str("namespace", namespace))
 
 	// Create the gRPC request
@@ -213,14 +222,21 @@ func (s *SecretClient) ListSecrets(namespace string, labelSelector string, field
 	resp, err := s.svc.ListSecrets(ctx, req)
 	if err != nil {
 		s.logger.Error("Failed to list secrets", log.Err(err), log.Str("namespace", namespace))
-		return nil, convertGRPCError("list secrets", err)
+		return nil, "", convertGRPCError("list secrets", err)
 	}
 
 	// Check if the API returned an error status
 	if resp.Status != nil && resp.Status.Code != int32(codes.OK) {
 		err := fmt.Errorf("API error: %s", resp.Status.Message)
 		s.logger.Error("Failed to list secrets", log.Err(err), log.Str("namespace", namespace))
-		return nil, err
+		return nil, "", err
+	}
+
+	// A locked store answers OK with the reason in Status.Message and the secrets
+	// listed by name only; carry the reason up so the caller can say so.
+	var reason string
+	if resp.Status != nil {
+		reason = resp.Status.Message
 	}
 
 	// Convert the proto messages to secrets
@@ -237,9 +253,9 @@ func (s *SecretClient) ListSecrets(namespace string, labelSelector string, field
 	// Apply client-side filtering
 	filtered, err := s.filterSecretsBySelectors(secrets, labelSelector, fieldSelector)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return filtered, nil
+	return filtered, reason, nil
 }
 
 // RevealSecret retrieves the plaintext data payload of a secret.

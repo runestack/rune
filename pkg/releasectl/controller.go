@@ -384,11 +384,19 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 		}
 		return release.LiveState{Exists: true, OwnedBy: ob}, nil
 	case types.ResourceTypeSecret:
-		s, err := l.c.secrets.Get(context.Background(), ref.Namespace, ref.Name)
+		// Read only the stored owner, not the data: a cast replacing a record
+		// written under a different key, or an uninstall clearing secrets while
+		// the key is missing, must still check ownership. A decrypting Get would
+		// fail here (ErrUndecryptable, or the key gate) and strand the release —
+		// an uninstall deletes services before secrets, so it would stop half-way.
+		owner, found, err := l.c.secrets.GetOwner(context.Background(), ref.Namespace, ref.Name)
 		if err != nil {
 			return absentOr(err)
 		}
-		return release.LiveState{Exists: true, OwnedBy: s.OwnedBy}, nil
+		if !found {
+			return release.LiveState{Exists: false}, nil
+		}
+		return release.LiveState{Exists: true, OwnedBy: owner}, nil
 	case types.ResourceTypeConfigmap:
 		cm, err := l.c.configs.Get(context.Background(), ref.Namespace, ref.Name)
 		if err != nil {

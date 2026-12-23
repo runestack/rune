@@ -138,14 +138,36 @@ func (r *SecretRepo) CreateRef(ctx context.Context, ref string, s *types.Secret)
 }
 
 func (r *SecretRepo) Get(ctx context.Context, namespace, name string) (*types.Secret, error) {
-	if err := r.keyBlocked(); err != nil {
-		return nil, err
-	}
+	// Look the record up before the key gate: a name that isn't there must report
+	// NotFound even while the key is blocked, so deleting a non-existent secret
+	// isn't met with "can't read it" for a record that never existed. Reading the
+	// stored row is only its ciphertext; the gate still guards decryption below,
+	// so no secret data is read under an untrusted key.
 	var stored types.StoredSecret
 	if err := r.base.core.Get(ctx, types.ResourceTypeSecret, namespace, name, &stored); err != nil {
 		return nil, err
 	}
+	if err := r.keyBlocked(); err != nil {
+		return nil, err
+	}
 	return r.decryptSecret(stored)
+}
+
+// GetOwner returns the stored secret's ownership metadata without decrypting it
+// and without the key gate. Release planning uses it to check ownership before
+// replacing or deleting a record, so a cast or uninstall still works when the
+// record was written under a different key, or the key is missing entirely —
+// cases a decrypting Get would turn into an error and strand. found is false
+// when no record exists.
+func (r *SecretRepo) GetOwner(ctx context.Context, namespace, name string) (owner *types.OwnedBy, found bool, err error) {
+	var stored types.StoredSecret
+	if err := r.base.core.Get(ctx, types.ResourceTypeSecret, namespace, name, &stored); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return stored.OwnedBy, true, nil
 }
 
 func (r *SecretRepo) Update(ctx context.Context, namespace, name string, s *types.Secret, opts ...store.UpdateOption) error {
@@ -486,18 +508,29 @@ func (r *SecretRepo) List(ctx context.Context, namespace string) ([]*types.Secre
 // decision to treat a key as usable (it opens at least one) or wrong (it opens
 // none). It ignores the key gate — it is what the gate's verdict is built from.
 func (r *SecretRepo) ProbeDecryptable(ctx context.Context) (readable int, unreadable []string, total int, err error) {
-	var storedList []types.StoredSecret
-	if err := r.base.core.ListAll(ctx, types.ResourceTypeSecret, &storedList); err != nil {
+	// Read records as raw JSON and deserialize one at a time: a single record
+	// with a damaged field would fail a typed ListAll of the whole set, which at
+	// startup would make the key look unusable and block every secret — worse
+	// than before the gate, where the sound secrets still worked. A record that
+	// won't deserialize is counted as unreadable here, the same way List keeps a
+	// malformed record out without failing the whole list.
+	var rawList []json.RawMessage
+	if err := r.base.core.ListAll(ctx, types.ResourceTypeSecret, &rawList); err != nil {
 		return 0, nil, 0, err
 	}
-	for _, rec := range storedList {
+	for _, raw := range rawList {
+		var rec types.StoredSecret
+		if derr := json.Unmarshal(raw, &rec); derr != nil {
+			unreadable = append(unreadable, "<malformed record>")
+			continue
+		}
 		if _, derr := r.decryptSecret(rec); derr != nil {
 			unreadable = append(unreadable, rec.Namespace+"/"+rec.Name)
 			continue
 		}
 		readable++
 	}
-	return readable, unreadable, len(storedList), nil
+	return readable, unreadable, len(rawList), nil
 }
 
 // storedSecretMetadata builds a Secret from the plaintext fields of a stored

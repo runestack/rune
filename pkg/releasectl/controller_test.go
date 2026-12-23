@@ -2,6 +2,7 @@ package releasectl
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -177,6 +178,72 @@ func TestUninstall_Purge(t *testing.T) {
 	}
 	if _, err := c.releases.GetByName(ctx, "default", "app"); err == nil {
 		t.Errorf("record should have been purged")
+	}
+}
+
+// A secret owned by a release but stored under a different master key (so this
+// controller can't decrypt it) must still be replaceable by a cast and removable
+// by an uninstall: the ownership check reads only the stored owner, not the data.
+// Previously liveLookup decrypted the record and turned ErrUndecryptable into an
+// error, stranding both paths — and an uninstall removes services before secrets,
+// so it stopped half-way.
+func TestCastAndUninstall_HandleUndecryptableSecret(t *testing.T) {
+	c, st := newTestController(t)
+	ctx := context.Background()
+
+	scrref := secretRef("default", "creds")
+	spec := release.ReleaseSpec{
+		Name:      "app",
+		Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: scrref}},
+	}
+	payloads := func(v string) Payloads {
+		return Payloads{Secrets: map[string]*types.Secret{
+			scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": v}},
+		}}
+	}
+
+	// Revision 1 under the controller's own key: the record is owned by the release.
+	if _, _, err := c.Cast(ctx, spec, payloads("1")); err != nil {
+		t.Fatalf("cast r1: %v", err)
+	}
+
+	// Rewrite the stored record under a different key (ownership metadata is
+	// plaintext, so Update preserves it): the controller's key can no longer
+	// decrypt it — the shape a key rotation or a store restored from elsewhere takes.
+	otherKey, err := crypto.RandomBytes(32)
+	if err != nil {
+		t.Fatalf("other key: %v", err)
+	}
+	foreign := repos.NewSecretRepo(st, repos.WithKEKBytes(otherKey))
+	makeUndecryptable := func(v string) {
+		t.Helper()
+		if err := foreign.Update(ctx, "default", "creds",
+			&types.Secret{Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": v}}); err != nil {
+			t.Fatalf("rewrite under foreign key: %v", err)
+		}
+		if _, err := c.secrets.Get(ctx, "default", "creds"); !errors.Is(err, repos.ErrUndecryptable) {
+			t.Fatalf("precondition: controller Get = %v, want ErrUndecryptable", err)
+		}
+	}
+	makeUndecryptable("foreign")
+
+	// A cast of a new revision must replace the undecryptable record, not strand
+	// on an ownership check that first tried to decrypt it.
+	if _, _, err := c.Cast(ctx, spec, payloads("2")); err != nil {
+		t.Fatalf("cast r2 over an undecryptable secret: %v", err)
+	}
+	if got, err := c.secrets.Get(ctx, "default", "creds"); err != nil || got.Data["k"] != "2" {
+		t.Fatalf("creds after cast r2 = (%+v, %v), want k:2 readable", got, err)
+	}
+
+	// Make it undecryptable again, then prove uninstall still deletes it.
+	makeUndecryptable("foreign2")
+	if err := c.Uninstall(ctx, "default", "app", UninstallOptions{}); err != nil {
+		t.Fatalf("uninstall with an undecryptable secret: %v", err)
+	}
+	if _, err := c.secrets.Get(ctx, "default", "creds"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("creds after uninstall = %v, want ErrNotFound (deleted)", err)
 	}
 }
 

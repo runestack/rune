@@ -404,6 +404,99 @@ func TestGet_Undecryptable(t *testing.T) {
 	}
 }
 
+// GetOwner returns the stored owner without decrypting and without the gate, so
+// release planning can check ownership to replace or delete a record this key
+// can't read — or one stored while the key is missing. A missing record is
+// reported absent, not an error.
+func TestGetOwner_NoDecryptNoGate(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	keyA, keyB := keyOf(0xA), keyOf(0xB)
+	owner := &types.OwnedBy{Release: "demo", Revision: 1, Manager: types.ManagerRuneset}
+	if err := repoWith(st, keyA, nil).Create(ctx, &types.Secret{
+		Name: "s", Namespace: "default", Data: map[string]string{"k": "v"}, OwnedBy: owner,
+	}); err != nil {
+		t.Fatalf("seed under keyA: %v", err)
+	}
+	// keyB can't decrypt it and the gate is blocked, yet the owner still comes back.
+	blocked := &store.SecretKeyGate{}
+	blocked.Set(false, "the secret master key doesn't fit the stored secrets")
+	got, found, err := repoWith(st, keyB, blocked).GetOwner(ctx, "default", "s")
+	if err != nil || !found {
+		t.Fatalf("GetOwner = (found=%v err=%v), want (true, nil)", found, err)
+	}
+	if got == nil || got.Release != "demo" {
+		t.Fatalf("GetOwner owner = %+v, want release demo", got)
+	}
+	if _, found, err := repoWith(st, keyB, blocked).GetOwner(ctx, "default", "ghost"); found || err != nil {
+		t.Fatalf("GetOwner(missing) = (found=%v err=%v), want (false, nil)", found, err)
+	}
+}
+
+// While the key is blocked, a Get of a name that doesn't exist must report
+// NotFound, not "key unusable": deleting a non-existent secret should not be met
+// with a question about a record that was never there. An existing record stays
+// behind the gate.
+func TestGet_MissingReportsNotFoundWhileBlocked(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	key := keyOf(0xA)
+	mustCreate(t, repoWith(st, key, nil), "default", "real")
+	gate := &store.SecretKeyGate{}
+	gate.Set(false, "the secret master key is missing")
+	r := repoWith(st, key, gate)
+	if _, err := r.Get(ctx, "default", "ghost"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("Get(missing) while blocked = %v, want ErrNotFound", err)
+	}
+	if _, err := r.Get(ctx, "default", "real"); !errors.Is(err, ErrKeyUnusable) {
+		t.Fatalf("Get(existing) while blocked = %v, want ErrKeyUnusable", err)
+	}
+}
+
+// One record with a damaged field must not fail the whole probe: it is counted
+// as unreadable (like a wrong-key record), so the sound secrets still make the
+// key usable rather than one bad row blocking every secret at startup.
+func TestProbeDecryptable_DamagedRecordCountedUnreadable(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	key := keyOf(0xA)
+	mustCreate(t, repoWith(st, key, nil), "default", "good")
+	// A record that is valid JSON but not a StoredSecret (version is a string
+	// where an int is expected) — the kind a typed ListAll would choke on.
+	if err := st.Create(ctx, types.ResourceTypeSecret, "default", "damaged", map[string]any{
+		"namespace": "default", "name": "damaged", "version": "not-an-int",
+	}); err != nil {
+		t.Fatalf("plant damaged record: %v", err)
+	}
+	r, u, total, err := repoWith(st, key, nil).ProbeDecryptable(ctx)
+	if err != nil {
+		t.Fatalf("ProbeDecryptable must tolerate a damaged record, got err %v", err)
+	}
+	if r != 1 || total != 2 || len(u) != 1 {
+		t.Fatalf("probe = (readable=%d unreadable=%v total=%d), want (1, 1 entry, 2)", r, u, total)
+	}
+}
+
+// A store that cannot be listed is a real error from the probe, distinct from a
+// damaged record inside a readable list.
+func TestProbeDecryptable_ListError(t *testing.T) {
+	ctx := context.Background()
+	boom := errors.New("store unavailable")
+	r := repoWith(errListAllStore{Store: store.NewTestStore(), err: boom}, keyOf(0xA), nil)
+	if _, _, _, err := r.ProbeDecryptable(ctx); !errors.Is(err, boom) {
+		t.Fatalf("ProbeDecryptable store error = %v, want %v", err, boom)
+	}
+}
+
+type errListAllStore struct {
+	store.Store
+	err error
+}
+
+func (s errListAllStore) ListAll(context.Context, types.ResourceType, interface{}) error {
+	return s.err
+}
+
 // With a usable key, a secret written under a different key can be replaced
 // wholesale, keeping its owner (owner is plaintext metadata).
 func TestUpdate_ReplacesUnreadable_KeepsOwner(t *testing.T) {

@@ -2,6 +2,7 @@ package startup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -49,12 +50,16 @@ func decideSecretKey(ctx context.Context, st store.Store, cfg *config.Config, lo
 	}
 	where := kekLocation(opts)
 
-	var stored []types.StoredSecret
-	if err := st.ListAll(ctx, types.ResourceTypeSecret, &stored); err != nil {
+	// Count stored secrets as raw records rather than a typed list: one record
+	// with a damaged field would fail a typed ListAll and, at startup, block
+	// every secret — worse than before the gate, where the sound ones still
+	// worked. The per-record decrypt probe below tolerates a damaged record too.
+	var rawSecrets []json.RawMessage
+	if err := st.ListAll(ctx, types.ResourceTypeSecret, &rawSecrets); err != nil {
 		logger.Error("Could not read stored secrets to check the master key", log.Err(err))
 		return nil, false, "could not read stored secrets to check the master key; restart runed once the store is readable"
 	}
-	total := len(stored)
+	total := len(rawSecrets)
 
 	key, keyErr := crypto.LoadKEK(opts)
 	keyMissing := errors.Is(keyErr, crypto.ErrKEKMissing)

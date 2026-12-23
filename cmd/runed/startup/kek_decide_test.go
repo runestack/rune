@@ -206,6 +206,28 @@ func TestDecideSecretKey_StoreError_Unusable(t *testing.T) {
 	}
 }
 
+// A single damaged record (one that won't deserialize) must not block every
+// secret at startup: with sound secrets present the key is still usable, the way
+// dev behaved before the gate, where the good ones kept working.
+func TestDecideSecretKey_DamagedRecordAmongGood_Usable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kek.b64")
+	writeKeyFile(t, path, 0xA)
+	st := store.NewTestStore()
+	seedSecret(t, st, keyBytes(0xA), "default", "good")
+	if err := st.Create(context.Background(), types.ResourceTypeSecret, "default", "damaged", map[string]any{
+		"namespace": "default", "name": "damaged", "version": "not-an-int",
+	}); err != nil {
+		t.Fatalf("plant damaged record: %v", err)
+	}
+	key, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	if !usable {
+		t.Fatalf("damaged record among good: usable=false reason=%q, want usable", reason)
+	}
+	if key == nil {
+		t.Fatal("a usable verdict must return the key")
+	}
+}
+
 // The key validated at startup, once set on the store, is the key every repo
 // built from that store uses — without re-reading the key file.
 func TestSetKEKBytes_SharesKeyWithRepos(t *testing.T) {
