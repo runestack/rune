@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/runestack/rune/pkg/types"
 )
 
 // dialThroughIngress returns a connection the ingress would make for one
@@ -109,15 +111,40 @@ func TestIngress_ClosedListenerRefuses(t *testing.T) {
 
 func TestIngressAddr(t *testing.T) {
 	for _, ip := range []string{"10.0.0.7", "fd00::7"} {
-		addr := ingressAddr("4f0c-id", 8080, ip, "3000")
-		id, port, instance, ok := parseIngressAddr(addr)
+		addr := ingressAddr("4f0c.id", 8080, 12, ip, "3000")
+		dest, ok := parseIngressAddr(addr)
 		require.True(t, ok, addr)
-		assert.Equal(t, "4f0c-id", id)
-		assert.Equal(t, 8080, port)
-		assert.Equal(t, net.JoinHostPort(ip, "3000"), instance)
+		assert.Equal(t, ingressDest{"4f0c.id", 8080, 12, net.JoinHostPort(ip, "3000")}, dest)
 	}
-	for _, addr := range []string{"10.0.0.7:3000", "x.8080.id.other:3000", "zz.8080.id.rune-ingress:3000"} {
-		_, _, _, ok := parseIngressAddr(addr)
+	for _, addr := range []string{"10.0.0.7:3000", "0a000007.8080.1.id.other:3000", "zz.8080.1.id.rune-ingress:3000", "0a000007.8080.id.rune-ingress:3000"} {
+		_, ok := parseIngressAddr(addr)
 		assert.False(t, ok, addr)
 	}
+}
+
+// The ingress pools connections by address. One made through a listener that
+// was since replaced is cut when the old one's drain ends, so the new listener
+// must not hand out the same address.
+func TestIngressTarget_NewAddressesForAReplacedListener(t *testing.T) {
+	target, upstreams := startUpstream(t)
+	dp, svc := startDraining(t, target, time.Second)
+	dp.markFresh()
+	port := svc.Ports[0].Port
+	old, ok := dp.IngressTarget("id-a", port, true)
+	require.True(t, ok)
+
+	moved := *svc
+	moved.Ports = []types.ServicePort{svc.Ports[0]}
+	moved.Ports[0].Port = port + 1
+	require.NoError(t, dp.registerServiceDataplane(&moved))
+	require.NoError(t, dp.registerServiceDataplane(svc))
+	current, ok := dp.IngressTarget("id-a", port, true)
+	require.True(t, ok)
+	assert.NotEqual(t, old, current)
+	_, err := dp.DialIngress(context.Background(), old)
+	assert.ErrorIs(t, err, errIngressGone)
+	conn, err := dp.DialIngress(context.Background(), current)
+	require.NoError(t, err)
+	_ = conn.Close()
+	<-upstreams
 }

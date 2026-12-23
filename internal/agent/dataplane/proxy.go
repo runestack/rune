@@ -62,6 +62,8 @@ type ProxyManager struct {
 	cutAll context.CancelFunc
 
 	handoffs handoffs
+
+	listenersOpened atomic.Uint64
 }
 
 func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges, fresh freshFn, eval policyEvalFn) *ProxyManager {
@@ -292,6 +294,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 	}
 
 	l := &listener{
+		gen:         pm.listenersOpened.Add(1),
 		key:         listenerKey{serviceID: svc.ID, port: p.Port, protocol: proto},
 		serviceID:   svc.ID,
 		service:     metaOf(svc).ident,
@@ -406,6 +409,8 @@ type listener struct {
 	stopOnce sync.Once
 	stop     chan struct{}
 	holdMu   sync.Mutex // orders close against connections the ingress opens
+
+	gen uint64 // tells it from an earlier listener for the same port
 
 	// cut is cancelled when the drain runs out, which ends every connection
 	// still open.
@@ -606,7 +611,7 @@ func (l *listener) ingressTarget(checkPolicy bool) (string, bool) {
 	}
 	l.metrics.incTotal(l.service, "tcp", "ok")
 	_, port, _ := net.SplitHostPort(target)
-	return ingressAddr(l.serviceID, l.servicePort, ep.IP, port), true
+	return ingressAddr(l.serviceID, l.servicePort, l.gen, ep.IP, port), true
 }
 
 func hostOf(addr string) string {

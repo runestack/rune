@@ -149,6 +149,7 @@ func New(cfg Config) (*Subsystem, error) {
 	}
 	cfg.defaults()
 	upstreams := http.DefaultTransport.(*http.Transport).Clone()
+	upstreams.Proxy = nil // services are reached directly, whatever HTTP_PROXY says
 	if d, ok := cfg.UpstreamResolver.(UpstreamDialer); ok {
 		upstreams.DialContext = d.DialUpstream
 	}

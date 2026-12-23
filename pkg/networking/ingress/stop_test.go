@@ -103,6 +103,9 @@ func TestServer_DialsThroughTheResolver(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = sub.Stop(context.Background()) }()
+	if sub.upstreams.Proxy != nil {
+		t.Error("requests to services may go through a proxy from the environment")
+	}
 	req, _ := http.NewRequest("GET", "http://"+sub.httpLn.Addr().String()+"/", nil)
 	req.Host = "a.test"
 	resp, err := http.DefaultClient.Do(req)

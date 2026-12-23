@@ -18,56 +18,67 @@ import (
 const dialTimeout = 5 * time.Second
 
 // ingressDomain ends the names the ingress dials instances by. The name holds
-// the service port and the instance, so the ingress keeps a separate pool of
+// the instance and the listener, so the ingress keeps a separate pool of
 // connections for each, and dialIngress knows which listener a connection
-// belongs to.
+// belongs to. A listener that replaces another for the same port gets new
+// names, or connections the old one will cut would be reused for it.
 const ingressDomain = "rune-ingress"
 
 var errIngressGone = errors.New("the service's port or the instance is gone")
 
-func ingressAddr(serviceID string, servicePort int, ip, targetPort string) string {
+func ingressAddr(serviceID string, servicePort int, gen uint64, ip, targetPort string) string {
 	raw := net.ParseIP(ip)
 	if v4 := raw.To4(); v4 != nil {
 		raw = v4
 	}
-	host := hex.EncodeToString(raw) + "." + strconv.Itoa(servicePort) + "." + serviceID + "." + ingressDomain
+	host := hex.EncodeToString(raw) + "." + strconv.Itoa(servicePort) + "." +
+		strconv.FormatUint(gen, 10) + "." + serviceID + "." + ingressDomain
 	return net.JoinHostPort(host, targetPort)
 }
 
-func parseIngressAddr(addr string) (serviceID string, servicePort int, instance string, ok bool) {
+type ingressDest struct {
+	serviceID   string
+	servicePort int
+	gen         uint64
+	instance    string // ip:port
+}
+
+func parseIngressAddr(addr string) (ingressDest, bool) {
 	host, targetPort, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", 0, "", false
+		return ingressDest{}, false
 	}
 	rest, found := strings.CutSuffix(host, "."+ingressDomain)
-	parts := strings.SplitN(rest, ".", 3)
-	if !found || len(parts) != 3 {
-		return "", 0, "", false
+	parts := strings.SplitN(rest, ".", 4)
+	if !found || len(parts) != 4 {
+		return ingressDest{}, false
 	}
 	raw, err := hex.DecodeString(parts[0])
 	port, perr := strconv.Atoi(parts[1])
-	if err != nil || perr != nil || (len(raw) != net.IPv4len && len(raw) != net.IPv6len) {
-		return "", 0, "", false
+	gen, gerr := strconv.ParseUint(parts[2], 10, 64)
+	if err != nil || perr != nil || gerr != nil || (len(raw) != net.IPv4len && len(raw) != net.IPv6len) {
+		return ingressDest{}, false
 	}
-	return parts[2], port, net.JoinHostPort(net.IP(raw).String(), targetPort), true
+	return ingressDest{parts[3], port, gen, net.JoinHostPort(net.IP(raw).String(), targetPort)}, true
 }
 
 // dialIngress connects the ingress to the instance named by an address from
 // ingressTarget. The connection counts as one of the listener's: removing the
-// port or service drains and then cuts it, and it is followed if its instance
-// leaves. Other addresses are dialled as they are.
+// port or service drains and then cuts it. It is followed if its instance
+// leaves, but only its instance's side is seen here, so only an upload that
+// stands still is noticed. Other addresses are dialled as they are.
 func (pm *ProxyManager) dialIngress(ctx context.Context, addr string) (net.Conn, error) {
-	serviceID, port, instance, ok := parseIngressAddr(addr)
+	dest, ok := parseIngressAddr(addr)
 	if !ok {
 		return (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", addr)
 	}
 	pm.mu.Lock()
-	l := pm.listeners[listenerKey{serviceID: serviceID, port: port, protocol: "tcp"}]
+	l := pm.listeners[listenerKey{serviceID: dest.serviceID, port: dest.servicePort, protocol: "tcp"}]
 	pm.mu.Unlock()
-	if l == nil {
+	if l == nil || l.gen != dest.gen {
 		return nil, errIngressGone
 	}
-	return l.dialIngress(ctx, instance)
+	return l.dialIngress(ctx, dest.instance)
 }
 
 func (l *listener) dialIngress(ctx context.Context, instance string) (net.Conn, error) {
@@ -108,7 +119,8 @@ func (l *listener) instance(addr string) (types.Endpoint, bool) {
 	eps, _ := l.cache.Get(l.serviceID)
 	port := l.dial.Load().port
 	for _, ep := range eps {
-		if net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(port))) == addr {
+		ip := net.ParseIP(ep.IP)
+		if ip != nil && net.JoinHostPort(ip.String(), strconv.Itoa(ep.TargetPortFor(port))) == addr {
 			return ep, true
 		}
 	}
