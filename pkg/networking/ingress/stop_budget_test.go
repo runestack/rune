@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -277,5 +278,73 @@ func TestStop_SlowReaderGetsTheWholeAnswer(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	assert.True(t, bytes.Equal(big, got.Bytes()), "got %d of %d bytes", got.Len(), len(big))
+	<-stopped
+}
+
+// twoInstances refuses a.inst once refuse closes, then hangs on b.inst until
+// its dial is cancelled.
+type twoInstances struct {
+	refuse   <-chan struct{}
+	secondAt chan time.Time
+	ended    chan error
+}
+
+func (r *twoInstances) Resolve(string, string, int) (string, bool) { return "a.inst:80", true }
+
+func (r *twoInstances) ResolveOther(failed string) (string, bool) {
+	return "b.inst:80", failed == "a.inst:80"
+}
+
+func (r *twoInstances) DialUpstream(ctx context.Context, _, name string) (net.Conn, error) {
+	if name == "a.inst:80" {
+		<-r.refuse
+		return nil, fmt.Errorf("%w: refused", ErrUpstreamUnreachable)
+	}
+	r.secondAt <- time.Now()
+	<-ctx.Done()
+	r.ended <- ctx.Err()
+	return nil, ctx.Err()
+}
+
+// A second try that starts as the ingress stops ends with the ingress's share
+// of the stop, not with the time a dial may take.
+func TestStop_EndsASecondTryWithItsShare(t *testing.T) {
+	refuse := make(chan struct{})
+	resolver := &twoInstances{refuse: refuse, secondAt: make(chan time.Time, 1), ended: make(chan error, 1)}
+	router := NewRouter()
+	router.Apply([]Route{{Host: "a.test", Service: "api", Namespace: "prod", Port: 80}})
+	sub, err := New(Config{
+		TakeConn:         takeNone,
+		Router:           router,
+		Challenges:       NewMemChallengeStore(),
+		Certs:            NewCertLoader(acme.NewMemCertStore()),
+		HTTPAddr:         "127.0.0.1:0",
+		UpstreamResolver: resolver,
+		Logger:           log.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, sub.Start(context.Background()))
+	t.Cleanup(func() { _ = sub.Stop(context.Background()) })
+	got := ask(sub, "/")
+	time.Sleep(50 * time.Millisecond) // the first dial is under way
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	stopped := make(chan struct{})
+	go func() { _ = sub.Stop(ctx); close(stopped) }()
+	close(refuse)
+	require.WithinDuration(t, start, <-resolver.secondAt, 500*time.Millisecond)
+
+	select {
+	case err := <-resolver.ended:
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, time.Since(start), 1500*time.Millisecond, "the second try outlasted the ingress's share")
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second try went on after the ingress stopped")
+	}
+	a := <-got
+	require.NoError(t, a.err)
+	assert.Equal(t, http.StatusBadGateway, a.resp.StatusCode)
 	<-stopped
 }

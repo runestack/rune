@@ -125,6 +125,7 @@ type Subsystem struct {
 	stopping atomic.Bool
 
 	upstreams *http.Transport
+	endDials  context.CancelFunc // cancels dials to instances, and refuses new ones
 }
 
 // Name returns the subsystem identifier used in logs and metrics.
@@ -154,11 +155,14 @@ func New(cfg Config) (*Subsystem, error) {
 	cfg.defaults()
 	upstreams := http.DefaultTransport.(*http.Transport).Clone()
 	upstreams.Proxy = nil // services are reached directly, whatever HTTP_PROXY says
+	dials, endDials := context.WithCancel(context.Background())
 	if d, ok := cfg.UpstreamResolver.(UpstreamDialer); ok {
 		upstreams.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(dials, cancel)()
 			// A dial is worth finishing only while its client waits.
 			if scope, ok := ctx.Value(dialScopeKey{}).(dialScope); ok {
-				var cancel context.CancelFunc
 				ctx, cancel = context.WithDeadline(ctx, scope.by)
 				defer cancel()
 				defer context.AfterFunc(scope.req, cancel)()
@@ -170,6 +174,7 @@ func New(cfg Config) (*Subsystem, error) {
 		cfg:       cfg,
 		readyCh:   make(chan struct{}),
 		upstreams: upstreams,
+		endDials:  endDials,
 	}, nil
 }
 
@@ -322,6 +327,10 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 		}
 	}
 	drained.Wait()
+	// Past its share of the stop the ingress connects to no instance, not even
+	// for a request's second try, so that nothing it starts outlasts it.
+	// Requests already connected are left to the dataplane.
+	s.endDials()
 	if n := s.running.Load(); n > 0 && drainCtx.Err() != nil {
 		s.cfg.Logger.Warn("ingress stopped with requests still running; the dataplane ends them when its time is up",
 			log.Int("requests", int(n)), log.Duration("waited", limit))
