@@ -41,7 +41,13 @@ func openDevice(path string) (*device, error) {
 		return nil, fmt.Errorf("%s is not a block device", path)
 	}
 	rdev := uint64(st.Rdev) //nolint:unconvert // Rdev is not uint64 on every arch
-	return &device{path: path, fd: fd, dev: mountinfo.Dev{Major: unix.Major(rdev), Minor: unix.Minor(rdev)}, owner: st.Uid}, nil
+	d := &device{path: path, fd: fd, dev: mountinfo.Dev{Major: unix.Major(rdev), Minor: unix.Minor(rdev)}, owner: st.Uid}
+	if euid := os.Geteuid(); euid != 0 && int(st.Uid) == euid {
+		// Only runed makes a device node its own, so this one is left from a
+		// runed that stopped before it gave it back: root gets it back now.
+		d.owner, d.taken = 0, true
+	}
+	return d, nil
 }
 
 // take lets runed open the device for reading and writing. A cloud disk's node
@@ -97,7 +103,7 @@ func withDevice(path string, op func() error) error {
 		}
 		afterTake(path)
 		err := op()
-		if !denied(err) {
+		if !denied(err) || !d.setBack() {
 			return err
 		}
 		if try == takeTries {
@@ -107,13 +113,23 @@ func withDevice(path string, op func() error) error {
 	}
 }
 
+// setBack reports whether the device's owner is no longer runed, so that a
+// refusal was udev's doing rather than, say, a security module's.
+func (d *device) setBack() bool {
+	var st unix.Stat_t
+	return unix.Fstat(d.fd, &st) == nil && int(st.Uid) != os.Geteuid()
+}
+
 func denied(err error) bool {
 	return err != nil && (errors.Is(err, fs.ErrPermission) || strings.Contains(err.Error(), "Permission denied"))
 }
 
-// usage reports where the device, or a partition of it, is mounted, and what
-// holds it, such as LVM or RAID.
-func usage(d mountinfo.Dev) (mounts, holders []string, err error) {
+// usage reports where the device is mounted, where a partition of it is, and
+// what holds it or a partition, such as LVM or RAID.
+func usage(d mountinfo.Dev) (mounts, partMounts, holders []string, err error) {
+	if mounts, err = mountinfo.MountPoints(d); err != nil {
+		return nil, nil, nil, err
+	}
 	devs := []mountinfo.Dev{d}
 	sys := fmt.Sprintf("/sys/dev/block/%s", d)
 	parts, _ := filepath.Glob(filepath.Join(sys, "*", "partition"))
@@ -121,25 +137,25 @@ func usage(d mountinfo.Dev) (mounts, holders []string, err error) {
 		var part mountinfo.Dev
 		b, err := os.ReadFile(filepath.Join(filepath.Dir(p), "dev"))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d:%d", &part.Major, &part.Minor); err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", p, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", p, err)
 		}
+		at, err := mountinfo.MountPoints(part)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		partMounts = append(partMounts, at...)
 		devs = append(devs, part)
 	}
 	for _, dv := range devs {
-		at, err := mountinfo.MountPoints(dv)
-		if err != nil {
-			return nil, nil, err
-		}
-		mounts = append(mounts, at...)
 		held, _ := filepath.Glob(fmt.Sprintf("/sys/dev/block/%s/holders/*", dv))
 		for _, h := range held {
 			holders = append(holders, filepath.Base(h))
 		}
 	}
-	return mounts, holders, nil
+	return mounts, partMounts, holders, nil
 }
 
 // mountedOrHeld reports whether the device at path is mounted anywhere, and
@@ -149,31 +165,32 @@ func mountedOrHeld(path string) (bool, error) {
 	return len(mounts) > 0, err
 }
 
-// checkHeld errs if something holds the device, and says where it is mounted.
+// checkHeld errs if something holds the device or a partition of it is
+// mounted: neither is ever a disk of runed's. It says where the device itself
+// is mounted.
 func checkHeld(path string) ([]string, error) {
 	d, err := openDevice(path)
 	if err != nil {
 		return nil, err
 	}
 	defer d.release()
-	mounts, holders, err := usage(d.dev)
+	mounts, partMounts, holders, err := usage(d.dev)
 	switch {
 	case err != nil:
 		return nil, fmt.Errorf("can't tell whether %s is in use: %w", path, err)
 	case len(holders) > 0:
 		return nil, fmt.Errorf("%s is in use by %s", path, strings.Join(holders, ", "))
+	case len(partMounts) > 0:
+		return nil, fmt.Errorf("%s has partitions mounted at %s", path, strings.Join(partMounts, ", "))
 	}
 	return mounts, nil
 }
 
-// CheckUnused refuses a device that is mounted, or held by something such as
-// LVM, so that a wrong device path never touches a disk the host uses. A
-// driver calls it before it mounts a device that isn't mounted at its own
-// target.
+// CheckUnused refuses a device that something such as LVM holds, or whose
+// partitions are mounted, as the host's own disk is. A driver calls it before
+// it mounts a device. Where the device itself may be mounted already is for
+// the caller to judge: runed mounts one disk at two of its paths.
 func CheckUnused(path string) error {
-	mounts, err := checkHeld(path)
-	if err == nil && len(mounts) > 0 {
-		err = fmt.Errorf("%s is mounted at %s already; refusing to mount it again", path, strings.Join(mounts, ", "))
-	}
+	_, err := checkHeld(path)
 	return err
 }

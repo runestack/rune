@@ -6,7 +6,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -52,17 +51,4 @@ func TestDevice_MountWithTheServiceRights(t *testing.T) {
 		t.Fatalf("formatted again: filesystem ID %v, was %v", again.Fsid, first.Fsid)
 	}
 
-	// A device mounted elsewhere isn't mounted again: a wrong path must not
-	// reach a disk the host uses.
-	got, err := d.Mount(ctx, driver.OpContext{}, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Unmount(ctx, driver.OpContext{}, got) })
-	other := opts
-	other.Target = driver.MountTarget(target + "-other")
-	if again, err := d.Mount(ctx, driver.OpContext{}, other); err == nil || !strings.Contains(err.Error(), "mounted at "+target) {
-		_ = d.Unmount(ctx, driver.OpContext{}, again)
-		t.Fatalf("mounted it a second time: %v", err)
-	}
 }

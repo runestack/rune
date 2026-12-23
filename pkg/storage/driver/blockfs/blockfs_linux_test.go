@@ -105,6 +105,24 @@ func TestLinux_EnsureFormatted(t *testing.T) {
 	})
 }
 
+// A disk whose partition is mounted, as the host's own is, is refused before
+// anything opens it.
+func TestLinux_CheckUnused(t *testing.T) {
+	requireLoop(t)
+	dev, _ := loopImage(t)
+	require.NoError(t, CheckUnused(dev), "a blank disk")
+
+	part := strings.TrimSpace(run(t, "sh", "-c", "echo ',,L' | sfdisk -q "+dev+" && partx -a "+dev+" 2>/dev/null; ls "+dev+"p1"))
+	run(t, "mkfs.ext4", "-q", "-F", part)
+	mnt := t.TempDir()
+	run(t, "mount", part, mnt)
+	t.Cleanup(func() { _ = exec.Command("umount", mnt).Run() })
+	err := CheckUnused(dev)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "partitions mounted at "+mnt)
+	require.NoError(t, EnsureFormatted(context.Background(), "test", part, "ext4"), "a mounted filesystem is left alone")
+}
+
 func loopImage(t *testing.T) (dev, img string) {
 	t.Helper()
 	img = filepath.Join(t.TempDir(), "disk.img")
