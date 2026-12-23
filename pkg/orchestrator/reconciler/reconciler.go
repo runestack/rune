@@ -275,6 +275,8 @@ func (r *Reconciler) Stop() {
 type ServiceInstanceData struct {
 	Instances         []types.Instance
 	OrphanedInstances []*types.Instance // Actual orphaned instance objects
+	Unclear           bool              // whether one that the service needs is running
+	Ended             map[string]bool   // by ID, those whose container the runner lists as ended
 	Unknown           bool              // the runner couldn't list its containers, so there may be orphans
 }
 

@@ -487,6 +487,10 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 			log.Str("service", service.Name),
 			log.Str("reason", verdict.Reason))
 		return nil
+	case CompatUnknown:
+		// The template could be outdated, and stamping it as current below
+		// would keep the old container for good.
+		return fmt.Errorf("%w: %s: %s", ErrUnknownState, instance.ID, verdict.Reason)
 	}
 
 	// For compatible instances, we can apply in-place updates
