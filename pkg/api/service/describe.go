@@ -153,6 +153,10 @@ func (s *DescribeService) describeInstance(ctx context.Context, ns, name string)
 		}
 	}
 
+	if len(inst.InitStates) > 0 {
+		res.Sections = append(res.Sections, &generated.DescribeSection{Title: "Init steps", Lines: initStepLines(inst.InitStates)})
+	}
+
 	// Volume mount reference walk.
 	if inst.Metadata != nil && len(inst.Metadata.VolumeMounts) > 0 {
 		mounts := append([]types.ResolvedVolumeMount(nil), inst.Metadata.VolumeMounts...)
@@ -200,6 +204,17 @@ func (s *DescribeService) describeInstance(ctx context.Context, ns, name string)
 	res.Hints = []string{fmt.Sprintf("rune logs %s -n %s --tail=50", inst.Name, inst.Namespace)}
 	s.attachEvents(ctx, res, inst.Namespace, "Instance", inst.Name)
 	return res, nil
+}
+
+func initStepLines(states []types.InitStepState) []string {
+	lines := make([]string, len(states))
+	for i, st := range states {
+		lines[i] = fmt.Sprintf("%s: %s", st.Name, st.Status)
+		if st.Message != "" {
+			lines[i] += ", " + st.Message
+		}
+	}
+	return lines
 }
 
 func (s *DescribeService) describeService(ctx context.Context, ns, name string) (*generated.DescribeResult, error) {

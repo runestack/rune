@@ -483,15 +483,24 @@ func waitForCache(dp *Subsystem, svc string, want int, d time.Duration) bool {
 	return false
 }
 
+// mustFreePort returns a loopback port free for both TCP and UDP, as tests
+// use it for services of either protocol.
 func mustFreePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port: %v", err)
+	for range 20 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("free port: %v", err)
+		}
+		pc, err := net.ListenPacket("udp", l.Addr().String())
+		_ = l.Close()
+		if err == nil {
+			_ = pc.Close()
+			return l.Addr().(*net.TCPAddr).Port
+		}
 	}
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
-	return port
+	t.Fatal("no port free for both tcp and udp")
+	return 0
 }
 
 func itoa(i int) string {

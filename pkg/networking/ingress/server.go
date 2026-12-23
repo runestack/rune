@@ -32,10 +32,11 @@ type Config struct {
 	// Certs is the TLS certificate loader. Required.
 	Certs *CertLoader
 
-	// ClientCAs holds per-host client-CA pools for inbound mTLS
+	// ClientCAs holds per-service client-CA pools for inbound mTLS
 	// (origin hardening). Optional; nil disables client-cert
-	// verification entirely. When set, hosts with a registered pool
-	// require + verify a client cert at the handshake.
+	// verification entirely. When set, a host with a registered pool
+	// requests a client cert at the handshake; the request path verifies
+	// it against the route's pool.
 	ClientCAs *ClientCARegistry
 
 	// HTTPAddr is the bind address for the plain HTTP listener.
@@ -197,11 +198,12 @@ func (s *Subsystem) Start(ctx context.Context) error {
 			MinVersion:     tls.VersionTLS12,
 			NextProtos:     []string{"h2", "http/1.1"},
 		}
-		// Per-SNI inbound mTLS (origin hardening). Client-cert
-		// verification is negotiated during the handshake, before the
+		// Per-SNI inbound mTLS (origin hardening). Whether to request a
+		// client cert is negotiated during the handshake, before the
 		// HTTP Host is known, so we vary the config by SNI: hosts with a
-		// registered client-CA pool require + verify a client cert; all
-		// others fall through to the base config (no client auth).
+		// registered client-CA pool request a client cert; all others
+		// fall through to the base config (no client auth). Trust is
+		// decided per request, not here.
 		if s.cfg.ClientCAs != nil {
 			base := tlsCfg.Clone()
 			tlsCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
@@ -212,6 +214,12 @@ func (s *Subsystem) Start(ctx context.Context) error {
 			Handler:           http.HandlerFunc(s.serveHTTPS),
 			TLSConfig:         tlsCfg,
 			ReadHeaderTimeout: 10 * time.Second,
+			// Give each connection a client-cert verification cache, shared by
+			// its requests (keep-alive and HTTP/2 streams), so the gate verifies
+			// once per connection instead of per request.
+			ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+				return context.WithValue(ctx, connVerifyCtxKey{}, newConnVerify())
+			},
 		}
 		s.wg.Add(1)
 		go func() {
@@ -328,32 +336,36 @@ func peerIP(remoteAddr string) net.IP {
 	return net.ParseIP(host)
 }
 
-// mtlsGate decides whether a request may proceed for a route that requires
-// inbound mTLS (expose.clientCert). It fails CLOSED and authorizes each request
-// against its Host's CA pool. The handshake's own client-cert verification is
-// selected by SNI (see ClientCARegistry.ConfigFor), which need not equal the
-// request Host, so authorization is redone here against the Host.
+// mtlsGate decides whether a request may proceed under inbound mTLS
+// (expose.clientCert). It fails CLOSED. A route authorizes against the pool in
+// target: its own service's pool, or — for a plain route on a host where some
+// service has clientCert — that host's union, so enabling clientCert never
+// opens a plain route beside it. The handshake only requests a client cert,
+// keyed by SNI (see ClientCARegistry.ConfigFor), which need not equal the
+// request Host, so authorization is decided here.
 //
+//   - no certificate required for this route/host -> proceed
 //   - plaintext (:80): no handshake, so no client cert -> 403
-//   - no CA pool for the Host: cannot verify -> 503
-//   - pool present but the presented chain does not verify against it:
-//     421 when the SNI did not match the Host (wrong connection; an HTTP/2
-//     client may retry on the right one), else 403
+//   - required but no CA pool loaded -> 503
+//   - certificate does not verify: 421 if the SNI did not match the Host (wrong
+//     connection; an HTTP/2 client may retry on the right one), else 403
 //
-// clientVerified is the result of checking the presented chain against the
-// Host's current pool. Returns (status, false) to reject, or (0, true) to
-// proceed.
-func mtlsGate(rt Route, scheme string, hasPool, sniMatchesHost, clientVerified bool) (int, bool) {
-	if !rt.RequireClientCert {
+// verify runs before the SNI check: a client that presents a valid certificate
+// is served whatever SNI it used (e.g. a proxy with a fixed SNI fronting several
+// Hosts), and the retryable 421 is reserved for the case where no valid cert was
+// presented and the SNI was wrong. Returns (status, false) to reject, or
+// (0, true) to proceed.
+func mtlsGate(scheme string, target verifyTarget, sniMatchesHost bool, verify func() bool) (int, bool) {
+	if !target.required {
 		return 0, true
 	}
 	if scheme != "https" {
 		return http.StatusForbidden, false
 	}
-	if !hasPool {
+	if !target.hasPool {
 		return http.StatusServiceUnavailable, false
 	}
-	if !clientVerified {
+	if !verify() {
 		if !sniMatchesHost {
 			return http.StatusMisdirectedRequest, false
 		}
@@ -362,19 +374,43 @@ func mtlsGate(rt Route, scheme string, hasPool, sniMatchesHost, clientVerified b
 	return 0, true
 }
 
-// clientChain returns the certificate chain to authorize a request against:
-// the chain the TLS stack already built when it verified the handshake (bounded
-// — the stack drops unrelated certs the client piled on), else the raw peer
-// certificates. Verifying the built chain, not every presented certificate,
-// keeps a client from forcing costly chain-building on each request.
+// clientChain returns the certificates the client presented. The handshake only
+// requests a cert (ConfigFor uses RequestClientCert), so the TLS stack neither
+// builds nor verifies a chain — the gate verifies these against the route's
+// pool. verifyClientChain caps the count before any work and the pre-filter
+// spends from a per-connection budget, so the cost of a long or padded message
+// is bounded.
 func clientChain(cs *tls.ConnectionState) []*x509.Certificate {
 	if cs == nil {
 		return nil
 	}
-	if len(cs.VerifiedChains) > 0 {
-		return cs.VerifiedChains[0]
-	}
 	return cs.PeerCertificates
+}
+
+// clientCertRefusalReason turns a gate status into a plain sentence for the
+// refusal log, so an operator sees why a request was turned away rather than
+// having to reconstruct it from the boolean fields.
+func clientCertRefusalReason(code int, scheme string, nCerts int, budgetSpent bool) string {
+	switch {
+	case code == http.StatusServiceUnavailable:
+		return "no client-CA pool loaded for a host that requires a client certificate"
+	case code == http.StatusMisdirectedRequest:
+		return "connection was not asked for a certificate valid for this host (SNI selects a different host's pool)"
+	case scheme != "https":
+		return "plaintext request to a host that requires a client certificate"
+	case nCerts == 0:
+		return "no client certificate presented"
+	case nCerts > maxClientChainCerts:
+		return "client certificate chain exceeds the limit"
+	case budgetSpent:
+		// The budget is gone, so the chain pre-filter may have stopped before it
+		// could accept this client's signing CA. "Not trusted" and "limit reached"
+		// are indistinguishable here, so name both — the limit is the part an
+		// operator can act on.
+		return "client certificate not trusted for this host, or the per-connection signature-check limit was reached before it could be verified"
+	default:
+		return "client certificate not trusted for this host"
+	}
 }
 
 func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string) {
@@ -393,38 +429,74 @@ func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// Inbound mTLS (origin hardening). Fail closed. Authorize each request
-	// against its Host's CA pool. The handshake verified against the SNI host's
-	// pool, and the two can differ.
-	hasPool := s.cfg.ClientCAs.HasPool(rt.Host)
+	// Inbound mTLS (origin hardening). Fail closed and authorize each request
+	// against the pool the route owns. The handshake only requests a client cert,
+	// keyed by SNI, which the client picks independently of the request Host; so
+	// the request Host — not the SNI — selects the pool a request is checked
+	// against, and a route with no pool of its own on a clientCert host is still
+	// required to present a trusted cert (or is refused).
+	target := s.cfg.ClientCAs.targetFor(rt.Namespace, rt.Service, rt.Host, rt.RequireClientCert, rt.HostRequiresClientCert)
 	sniMatchesHost := r.TLS != nil && normalizeHost(r.TLS.ServerName) == rt.Host
-	clientVerified := r.TLS != nil && s.cfg.ClientCAs.Verify(rt.Host, clientChain(r.TLS))
-	if code, allow := mtlsGate(rt, scheme, hasPool, sniMatchesHost, clientVerified); !allow {
-		s.cfg.Logger.Warn("ingress: clientCert verification failed; rejecting",
+	// Verification is cached per connection on the pool pointer, so one
+	// connection verifies a given pool at most once, shared across its HTTP/2
+	// streams; a pool swap is a new pointer and misses the cache.
+	cv := connVerifyFrom(r.Context())
+	verify := func() bool {
+		if r.TLS == nil {
+			return false
+		}
+		chain := clientChain(r.TLS)
+		var budget *sigBudget
+		if cv != nil {
+			budget = cv.budget // shared per-connection allowance, spent under cv's lock
+		}
+		do := func() (bool, time.Time) { return verifyClientChain(target.pool, target.trusted, chain, budget) }
+		if cv == nil {
+			ok, _ := do()
+			return ok
+		}
+		return cv.verify(target.pool, do)
+	}
+	nCerts := 0
+	if r.TLS != nil {
+		nCerts = len(r.TLS.PeerCertificates)
+	}
+	if code, allow := mtlsGate(scheme, target, sniMatchesHost, verify); !allow {
+		budgetSpent := cv != nil && cv.budgetSpent()
+		s.cfg.Logger.Warn("ingress: clientCert check failed; rejecting",
 			log.Str("host", r.Host),
 			log.Str("scheme", scheme),
-			log.Bool("caLoaded", hasPool),
-			log.Bool("certPresented", r.TLS != nil && len(r.TLS.PeerCertificates) > 0),
+			log.Str("reason", clientCertRefusalReason(code, scheme, nCerts, budgetSpent)),
+			log.Bool("caLoaded", target.hasPool),
+			log.Int("certsPresented", nCerts),
+			log.Int("certLimit", maxClientChainCerts),
+			log.Int("sigCheckLimit", maxConnSigChecks),
+			log.Bool("sigBudgetSpent", budgetSpent),
 			log.Bool("sniMatch", sniMatchesHost),
 			log.Int("status", code))
-		// A 403 means this connection can't satisfy the Host: it was never
-		// asked for a cert (SNI had no pool when it opened) or presented an
-		// invalid one. Close it so the client reopens and is asked again. A
-		// 421 connection may still be fine for its own SNI host, so leave it.
-		if code == http.StatusForbidden {
+		// Ask the server to close the connection after this response when the
+		// client can't satisfy the Host on it: a 403 (never asked for a cert, or
+		// presented an invalid one) always, and a 421 (wrong SNI) only when the
+		// shared signature-check budget is spent — a 421 connection is otherwise
+		// fine for its own SNI host. Go's HTTP/1 and HTTP/2 servers both honour
+		// this header (HTTP/2 with a graceful GOAWAY), so the response is still
+		// delivered and other in-flight streams on the connection finish. Closing
+		// the net.Conn directly instead would truncate this response and cut those
+		// sibling streams.
+		if code == http.StatusForbidden || (code == http.StatusMisdirectedRequest && budgetSpent) {
 			w.Header().Set("Connection", "close")
 		}
 		http.Error(w, "forbidden", code)
 		return
 	}
-	target, ok := s.cfg.UpstreamResolver.Resolve(rt.Namespace, rt.Service, rt.Port)
-	if !ok || target == "" {
+	upstreamTarget, ok := s.cfg.UpstreamResolver.Resolve(rt.Namespace, rt.Service, rt.Port)
+	if !ok || upstreamTarget == "" {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	upstream := &url.URL{
 		Scheme: "http",
-		Host:   target,
+		Host:   upstreamTarget,
 	}
 	rp := httputil.NewSingleHostReverseProxy(upstream)
 	rp.Transport = s.upstreams

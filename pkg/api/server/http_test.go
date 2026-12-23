@@ -25,9 +25,10 @@ import (
 // handler, plus tokens for subjects with different policy sets.
 type uiTestEnv struct {
 	ts        *httptest.Server
-	rootToken string // root policy (has ui:access via "*")
-	roToken   string // readonly policy (has explicit ui:access)
-	castToken string // cast policy (no ui:access)
+	st        store.Store // so a test can read back what an RPC stored
+	rootToken string      // root policy (has ui:access via "*")
+	roToken   string      // readonly policy (has explicit ui:access)
+	castToken string      // cast policy (no ui:access)
 }
 
 // newUITestEnv builds a minimal but real server: the actual auth + rbac
@@ -58,11 +59,13 @@ func newUITestEnv(t *testing.T) *uiTestEnv {
 	grpcServer := grpc.NewServer(
 		grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(
 			s.authUnaryInterceptor(),
+			s.adminUnaryInterceptor(),
 			s.rbacUnaryInterceptor(),
 		)),
 	)
 	generated.RegisterAuthServiceServer(grpcServer, service.NewAuthService(st, logger))
 	generated.RegisterHealthServiceServer(grpcServer, service.NewHealthService(st, s.runnerManager, logger))
+	generated.RegisterAdminServiceServer(grpcServer, service.NewAdminService(st, logger))
 	s.grpcServer = grpcServer
 
 	handler, err := s.buildHTTPHandler()
@@ -86,6 +89,7 @@ func newUITestEnv(t *testing.T) *uiTestEnv {
 
 	return &uiTestEnv{
 		ts:        ts,
+		st:        st,
 		rootToken: mkSubject("rooty", "root"),
 		roToken:   mkSubject("reader", "readonly"),
 		castToken: mkSubject("ci", "cast"),

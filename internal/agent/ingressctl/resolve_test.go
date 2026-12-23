@@ -65,6 +65,39 @@ func TestResolve_ReservedPort80UsesCacheNotVIP(t *testing.T) {
 	assert.Equal(t, "172.17.0.2:80", target)
 }
 
+func TestResolve_SpreadsOverHealthyInstances(t *testing.T) {
+	instance := func(ip, node string, healthy bool) types.Endpoint {
+		return types.Endpoint{IP: ip, Port: 80, Healthy: healthy, Metadata: map[string]string{"node_id": node}}
+	}
+	cache := dataplane.NewCache()
+	cache.Set("svc-landing", []types.Endpoint{
+		instance("172.17.0.2", "other", true), instance("172.17.0.3", "here", true),
+		instance("172.17.0.4", "here", false), instance("172.17.0.5", "here", true),
+	})
+	for pref, want := range map[string][]string{
+		dataplane.LocalityNone:        {"172.17.0.2:80", "172.17.0.3:80", "172.17.0.5:80"},
+		dataplane.LocalityPreferLocal: {"172.17.0.3:80", "172.17.0.5:80"},
+		dataplane.LocalityLocalOnly:   {"172.17.0.3:80", "172.17.0.5:80"},
+	} {
+		st := store.NewTestStore()
+		seedService(t, st, types.Service{
+			ID: "svc-landing", Namespace: "prod", Name: "landing",
+			Discovery: &types.ServiceDiscovery{VIP: "10.96.0.13", LocalityPreference: pref},
+		})
+		c := New(Config{Store: st, Cache: cache, NodeID: "here", ReservedHostPorts: []int{80, 443}})
+		got := map[string]int{}
+		for range 3000 {
+			target, ok := c.Resolve("prod", "landing", 80)
+			require.True(t, ok)
+			got[target]++
+		}
+		assert.Len(t, got, len(want), pref)
+		for _, target := range want {
+			assert.Greater(t, got[target], 500, "%s, locality %q", target, pref)
+		}
+	}
+}
+
 func TestResolve_RejectsZeroPort(t *testing.T) {
 	st := store.NewTestStore()
 	seedService(t, st, types.Service{

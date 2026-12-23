@@ -625,6 +625,9 @@ func TestFreshVolume_DataAddedAfterAnAttemptWithoutSteps(t *testing.T) {
 
 // A backup comes with its owner and mode.
 func TestFreshVolume_AClosedBackupAfterAFailedAttempt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a directory that is closed to others")
+	}
 	ctx, ts, tr, c := setupTestController(t)
 	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x", RestartPolicy: types.InitStepRestartNever})
 	f.inst.Metadata.VolumeMounts[0].SubPath = "pg"
@@ -1685,6 +1688,43 @@ func TestFreshVolume_AVolumeItCannotRead(t *testing.T) {
 		assert.Equal(t, os.FileMode(0o300), f.mode())
 		assert.Zero(t, calls())
 	})
+}
+
+// cancelStore does nothing for a context that has ended, and ends it once a
+// volume is read.
+type cancelStore struct {
+	store.Store
+	cancel context.CancelFunc
+}
+
+func (s *cancelStore) Get(ctx context.Context, kind types.ResourceType, ns, name string, into any) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if kind == types.ResourceTypeVolume {
+		defer s.cancel()
+	}
+	return s.Store.Get(ctx, kind, ns, name, into)
+}
+
+func (s *cancelStore) UpdateFunc(ctx context.Context, kind types.ResourceType, ns, name string, into any, mutate func() error, opts ...store.UpdateOption) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.Store.UpdateFunc(ctx, kind, ns, name, into, mutate, opts...)
+}
+
+// runed can be stopped, for a downgrade, while it looks at the volume.
+func TestFreshVolume_AnOlderVersionSkipsItAfterACancelledStart(t *testing.T) {
+	ctx, ts, tr, c := setupTestController(t)
+	f := newFreshVolume(t, ts, types.InitStep{Name: "format", Image: "x", Command: "x"})
+	f.write("rows")
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.store = &cancelStore{Store: ts, cancel: cancel}
+	require.ErrorIs(t, c.runInitSteps(ctx, tr, f.svc, f.inst), context.Canceled)
+	assert.Contains(t, f.volume().InitializedFor, volumeKey(f.svc))
+	assert.Empty(t, tr.InitCalls)
 }
 
 // People go back to an older version when a service doesn't start. That one

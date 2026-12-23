@@ -44,34 +44,70 @@ type toggleFresh struct{ fresh atomic.Bool }
 
 func (t *toggleFresh) IsFresh() bool { return t.fresh.Load() }
 
-// freePort finds an open UDP+TCP loopback port for tests.
+// freePort returns a loopback address whose port is free for both UDP and
+// TCP, as the server binds both. Another process can still take it before the
+// server binds, so startServer tries again.
 func freePort(t *testing.T) string {
 	t.Helper()
-	// UDP probe; the same port is almost always free for TCP on
-	// loopback, which is good enough for unit tests.
+	for range 20 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("tcp probe: %v", err)
+		}
+		addr := ln.Addr().String()
+		pc, err := net.ListenPacket("udp", addr)
+		_ = ln.Close()
+		if err == nil {
+			_ = pc.Close()
+			return addr
+		}
+	}
+	t.Fatal("no port free for both udp and tcp")
+	return ""
+}
+
+// startUpstream serves handler over UDP on a socket it keeps, so no other
+// process can take the port in between.
+func startUpstream(t *testing.T, handler mdns.HandlerFunc) string {
+	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("udp probe: %v", err)
+		t.Fatalf("upstream: %v", err)
 	}
-	addr := pc.LocalAddr().String()
-	_ = pc.Close()
-	return addr
+	started, failed := make(chan struct{}), make(chan error, 1)
+	srv := &mdns.Server{PacketConn: pc, Handler: handler, NotifyStartedFunc: func() { close(started) }}
+	go func() { failed <- srv.ActivateAndServe() }()
+	select {
+	case <-started:
+	case err := <-failed:
+		t.Fatalf("upstream: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String()
 }
 
 func startServer(t *testing.T, cfg Config) (*Subsystem, string) {
 	t.Helper()
-	if len(cfg.BindAddrs) == 0 {
-		cfg.BindAddrs = []string{freePort(t)}
-	}
 	if cfg.Logger == nil {
 		cfg.Logger = log.GetDefaultLogger()
 	}
-	s, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	if err := s.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
+	pick := len(cfg.BindAddrs) == 0
+	var s *Subsystem
+	for attempt := 1; ; attempt++ {
+		if pick {
+			cfg.BindAddrs = []string{freePort(t)}
+		}
+		var err error
+		if s, err = New(cfg); err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		err = s.Start(context.Background())
+		if err == nil {
+			break
+		}
+		if !pick || attempt == 5 {
+			t.Fatalf("Start: %v", err)
+		}
 	}
 	t.Cleanup(func() {
 		_ = s.Stop(context.Background())
@@ -173,9 +209,7 @@ func TestZoneA_StaleReturnsServfail(t *testing.T) {
 // answers with a fixed A record and verifies non-.rune queries are
 // proxied to it.
 func TestForward_RoutesNonRune(t *testing.T) {
-	upAddr := freePort(t)
-	upMux := mdns.NewServeMux()
-	upMux.HandleFunc(".", func(w mdns.ResponseWriter, r *mdns.Msg) {
+	upAddr := startUpstream(t, func(w mdns.ResponseWriter, r *mdns.Msg) {
 		resp := new(mdns.Msg)
 		resp.SetReply(r)
 		resp.Answer = append(resp.Answer, &mdns.A{
@@ -184,10 +218,6 @@ func TestForward_RoutesNonRune(t *testing.T) {
 		})
 		_ = w.WriteMsg(resp)
 	})
-	upSrv := &mdns.Server{Addr: upAddr, Net: "udp", Handler: upMux}
-	go func() { _ = upSrv.ListenAndServe() }()
-	t.Cleanup(func() { _ = upSrv.Shutdown() })
-	time.Sleep(50 * time.Millisecond)
 
 	z := &fakeZone{}
 	_, addr := startServer(t, Config{
@@ -235,9 +265,7 @@ func TestRefresh_PicksUpNewUpstreams(t *testing.T) {
 	}
 
 	// Bring up an upstream and signal refresh.
-	upAddr := freePort(t)
-	upMux := mdns.NewServeMux()
-	upMux.HandleFunc(".", func(w mdns.ResponseWriter, r *mdns.Msg) {
+	upAddr := startUpstream(t, func(w mdns.ResponseWriter, r *mdns.Msg) {
 		resp := new(mdns.Msg)
 		resp.SetReply(r)
 		resp.Answer = append(resp.Answer, &mdns.A{
@@ -246,10 +274,6 @@ func TestRefresh_PicksUpNewUpstreams(t *testing.T) {
 		})
 		_ = w.WriteMsg(resp)
 	})
-	upSrv := &mdns.Server{Addr: upAddr, Net: "udp", Handler: upMux}
-	go func() { _ = upSrv.ListenAndServe() }()
-	t.Cleanup(func() { _ = upSrv.Shutdown() })
-	time.Sleep(50 * time.Millisecond)
 
 	v := []string{upAddr}
 	current.Store(&v)

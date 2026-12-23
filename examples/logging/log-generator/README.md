@@ -1,15 +1,6 @@
 # Logging Service Examples for Rune
 
-This directory contains example services that generate logs for testing Rune's `trace` command and other log-related features.
-
-## Contents
-
-- `main.go` - A simple logging service using Rune's structured logging library
-- `log-generator.go` - A continuous log generator that outputs logs at different levels and formats
-- `Dockerfile` - Dockerfile for the first example
-- `Dockerfile-generator` - Dockerfile for the log generator
-- `service.yaml` - Rune service manifest for deploying the logging service
-- `service-generator.yaml` - Rune service manifest for deploying the log generator
+This directory contains example services that generate logs for trying out `rune logs`.
 
 ## Building and Running the Docker Images
 
@@ -17,19 +8,19 @@ This directory contains example services that generate logs for testing Rune's `
 
 ```bash
 # From the project root
-docker build -t rune-log-generator -f examples/logging/Dockerfile-generator .
+docker build -t rune-log-generator:bash -f examples/logging/log-generator/Dockerfile .
 ```
 
 ### Running the Log Generator Locally
 
 ```bash
-docker run -it --name log-generator rune-log-generator
+docker run -it --name log-generator rune-log-generator:bash
 ```
 
 You can adjust the log generation interval using the `LOG_INTERVAL` environment variable (in milliseconds):
 
 ```bash
-docker run -it --name log-generator -e LOG_INTERVAL=200 rune-log-generator
+docker run -it --name log-generator -e LOG_INTERVAL=200 rune-log-generator:bash
 ```
 
 ## Deploying to Rune
@@ -37,30 +28,26 @@ docker run -it --name log-generator -e LOG_INTERVAL=200 rune-log-generator
 ### Deploy the Log Generator Service
 
 ```bash
-rune cast examples/logging/service-generator.yaml
+rune cast examples/logging/log-generator/service.yaml --release log-generator
 ```
 
-### View Logs with the Trace Command
+### View Logs
 
 ```bash
-rune trace log-generator
+rune logs log-generator
 ```
 
 To filter for specific log levels:
 
 ```bash
-rune trace log-generator --pattern="ERROR"
+rune logs log-generator --pattern="ERROR"
 ```
 
 To show only the last 10 log entries:
 
 ```bash
-rune trace log-generator --tail=10
+rune logs log-generator --tail=10
 ```
-
-## Testing the fixed trace functionality
-
-If you've fixed the trace functionality, you can use these services to verify that logs are being correctly captured and displayed. The log generator produces a continuous stream of well-structured logs at various levels, making it ideal for testing the trace command.
 
 ## Cleanup
 
