@@ -102,11 +102,20 @@ func (l *listener) dialIngress(ctx context.Context, instance string) (net.Conn, 
 	defer c.setup.Unlock()
 	// The drain waits for the hold to end, so a cut ends it rather than wait
 	// for the ingress to notice.
-	stopCut := context.AfterFunc(l.cut, func() {
+	end := func() {
 		reset(conn)
 		_ = c.Close()
-	})
+	}
+	stopCut := context.AfterFunc(l.cut, end)
+	// Only the instance's side is seen here, so the ingress's own reads and
+	// writes tell who spoke last, and an answer it hasn't read yet counts as
+	// waiting.
+	ended := make(chan struct{})
+	waiting := func() bool { return !c.instanceSpokeLast.Load() || unread(conn) > 0 }
+	stopIdle := context.AfterFunc(l.stopping, func() { closeWhenIdle(ended, waiting, end, conn) })
 	c.done = func() {
+		close(ended)
+		stopIdle()
 		stopCut()
 		untrack()
 		l.letGo()
@@ -155,6 +164,24 @@ type ingressConn struct {
 	once  sync.Once
 	setup sync.Mutex
 	done  func()
+
+	instanceSpokeLast atomic.Bool
+}
+
+func (c *ingressConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.instanceSpokeLast.Store(true)
+	}
+	return n, err
+}
+
+func (c *ingressConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if n > 0 {
+		c.instanceSpokeLast.Store(false)
+	}
+	return n, err
 }
 
 func (c *ingressConn) Close() error {

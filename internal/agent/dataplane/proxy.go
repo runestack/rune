@@ -551,7 +551,9 @@ func (l *listener) handleTCP(client net.Conn) {
 	ended := make(chan struct{})
 	defer close(ended)
 	var clientSpokeLast atomic.Bool
-	stopIdle := context.AfterFunc(l.stopping, func() { closeWhenIdle(ended, client, upstream, &clientSpokeLast) })
+	stopIdle := context.AfterFunc(l.stopping, func() {
+		closeWhenIdle(ended, clientSpokeLast.Load, func() { reset(client, upstream) }, client, upstream)
+	})
 	defer stopIdle()
 
 	l.metrics.incTotal(l.service, "tcp", "ok")
@@ -563,10 +565,10 @@ func (l *listener) handleTCP(client net.Conn) {
 // stop for the whole drain, and every service is unreachable meanwhile.
 var idleAtStop = 2 * time.Second
 
-// closeWhenIdle resets client and upstream once neither has carried data for
-// idleAtStop, unless the client spoke last: then it is probably waiting for an
-// answer, such as a slow query's, and gets the whole drain.
-func closeWhenIdle(ended <-chan struct{}, client, upstream net.Conn, clientSpokeLast *atomic.Bool) {
+// closeWhenIdle calls end once none of conns has carried data for idleAtStop,
+// unless the client spoke last: then it is probably waiting for an answer,
+// such as a slow query's, and gets the whole drain.
+func closeWhenIdle(ended <-chan struct{}, clientSpokeLast func() bool, end func(), conns ...net.Conn) {
 	tick := time.NewTicker(idleAtStop / 8)
 	defer tick.Stop()
 	for {
@@ -575,8 +577,12 @@ func closeWhenIdle(ended <-chan struct{}, client, upstream net.Conn, clientSpoke
 			return
 		case <-tick.C:
 		}
-		if idleFor(client) >= idleAtStop && idleFor(upstream) >= idleAtStop && !clientSpokeLast.Load() {
-			reset(client, upstream)
+		idle := !clientSpokeLast()
+		for _, c := range conns {
+			idle = idle && idleFor(c) >= idleAtStop
+		}
+		if idle {
+			end()
 			return
 		}
 	}

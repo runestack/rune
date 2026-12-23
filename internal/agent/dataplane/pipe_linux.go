@@ -78,3 +78,10 @@ func copyNoting(to, from net.Conn, spoke func()) (int64, error) {
 		}
 	}
 }
+
+// unread returns how many received bytes on c haven't been read yet.
+func unread(c net.Conn) int {
+	n := 0
+	control(c, func(fd int) { n, _ = unix.IoctlGetInt(fd, unix.SIOCINQ) })
+	return n
+}

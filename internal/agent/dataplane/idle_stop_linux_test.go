@@ -3,6 +3,7 @@
 package dataplane
 
 import (
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -165,4 +166,58 @@ func TestDrain_KeepsIdleConnections(t *testing.T) {
 	dp.UnregisterService(svc.ID)
 	time.Sleep(5 * idleAtStop)
 	ping(t, conn)
+}
+
+// A connection the dataplane made for the ingress is seen from the instance's
+// side only. Once its answer has been read and nothing moves, it is cut at
+// stop; a request still waiting for its answer, or an answer the ingress
+// stopped reading, as for a client that stopped reading, keeps the whole drain.
+func TestStop_IngressConnections(t *testing.T) {
+	for name, tc := range map[string]struct{ answered, more, cut bool }{
+		"answer read, then idle": {answered: true, cut: true},
+		"waiting for an answer":  {},
+		"more not read":          {answered: true, more: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			shortIdleAtStop(t, 300*time.Millisecond)
+			target, upstreams := startUpstream(t)
+			dp, svc := startDraining(t, target, 10*time.Second)
+			dp.markFresh()
+			conn, instance := dialThroughIngress(t, dp, svc.Ports[0].Port, upstreams)
+			roundTripOn(t, conn, instance)
+			_ = instance.SetDeadline(time.Time{})
+			if tc.answered {
+				_, _ = instance.Write([]byte("answer"))
+				_, err := io.ReadFull(conn, make([]byte, 6))
+				require.NoError(t, err)
+			}
+			if tc.more {
+				_, _ = instance.Write([]byte("answer"))
+			}
+
+			start := time.Now()
+			stopped := stopWithin(dp, 10*time.Second)
+			if tc.cut {
+				wantReset(t, "instance", instance)
+				<-stopped
+				assert.Less(t, time.Since(start), 5*idleAtStop)
+				return
+			}
+			time.Sleep(5 * idleAtStop)
+			if !tc.more {
+				_, _ = instance.Write([]byte("answer"))
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, err := io.ReadFull(conn, make([]byte, 6))
+			assert.NoError(t, err, "the answer was cut")
+			select {
+			case <-stopped:
+				t.Fatal("stopped while the ingress waited for an answer")
+			default:
+			}
+			_ = conn.Close()
+			_ = instance.Close()
+			<-stopped
+		})
+	}
 }
