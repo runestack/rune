@@ -543,3 +543,5 @@ function escapeHtml(s: string): string {
 
 /* re-export so screens can pull status helper from one place if needed */
 export { healthStatusKey };
+
+export const proveTheCheck: number = "not a number";
