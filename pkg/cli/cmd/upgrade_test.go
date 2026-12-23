@@ -309,26 +309,47 @@ func joinOutcome(seq int64, reason string, ago time.Duration) *generated.Event {
 	return &generated.Event{Seq: seq, Reason: reason, LastSeen: joinAt(ago), Message: "Server upgrade " + word + ": " + joinFrom + " -> " + joinTarget}
 }
 
-// joinUpgrade runs checkDecided against a server whose last upgrade, to the
-// target, is staged and undecided, after an older attempt that rolled back.
-func joinUpgrade(t *testing.T, staged, older *generated.Event, noAfterSeq bool) eventBaseline {
+// joinNoise returns events first..last, newest first, last seen ago.
+func joinNoise(first, last int64, ago time.Duration) []*generated.Event {
+	var out []*generated.Event
+	for s := last; s >= first; s-- {
+		out = append(out, &generated.Event{Seq: s, Reason: "Started", LastSeen: joinAt(ago)})
+	}
+	return out
+}
+
+// joinCheck runs checkDecided against a server that answers as the target,
+// with events newest first.
+func joinCheck(t *testing.T, events []*generated.Event, noAfterSeq bool) (upgradePlan, error) {
 	t.Helper()
 	yes := true
-	api, _ := (&fakeServer{events: []*generated.Event{staged, older}, noAfterSeq: noAfterSeq}).start(t)
+	api, _ := (&fakeServer{events: events, noAfterSeq: noAfterSeq}).start(t)
 	p := upgradePlan{target: joinTarget, server: &generated.GetServerVersionResponse{Version: joinTarget, Ready: &yes}}
-	if err := p.checkDecided(api); err != nil || !p.undecided {
+	return p, p.checkDecided(api)
+}
+
+// joinUpgrade joins an upgrade to the target that is staged and undecided,
+// after an older attempt that rolled back.
+func joinUpgrade(t *testing.T, staged, older *generated.Event, noAfterSeq bool) eventBaseline {
+	t.Helper()
+	p, err := joinCheck(t, []*generated.Event{staged, older}, noAfterSeq)
+	if err != nil || !p.undecided {
 		t.Fatalf("not joined: %v %v", p.undecided, err)
 	}
 	return p.since
 }
 
-// joinPoll polls once from that baseline, with the target answering well only
-// now, so that staying up decides nothing.
-func joinPoll(t *testing.T, since eventBaseline, version string, events []*generated.Event, noAfterSeq bool) (bool, error) {
+// joinPoll polls once from that baseline as a joined watch does, not knowing
+// the version it came from, with the target answering well for goodFor.
+func joinPoll(t *testing.T, since eventBaseline, version string, events []*generated.Event, noAfterSeq bool, goodFor ...time.Duration) (bool, error) {
 	t.Helper()
 	yes := true
 	api, _ := (&fakeServer{version: version, ready: &yes, events: events, noAfterSeq: noAfterSeq}).start(t)
-	w := serverWatch{api: api, from: joinFrom, target: joinTarget, version: joinTarget, since: since, goodSince: time.Now(), cameUp: true}
+	good := time.Now()
+	for _, d := range goodFor {
+		good = good.Add(-d)
+	}
+	w := serverWatch{api: api, from: "", target: joinTarget, version: joinTarget, since: since, goodSince: good, cameUp: true}
 	return w.poll(t.Context(), true)
 }
 
@@ -353,12 +374,52 @@ func TestUpgrade_JoinedSeesTheHostsOutcome(t *testing.T) {
 	if done, err := joinPoll(t, since, joinTarget, []*generated.Event{joinStaging(7), older}, false); done {
 		t.Fatalf("decided from an older attempt's outcome: %v", err)
 	}
-	events := []*generated.Event{joinOutcome(2009, "UpgradeApplied", 0)}
-	for s := int64(2008); s >= 8; s-- { // a busy restart, newest first
-		events = append(events, &generated.Event{Seq: s, Reason: "Started", LastSeen: joinAt(30 * time.Second)})
-	}
+	events := append([]*generated.Event{joinOutcome(2009, "UpgradeApplied", 0)}, joinNoise(8, 2008, 30*time.Second)...)
 	if done, err := joinPoll(t, since, joinTarget, append(events, joinStaging(7), older), false); !done || err != nil {
 		t.Fatalf("the outcome pages after the staging: %v %v", done, err)
+	}
+	// Not knowing where it came from, it doesn't count staying up as kept.
+	if done, err := joinPoll(t, since, joinTarget, []*generated.Event{joinStaging(7), older}, false, upgradeSettled+time.Minute); done {
+		t.Fatalf("kept by staying up: %v", err)
+	}
+}
+
+// The staging is found however many events a restart wrote around it, and
+// where it can't be, the CLI says it can't tell rather than done.
+func TestUpgrade_JoinFindsTheStaging(t *testing.T) {
+	older := joinOutcome(50, "UpgradeRolledBack", 2*time.Hour)
+	recent := func(first, last int64) []*generated.Event { return joinNoise(first, last, 30*time.Second) }
+
+	// 1001 events after the staging, more than one page.
+	p, err := joinCheck(t, append(recent(8, 1008), joinStaging(7), joinOutcome(5, "UpgradeRolledBack", 2*time.Hour)), false)
+	if err != nil || !p.undecided {
+		t.Fatalf("1001 events after it: %v %v", p.undecided, err)
+	}
+
+	// More than 5000 events before it: the reading starts at the staging, by
+	// number, so the outcome is still within reach.
+	before := append(append([]*generated.Event{joinStaging(6001)}, recent(51, 6000)...), older)
+	p, err = joinCheck(t, before, false)
+	if err != nil || !p.undecided {
+		t.Fatalf("5950 events before it: %v %v", p.undecided, err)
+	}
+	if done, err := joinPoll(t, p.since, joinTarget, append([]*generated.Event{joinOutcome(6002, "UpgradeApplied", 0)}, before...), false); !done || err != nil {
+		t.Fatalf("the outcome after 5950 events: %v %v", done, err)
+	}
+
+	// The staging lies beyond the 5000 newest, all of them recent.
+	if _, err := joinCheck(t, append(recent(2, 6000), joinStaging(1)), false); err == nil || !strings.Contains(err.Error(), "can't be told yet") {
+		t.Fatalf("beyond the window: %v", err)
+	}
+	// Beyond them only what is older than any watch: no upgrade in progress.
+	old := append(joinNoise(2, 6000, 2*time.Hour), joinStaging(1))
+	if p, err := joinCheck(t, old, false); err != nil || p.undecided {
+		t.Fatalf("all of it old: %v %v", p.undecided, err)
+	}
+
+	// A staging whose time can't be read gives no baseline to join from.
+	if _, ok := justBefore(&generated.Event{Reason: "UpgradeStaged", LastSeen: "soon"}); ok {
+		t.Fatal("joined from an unreadable time")
 	}
 }
 

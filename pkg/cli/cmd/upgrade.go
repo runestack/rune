@@ -201,13 +201,21 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, 
 // checkDecided finds out whether a server that already answers as the target is
 // there to stay.
 func (p *upgradePlan) checkDecided(api *client.Client) error {
-	staged, age := unfinishedUpgrade(listEvents(api, 1000))
+	events, complete := recentEvents(api)
+	staged, age := unfinishedUpgrade(events)
+	cantTell := fmt.Errorf("the server answers as %s, but whether the host keeps it can't be told yet; try again in a few minutes", p.target)
 	switch {
+	case staged == nil && !complete && !olderThan(events, upgradeWatchLimit):
+		return cantTell // a staging may lie before what was read
 	case staged == nil || age > 24*time.Hour:
 		p.undecided = p.server.Ready != nil && !p.server.GetReady()
 		p.since = eventSeqBaseline(api)
 	case strings.Contains(staged.GetMessage(), "upgrade to "+p.target+" "):
-		p.undecided, p.since = true, justBefore(staged)
+		since, ok := justBefore(staged)
+		if !ok {
+			return cantTell
+		}
+		p.undecided, p.since = true, since
 	case age < upgradeWatchLimit:
 		return errors.New("another upgrade is in progress on the server; wait for it, then retry")
 	}
@@ -425,15 +433,58 @@ func baselineOf(e *generated.Event) eventBaseline {
 // justBefore is the baseline of an upgrade that is joined: its staging counts,
 // and tells its outcome from an older attempt's. Without a number, the second
 // before the staging was last seen.
-func justBefore(staged *generated.Event) eventBaseline {
+func justBefore(staged *generated.Event) (eventBaseline, bool) {
 	if staged.GetSeq() > 0 {
-		return eventBaseline{seq: staged.GetSeq() - 1}
+		return eventBaseline{seq: staged.GetSeq() - 1}, true
 	}
 	t, err := time.Parse(time.RFC3339, staged.GetLastSeen())
 	if err != nil {
-		return eventBaseline{seq: -1}
+		return eventBaseline{}, false
 	}
-	return eventBaseline{lastSeen: t.Add(-time.Second).UTC().Format(time.RFC3339)}
+	return eventBaseline{lastSeen: t.Add(-time.Second).UTC().Format(time.RFC3339)}, true
+}
+
+// joinWindow is how many of the newest events are searched for an upgrade in
+// progress; a restart alone can write a thousand.
+const joinWindow int64 = 5000
+
+// recentEvents returns the newest events, up to joinWindow, oldest first where
+// the server numbers them, and whether they are all it has.
+func recentEvents(api *client.Client) ([]*generated.Event, bool) {
+	newest := listEvents(api, 1)
+	if len(newest) == 0 {
+		return nil, true
+	}
+	if n := newest[0].GetSeq(); n > 0 {
+		start := n - joinWindow
+		if start < 0 {
+			start = 0
+		}
+		if events, ok := eventsSince(api, eventBaseline{seq: start}); ok {
+			return events, start == 0
+		}
+		return nil, false
+	}
+	events := listEvents(api, 1000)
+	return events, len(events) < 1000
+}
+
+// olderThan reports whether the oldest of events was last seen longer ago
+// than d. An event whose time can't be read might be recent.
+func olderThan(events []*generated.Event, d time.Duration) bool {
+	if len(events) == 0 {
+		return false
+	}
+	for _, e := range events {
+		t, err := time.Parse(time.RFC3339, e.GetLastSeen())
+		if err != nil {
+			return false
+		}
+		if time.Since(t) > d {
+			return true
+		}
+	}
+	return false
 }
 
 // unfinishedUpgrade returns the event of the last upgrade that was staged, if no
@@ -468,12 +519,9 @@ func isUpgradeOutcome(e *generated.Event) bool {
 	return false
 }
 
-// eventBaseline is the newest event before staging, by both of the server's
-// own orderings. Sequence alone is not enough: the recorder folds a repeat
-// of an identical failure onto its ORIGINAL sequence, advancing only Count
-// and LastSeen — so a repeat with no intervening Node event would look older
-// than the baseline and be skipped, the misdiagnosis this replaced a clock
-// comparison to avoid.
+// eventBaseline is the newest event before staging, by number, or by when it
+// was last seen for a server that doesn't number its events. A repeat of an
+// event gets a new number.
 type eventBaseline struct {
 	seq      int64
 	lastSeen string
@@ -672,10 +720,12 @@ const upgradeSettled = 3 * time.Minute
 // settled decides about a new version that answers well but has no outcome
 // yet. The host may still roll it back after a restart too short for the CLI
 // to see, so only a target that can't report its outcome counts as kept by
-// staying up: a downgrade, to a release that may have no result watcher.
+// staying up: a downgrade, to a release that may have no result watcher. A
+// rune upgrade that joined one in progress doesn't know where it came from,
+// and waits for the host.
 func (w *serverWatch) settled(a attempt) (bool, error) {
 	older, err := upgrade.IsOlder(w.target, w.from)
-	reports := err == nil && !older
+	reports := w.from == "" || (err == nil && !older)
 	switch {
 	case a.listed && a.staged && reports, time.Since(w.goodSince) <= upgradeSettled:
 		return false, nil
