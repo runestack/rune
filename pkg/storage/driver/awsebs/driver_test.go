@@ -789,3 +789,31 @@ func TestEBSDevicePath(t *testing.T) {
 		t.Fatalf("ebsDevicePath = %q, want %q", got, want)
 	}
 }
+
+type lostAnswer struct{ *fakeEC2 }
+
+func (f lostAnswer) createVolume(ctx context.Context, in createVolumeIn) (*ebsVolume, error) {
+	if _, err := f.fakeEC2.createVolume(ctx, in); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("connection lost")
+}
+
+// runed can stop after the provider has made the disk, but before it answered.
+func TestProvision_FindsTheDiskOfAnAttemptThatWasCutOff(t *testing.T) {
+	fake := newFakeEC2()
+	d, _ := newTestDriver(fake)
+	d.client = lostAnswer{fake}
+	opctx := euw2OpCtx(mkVolume("data"))
+	if _, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 5 << 30}); err == nil {
+		t.Fatal("the answer was lost, so the first attempt has to fail")
+	}
+	found := false
+	handle, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 5 << 30, FoundExisting: func() { found = true }})
+	if err != nil || handle == "" || !found {
+		t.Fatalf("second attempt: handle %q, found %v: %v", handle, found, err)
+	}
+	if n := len(fake.volumes); n != 1 {
+		t.Fatalf("%d disks, want 1", n)
+	}
+}

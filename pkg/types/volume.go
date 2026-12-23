@@ -831,6 +831,10 @@ const VolumeReasonStorageClassChanged = "StorageClassChanged"
 // snapshot because its storage already has data.
 const VolumeReasonTargetHasData = "TargetHasData"
 
+// VolumeReasonRestoreInterrupted marks a volume whose restore from a snapshot
+// was cut off, and might leave a second disk behind if it were repeated.
+const VolumeReasonRestoreInterrupted = "RestoreInterrupted"
+
 // VolumeReasonProvisionFailedWillRetry marks a volume whose provision failed
 // with a retry scheduled: its class is about to be provisioned again.
 const VolumeReasonProvisionFailedWillRetry = "ProvisionFailedWillRetry"

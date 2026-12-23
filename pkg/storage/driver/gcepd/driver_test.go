@@ -668,3 +668,31 @@ func TestProvision_InsertError(t *testing.T) {
 		t.Fatalf("expected insert error to surface, got %v", err)
 	}
 }
+
+type lostAnswer struct{ *fakeGCE }
+
+func (f lostAnswer) insertDisk(ctx context.Context, project, zone string, spec diskSpec) error {
+	if err := f.fakeGCE.insertDisk(ctx, project, zone, spec); err != nil {
+		return err
+	}
+	return errors.New("connection lost")
+}
+
+// runed can stop after the provider has made the disk, but before it answered.
+func TestProvision_FindsTheDiskOfAnAttemptThatWasCutOff(t *testing.T) {
+	fake := newFakeGCE()
+	d, _ := newTestDriver(fake)
+	d.client = lostAnswer{fake}
+	opctx := euw2OpCtx(mkVolume("data"))
+	if _, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 10 << 30}); err == nil {
+		t.Fatal("the answer was lost, so the first attempt has to fail")
+	}
+	found := false
+	handle, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 10 << 30, FoundExisting: func() { found = true }})
+	if err != nil || handle == "" || !found {
+		t.Fatalf("second attempt: handle %q, found %v: %v", handle, found, err)
+	}
+	if n := len(fake.disks); n != 1 {
+		t.Fatalf("%d disks, want 1", n)
+	}
+}

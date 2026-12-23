@@ -173,12 +173,13 @@ func (d *managedDriver) Name() string { return DriverNameLocal }
 
 func (d *managedDriver) Capabilities() driver.Capabilities {
 	return driver.Capabilities{
-		AccessModes:  []types.AccessMode{types.AccessModeRWO},
-		Snapshots:    true,
-		Expand:       false,
-		OnlineExpand: false,
-		BlockDevice:  false,
-		TopologyKeys: []string{types.TopologyLabelRegion, types.TopologyLabelHostPathRoot},
+		AccessModes:       []types.AccessMode{types.AccessModeRWO},
+		Snapshots:         true,
+		RestoreRepeatable: true,
+		Expand:            false,
+		OnlineExpand:      false,
+		BlockDevice:       false,
+		TopologyKeys:      []string{types.TopologyLabelRegion, types.TopologyLabelHostPathRoot},
 	}
 }
 

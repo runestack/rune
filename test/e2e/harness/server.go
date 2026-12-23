@@ -151,26 +151,9 @@ func spawnServer(t *testing.T, opts Options, addrs serverAddrs) *Server {
 		"--ingress-https-addr", addrs.ingressHTTPS,
 	)
 	cmd.Dir = dir
-	// Hermetic environment: the user's shell may carry RUNE_*
-	// overrides (RUNE_SERVER_GRPC_ADDRESS, RUNE_LOG_LEVEL, …) that
-	// viper would silently honor over the generated runefile.
-	cmd.Env = scrubRuneEnv(os.Environ())
-	// Handing the file straight to the child avoids pipe-drain
-	// goroutines entirely; the OS does the teeing.
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	// Own process group so Stop can kill runed plus anything it spawned.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		logFile.Close()
+	if err := s.run(cmd); err != nil {
 		t.Fatalf("harness: start runed: %v", err)
 	}
-	s.cmd = cmd
-	s.waitDone = make(chan struct{})
-	go func() {
-		s.waitErr = cmd.Wait()
-		close(s.waitDone)
-	}()
 	t.Cleanup(func() {
 		s.Stop()
 		if t.Failed() {
@@ -179,6 +162,58 @@ func spawnServer(t *testing.T, opts Options, addrs serverAddrs) *Server {
 	})
 
 	return s
+}
+
+// run starts cmd as the process of s, with its output going to the log file.
+func (s *Server) run(cmd *exec.Cmd) error {
+	// Hermetic environment: the user's shell may carry RUNE_*
+	// overrides (RUNE_SERVER_GRPC_ADDRESS, RUNE_LOG_LEVEL, …) that
+	// viper would silently honor over the generated runefile.
+	cmd.Env = scrubRuneEnv(os.Environ())
+	// Handing the file straight to the child avoids pipe-drain
+	// goroutines entirely; the OS does the teeing.
+	cmd.Stdout = s.logFile
+	cmd.Stderr = s.logFile
+	// Own process group so Stop can kill runed plus anything it spawned.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		s.logFile.Close()
+		return err
+	}
+	s.cmd = cmd
+	s.waitDone = make(chan struct{})
+	go func() {
+		s.waitErr = cmd.Wait()
+		close(s.waitDone)
+	}()
+	return nil
+}
+
+// KillAndRestart kills runed without a warning, runs meanwhile, and starts
+// runed again on the same data and addresses.
+func (s *Server) KillAndRestart(t *testing.T, meanwhile func()) {
+	t.Helper()
+	_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+	<-s.waitDone
+	_ = s.logFile.Close()
+	meanwhile()
+	// A log of its own, as waitReady looks in it.
+	if err := os.Rename(s.LogPath, s.LogPath+".before"); err != nil {
+		t.Fatalf("harness: %v", err)
+	}
+	logFile, err := os.Create(s.LogPath)
+	if err != nil {
+		t.Fatalf("harness: create log file: %v", err)
+	}
+	s.logFile = logFile
+	cmd := exec.Command(s.cmd.Path, s.cmd.Args[1:]...)
+	cmd.Dir = s.cmd.Dir
+	if err := s.run(cmd); err != nil {
+		t.Fatalf("harness: start runed again: %v", err)
+	}
+	if err := s.waitReady(readyTimeout()); err != nil {
+		t.Fatalf("harness: runed not ready after a restart: %v", err)
+	}
 }
 
 // readyTimeout honors RUNE_E2E_HEALTH_TIMEOUT_SECONDS (shared with the

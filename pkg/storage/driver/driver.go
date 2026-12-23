@@ -153,6 +153,10 @@ type Capabilities struct {
 
 	// Snapshots indicates Snapshot/RestoreFromSnapshot are implemented.
 	Snapshots bool
+	// RestoreRepeatable is true if RestoreFromSnapshot can be called again
+	// after an attempt was cut off, and then finishes the restore without
+	// leaving anything of that attempt behind.
+	RestoreRepeatable bool
 
 	// Expand indicates Expand is implemented (some drivers only support
 	// offline expand — see Driver.Expand docs).
