@@ -141,6 +141,9 @@ message VolumeKept {
   string reclaim_policy = 2;
   // Nobody asked for it: the volume has data from before the cast that uses it.
   bool leftover = 3;
+  // The storage was there before the volume. With reclaim policy delete, no
+  // cast ends the mark.
+  bool found = 4;
 }
 
 message CreateVolumeRequest {

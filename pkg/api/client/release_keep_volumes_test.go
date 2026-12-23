@@ -140,7 +140,7 @@ func TestDeleteVolume_AbandonStorage(t *testing.T) {
 
 func TestVolumeConversionHasTheMark(t *testing.T) {
 	v := &types.Volume{Name: "data", Namespace: "default", ReclaimPolicy: types.ReclaimPolicyRetain,
-		Kept: &types.VolumeKept{Since: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), ReclaimPolicy: types.ReclaimPolicyDelete, Leftover: true}}
+		Kept: &types.VolumeKept{Since: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), ReclaimPolicy: types.ReclaimPolicyDelete, Leftover: true, Found: true}}
 	require.Equal(t, v.Kept, ProtoToVolume(VolumeToProto(v)).Kept)
 }
 
