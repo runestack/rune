@@ -233,7 +233,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
-		printUpdateWarnings(os.Stdout, rendered.updateWarnings(client.NewServiceClient(apiClient).GetService))
+		printUpdateWarnings(os.Stdout, append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...))
 		if moveErr != nil {
 			return moveErr
 		}
@@ -255,7 +255,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		fmt.Println()
 		// Under the plan and above the confirm prompt: the last place an
 		// operator is still deciding.
-		printUpdateWarnings(os.Stdout, rendered.updateWarnings(client.NewServiceClient(apiClient).GetService))
+		printUpdateWarnings(os.Stdout, append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...))
 	}
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; pass --adopt to take ownership")
