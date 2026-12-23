@@ -263,9 +263,16 @@ type SnapshotRequest struct {
 	Note func(reason, message string)
 
 	// LeftOut, if set, is for a driver to call when the snapshot is done and
-	// lacks some of the volume's files, because they have no data to copy.
+	// lacks some of the volume's files, because they have no data to copy. What
+	// may be missing data goes to Note.
 	LeftOut func(files int)
+	// CheckDisk is for a driver that copies to this machine's disk. It can be nil.
+	CheckDisk CheckDisk
 }
+
+// CheckDisk returns an error if writing bytes more to the disk of dir would leave
+// too little for Rune itself.
+type CheckDisk func(dir string, bytes int64) error
 
 // RestoreRequest is the input to Driver.RestoreFromSnapshot. The TARGET
 // volume and its storage class live on the accompanying OpContext; this
@@ -277,6 +284,9 @@ type RestoreRequest struct {
 
 	// SizeBytes is the target Volume.Size already parsed into bytes.
 	SizeBytes int64
+
+	// CheckDisk is for a driver that copies to this machine's disk. It can be nil.
+	CheckDisk CheckDisk
 }
 
 // Sentinel errors. Drivers SHOULD wrap these with %w when returning richer

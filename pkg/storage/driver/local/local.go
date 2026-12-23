@@ -285,15 +285,15 @@ func (d *managedDriver) Snapshot(ctx context.Context, opctx driver.OpContext, re
 	if err != nil {
 		return "", fmt.Errorf("local: snapshot: %w", err)
 	}
-	did, err := snapshotTree(src, dst, flush)
+	did, err := snapshotTree(ctx, src, dst, req.CheckDisk, flush)
 	if err != nil {
 		return "", fmt.Errorf("local: snapshot copy %q -> %q: %w", src, dst, diskFull(snapshotError(volumeName(opctx, src), src, err)))
 	}
 	if did.leftOut > 0 && req.LeftOut != nil {
 		req.LeftOut(did.leftOut)
 	}
-	if note := did.owners.notKept(); note != "" && req.Note != nil {
-		req.Note(types.SnapshotReasonOwnersNotKept, note)
+	if reason, message := did.note(); message != "" && req.Note != nil {
+		req.Note(reason, message)
 	}
 	return driver.SnapshotHandle(dst), nil
 }
@@ -314,7 +314,7 @@ func unfinished(snapshot string, elem ...string) string {
 // snapshotTree copies src to dst, so that dst is a complete copy or unchanged.
 // What is already in dst may be a good snapshot whose record got lost, so it
 // only goes once there is a new one.
-func snapshotTree(src, dst string, flush func(dir string) error) (did copied, err error) {
+func snapshotTree(ctx context.Context, src, dst string, checkDisk driver.CheckDisk, flush func(dir string) error) (did copied, err error) {
 	if err := cleanUpSnapshot(dst); err != nil {
 		return did, err
 	}
@@ -326,7 +326,7 @@ func snapshotTree(src, dst string, flush func(dir string) error) (did copied, er
 	if err := os.MkdirAll(unfinished(dst), 0o750); err != nil {
 		return did, err
 	}
-	did, err = copyTree(src, unfinished(dst, "new"))
+	did, err = copyTree(ctx, src, unfinished(dst, "new"), checkDisk)
 	if err != nil {
 		return did, err
 	}
@@ -458,7 +458,7 @@ func (d *managedDriver) RestoreFromSnapshot(ctx context.Context, opctx driver.Op
 	// claim template, but not the same creation time.
 	restore := fmt.Sprintf("%s %s %s %s", opctx.Volume.ID, opctx.Volume.CreatedAt.UTC().Format(time.RFC3339Nano),
 		req.SourceHandle, req.Source.CreatedAt.UTC().Format(time.RFC3339Nano))
-	if err := restoreTree(src, dst, restore); err != nil {
+	if err := restoreTree(ctx, src, dst, restore, req.CheckDisk); err != nil {
 		return "", fmt.Errorf("local: restore %q -> %q: %w", req.SourceHandle, dst, diskFull(err))
 	}
 	return driver.VolumeHandle(dst), nil
@@ -472,7 +472,7 @@ const restoresDir = ".restores"
 // restoreTree copies src to dst, so that dst has all of it or nothing. It leaves
 // data in dst alone, and accepts it only if this same restore put it there: runed
 // may have stopped before it saved that the restore was done.
-func restoreTree(src, dst, restore string) (err error) {
+func restoreTree(ctx context.Context, src, dst, restore string, checkDisk driver.CheckDisk) (err error) {
 	work := filepath.Join(filepath.Dir(dst), restoresDir, filepath.Base(dst))
 	data, record := filepath.Join(work, "data"), filepath.Join(work, "restore")
 	entries, err := os.ReadDir(dst)
@@ -503,7 +503,7 @@ func restoreTree(src, dst, restore string) (err error) {
 		return err
 	}
 	if err := ifKept(src, func() error {
-		_, err := copyTree(src, data) // a snapshot has only what it can copy
+		_, err := copyTree(ctx, src, data, checkDisk) // a snapshot has only what it can copy
 		return err
 	}); err != nil {
 		return err

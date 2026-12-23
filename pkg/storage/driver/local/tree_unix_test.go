@@ -4,6 +4,7 @@ package local
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"net"
 	"os"
@@ -82,7 +83,7 @@ func TestCopyTree(t *testing.T) {
 	require.NoError(t, os.Symlink("/etc/passwd", filepath.Join(src, "link")))
 	want := special(t, filepath.Join(src, "sub"))
 	inTime(t, func() {
-		did, err := copyTree(src, dst)
+		did, err := copyTree(context.Background(), src, dst, nil)
 		assert.NoError(t, err)
 		assert.Equal(t, want, did.leftOut)
 	})
@@ -110,8 +111,10 @@ func TestVolumeTree_ChangedMeanwhile(t *testing.T) {
 	defer tree.Close()
 
 	for _, name := range []string{"file", "sub/file"} {
-		_, _, err := tree.openRegular(name)
-		assert.ErrorContains(t, err, "escapes", name)
+		_, err := tree.openIfRegular(name)
+		if !errors.Is(err, errNotRegular) { // on Linux, the link itself is looked at
+			assert.ErrorContains(t, err, "escapes", name)
+		}
 	}
 	require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(dir, "empty")))
 	for _, name := range []string{"sub", "empty"} {
@@ -119,12 +122,12 @@ func TestVolumeTree_ChangedMeanwhile(t *testing.T) {
 		assert.ErrorContains(t, err, "escapes", name)
 	}
 	inTime(t, func() {
-		_, _, err := tree.openRegular("pipe")
+		_, err := tree.openIfRegular("pipe")
 		assert.ErrorIs(t, err, errNotRegular)
 		_, err = tree.ReadDir("pipe")
 		assert.Error(t, err)
 		if os.Geteuid() == 0 {
-			_, _, err = tree.openRegular("null")
+			_, err = tree.openIfRegular("null")
 			assert.ErrorIs(t, err, errNotRegular)
 		}
 	})
@@ -161,7 +164,7 @@ func TestVolume_DirectoryTurnsIntoALink(t *testing.T) {
 
 	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
 		snapshot := filepath.Join(root, "ns", "nightly")
-		_, _ = snapshotTree(volume, snapshot, flush) // can fail, as the volume changes
+		_, _ = snapshotTree(context.Background(), volume, snapshot, nil, flush) // can fail, as the volume changes
 		_ = filepath.WalkDir(snapshot, func(p string, d fs.DirEntry, err error) error {
 			if err == nil && d.Type().IsRegular() {
 				content, _ := os.ReadFile(p)
@@ -199,10 +202,57 @@ func TestCopyTree_WhileFilesChange(t *testing.T) {
 	}()
 	defer func() { close(stop); <-stopped }()
 	for i, until := 0, time.Now().Add(2*time.Second); time.Now().Before(until); i++ {
-		_, err := copyTree(src, filepath.Join(spare, strconv.Itoa(i)))
+		_, err := copyTree(context.Background(), src, filepath.Join(spare, strconv.Itoa(i)), nil)
 		require.NoError(t, err)
 	}
 }
+
+// The entries are from before something else took their place.
+func TestCopyTree_LeavesOutWhatTurnedIntoSomethingElse(t *testing.T) {
+	src := t.TempDir()
+	write(t, "x", src, "sub", "file")
+	write(t, "x", src, "z")
+	require.NoError(t, os.Symlink("z", filepath.Join(src, "link")))
+	require.NoError(t, os.Symlink("z", filepath.Join(src, "sub", "link")))
+	turnIntoFile := func(name string) {
+		require.NoError(t, os.RemoveAll(filepath.Join(src, name)))
+		write(t, "x", src, name)
+	}
+
+	turned := false
+	did, err := copyTree(context.Background(), src, filepath.Join(t.TempDir(), "copy"), func(dst string, _ int64) error {
+		// After "sub" is made in the copy, and before it's read. The check for "link" comes first.
+		if _, err := os.Lstat(filepath.Join(dst, "link")); err == nil && !turned {
+			turned = true
+			turnIntoFile("sub")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.True(t, turned)
+	require.Equal(t, 1, did.changed)
+	require.Zero(t, did.leftOut)
+
+	tree, err := openTree(src)
+	require.NoError(t, err)
+	defer tree.Close()
+	c := &treeCopy{ctx: context.Background(), from: tree}
+	turnIntoFile("link")
+	for i, e := range []struct {
+		name string
+		mode fs.FileMode
+	}{{"link", fs.ModeSymlink}, {"sub/link", fs.ModeSymlink}, {"sub/file", 0}} {
+		require.NoError(t, c.entry(e.name, staleEntry{e.mode}), e.name)
+		require.Equal(t, i+1, c.changed, e.name)
+	}
+}
+
+type staleEntry struct{ mode fs.FileMode }
+
+func (e staleEntry) Name() string               { return "" }
+func (e staleEntry) IsDir() bool                { return e.mode.IsDir() }
+func (e staleEntry) Type() fs.FileMode          { return e.mode }
+func (e staleEntry) Info() (fs.FileInfo, error) { return nil, fs.ErrInvalid }
 
 func TestDelete_StaysInTheTree(t *testing.T) {
 	root := t.TempDir()
@@ -248,4 +298,61 @@ func TestSnapshot_SaysWhatItLeftOut(t *testing.T) {
 	want := special(t, string(handle))
 	take()
 	assert.Equal(t, []int{want}, calls)
+}
+
+func TestSnapshot_SaysWhatChanged(t *testing.T) {
+	d, opctx, handle := foreignVolume(t)
+	foreign := runedUID
+	want := special(t, string(handle))
+	const twoChanged = "2 of the volume's files, directories or links became something else"
+	take := func(change bool) (reason, message string, leftOut int) {
+		leftOut = -1
+		for _, name := range []string{"z1", "z2"} {
+			require.NoError(t, os.RemoveAll(filepath.Join(string(handle), name)))
+			write(t, "x", string(handle), name, "file")
+		}
+		req := driver.SnapshotRequest{Handle: handle, Snapshot: &types.Snapshot{Name: "nightly", Namespace: "shop"},
+			Note: func(r, m string) { reason, message = r, m }, LeftOut: func(n int) { leftOut = n },
+			CheckDisk: func(string, int64) error {
+				if change { // once the names are listed
+					change = false
+					for _, name := range []string{"z1", "z2"} {
+						require.NoError(t, os.RemoveAll(filepath.Join(string(handle), name)))
+						write(t, "x", string(handle), name)
+					}
+				}
+				return nil
+			}}
+		_, err := d.Snapshot(context.Background(), opctx, req)
+		require.NoError(t, err)
+		return reason, message, leftOut
+	}
+
+	reason, message, leftOut := take(true)
+	require.Equal(t, types.SnapshotReasonOwnersNotKept, reason)
+	require.Contains(t, message, twoChanged)
+	require.Contains(t, message, "Take it again while the service is stopped. Also, the snapshot doesn't keep file owners")
+	require.Equal(t, want, leftOut)
+
+	runedUID = os.Geteuid
+	reason, message, _ = take(true)
+	require.Equal(t, types.SnapshotReasonFilesLeftOut, reason)
+	require.Contains(t, message, twoChanged)
+	require.NotContains(t, message, "owners")
+
+	reason, message, leftOut = take(false)
+	require.Empty(t, reason+message, "pipes, sockets and devices are only for the log")
+	require.Equal(t, want, leftOut)
+
+	runedUID = foreign
+	reason, message, _ = take(false)
+	require.Equal(t, types.SnapshotReasonOwnersNotKept, reason)
+	require.NotContains(t, message, "became something else")
+
+	for _, name := range []string{"pipe", "socket", "null", "loop"} {
+		require.NoError(t, os.RemoveAll(filepath.Join(string(handle), name)))
+	}
+	_, message, leftOut = take(true)
+	require.Contains(t, message, twoChanged)
+	require.Equal(t, -1, leftOut, "nothing for the log")
 }

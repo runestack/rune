@@ -28,8 +28,11 @@ func defaultMinFree(total uint64) uint64 {
 	return min(DefaultMinFreeDiskMB<<20, max(160<<20, total/10))
 }
 
-// diskSpace is replaced in tests.
-var diskSpace = readDiskSpace
+// Both are replaced in tests.
+var (
+	diskSpace = readDiskSpace
+	diskFiles = readDiskFiles
+)
 
 const (
 	howToFreeSpace = "free some space on the server: `docker system df` shows what Docker uses, " +
@@ -112,6 +115,8 @@ type DiskGuard struct {
 	minAdd uint64 // below this, CheckAdd refuses
 	minAll uint64 // below this, CheckWrite refuses
 	warn   uint64
+	// minFree is minAdd for a disk of that size.
+	minFree func(total uint64) uint64
 
 	active    atomic.Bool
 	level     atomic.Int32
@@ -135,10 +140,11 @@ func newDiskGuard(path string, minFreeMB *int, logger log.Logger) *DiskGuard {
 			log.Str("path", path), log.Err(err))
 		return nil
 	}
-	minFree := defaultMinFree(total)
+	g.minFree = defaultMinFree
 	if minFreeMB != nil {
-		minFree = uint64(*minFreeMB) << 20 //nolint:gosec // positive, checked above
+		g.minFree = func(uint64) uint64 { return uint64(*minFreeMB) << 20 } //nolint:gosec // positive, checked above
 	}
+	minFree := g.minFree(total)
 	g.minAdd, g.minAll, g.warn = minFree, minFree/2, 2*minFree
 	return g
 }
@@ -221,6 +227,31 @@ func (g *DiskGuard) CheckAdd() error {
 	return fmt.Errorf("%w: %d MB free on the disk of %s, and creating or changing something needs %d MB. "+
 		"Delete something you don't need, or %s. %s",
 		ErrDiskSpace, free>>20, g.path, g.minAdd>>20, howToFreeSpace, howToSetLimit)
+}
+
+// minFreeFiles is how many files a disk must still have room for, at most a
+// twentieth of what it can hold. Many small files use those up before the bytes.
+const minFreeFiles = 10_000
+
+// CheckCopy refuses to write bytes more to the disk of dir if that would leave
+// less than CheckAdd needs. dir can also be on another disk than the store, which
+// then has to keep as much free.
+func (g *DiskGuard) CheckCopy(dir string, bytes int64) error {
+	if g == nil {
+		return nil
+	}
+	free, total, err := g.space(dir)
+	if err != nil {
+		return nil //nolint:nilerr // as in free
+	}
+	if need := g.minFree(total); free < need+uint64(max(bytes, 0)) { //nolint:gosec // never negative
+		return fmt.Errorf("%w: it would leave less than %d MB free on the disk of %s. To go on, %s. %s",
+			ErrDiskSpace, need>>20, dir, howToFreeSpace, howToSetLimit)
+	}
+	if free, total, ok := diskFiles(dir); ok && free < min(minFreeFiles, total/20) {
+		return fmt.Errorf("%w: the disk of %s has room for only %d more files", ErrDiskSpace, dir, free)
+	}
+	return nil
 }
 
 // CheckWrite refuses every write to the store.

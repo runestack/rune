@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,9 @@ import (
 	"path"
 	"slices"
 	"syscall"
+
+	"github.com/runestack/rune/pkg/storage/driver"
+	"github.com/runestack/rune/pkg/types"
 )
 
 // volumeTree is for reading a volume that may change at any moment:
@@ -27,9 +31,9 @@ func openTree(dir string) (volumeTree, error) {
 // walk is fs.WalkDir for the tree. The entries' Info doesn't fail.
 func (t volumeTree) walk(fn fs.WalkDirFunc) error { return fs.WalkDir(t, ".", fn) }
 
-// Open implements fs.FS.
+// Open implements fs.FS. The walk doesn't need it, and it couldn't be used safely.
 func (t volumeTree) Open(name string) (fs.File, error) {
-	return t.OpenFile(name, os.O_RDONLY|nonBlock, 0)
+	return nil, &fs.PathError{Op: "open", Path: name, Err: errors.ErrUnsupported}
 }
 
 // Stat implements fs.StatFS.
@@ -41,7 +45,7 @@ func (t volumeTree) ReadDir(name string) ([]fs.DirEntry, error) {
 	if len(name) > maxPath {
 		return nil, &fs.PathError{Op: "open", Path: name[:64] + "…", Err: syscall.ENAMETOOLONG}
 	}
-	dir, err := t.OpenFile(name, os.O_RDONLY|nonBlock, 0)
+	dir, err := t.OpenFile(name, os.O_RDONLY|openDir, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -65,34 +69,53 @@ func (t volumeTree) ReadDir(name string) ([]fs.DirEntry, error) {
 	return entries, nil
 }
 
-// openRegular opens a file, or returns errNotRegular. It asks the open file, as
-// what is at name can change until then.
-func (t volumeTree) openRegular(name string) (*os.File, fs.FileInfo, error) {
-	f, err := t.OpenFile(name, os.O_RDONLY|nonBlock, 0)
-	if err != nil {
-		return nil, nil, err
-	}
+func checkRegular(f *os.File, name string) error {
 	info, err := f.Stat()
 	if err == nil && !info.Mode().IsRegular() {
 		err = &fs.PathError{Op: "open", Path: name, Err: errNotRegular}
 	}
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	return f, info, nil
+	return err
+}
+
+// treeCopy copies a directory that may change at any moment. It always ends: a
+// file is copied up to the size it has when it's opened, and room stops the rest.
+type treeCopy struct {
+	ctx  context.Context
+	from volumeTree
+	to   *os.Root
+	// room returns an error if there is no room for bytes more. It can be nil.
+	room func(bytes int64) error
+	// linked has the first copy of each file with several names.
+	linked map[fileState]string
+	copied
 }
 
 // copied is what there is to say about a copy.
 type copied struct {
 	leftOut int    // pipes, sockets and devices
+	changed int    // what became something else before its turn, maybe with data
 	owners  owners // of the originals; the copy belongs to runed's user
 }
 
+// note is what people should know about the copy. Without a message there is nothing.
+func (did copied) note() (reason, message string) {
+	ownersNotKept := did.owners.notKept()
+	if did.changed == 0 {
+		return types.SnapshotReasonOwnersNotKept, ownersNotKept
+	}
+	message = fmt.Sprintf("%d of the volume's files, directories or links became something else during the snapshot and aren't in it, "+
+		"so data may be missing. Take it again while the service is stopped", did.changed)
+	if ownersNotKept == "" {
+		return types.SnapshotReasonFilesLeftOut, message
+	}
+	return types.SnapshotReasonOwnersNotKept, message + ". Also, " + ownersNotKept
+}
+
 // copyTree copies the directory src to dst. It leaves out pipes, sockets and
-// devices, which have no data of the volume, and counts them. A file that is
-// deleted before its turn isn't in the copy.
-func copyTree(src, dst string) (did copied, err error) {
+// devices, which have no data of the volume, and what turns into something else
+// before its turn, and counts both. What is deleted before its turn isn't in the
+// copy.
+func copyTree(ctx context.Context, src, dst string, checkDisk driver.CheckDisk) (did copied, err error) {
 	from, err := openTree(src)
 	if err != nil {
 		return copied{}, err
@@ -110,77 +133,150 @@ func copyTree(src, dst string) (did copied, err error) {
 		return copied{}, err
 	}
 	defer to.Close()
-	did.owners = owners{}
-	did.owners.add(top)
+	c := &treeCopy{ctx: ctx, from: from, to: to, linked: map[fileState]string{}, copied: copied{owners: owners{}}}
+	c.owners.add(top)
+	if checkDisk != nil {
+		c.room = func(bytes int64) error { return checkDisk(dst, bytes) }
+	}
 	err = from.walk(func(name string, entry fs.DirEntry, err error) error {
 		if name == "." {
 			return err
 		}
 		if err != nil {
-			return unlessGone(err)
+			return c.unlessChanged(err)
+		}
+		if err := c.mayGoOn(0); err != nil {
+			return err
 		}
 		if info, err := entry.Info(); err == nil && hasCopy(entry.Type()) {
-			did.owners.add(info)
+			c.owners.add(info)
 		}
-		ok, err := copyEntry(from, to, name, entry)
-		if !ok && err == nil {
-			did.leftOut++
-		}
-		return err
+		return c.entry(name, entry)
 	})
 	if err != nil {
 		return copied{}, fmt.Errorf("copy %q: %w", src, err)
 	}
-	return did, nil
+	return c.copied, nil
 }
 
 func hasCopy(t fs.FileMode) bool { return t == 0 || t == fs.ModeDir || t == fs.ModeSymlink }
 
-// copyEntry returns false for what has no data to copy.
-func copyEntry(from volumeTree, to *os.Root, name string, entry fs.DirEntry) (copied bool, err error) {
+// mayGoOn returns an error if the copy has to stop before it writes bytes more.
+func (c *treeCopy) mayGoOn(bytes int64) error {
+	var err error
+	if c.ctx.Err() != nil {
+		err = fmt.Errorf("runed is stopping: %w", c.ctx.Err())
+	} else if c.room != nil {
+		err = c.room(bytes)
+	}
+	if err != nil {
+		return fmt.Errorf("the copy was stopped and removed again: %w", err)
+	}
+	return nil
+}
+
+func (c *treeCopy) entry(name string, entry fs.DirEntry) error {
 	switch entry.Type() {
 	case fs.ModeDir:
 		info, err := entry.Info()
 		if err != nil {
-			return true, err
+			return err
 		}
-		return true, to.MkdirAll(name, info.Mode().Perm())
+		return c.to.MkdirAll(name, info.Mode().Perm())
 	case fs.ModeSymlink:
-		link, err := from.Readlink(name)
-		if err != nil {
-			return true, unlessGone(err)
+		link, err := c.from.Readlink(name)
+		if errors.Is(err, syscall.EINVAL) { // not a link any more
+			c.changed++
+			return nil
 		}
-		return true, to.Symlink(link, name)
+		if err != nil {
+			return c.unlessChanged(err)
+		}
+		return c.to.Symlink(link, name)
 	case 0:
-		in, info, err := from.openRegular(name)
+		in, err := c.from.openIfRegular(name)
 		if errors.Is(err, errNotRegular) {
-			return false, nil
+			c.changed++
+			return nil
 		}
 		if err != nil {
-			return true, unlessGone(err)
+			return c.unlessChanged(err)
 		}
 		defer in.Close()
-		return true, copyFile(in, to, name, info.Mode().Perm())
+		return c.file(in, name)
 	default:
-		return false, nil
+		c.leftOut++
+		return nil
 	}
 }
 
-func unlessGone(err error) error {
+// unlessChanged returns err, unless it only means that something was deleted
+// since it was listed, or is in a directory that isn't one any more.
+func (c *treeCopy) unlessChanged(err error) error {
 	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if errors.Is(err, syscall.ENOTDIR) {
+		c.changed++
 		return nil
 	}
 	return err
 }
 
-func copyFile(in io.Reader, to *os.Root, name string, perm fs.FileMode) error {
-	out, err := to.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+func (c *treeCopy) file(in *os.File, name string) error {
+	state, linked := linkedFile(in)
+	if first := c.linked[state]; linked && first != "" && c.to.Link(first, name) == nil {
+		return nil // or else it gets a copy of its own
+	}
+	info, err := in.Stat()
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+	out, err := c.to.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
 		return err
 	}
-	return out.Close()
+	if err := errors.Join(c.data(out, in, info.Size()), out.Close()); err != nil {
+		return err
+	}
+	if linked {
+		c.linked[state] = name
+	}
+	return nil
+}
+
+// data copies up to size bytes, and leaves out holes.
+func (c *treeCopy) data(out, in *os.File, size int64) error {
+	const step = 16 << 20 // how much goes between two checks
+	for off := int64(0); off < size; {
+		start, end := nextData(in, off, size)
+		for off = start; off < end; {
+			n := min(step, end-off)
+			if err := c.mayGoOn(n); err != nil {
+				return err
+			}
+			if err := copyAt(out, in, off, n); err != nil {
+				return err
+			}
+			off += n
+		}
+	}
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	return out.Truncate(min(size, info.Size())) // it may be shorter by now
+}
+
+func copyAt(out, in *os.File, off, n int64) error {
+	if _, err := in.Seek(off, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := out.Seek(off, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := io.CopyN(out, in, n); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }

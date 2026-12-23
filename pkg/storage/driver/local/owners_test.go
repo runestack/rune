@@ -134,9 +134,15 @@ func TestOwners_OfASingleFile(t *testing.T) {
 	file := filepath.Join(src, "sub", "file")
 	mustWrite(t, file, 1)
 	require.NoError(t, os.Chown(file, 70, 70))
-	did, err := copyTree(src, filepath.Join(t.TempDir(), "copy"))
+	did, err := copyTree(context.Background(), src, filepath.Join(t.TempDir(), "copy"), nil)
 	require.NoError(t, err)
 	require.Equal(t, owners{0: true, 70: true}, did.owners)
+}
+
+func TestOwners_OfAnEmptyVolume(t *testing.T) {
+	did, err := copyTree(context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "copy"), nil)
+	require.NoError(t, err)
+	require.Equal(t, owners{os.Geteuid(): true}, did.owners)
 }
 
 func TestForeignOwner_StaysInTheVolume(t *testing.T) {

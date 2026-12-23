@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -37,7 +38,7 @@ func TestRestoreTree_NoticesThatTheSnapshotIsGone(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(snapshot, strconv.Itoa(i)), nil, 0o600))
 	}
 	done := make(chan error, 1)
-	go func() { done <- restoreTree(snapshot, volume, "") }()
+	go func() { done <- restoreTree(context.Background(), snapshot, volume, "", nil) }()
 	require.Eventually(t, func() bool {
 		_, err := os.Lstat(filepath.Join(root, "volumes", restoresDir, "data", "data", "0"))
 		return err == nil
@@ -49,7 +50,7 @@ func TestRestoreTree_NoticesThatTheSnapshotIsGone(t *testing.T) {
 
 func TestIfKept(t *testing.T) {
 	take := func(volume, snapshot string) error {
-		_, err := snapshotTree(volume, snapshot, flush)
+		_, err := snapshotTree(context.Background(), volume, snapshot, nil, flush)
 		return err
 	}
 	failed := errors.New("copy failed")
@@ -93,7 +94,7 @@ func TestSnapshotTree_LastFlushFails(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(snapshot, "old"), nil, 0o600))
 			}
 			failed := errors.New("no")
-			_, err := snapshotTree(volume, snapshot, func(dir string) error {
+			_, err := snapshotTree(context.Background(), volume, snapshot, nil, func(dir string) error {
 				if dir == filepath.Dir(snapshot) {
 					return failed
 				}

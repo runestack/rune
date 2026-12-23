@@ -230,3 +230,23 @@ func TestRestore_KeepsTheCopyIfTheStoreFails(t *testing.T) {
 	require.Eventually(t, func() bool { return f.log.AssertLogged(log.ErrorLevel, "could not record it") }, 5*time.Second, time.Millisecond)
 	f.requireRow("old")
 }
+
+func TestRestore_StopsBeforeTheDiskIsFull(t *testing.T) {
+	f := newRestoreFixture(t)
+	c := f.c.(*volumeController)
+	require.NoError(t, c.Stop())
+	low := &lowDisk{TestStore: f.st}
+	low.free.Store(511)
+	c.store = low
+	f.create(types.ReclaimPolicyRetain, "")
+	require.NoError(t, c.reconcile(f.ctx, loadVolume(t, f.st, "default", "db")))
+	v := loadVolume(t, f.st, "default", "db")
+	require.Equal(t, types.VolumeReasonProvisionFailedWillRetry, v.StatusReason)
+	require.Contains(t, v.Message, "not enough disk space")
+	require.NoFileExists(t, f.row)
+
+	low.free.Store(513)
+	v.Status = types.VolumeStatusPending
+	require.NoError(t, c.reconcile(f.ctx, v))
+	f.requireRow("old")
+}

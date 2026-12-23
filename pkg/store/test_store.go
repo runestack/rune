@@ -45,7 +45,8 @@ func (s *TestStore) SetDiskGuard(g *DiskGuard) { s.disk = g }
 // from freeMB. It refuses additions below 512 MB and all writes below 256.
 func NewTestDiskGuard(freeMB *atomic.Uint64) *DiskGuard {
 	g := &DiskGuard{path: "/data", logger: log.NewTestLogger(), stop: make(chan struct{}),
-		minAdd: 512 << 20, minAll: 256 << 20, warn: 1024 << 20}
+		minAdd: 512 << 20, minAll: 256 << 20, warn: 1024 << 20,
+		minFree: func(uint64) uint64 { return 512 << 20 }}
 	g.space = func(string) (uint64, uint64, error) { return freeMB.Load() << 20, 0, nil }
 	g.active.Store(true)
 	return g

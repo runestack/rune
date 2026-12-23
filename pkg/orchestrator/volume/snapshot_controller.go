@@ -272,6 +272,7 @@ func (c *snapshotController) create(ctx context.Context, snap *types.Snapshot) e
 			c.logger.Warn("Snapshot leaves out pipes, sockets and devices",
 				log.Str("namespace", snap.Namespace), log.Str("name", snap.Name), log.Int("files", files))
 		},
+		CheckDisk: store.DiskGuardOf(c.store).CheckCopy,
 	})
 	if err != nil {
 		return c.markFailed(ctx, snap, "SnapshotFailed", err.Error())

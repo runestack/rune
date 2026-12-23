@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -411,9 +413,10 @@ func TestSnapshotController_KeepsTheDriversNote(t *testing.T) {
 func TestSnapshotController_LeavesOutAPipe(t *testing.T) {
 	ts := store.NewTestStore()
 	root := t.TempDir()
-	ctrl, err := NewSnapshotController(SnapshotOptions{Store: ts, Logger: log.NewLogger(),
+	ctrl, err := NewSnapshotController(SnapshotOptions{Store: ts, Logger: log.NewTestLogger(),
 		DriverConfigs: map[string]map[string]any{local.DriverNameLocal: {"localVolumeRoot": root}}})
 	require.NoError(t, err)
+	logs := ctrl.(*snapshotController).logger.(*log.TestLogger)
 	require.NoError(t, ctrl.Start(context.Background()))
 	defer func() { _ = ctrl.Stop() }()
 	putStorageClass(t, ts, "sc-snap", local.DriverNameLocal)
@@ -425,4 +428,35 @@ func TestSnapshotController_LeavesOutAPipe(t *testing.T) {
 	files, err := os.ReadDir(ready.Handle)
 	require.NoError(t, err)
 	require.Len(t, files, 1)
+	entries := logs.GetEntries()
+	at := slices.IndexFunc(entries, func(e log.TestEntry) bool { return e.Message == "Snapshot leaves out pipes, sockets and devices" })
+	require.GreaterOrEqual(t, at, 0)
+	require.Equal(t, log.WarnLevel, entries[at].Level)
+	require.Subset(t, entries[at].Fields, []log.Field{log.Str("namespace", "default"), log.Str("name", "nightly"), log.Int("files", 1)})
+}
+
+// lowDisk is a store whose disk has as many MB free as free says.
+type lowDisk struct {
+	*store.TestStore
+	free atomic.Uint64
+}
+
+func (s *lowDisk) Disk() *store.DiskGuard { return store.NewTestDiskGuard(&s.free) }
+
+func TestSnapshotController_StopsBeforeTheDiskIsFull(t *testing.T) {
+	ctx := context.Background()
+	c, ts, dir := idleSnapshotController(t)
+	low := &lowDisk{TestStore: ts}
+	c.store = low
+	for name, free := range map[string]uint64{"no-room": 511, "room": 513} {
+		low.free.Store(free)
+		snap := pendingSnapshot(name)
+		require.NoError(t, ts.Create(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap))
+		require.NoError(t, c.takeUp(ctx, "default", name))
+	}
+	require.Equal(t, types.SnapshotPhaseReady, loadSnapshot(t, ts, "default", "room").Phase)
+	failed := loadSnapshot(t, ts, "default", "no-room")
+	require.Equal(t, types.SnapshotPhaseFailed, failed.Phase)
+	require.Contains(t, failed.Message, "not enough disk space")
+	require.NoDirExists(t, filepath.Join(dir, "no-room"))
 }

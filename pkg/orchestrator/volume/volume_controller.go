@@ -1385,6 +1385,7 @@ func (c *volumeController) restoreFromSnapshot(
 		Source:       &snap,
 		SourceHandle: driver.SnapshotHandle(snap.Handle),
 		SizeBytes:    sizeBytes,
+		CheckDisk:    store.DiskGuardOf(c.store).CheckCopy,
 	})
 	if err == nil && snap.Message != "" {
 		c.emit(types.EventLevelWarn, target, snap.Reason, snap.Message)
