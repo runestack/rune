@@ -222,7 +222,7 @@ func TestStrays(t *testing.T) {
 	volume("unowned", nil, false)
 	volume("others", &types.OwnedBy{Release: "app", Namespace: "prod"}, false)
 	volume("unclear", &types.OwnedBy{Release: "app"}, false) // that of either release
-	dropped := declaredVolume("dropped-db-0") // from a claimTemplate that db had; it goes with db
+	dropped := declaredVolume("dropped-db-0")                // from a claimTemplate that db had; it goes with db
 	dropped.OwnedBy, dropped.OwnerService = ours, "default/db"
 	require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", dropped.Name, dropped))
 	volume("claimed", ours, false)
