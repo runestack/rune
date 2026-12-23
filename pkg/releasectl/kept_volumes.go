@@ -155,7 +155,9 @@ func (a *applier) endKeep(ctx context.Context, plan *release.Plan) {
 		case ch.Action == release.ActionPrune:
 		case ch.Ref.ResourceType == types.ResourceTypeVolume:
 			// The apply has already put the file's policy into the mark.
-			_, err = a.endKeepOf(ctx, ch.Ref, asked, nil)
+			var ended *types.VolumeKept
+			ended, err = a.endKeepOf(ctx, ch.Ref, asked, nil)
+			a.noteFound(ch.Ref, ch.Ref, ended)
 		case ch.Ref.ResourceType == types.ResourceTypeService:
 			err = a.endKeepOfService(ctx, ch.Ref, asked)
 		}
@@ -176,6 +178,22 @@ func (a *applier) giveBackReturned(ctx context.Context, r release.ReturnedVolume
 	}
 	_, err = a.giveBack(ctx, v, svc)
 	return err
+}
+
+// noteFound notes on change that volume had data from before, unless the plan
+// could say so already: this cast has marked it, and ended has that mark.
+func (a *applier) noteFound(change, volume types.OwnerRef, ended *types.VolumeKept) {
+	if ended == nil || ended.Since.Before(a.started) {
+		return
+	}
+	note := fmt.Sprintf("volume %s/%s had data from before, so it stays when the volume is deleted: reclaimPolicy retain", volume.Namespace, volume.Name)
+	if ended.ReclaimPolicy == types.ReclaimPolicyDelete {
+		note = fmt.Sprintf("volume %s/%s had data from before; its reclaimPolicy, delete, applies to that too from now on", volume.Namespace, volume.Name)
+	}
+	if a.found == nil {
+		a.found = map[string][]string{}
+	}
+	a.found[change.Key()] = append(a.found[change.Key()], note)
 }
 
 // endKeepOfService is endKeep for what the service's replicas have from a
@@ -205,6 +223,9 @@ func (a *applier) endKeepOfService(ctx context.Context, ref types.OwnerRef, aske
 				tmpl = nil
 			}
 			ended[v], err = a.endKeepOf(ctx, refOf(v), asked, tmpl)
+			if svc.TemplateFor(v.Name).ReclaimPolicy == types.ReclaimPolicyDelete { // else it stays, as the file says
+				a.noteFound(ref, refOf(v), ended[v])
+			}
 		}
 		errs = append(errs, err)
 	}
@@ -343,7 +364,10 @@ func (c *Controller) findEndsKeep(ctx context.Context, plan *release.Plan, mount
 		case ch.Ref.ResourceType == types.ResourceTypeVolume:
 			refs = []types.OwnerRef{ch.Ref}
 		case ch.Ref.ResourceType == types.ResourceTypeService:
-			refs = mounts[ch.Ref.Key()].Made
+			// A claimTemplate makes volumes in the service's namespace only.
+			refs = slices.DeleteFunc(slices.Clone(mounts[ch.Ref.Key()].Made), func(ref types.OwnerRef) bool {
+				return types.NS(ref.Namespace) != types.NS(ch.Ref.Namespace)
+			})
 		}
 		for _, ref := range refs {
 			v, err := c.volumes.Get(ctx, ref.Namespace, ref.Name)

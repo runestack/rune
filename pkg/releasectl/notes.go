@@ -83,7 +83,7 @@ func annotatePlan(plan *release.Plan, notes map[string][]string) {
 	}
 	for i := range plan.Changes {
 		if n, ok := notes[plan.Changes[i].Ref.Key()]; ok {
-			plan.Changes[i].Notes = n
+			plan.Changes[i].Notes = append(slices.Clone(n), plan.Changes[i].Notes...)
 		}
 	}
 }

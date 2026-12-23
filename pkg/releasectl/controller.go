@@ -306,6 +306,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		rel, plan, err := release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 		if err == nil {
 			a.endKeep(ctx, plan)
+			annotatePlan(plan, a.found)
 		}
 		return rel, plan, err
 	}
@@ -475,6 +476,9 @@ type applier struct {
 	// could not see coming: a service planned as an update that is created
 	// after its teardown finishes. Nil admits nothing extra.
 	admitCtx context.Context
+	// found has notes about data that this cast only came across, by the key of
+	// the change.
+	found map[string][]string
 
 	// pre holds the pre-image of every resource this cast has touched, keyed
 	// by OwnerRef.Key(), captured on the read-before-write each Apply/Prune

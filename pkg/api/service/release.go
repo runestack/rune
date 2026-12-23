@@ -69,7 +69,7 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 		if errors.Is(err, types.ErrReservedLabel) || errors.Is(err, releasectl.ErrInvalidPayload) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		if errors.Is(err, releasectl.ErrReleaseBusy) {
+		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, release.ErrEndsKeep) {
 			// Unprefixed: CI logs show it as the whole failure.
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
@@ -289,6 +289,7 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 		Detach:         p.GetDetach(),
 		Atomic:         p.GetAtomic(),
 		Expected:       protoToExpectedPlan(p.GetExpectedPlan()),
+		EndKeep:        p.GetEndKeep(),
 	}
 	mf, err := protoToManifest(p.GetManifest())
 	if err != nil {

@@ -181,11 +181,20 @@ func TestPrintPlanNotes(t *testing.T) {
 	require.Equal(t, []string{"n"}, out.Plan[0].Notes)
 }
 
-func TestExpectedPlan(t *testing.T) {
+func TestAgreedTo(t *testing.T) {
 	plan := planWith(ch("create", "service", "web"))
-	require.NotNil(t, expectedPlan(plan, &castOptions{}))
-	require.Nil(t, expectedPlan(plan, &castOptions{yes: true}), "--yes accepts any plan")
-	require.Nil(t, expectedPlan(plan, &castOptions{detach: true}))
+	check := func(opts castOptions, anyPlan, endKeep bool) {
+		t.Helper()
+		expected, agreed := agreedTo(plan, &opts)
+		require.Equal(t, anyPlan, expected == nil)
+		require.Equal(t, endKeep, agreed)
+	}
+	check(castOptions{}, false, false)
+	check(castOptions{yes: true}, true, true)
+	check(castOptions{detach: true}, true, false)
+	plan.Changes[0].EndsKeep = []types.OwnerRef{{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data-web-0"}}
+	check(castOptions{detach: true}, false, false) // it was asked about these volumes
+	check(castOptions{detach: true, yes: true}, true, true)
 }
 
 func TestRenderPlanBlock_NamesWhoAnAdoptedResourceIsTakenFrom(t *testing.T) {

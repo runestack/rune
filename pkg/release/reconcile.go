@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,6 +27,10 @@ var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that pr
 // ErrPlanChanged is returned when a cast would no longer do what the caller
 // was shown.
 var ErrPlanChanged = errors.New("the plan has changed since it was made")
+
+// ErrEndsKeep is returned for a cast that would stop keeping volumes that someone
+// chose to keep, if the caller hasn't agreed to that.
+var ErrEndsKeep = errors.New("this cast would use volumes that are kept on purpose, and end that")
 
 // ErrReleaseConflict is returned when the stored release record is not at the
 // revision a write expected: another writer changed it since it was read.
@@ -58,6 +63,9 @@ type ReleaseSpec struct {
 	// Expected is the plan the caller was shown, or nil. Prepare returns
 	// ErrPlanChanged if its own plan is not the same.
 	Expected *Plan
+	// EndKeep agrees to all of the plan's EndsKeep. Expected agrees to those that
+	// it has.
+	EndKeep bool
 
 	// Detach requests create/update-only async completion (Decision C3). A
 	// detach spec whose plan prunes is rejected with ErrDetachWouldPrune.
@@ -171,6 +179,10 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		if ch.Action == ActionPrune && ch.Conflict != nil {
 			return &PreparedCast{Plan: plan}, fmt.Errorf("%w: %s: %s", ErrVolumeInUse, ch.Ref.Key(), ch.Conflict.Reason)
 		}
+	}
+	if ends := plan.endsKeep(); len(ends) > 0 && spec.Expected == nil && !spec.EndKeep {
+		return &PreparedCast{Plan: plan}, fmt.Errorf("%w: %s. Nothing was applied. Cast again to see the plan and be asked. "+
+			"If rune doesn't ask, it is too old for that, so update it", ErrEndsKeep, strings.Join(ends, ", "))
 	}
 	if !plan.Applyable() {
 		return &PreparedCast{Plan: plan}, ErrConflicts

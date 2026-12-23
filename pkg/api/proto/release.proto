@@ -107,6 +107,9 @@ message ReleaseSpec {
   // The volumes each service mounts, so that Plan can say which of them were
   // kept, and which the cast must not delete. Ignored by Cast.
   repeated ServiceMounts mounts = 14;
+  // Agrees that the cast ends the mark of volumes that someone chose to keep.
+  // An expected_plan agrees to those that it lists. With neither, Cast refuses.
+  bool end_keep = 15;
 }
 
 message ServiceMounts {

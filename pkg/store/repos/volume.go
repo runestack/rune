@@ -220,11 +220,10 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 // ends.
 func (r *VolumeRepo) Keep(ctx context.Context, namespace, name string, leftover bool) (*types.Volume, error) {
 	return r.change(ctx, namespace, name, func(stored *types.Volume) error {
-		if !stored.Keep(time.Now()) && (leftover || !stored.Kept.Leftover) {
+		if leftover && stored.Kept != nil || !stored.Keep(time.Now()) {
 			return store.ErrSkipUpdate
 		}
 		stored.Kept.Leftover = leftover
-		stored.UpdatedAt = time.Now()
 		return nil
 	})
 }

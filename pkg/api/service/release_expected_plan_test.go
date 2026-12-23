@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -86,6 +87,22 @@ func TestCast_KeptVolumesAreInThePlan(t *testing.T) {
 	require.Len(t, shown.Plan.Changes[0].EndsKeep, 1)
 	require.True(t, proto.Equal(ref, shown.Plan.Changes[0].EndsKeep[0]))
 	require.Equal(t, []types.OwnerRef{protoToOwnerRef(ref)}, protoToExpectedPlan(shown.Plan).Changes[0].EndsKeep)
+
+	// A client that sends no plan has to agree in another way.
+	raw, err := json.Marshal(&types.Service{Name: "web", Namespace: "default", Image: "nginx:1", Scale: 1, Volumes: []types.VolumeMount{
+		{Name: "data", MountPath: "/d", ClaimTemplate: &types.VolumeClaimTemplate{StorageClassName: "local", Size: "1Gi", AccessMode: types.AccessModeRWO}}}})
+	require.NoError(t, err)
+	made := *vol
+	made.Name = "data-web-0"
+	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, made.Namespace, made.Name, &made))
+	req := webCastRequest(t, false)
+	req.Spec.Payloads.Services["service/default/web"] = string(raw)
+	_, err = s.Cast(ctx, req)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.Regexp(t, "^this cast would use volumes that are kept on purpose, and end that: default/data-web-0. Nothing was applied", status.Convert(err).Message())
+	req.Spec.EndKeep = true
+	_, err = s.Cast(ctx, req)
+	require.NoError(t, err)
 }
 
 func TestGetRelease_Strays(t *testing.T) {

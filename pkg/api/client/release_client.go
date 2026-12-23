@@ -347,6 +347,7 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		Adopt:          spec.Options.Adopt,
 		Detach:         spec.Detach,
 		Atomic:         spec.Atomic,
+		EndKeep:        spec.EndKeep,
 	}
 	if len(spec.Values) > 0 {
 		if b, err := json.Marshal(spec.Values); err == nil {
