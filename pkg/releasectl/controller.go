@@ -826,6 +826,11 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 	_, hadPre := a.pre[ref.Key()]
 	a.capturePreDelete(ctx, ref)
 
+	if ref.ResourceType == types.ResourceTypeService {
+		if err := a.giveBackDropped(ctx, ref); err != nil {
+			a.c.log.Warn("The service may leave volumes behind", log.Str("resource", ref.Key()), log.Err(err))
+		}
+	}
 	outcome, err := a.deleteIfOurs(ctx, ref)
 	if err != nil {
 		return err

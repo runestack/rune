@@ -22,10 +22,27 @@ type keepVolumesSvc struct {
 	deletes []*generated.DeleteReleaseRequest
 	canKeep bool
 	answer  generated.DeleteReleaseResponse
+	strays  []*generated.OwnerRef
 }
 
-func (s *keepVolumesSvc) GetRelease(context.Context, *generated.GetReleaseRequest, ...grpc.CallOption) (*generated.ReleaseResponse, error) {
-	return &generated.ReleaseResponse{Release: s.release, CanKeepVolumes: s.canKeep}, s.err
+func (s *keepVolumesSvc) GetRelease(_ context.Context, req *generated.GetReleaseRequest, _ ...grpc.CallOption) (*generated.ReleaseResponse, error) {
+	resp := &generated.ReleaseResponse{Release: s.release, CanKeepVolumes: s.canKeep}
+	if req.Strays {
+		resp.Strays = s.strays
+	}
+	return resp, s.err
+}
+
+func TestGetRelease_WhatIsLeft(t *testing.T) {
+	ref := func(name string) *generated.OwnerRef {
+		return &generated.OwnerRef{ResourceType: "volume", Namespace: "default", Name: name}
+	}
+	svc := &keepVolumesSvc{release: &generated.Release{Name: "app", PendingPrune: []*generated.OwnerRef{ref("old")}}, strays: []*generated.OwnerRef{ref("stray")}}
+	rc := &ReleaseClient{client: &Client{options: &ClientOptions{CallTimeout: time.Second}}, logger: log.NewTestLogger(), svc: svc}
+	rel, strays, err := rc.GetReleaseWithStrays("default", "app")
+	require.NoError(t, err)
+	require.Equal(t, []types.OwnerRef{protoToOwnerRef(ref("old"))}, rel.PendingPrune)
+	require.Equal(t, []types.OwnerRef{protoToOwnerRef(ref("stray"))}, strays)
 }
 
 func (s *keepVolumesSvc) DeleteRelease(_ context.Context, req *generated.DeleteReleaseRequest, _ ...grpc.CallOption) (*generated.DeleteReleaseResponse, error) {

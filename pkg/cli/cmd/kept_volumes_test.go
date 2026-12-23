@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -166,6 +167,13 @@ func TestRenderRelease_NamesWhatIsLeft(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, renderRelease(&buf, rel, []types.OwnerRef{stray}, ""))
 	require.Regexp(t, `(?s)Waiting to be pruned.*configmap +default/old\n.*no cast or delete of it will remove them.*volume +default/stray\n`, buf.String())
+	buf.Reset()
+	var got struct{ PendingPrune, Strays []types.OwnerRef }
+	require.NoError(t, json.Unmarshal([]byte(captureStdout(t, func() {
+		require.NoError(t, renderRelease(&buf, rel, []types.OwnerRef{stray}, "json"))
+	})), &got))
+	require.Equal(t, []types.OwnerRef{old}, got.PendingPrune)
+	require.Equal(t, []types.OwnerRef{stray}, got.Strays)
 	buf.Reset()
 	require.NoError(t, renderRelease(&buf, &types.Release{Name: "app"}, nil, ""))
 	require.NotContains(t, buf.String(), "prune")

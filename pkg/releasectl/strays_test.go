@@ -157,6 +157,48 @@ func TestUninstall_AfterAFailedCastThatDroppedAService(t *testing.T) {
 	})
 }
 
+// A failed cast stopped declaring the volume, which should go back to the service
+// that made it. The record doesn't list it any more.
+func TestCast_DeletesADroppedVolumeWithItsService(t *testing.T) {
+	for _, policy := range []types.ReclaimPolicy{types.ReclaimPolicyDelete, types.ReclaimPolicyRetain} {
+		f := newKeptFixture(t)
+		f.made("data-old-0", "default/old")
+		old := func(scale int) *types.Service {
+			s := f.service("old", scale)
+			s.Volumes[0].ClaimTemplate.ReclaimPolicy = policy
+			return s
+		}
+		_, err := f.cast("app", adopting, f.service("db", 1), old(1), declaredVolume("data-old-0"))
+		require.NoError(t, err)
+		f.castThatFails("app", nil, f.service("db", 1), old(1))
+		_, err = f.cast("app", nil, f.service("db", 1), old(0)) // paused, so it gets nothing back yet
+		require.NoError(t, err)
+		require.NotNil(t, f.volume("data-old-0").OwnedBy)
+
+		_, err = f.cast("app", nil, f.service("db", 1))
+		require.NoError(t, err)
+		require.True(t, f.volume("data-old-0").MadeBy("default/old"), "the service's teardown takes it along")
+		require.Equal(t, policy, f.volume("data-old-0").ReclaimPolicy)
+	}
+}
+
+func TestUninstall_KeepsAPendingVolumeInAnotherNamespace(t *testing.T) {
+	f := newKeptFixture(t)
+	db, ref := svcRef("default", "db"), types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "b", Name: "shared"}
+	vol := declaredVolume("shared")
+	vol.Namespace = "b"
+	_, _, err := f.c.Cast(f.ctx, release.ReleaseSpec{Name: "app", Namespace: "default", Resources: []release.DesiredResource{{Ref: db}, {Ref: ref}}},
+		Payloads{Services: map[string]*types.Service{db.Key(): f.service("db", 1)}, Volumes: map[string]*types.Volume{ref.Key(): vol}})
+	require.NoError(t, err)
+	f.castThatFails("app", nil, f.service("db", 1))
+	kept, err := f.uninstall("app", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"shared"}, kept)
+	vol, err = f.c.volumes.Get(f.ctx, "b", "shared")
+	require.NoError(t, err)
+	require.NotNil(t, vol.Kept)
+}
+
 // What a failed cast on an older server left isn't on any list.
 func TestStrays(t *testing.T) {
 	f := newKeptFixture(t)
@@ -180,6 +222,13 @@ func TestStrays(t *testing.T) {
 	volume("unowned", nil, false)
 	volume("others", &types.OwnedBy{Release: "app", Namespace: "prod"}, false)
 	volume("unclear", &types.OwnedBy{Release: "app"}, false) // that of either release
+	dropped := declaredVolume("dropped-db-0") // from a claimTemplate that db had; it goes with db
+	dropped.OwnedBy, dropped.OwnerService = ours, "default/db"
+	require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", dropped.Name, dropped))
+	volume("claimed", ours, false)
+	require.NoError(t, f.c.orch.CreateService(f.ctx, claiming("web", "claimed")))
+	volume("data-found-0", ours, false) // by a claimTemplate that didn't make it
+	require.NoError(t, f.c.orch.CreateService(f.ctx, f.service("found", 0)))
 	require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeConfigmap, "b", "cfg", &types.Configmap{Name: "cfg", Namespace: "b", OwnedBy: ours}))
 	require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeSecret, "default", "key", &types.StoredSecret{Name: "key", Namespace: "default", OwnedBy: ours}))
 	for name, going := range map[string]bool{"old": false, "going": true} {
@@ -208,4 +257,23 @@ func TestStrays_None(t *testing.T) {
 	got, err := f.c.Strays(f.ctx, &types.Release{Name: "app", Namespace: "default"})
 	require.NoError(t, err)
 	require.Empty(t, got)
+}
+
+// A cast can start after the release was read.
+func TestStrays_ReadsTheReleaseAgain(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, f.service("db", 1))
+	require.NoError(t, err)
+	before := f.release("app")
+	_, err = f.cast("app", nil, f.service("db", 1), f.service("web", 1), declaredVolume("new"))
+	require.NoError(t, err)
+	got, err := f.c.Strays(f.ctx, before)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	_, err = f.cast("app", nil, f.service("db", 1), f.service("web", 1), declaredVolume("new"))
+	require.NoError(t, err)
+	require.NoError(t, f.c.releases.Delete(f.ctx, "default", "app"))
+	got, err = f.c.Strays(f.ctx, before)
+	require.NoError(t, err)
+	require.Empty(t, got, "nor if it is gone")
 }

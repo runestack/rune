@@ -139,9 +139,6 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	// Prune in reverse dependency order: services first, volumes last. We reuse
 	// the same applier prune path the reconcile loop uses.
 	a := &applier{c: c, op: op, keepVolumes: opts.KeepVolumes, stamp: types.OwnedBy{Release: name, Namespace: namespace, Revision: rel.Revision}}
-	if err := a.giveBackDropped(ctx, rel); err != nil {
-		c.log.Warn("The release may leave volumes behind", log.Str("release", name), log.Err(err))
-	}
 	for _, ref := range order {
 		if opts.KeepVolumes && ref.ResourceType == types.ResourceTypeVolume {
 			c.log.Info("keeping volume on uninstall", log.Str("volume", ref.Key()))

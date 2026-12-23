@@ -123,4 +123,7 @@ func TestGetRelease_Strays(t *testing.T) {
 		require.Len(t, got.Strays, 1)
 		require.Equal(t, "old", got.Strays[0].Name)
 	}
+	pending := toProtoRelease(&types.Release{Name: "app", PendingPrune: []types.OwnerRef{{Name: "old"}}}).PendingPrune
+	require.Len(t, pending, 1)
+	require.Equal(t, "old", pending[0].Name)
 }

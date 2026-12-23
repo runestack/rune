@@ -2,18 +2,20 @@ package releasectl
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
 	"github.com/runestack/rune/pkg/release"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
 // Strays lists the resources that are stamped with rel but that rel doesn't
 // list, so that nothing will ever remove them. A cast that failed on an older
 // server left such behind. Those that the caller may not read are left out, and
-// so are volumes that stay on purpose: kept ones, and those that a service of rel
-// made, which go with that service again once rel is cast or deleted.
+// so are volumes that stay on purpose: kept ones, those that a service mounts, and
+// those that a service of rel made, which go with that service.
 func (c *Controller) Strays(ctx context.Context, rel *types.Release) ([]types.OwnerRef, error) {
 	var out []types.OwnerRef
 	known := rel.Cleanup()
@@ -56,12 +58,34 @@ func (c *Controller) Strays(ctx context.Context, rel *types.Release) ([]types.Ow
 		return nil, err
 	}
 	for i := range volumes {
-		if v := &volumes[i]; v.Kept == nil && !slices.ContainsFunc(known, func(ref types.OwnerRef) bool {
-			return ref.ResourceType == types.ResourceTypeService && ref.Namespace+"/"+ref.Name == v.OwnerService
-		}) {
+		v := &volumes[i]
+		used := slices.ContainsFunc(services, func(s *types.Service) bool { return needs(s, v) })
+		if v.Kept == nil && !used && !madeByOneOf(v, known) {
 			add(types.ResourceTypeVolume, v.Namespace, v.Name, v.OwnedBy)
 		}
 	}
 	slices.SortFunc(out, func(a, b types.OwnerRef) int { return strings.Compare(a.Key(), b.Key()) })
-	return out, nil
+	return c.withoutListed(ctx, rel, out)
+}
+
+func madeByOneOf(v *types.Volume, refs []types.OwnerRef) bool {
+	return slices.ContainsFunc(refs, func(ref types.OwnerRef) bool {
+		return ref.ResourceType == types.ResourceTypeService && ref.Namespace+"/"+ref.Name == v.OwnerService
+	})
+}
+
+// withoutListed leaves out of refs what the release lists now. A cast lists what
+// it creates before it creates it, and may have started after rel was read.
+func (c *Controller) withoutListed(ctx context.Context, rel *types.Release, refs []types.OwnerRef) ([]types.OwnerRef, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	now, err := c.releases.GetByName(ctx, rel.Namespace, rel.Name)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(refs, func(ref types.OwnerRef) bool { return slices.Contains(now.Cleanup(), ref) }), nil
 }
