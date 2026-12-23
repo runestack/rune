@@ -92,7 +92,7 @@ func TestMountedVolumes(t *testing.T) {
 	}
 	s.Scale = 0
 	claimed, made = s.MountedVolumes()
-	require.Empty(t, claimed)
+	require.Equal(t, []OwnerRef{ref("a", "shared"), ref("b", "other")}, claimed, "a paused service still needs what it claims")
 	require.Empty(t, made)
 	require.Nil(t, s.TemplateFor("data-db-0"))
 	require.Same(t, tmpl, s.TemplateAtAnyScale("data-db-0"))

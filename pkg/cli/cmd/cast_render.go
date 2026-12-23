@@ -450,7 +450,7 @@ func (r *renderedRelease) toReleaseSpec(name string, src types.ReleaseSource, op
 		RenderedDigest: r.digest,
 		Resources:      r.resources,
 		Mounts:         release.Mounts(r.payloads.services),
-		Options:        release.Options{Adopt: opts.adopt},
+		Options:        release.Options{Adopt: opts.adopt, Uses: release.UsesOf(r.payloads.services)},
 		Detach:         opts.detach,
 		Atomic:         opts.atomic,
 	}

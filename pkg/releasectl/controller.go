@@ -15,6 +15,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,6 +41,7 @@ type Payloads struct {
 // Controller executes release specs against the cluster.
 type Controller struct {
 	orch     orchestrator.Orchestrator
+	store    store.Store
 	secrets  *repos.SecretRepo
 	configs  *repos.ConfigmapRepo
 	volumes  *repos.VolumeRepo
@@ -111,7 +113,7 @@ func (c *Controller) admit(ctx context.Context, p Payloads) error {
 // pending record is written, with the caller's context, so the --detach
 // path is denied synchronously too.
 func (c *Controller) admitPlan(ctx context.Context, plan *release.Plan) error {
-	return c.admission.AdmitReleaseChanges(ctx, plan.Changes)
+	return c.admission.AdmitReleaseChanges(ctx, plan.Touched())
 }
 
 // sortedServiceKeys gives admission a deterministic order so a release
@@ -129,6 +131,7 @@ func sortedServiceKeys(m map[string]*types.Service) []string {
 func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Logger) *Controller {
 	return &Controller{
 		orch:     orch,
+		store:    st,
 		secrets:  repos.NewSecretRepo(st),
 		configs:  repos.NewConfigRepo(st),
 		volumes:  repos.NewVolumeRepo(st),
@@ -174,6 +177,7 @@ func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 		}
 		annotatePlan(plan, notes)
 		c.noteKeptPrunes(ctx, plan)
+		noteReturned(plan)
 	}
 	return rel, plan, err
 }
@@ -195,6 +199,9 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 			return err
 		}
 		if err := c.admitEndsKeep(ctx, plan); err != nil {
+			return err
+		}
+		if err := c.findOtherUsers(ctx, plan); err != nil {
 			return err
 		}
 		// Only the plan's own changes, each already admitted: a payload the
@@ -299,6 +306,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	}
 	spec.Operation = uuid.New().String()
 	a.op = spec.Operation
+	spec.Options.Uses = release.UsesOf(p.Services)
 	recs := &records{repo: c.releases}
 	live := &liveLookup{c: c}
 
@@ -445,7 +453,11 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 		if err != nil {
 			return absentOr(err)
 		}
-		return release.LiveState{Exists: true, OwnedBy: v.OwnedBy}, nil
+		state := release.LiveState{Exists: true, OwnedBy: v.OwnedBy, Kept: v.Kept != nil}
+		if namespace, name, ok := strings.Cut(v.OwnerService, "/"); ok {
+			state.MadeBy = types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: namespace, Name: name}
+		}
+		return state, nil
 	default:
 		// Shared cluster kinds are planned as ActionReference and never reach a
 		// live lookup; anything else is treated as absent.
@@ -489,6 +501,8 @@ type applier struct {
 	// found has notes about data that this cast only came across, by the key of
 	// the change.
 	found map[string][]string
+	// spared are volumes that weren't deleted, as a service needs them.
+	spared []*types.Volume
 
 	// pre holds the pre-image of every resource this cast has touched, keyed
 	// by OwnerRef.Key(), captured on the read-before-write each Apply/Prune
@@ -943,6 +957,9 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 			return check(cur.OwnedBy)
 		})
 	case types.ResourceTypeVolume:
+		if kept, err := a.keepIfNeeded(ctx, ref); err != nil || kept {
+			return outcomeOnPurpose, err
+		}
 		// TODO: honor reclaim policy (retain → release, not destroy)
 		// before deleting the volume record.
 		err = a.c.volumes.DeleteIf(ctx, ref.Namespace, ref.Name, func(cur *types.Volume) error {

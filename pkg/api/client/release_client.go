@@ -351,13 +351,16 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		})
 	}
 	for _, d := range spec.Resources {
-		mounted := spec.Mounts[d.Ref.Key()]
-		if len(mounted.Claimed)+len(mounted.Made) == 0 {
+		mounted, templates := spec.Mounts[d.Ref.Key()], spec.Options.Uses[d.Ref.Key()].Templates
+		if len(mounted.Claimed)+len(mounted.Made)+len(templates) == 0 {
 			continue
 		}
-		out.Mounts = append(out.Mounts, &generated.ServiceMounts{
-			Service: ownerRefToProto(d.Ref), Volumes: ownerRefsToProto(mounted.Claimed), Made: ownerRefsToProto(mounted.Made),
-		})
+		m := &generated.ServiceMounts{Service: ownerRefToProto(d.Ref), Volumes: ownerRefsToProto(mounted.Claimed),
+			Made: ownerRefsToProto(mounted.Made), Templates: map[string]string{}}
+		for mount, policy := range templates {
+			m.Templates[mount] = string(policy)
+		}
+		out.Mounts = append(out.Mounts, m)
 	}
 	out.ExpectedPlan = expectedPlanToProto(spec.Expected)
 	return out

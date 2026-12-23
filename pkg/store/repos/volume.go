@@ -228,6 +228,18 @@ func (r *VolumeRepo) Keep(ctx context.Context, namespace, name string, leftover 
 	})
 }
 
+// KeepNeeded marks the volume as VolumeKept.Needed, unless it is kept already, and
+// returns it as stored.
+func (r *VolumeRepo) KeepNeeded(ctx context.Context, namespace, name string) (*types.Volume, error) {
+	return r.change(ctx, namespace, name, func(stored *types.Volume) error {
+		if stored.Kept != nil || !stored.Keep(time.Now()) {
+			return store.ErrSkipUpdate
+		}
+		stored.Kept.Leftover, stored.Kept.Needed = true, true
+		return nil
+	})
+}
+
 // EndKeep removes the mark of a kept volume if may, which can change the volume
 // too, accepts it as stored. It returns the mark that it removed, or nil.
 func (r *VolumeRepo) EndKeep(ctx context.Context, namespace, name string, may func(*types.Volume) bool) (ended *types.VolumeKept, err error) {
@@ -245,6 +257,20 @@ func (r *VolumeRepo) EndKeep(ctx context.Context, namespace, name string, may fu
 		return nil, err
 	}
 	return ended, nil
+}
+
+// SetMaker records service as the one that made the volume from its claimTemplate,
+// unless another did: a release can declare the volume before any service makes
+// it. It returns the volume as stored.
+func (r *VolumeRepo) SetMaker(ctx context.Context, namespace, name, service string) (*types.Volume, error) {
+	return r.change(ctx, namespace, name, func(stored *types.Volume) error {
+		if stored.OwnerService != "" {
+			return store.ErrSkipUpdate
+		}
+		stored.OwnerService = service
+		stored.UpdatedAt = time.Now()
+		return nil
+	})
 }
 
 func (r *VolumeRepo) change(ctx context.Context, namespace, name string, mutate func(*types.Volume) error) (*types.Volume, error) {

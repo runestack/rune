@@ -156,6 +156,12 @@ func TestSpecToProto_Mounts(t *testing.T) {
 	require.Equal(t, "web", got.Mounts[0].Service.Name)
 	require.Equal(t, ownerRefToProto(claimed).String(), got.Mounts[0].Volumes[0].String())
 	require.Equal(t, ownerRefToProto(vol).String(), got.Mounts[0].Made[0].String())
+
+	// A paused service mounts none, but needs those of its claimTemplate.
+	paused := release.Options{Uses: map[string]release.Uses{svc.Key(): {Templates: map[string]types.ReclaimPolicy{"data": types.ReclaimPolicyDelete}}}}
+	got = specToProto(release.ReleaseSpec{Resources: []release.DesiredResource{{Ref: svc}, {Ref: vol}}, Options: paused})
+	require.Len(t, got.Mounts, 1)
+	require.Equal(t, map[string]string{"data": "delete"}, got.Mounts[0].Templates)
 }
 
 // What an older server keeps.

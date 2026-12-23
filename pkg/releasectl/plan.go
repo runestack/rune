@@ -46,11 +46,14 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	}
 	// A plan says which resources exist and which release owns them, so
 	// previewing one needs read access to everything it names.
-	if err := c.admission.AdmitReleaseReads(ctx, plan.Changes); err != nil {
+	if err := c.admission.AdmitReleaseReads(ctx, plan.Touched()); err != nil {
 		return nil, err
 	}
 	// The cast names the volumes left out here when it refuses to end their marks.
 	if err := c.findEndsKeep(ctx, plan, spec.Mounts, func(ref types.OwnerRef) bool { return c.mayRead(ctx, ref) }); err != nil {
+		return nil, err
+	}
+	if err := c.findOtherUsers(ctx, plan); err != nil {
 		return nil, err
 	}
 	var declared []types.OwnerRef
@@ -61,6 +64,7 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	}
 	annotatePlan(plan, c.keptNotes(ctx, declared, spec.Mounts))
 	c.noteKeptPrunes(ctx, plan)
+	noteReturned(plan)
 	return plan, nil
 }
 
@@ -151,7 +155,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		}
 	}
 	if opts.OnKept != nil {
-		opts.OnKept(kept)
+		opts.OnKept(append(kept, a.spared...))
 	}
 
 	if opts.Purge {
@@ -189,12 +193,15 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 }
 
 // keepForUninstall returns the volumes of rel that uninstalling it leaves. With
-// opts.KeepVolumes it marks them all first, or returns ErrVolumesNotKept.
+// opts.KeepVolumes it marks them all first, or returns ErrVolumesNotKept. Without,
+// it returns ErrVolumesNeeded if a service that stays needs one.
 func (c *Controller) keepForUninstall(ctx context.Context, rel *types.Release, opts UninstallOptions) ([]*types.Volume, error) {
 	vols, going, err := c.volumesOf(ctx, rel)
 	if !opts.KeepVolumes {
 		if err != nil {
 			c.log.Warn("Cannot tell which volumes of the release are kept on purpose", log.Str("release", rel.Name), log.Err(err))
+		} else if err := c.refuseIfNeeded(ctx, rel, vols); err != nil {
+			return nil, err
 		}
 		return slices.DeleteFunc(vols, func(v *types.Volume) bool { return v.Kept == nil }), nil
 	}

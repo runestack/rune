@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -108,6 +110,30 @@ func TestRenderPlanBlock_SurfacesConflicts(t *testing.T) {
 	out := buf.String()
 	require.Contains(t, out, "conflict")
 	require.Contains(t, out, "--adopt")
+}
+
+// --adopt doesn't help there.
+func TestRenderPlanBlock_AVolumeInUse(t *testing.T) {
+	var buf bytes.Buffer
+	used := ch("prune", "volume", "data")
+	used.Conflict = "service default/web still uses it"
+	plan := planWith(ch("update", "service", "web"), used)
+	renderPlanBlock(&buf, "app", "default", 2, plan)
+	require.Contains(t, buf.String(), "volume/data: service default/web still uses it")
+	require.NotContains(t, buf.String(), "take ownership")
+	require.EqualError(t, usedVolumeError(plan, true), "the cast would drop a volume that is still needed: "+used.Namespace+"/data")
+	require.EqualError(t, usedVolumeError(plan, false), "the cast would drop a volume that is still needed: "+used.Namespace+"/data: service default/web still uses it")
+	require.ErrorIs(t, usedVolumeError(plan, false), release.ErrVolumeInUse)
+	require.ErrorIs(t, approveRollback(io.Discard, "app", "default", plan, nil, &castOptions{}, true), release.ErrVolumeInUse)
+
+	require.NoError(t, usedVolumeError(planWith(ch("prune", "volume", "data")), true))
+	adopt := ch("adopt", "volume", "data")
+	adopt.Conflict = "owned"
+	require.NoError(t, usedVolumeError(planWith(adopt), true))
+
+	buf.Reset()
+	renderPlanBlock(&buf, "app", "default", 2, planWith(used, adopt))
+	require.Contains(t, buf.String(), "take ownership", "it helps with the other one")
 }
 
 func TestBuildCastJSON_CountsAndResult(t *testing.T) {

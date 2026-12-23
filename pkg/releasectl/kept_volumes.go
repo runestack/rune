@@ -136,6 +136,11 @@ func (a *applier) endKeep(ctx context.Context, plan *release.Plan) {
 		a.c.log.Warn("Kept volumes stay marked after the cast", log.Err(err))
 		return
 	}
+	for _, r := range plan.Returned {
+		if err := a.giveBackReturned(ctx, r); err != nil {
+			a.c.log.Warn("The volume goes with the release until that is deleted", log.Str("volume", r.Volume.Key()), log.Err(err))
+		}
+	}
 	// Only what the plan names: the caller's rights were checked for that, and
 	// not for the rest of the payload.
 	asked := map[types.OwnerRef]bool{}
@@ -163,6 +168,24 @@ func (a *applier) endKeep(ctx context.Context, plan *release.Plan) {
 			a.c.log.Warn("Kept volumes stay marked after the cast", log.Str("resource", ch.Ref.Key()), log.Err(err))
 		}
 	}
+}
+
+func (a *applier) giveBackReturned(ctx context.Context, r release.ReturnedVolume) error {
+	svc, err := a.c.orch.GetService(ctx, r.Service.Namespace, r.Service.Name)
+	if err != nil {
+		return err
+	}
+	v, err := a.c.volumes.Get(ctx, r.Volume.Namespace, r.Volume.Name)
+	if err != nil {
+		return err
+	}
+	if svc.TemplateAtAnyScale(v.Name) != nil {
+		if v, err = a.c.volumes.SetMaker(ctx, v.Namespace, v.Name, svc.Namespace+"/"+svc.Name); err != nil {
+			return err
+		}
+	}
+	_, err = a.giveBack(ctx, v, svc)
+	return err
 }
 
 // noteFound notes on change that volume had data from before, unless the plan
@@ -414,7 +437,7 @@ func (c *Controller) admitEndsKeep(ctx context.Context, plan *release.Plan) erro
 func (c *Controller) keptMounts(ctx context.Context, services map[string]*types.Service) (map[string]release.Mounted, error) {
 	out := map[string]release.Mounted{}
 	for key, svc := range services {
-		if svc == nil || svc.Scale < 1 {
+		if svc == nil {
 			continue
 		}
 		vols, err := c.listVolumes(ctx, svc.Namespace)
@@ -494,6 +517,25 @@ func (c *Controller) noteKeptPrunes(ctx context.Context, plan *release.Plan) {
 		}
 		if v := c.keptVolume(ctx, ch.Ref); v != nil {
 			plan.Changes[i].Notes = append(plan.Changes[i].Notes, "kept "+v.Kept.Why()+", so it stays")
+		}
+	}
+}
+
+// noteReturned says which volumes stay though the release no longer declares
+// them.
+func noteReturned(plan *release.Plan) {
+	if plan == nil {
+		return
+	}
+	for _, r := range plan.Returned {
+		note := fmt.Sprintf("volume %s/%s isn't declared any more; it stays, and goes with this service from now on", r.Volume.Namespace, r.Volume.Name)
+		if r.Retain {
+			note += ", with the claimTemplate's reclaimPolicy, retain"
+		}
+		for i := range plan.Changes {
+			if ch := &plan.Changes[i]; ch.Ref == r.Service {
+				ch.Notes = append(ch.Notes, note)
+			}
 		}
 	}
 }

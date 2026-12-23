@@ -108,4 +108,5 @@ func TestToReleaseSpec_CarriesAdoptAndDetach(t *testing.T) {
 	require.Equal(t, "web", spec.Name)
 	shared := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "shared"}
 	require.Equal(t, release.Mounted{Claimed: []types.OwnerRef{shared}}, spec.Mounts[spec.Resources[0].Ref.Key()])
+	require.Equal(t, []types.OwnerRef{shared}, spec.Options.Uses[spec.Resources[0].Ref.Key()].Volumes)
 }

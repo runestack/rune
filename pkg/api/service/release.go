@@ -242,7 +242,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		if authz.IsDenied(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
-		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, types.ErrVolumesNotKept) {
+		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, types.ErrVolumesNotKept) || errors.Is(err, types.ErrVolumesNeeded) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
 		if errors.Is(err, release.ErrReleaseConflict) {
@@ -296,11 +296,15 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 	}
 	for _, m := range p.GetMounts() {
 		if spec.Mounts == nil {
-			spec.Mounts = map[string]release.Mounted{}
+			spec.Mounts, spec.Options.Uses = map[string]release.Mounted{}, map[string]release.Uses{}
 		}
-		spec.Mounts[protoToOwnerRef(m.GetService()).Key()] = release.Mounted{
-			Claimed: protoToOwnerRefs(m.GetVolumes()), Made: protoToOwnerRefs(m.GetMade()),
+		key := protoToOwnerRef(m.GetService()).Key()
+		mounted := release.Mounted{Claimed: protoToOwnerRefs(m.GetVolumes()), Made: protoToOwnerRefs(m.GetMade())}
+		uses := release.Uses{Volumes: mounted.Claimed, Templates: map[string]types.ReclaimPolicy{}}
+		for mount, policy := range m.GetTemplates() {
+			uses.Templates[mount] = types.ReclaimPolicy(policy)
 		}
+		spec.Mounts[key], spec.Options.Uses[key] = mounted, uses
 	}
 	return spec, nil
 }

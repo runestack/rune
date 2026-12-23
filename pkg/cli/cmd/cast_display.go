@@ -83,19 +83,44 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 		}
 	}
 
-	// Surface conflicts explicitly: a non-applyable plan needs --adopt.
+	// Say why a plan can't be applied, which --adopt may solve.
 	if !plan.Applyable {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, format.Error("Plan has ownership conflicts:"))
+		fmt.Fprintln(w, format.Error("Plan has conflicts:"))
 		for _, ch := range plan.Changes {
 			if ch.Conflict != "" {
 				fmt.Fprintf(w, "  - %s/%s: %s\n", ch.ResourceType, ch.Name, ch.Conflict)
 			}
 		}
-		fmt.Fprintln(w, "  pass --adopt to take ownership.")
+		if adoptHelps(plan) {
+			fmt.Fprintln(w, "  pass --adopt to take ownership.")
+		}
 	}
 	printPlanNotes(w, plan)
 	return destructive
+}
+
+// usedVolumeError is the error for a plan that is refused because it drops
+// a volume that a service needs, or nil. It has the reason only if the plan
+// itself isn't shown.
+func usedVolumeError(plan *client.Plan, shown bool) error {
+	for _, ch := range plan.Changes {
+		if ch.Action != string(release.ActionPrune) || ch.Conflict == "" {
+			continue
+		}
+		if shown {
+			return fmt.Errorf("%w: %s/%s", release.ErrVolumeInUse, ch.Namespace, ch.Name)
+		}
+		return fmt.Errorf("%w: %s/%s: %s", release.ErrVolumeInUse, ch.Namespace, ch.Name, ch.Conflict)
+	}
+	return nil
+}
+
+// adoptHelps reports whether --adopt resolves any of the conflicts.
+func adoptHelps(plan *client.Plan) bool {
+	return slices.ContainsFunc(plan.Changes, func(ch client.PlannedChange) bool {
+		return ch.Conflict != "" && ch.Action != string(release.ActionPrune)
+	})
 }
 
 // printPlanNotes prints the server's caveats about applied changes: parts of

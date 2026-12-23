@@ -66,7 +66,16 @@ type keptOrch struct {
 	verifying func()
 	// unreadable services can't be looked up.
 	unreadable bool
-	asked      map[string]bool
+	// unlisted: listing services fails.
+	unlisted bool
+	asked    map[string]bool
+}
+
+func (o *keptOrch) ListServices(ctx context.Context, namespace string) ([]*types.Service, error) {
+	if o.unlisted {
+		return nil, errors.New("disk error")
+	}
+	return o.Orchestrator.ListServices(ctx, namespace)
 }
 
 func (o *keptOrch) GetService(ctx context.Context, namespace, name string) (*types.Service, error) {
@@ -723,7 +732,7 @@ func TestKeptMounts_GoesByTheVolumesThatExist(t *testing.T) {
 	svc.Volumes = append(svc.Volumes, types.VolumeMount{Name: "x", Claim: &types.VolumeClaim{Name: "shared"}})
 	require.Equal(t, map[string]release.Mounted{"k": {Claimed: []types.OwnerRef{volRef("shared")}}}, mounts())
 	svc.Scale = 0
-	require.Empty(t, mounts())
+	require.Equal(t, map[string]release.Mounted{"k": {Claimed: []types.OwnerRef{volRef("shared")}}}, mounts(), "as the client does")
 }
 
 // It is part of that release, which the new service doesn't change.

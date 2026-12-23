@@ -327,12 +327,9 @@ func ClaimTemplateVolumeName(mount, service string, ordinal int) string {
 	return fmt.Sprintf("%s-%s-%d", mount, service, ordinal)
 }
 
-// MountedVolumes lists the volumes that s mounts at its scale: those it claims by
-// name, and those that its replicas have from a claimTemplate.
+// MountedVolumes lists the volumes that s mounts: those it claims by name, also
+// if it is paused, and those that its replicas have from a claimTemplate.
 func (s *Service) MountedVolumes() (claimed, made []OwnerRef) {
-	if s.Scale < 1 {
-		return nil, nil
-	}
 	ref := func(namespace, name string) OwnerRef {
 		return OwnerRef{ResourceType: ResourceTypeVolume, Namespace: NS(namespace), Name: name}
 	}

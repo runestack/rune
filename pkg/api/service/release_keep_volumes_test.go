@@ -7,6 +7,7 @@ import (
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/releasectl"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
@@ -42,6 +43,23 @@ func TestDeleteRelease_KeepVolumes(t *testing.T) {
 	require.Regexp(t, "^this command deleted nothing: release default/app is deleted already", status.Convert(err).Message())
 }
 
+// The CLI prints the message of this code as it is, too.
+func TestDeleteRelease_RefusesIfAnotherServiceNeedsAVolume(t *testing.T) {
+	ctx := context.Background()
+	st, orch := store.NewTestStore(), orchestrator.NewFakeOrchestrator()
+	s := NewReleaseService(releasectl.NewController(orch, st, log.NewTestLogger()), st, log.NewTestLogger())
+	_, err := s.Cast(ctx, webCastRequest(t, false))
+	require.NoError(t, err)
+	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", "data-web-0",
+		&types.Volume{Name: "data-web-0", Namespace: "default", OwnerService: "default/web", ReclaimPolicy: types.ReclaimPolicyDelete}))
+	require.NoError(t, orch.CreateService(ctx, &types.Service{Name: "report", Namespace: "default",
+		Volumes: []types.VolumeMount{{Name: "data", Claim: &types.VolumeClaim{Name: "data-web-0"}}}}))
+	_, err = s.DeleteRelease(ctx, &generated.DeleteReleaseRequest{Namespace: "default", Name: "app"})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, "other services need volumes of this release, so nothing was deleted: service default/report needs volume default/data-web-0. "+
+		"Delete the release with --keep-volumes, or delete what needs them first", status.Convert(err).Message())
+}
+
 func TestPlan_NamesKeptVolumesOfTheMounts(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewTestStore()
@@ -54,4 +72,16 @@ func TestPlan_NamesKeptVolumesOfTheMounts(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Plan.Changes[0].Notes, 1)
 	require.Contains(t, resp.Plan.Changes[0].Notes[0], "default/data-web-0")
+}
+
+// Plan needs both to say that the cast would delete a volume it needs.
+func TestProtoToSpec_Uses(t *testing.T) {
+	svc := types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: "default", Name: "web"}
+	shared := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "shared"}
+	spec, err := protoToSpec(&generated.ReleaseSpec{Name: "app", Mounts: []*generated.ServiceMounts{{Service: toProtoOwnerRef(svc),
+		Volumes: []*generated.OwnerRef{toProtoOwnerRef(shared)}, Templates: map[string]string{"data": "delete"}}}})
+	require.NoError(t, err)
+	require.Equal(t, map[string]release.Uses{svc.Key(): {Volumes: []types.OwnerRef{shared},
+		Templates: map[string]types.ReclaimPolicy{"data": types.ReclaimPolicyDelete}}}, spec.Options.Uses)
+	require.Equal(t, release.Mounted{Claimed: []types.OwnerRef{shared}}, spec.Mounts[svc.Key()])
 }
