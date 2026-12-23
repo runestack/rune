@@ -17,9 +17,9 @@ import (
 // unresolved ownership conflicts (resource owned elsewhere, no --adopt).
 var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --adopt or resolve ownership")
 
-// ErrVolumeInUse is returned when a plan would delete a volume that a service of
-// the same cast uses.
-var ErrVolumeInUse = errors.New("the cast would delete a volume that it needs")
+// ErrVolumeInUse is returned when a plan drops a volume that a service
+// still mounts.
+var ErrVolumeInUse = errors.New("the cast would drop a volume that is still needed")
 
 // ErrDetachWouldPrune is returned when --detach is requested for a plan that
 // would delete resources (Decision C3: detach is create/update-only).

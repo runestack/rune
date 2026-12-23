@@ -146,6 +146,18 @@ func TestCast_AKeptVolumeIsNoReasonToRefuse(t *testing.T) {
 	require.Equal(t, []string{"shared"}, f.marked("shared"))
 }
 
+// The template ends that it is kept, and then nothing would list the volume.
+func TestCast_RefusesToDropAKeptVolumeOfATemplate(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, f.service("db", 1), declaredVolume("data-db-0"))
+	require.NoError(t, err)
+	_, err = f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
+	require.NoError(t, err)
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.ErrorIs(t, err, release.ErrVolumeInUse)
+	require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0"))
+}
+
 // Its mark ends with the template's policy, as for any volume of the service.
 func TestCast_AKeptVolumeGoesBackToo(t *testing.T) {
 	f := newKeptFixture(t)
@@ -203,6 +215,83 @@ func TestCast_RefusesToDeleteAVolumeThatItUses(t *testing.T) {
 			_, err = f.cast("app", nil, svc)
 			require.NoError(t, err)
 			require.True(t, f.volume("shared").OwnedBy.IsRelease("vols", "default"))
+		})
+	}
+}
+
+func TestCast_RefusesToDeleteAVolumeThatAnotherReleaseUses(t *testing.T) {
+	paused := claiming("web", "shared")
+	paused.Scale = 0
+	for name, svc := range map[string]*types.Service{"claim": claiming("web", "shared"), "paused": paused} {
+		t.Run(name, func(t *testing.T) {
+			f := newKeptFixture(t)
+			_, err := f.cast("app", nil, declaredVolume("shared"), claiming("own", "shared"))
+			require.NoError(t, err)
+			_, err = f.cast("other", nil, svc)
+			require.NoError(t, err)
+
+			shown := f.preview("app", f.service("db", 1)) // it deletes the service "own"
+			require.False(t, shown.Applyable())
+			_, err = f.cast("app", nil, f.service("db", 1))
+			require.ErrorIs(t, err, release.ErrVolumeInUse)
+			require.ErrorContains(t, err, "but service default/web of release default/other still needs it")
+			require.NotNil(t, f.volume("shared"))
+
+			_, err = f.uninstall("other", false)
+			require.NoError(t, err)
+			_, err = f.cast("app", nil, f.service("db", 1))
+			require.NoError(t, err)
+			require.Nil(t, f.volume("shared"))
+		})
+	}
+}
+
+func TestFindOtherUsers(t *testing.T) {
+	elsewhere := claiming("web", "default/shared")
+	elsewhere.Namespace = "prod"
+	sameName := claiming("web", "shared")
+	sameName.Namespace = "prod"
+	deleted := claiming("web", "shared")
+	now := time.Now()
+	deleted.Metadata = &types.ServiceMetadata{DeletionTimestamp: &now}
+	template := newKeptFixture(t).service("db", 0)
+	otherTemplate := newKeptFixture(t).service("db", 1)
+	otherTemplate.Namespace = "prod"
+	for name, tc := range map[string]struct {
+		svc    *types.Service
+		volume string
+		kept   bool
+		denied bool
+		want   string // the user, or empty if there is no conflict
+	}{
+		"no release":             {svc: claiming("web", "shared"), volume: "shared", want: "service default/web still"},
+		"from another namespace": {svc: elsewhere, volume: "shared", want: "service prod/web still"},
+		"one that is hidden":     {svc: elsewhere, volume: "shared", denied: true, want: "a service that you may not see still"},
+		"another volume":         {svc: sameName, volume: "shared"},
+		"template":               {svc: template, volume: "data-db-3", want: "service default/db still"},
+		"template elsewhere":     {svc: otherTemplate, volume: "data-db-0"},
+		"kept":                   {svc: claiming("web", "shared"), volume: "shared", kept: true},
+		"service being deleted":  {svc: deleted, volume: "shared"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newKeptFixture(t)
+			v := declaredVolume(tc.volume)
+			if tc.kept {
+				v.Keep(now)
+			}
+			require.NoError(t, f.st.Create(f.ctx, types.ResourceTypeVolume, "default", v.Name, v))
+			require.NoError(t, f.orch.CreateService(f.ctx, deepCopy(tc.svc)))
+			if tc.denied {
+				f.c.SetAdmission(authz.NewGate(castScoped{})) // only in default
+			}
+			plan := &release.Plan{Changes: []release.PlannedChange{{Ref: volRef(tc.volume), Action: release.ActionPrune}, {Ref: volRef("gone"), Action: release.ActionPrune}}}
+			require.NoError(t, f.c.findOtherUsers(authctx.WithSubject(f.ctx, "ci"), plan))
+			require.Nil(t, plan.Changes[1].Conflict)
+			if tc.want == "" {
+				require.Nil(t, plan.Changes[0].Conflict)
+				return
+			}
+			require.Contains(t, plan.Changes[0].Conflict.Reason, tc.want)
 		})
 	}
 }

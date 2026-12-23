@@ -99,8 +99,8 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 	return destructive
 }
 
-// usedVolumeError is the error for a plan that is refused because it would delete
-// a volume that the cast needs, or nil. It has the reason only if the plan
+// usedVolumeError is the error for a plan that is refused because it drops
+// a volume that a service needs, or nil. It has the reason only if the plan
 // itself isn't shown.
 func usedVolumeError(plan *client.Plan, shown bool) error {
 	for _, ch := range plan.Changes {

@@ -192,6 +192,9 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		if err := c.findEndsKeep(ctx, plan, mounts, c.admission.AdmitReleaseChanges); err != nil {
 			return err
 		}
+		if err := c.findOtherUsers(ctx, plan); err != nil {
+			return err
+		}
 		// Only the plan's own changes, each already admitted: a payload the
 		// plan does not name must not make this read another namespace.
 		for _, ch := range plan.Changes {
