@@ -176,6 +176,8 @@ message PlanRequest {
 message PlanResponse {
   Plan plan = 1;
   Status status = 2;
+  // No node has the edge role, so nothing serves the addresses in expose.
+  bool no_ingress = 3;
 }
 
 message ListReleasesRequest {

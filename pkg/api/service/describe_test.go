@@ -307,6 +307,18 @@ func TestDescribe_Service_DiscoveryExternalEndpoint(t *testing.T) {
 	assert.Contains(t, joined, "https://web.example.com/")
 	assert.Contains(t, joined, "TLS: acme")
 	assert.Contains(t, joined, "cert: Issued")
+	assert.NotContains(t, joined, "not served")
+
+	svc.SetNoIngress(true)
+	resp, err = svc.Describe(context.Background(), &generated.DescribeRequest{
+		Kind: "service", Name: "web", Namespace: "prod",
+	})
+	require.NoError(t, err)
+	joined = ""
+	for _, sec := range resp.Result.Sections {
+		joined += strings.Join(sec.Lines, "\n")
+	}
+	assert.Contains(t, joined, "not served: no node has the edge role")
 }
 
 func TestDescribe_Service_DiscoveryOmittedWhenEmpty(t *testing.T) {
