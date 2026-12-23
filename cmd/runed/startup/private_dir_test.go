@@ -43,7 +43,7 @@ func TestCloseToOthers_LeavesAnotherOwnersDirectory(t *testing.T) {
 func TestObserveStore_StartsWithoutItsDirectory(t *testing.T) {
 	dataDir := t.TempDir()
 	require.NoError(t, os.Symlink(filepath.Join(dataDir, "not-mounted"), filepath.Join(dataDir, "observe")))
-	_, err := buildObserveStore(config.Default(), dataDir, log.NewTestLogger())
+	_, err := buildObserveStore(config.Default(), dataDir, nil, log.NewTestLogger())
 	require.NoError(t, err)
 }
 
@@ -57,7 +57,7 @@ func TestStoredDataIsPrivate(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	require.Equal(t, os.FileMode(0o700), dirMode(t, storeDir))
 
-	logs, err := buildObserveStore(cfg, dataDir, log.NewTestLogger())
+	logs, err := buildObserveStore(cfg, dataDir, nil, log.NewTestLogger())
 	require.NoError(t, err)
 	if c, ok := logs.(interface{ Close() error }); ok {
 		t.Cleanup(func() { _ = c.Close() })

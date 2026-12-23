@@ -98,7 +98,7 @@ func (c *scalingController) Start(ctx context.Context) error {
 	c.logger.Info("Starting scaling controller")
 
 	// Create context with cancel for all operations
-	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
 
 	// Read what a restart interrupted before the watch opens, so that each
 	// operation is either recovered or watched, never both.
