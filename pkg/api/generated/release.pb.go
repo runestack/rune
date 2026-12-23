@@ -538,7 +538,10 @@ type ReleaseSpec struct {
 	ExpectedPlan *Plan `protobuf:"bytes,13,opt,name=expected_plan,json=expectedPlan,proto3" json:"expected_plan,omitempty"`
 	// The volumes each service mounts, so that Plan can say which of them were
 	// kept. Ignored by Cast.
-	Mounts        []*ServiceMounts `protobuf:"bytes,14,rep,name=mounts,proto3" json:"mounts,omitempty"`
+	Mounts []*ServiceMounts `protobuf:"bytes,14,rep,name=mounts,proto3" json:"mounts,omitempty"`
+	// Agrees that the cast ends the mark of volumes that someone chose to keep.
+	// An expected_plan agrees to those that it lists. With neither, Cast refuses.
+	EndKeep       bool `protobuf:"varint,15,opt,name=end_keep,json=endKeep,proto3" json:"end_keep,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -669,6 +672,13 @@ func (x *ReleaseSpec) GetMounts() []*ServiceMounts {
 		return x.Mounts
 	}
 	return nil
+}
+
+func (x *ReleaseSpec) GetEndKeep() bool {
+	if x != nil {
+		return x.EndKeep
+	}
+	return false
 }
 
 type ServiceMounts struct {
@@ -1887,7 +1897,7 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
 	"\fVolumesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa8\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc3\x04\n" +
 	"\vReleaseSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12/\n" +
@@ -1905,7 +1915,8 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\vrollback_of\x18\f \x01(\x05R\n" +
 	"rollbackOf\x123\n" +
 	"\rexpected_plan\x18\r \x01(\v2\x0e.rune.api.PlanR\fexpectedPlan\x12/\n" +
-	"\x06mounts\x18\x0e \x03(\v2\x17.rune.api.ServiceMountsR\x06mounts\"\x93\x01\n" +
+	"\x06mounts\x18\x0e \x03(\v2\x17.rune.api.ServiceMountsR\x06mounts\x12\x19\n" +
+	"\bend_keep\x18\x0f \x01(\bR\aendKeep\"\x93\x01\n" +
 	"\rServiceMounts\x12,\n" +
 	"\aservice\x18\x01 \x01(\v2\x12.rune.api.OwnerRefR\aservice\x12,\n" +
 	"\avolumes\x18\x02 \x03(\v2\x12.rune.api.OwnerRefR\avolumes\x12&\n" +

@@ -77,6 +77,17 @@ type Plan struct {
 	Changes   []PlannedChange
 }
 
+// endsKeep names the volumes of all EndsKeep.
+func (p *Plan) endsKeep() []string {
+	var out []string
+	for _, ch := range p.Changes {
+		for _, ref := range ch.EndsKeep {
+			out = append(out, ref.Namespace+"/"+ref.Name)
+		}
+	}
+	return out
+}
+
 // Same reports whether both plans do the same things to the same revision. Times
 // are compared in seconds, which is what the API carries.
 func (p *Plan) Same(other *Plan) bool {
