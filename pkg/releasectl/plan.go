@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/runestack/rune/pkg/log"
@@ -116,7 +117,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	// first secret (leaving the release half-gone), and with a wrong key it would
 	// delete secrets the correct key could still have opened. A release with no
 	// secrets, or a usable key (even with one record it can't read), is unaffected.
-	if err := c.refuseSecretPruneWhileKeyBlocked(ctx, prunes, name); err != nil {
+	if err := c.refuseSecretPruneWhileKeyBlocked(ctx, prunes, namespace, name); err != nil {
 		return err
 	}
 	if opts.KeepVolumes {
@@ -200,13 +201,15 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 // Owns: a secret the operator already deleted by name (the way out the message
 // gives), or one an earlier interrupted uninstall already removed, is gone, so
 // GetOwner reports it absent and it no longer blocks the repeat. A secret now
-// owned by another release is skipped too. Returns nil when the key is usable or
-// nothing it would prune is a live secret of this release.
-func (c *Controller) refuseSecretPruneWhileKeyBlocked(ctx context.Context, prunes []release.PlannedChange, releaseName string) error {
+// owned by another release — matched on name and namespace, so a same-named
+// release in another namespace never counts — is skipped too. Returns nil when
+// the key is usable or nothing it would prune is a live secret of this release.
+func (c *Controller) refuseSecretPruneWhileKeyBlocked(ctx context.Context, prunes []release.PlannedChange, releaseNamespace, releaseName string) error {
 	reason := c.secrets.KeyBlockedReason()
 	if reason == "" {
 		return nil
 	}
+	var blocked []string
 	for _, p := range prunes {
 		if p.Action != release.ActionPrune || p.Ref.ResourceType != types.ResourceTypeSecret {
 			continue
@@ -215,10 +218,13 @@ func (c *Controller) refuseSecretPruneWhileKeyBlocked(ctx context.Context, prune
 		if err != nil {
 			return fmt.Errorf("check secret %s before uninstall: %w", p.Ref.Key(), err)
 		}
-		if !found || owner == nil || owner.Release != releaseName {
+		if !found || !owner.IsRelease(releaseName, releaseNamespace) {
 			continue
 		}
-		return fmt.Errorf("refusing to uninstall: it would delete secrets while the secret master key is unusable (%s); restore the key, or delete those secrets by name first, then repeat this command", reason)
+		blocked = append(blocked, p.Ref.Key())
+	}
+	if len(blocked) > 0 {
+		return fmt.Errorf("refusing to uninstall: it would delete secret(s) %s while the secret master key is unusable (%s); restore the key, or delete those secrets by name first, then repeat this command", strings.Join(blocked, ", "), reason)
 	}
 	return nil
 }
@@ -242,7 +248,7 @@ func (c *Controller) secretPrunesBlocked(ctx context.Context, plan *release.Plan
 		if err != nil {
 			return nil, fmt.Errorf("check secret %s: %w", ch.Ref.Key(), err)
 		}
-		if !found || owner == nil || owner.Release != plan.Release {
+		if !found || !owner.IsRelease(plan.Release, plan.Namespace) {
 			continue
 		}
 		blocked = append(blocked, ch.Ref.Key())

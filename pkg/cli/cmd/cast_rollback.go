@@ -235,6 +235,9 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 		return fmt.Errorf("it would move resources to another namespace, which deletes the old ones and doesn't move their data:\n  - %s\n"+
 			"If you want that, roll back with --move", strings.Join(moves, "\n  - "))
 	}
+	if err := refuseKeyBlockedSecretPrune(plan); err != nil {
+		return err
+	}
 	if dryRun {
 		return nil
 	}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -109,6 +110,15 @@ func TestService_ListPartial_Succeeds(t *testing.T) {
 	if len(resp.Secrets) != 2 {
 		t.Fatalf("list returned %d secrets, want 2", len(resp.Secrets))
 	}
+	// The status carries the "N can't be decrypted" note (the key is usable, so
+	// this is not the locked-store wording).
+	msg := resp.Status.GetMessage()
+	if !strings.Contains(msg, "1 secret(s) can't be decrypted") {
+		t.Fatalf("status should note the undecryptable count, got %q", msg)
+	}
+	if strings.Contains(msg, "unavailable") || strings.Contains(msg, "damaged") {
+		t.Fatalf("one undecryptable record is neither a lock nor damage, got %q", msg)
+	}
 }
 
 // A damaged record (one that won't deserialize) is named in the list status as
@@ -178,6 +188,41 @@ func TestService_ListBlockedWithDamaged_SurfacesBoth(t *testing.T) {
 	}
 	if len(resp.Secrets) != 1 || resp.Secrets[0].Name != "s" {
 		t.Fatalf("the sound secret must still be listed by name while blocked, got %+v", resp.Secrets)
+	}
+}
+
+// listFailStore makes a List of secrets fail with a hard error (not NotFound,
+// not a key problem), to prove the service doesn't swallow it into an empty OK.
+type listFailStore struct {
+	store.Store
+}
+
+var errHardList = errors.New("store backend unavailable")
+
+func (s *listFailStore) List(ctx context.Context, rt types.ResourceType, ns string, target interface{}) error {
+	if rt == types.ResourceTypeSecret {
+		return errHardList
+	}
+	return s.Store.List(ctx, rt, ns, target)
+}
+
+// A hard List error (store failure, not a partial decrypt or a locked key) must
+// surface as Internal, never a successful empty list that hides every secret.
+func TestService_ListHardError_NotEmptyList(t *testing.T) {
+	ctx := context.Background()
+	usable := &store.SecretKeyGate{}
+	usable.Set(true, "")
+	base := store.NewTestStoreWithOptions(store.StoreOptions{
+		KEKBytes: kb(0xA), KEKGate: usable, SecretEncryptionEnabled: true, SecretLimits: secretLimits(),
+	})
+	svc := NewSecretService(&listFailStore{Store: base}, log.GetDefaultLogger())
+
+	resp, err := svc.ListSecrets(ctx, &generated.ListSecretsRequest{Namespace: "default"})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("a hard List error must be Internal, got code %v (err=%v)", status.Code(err), err)
+	}
+	if resp != nil {
+		t.Fatalf("a hard List error must not return a list, got %+v", resp)
 	}
 }
 

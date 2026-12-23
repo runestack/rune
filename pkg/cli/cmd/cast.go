@@ -214,18 +214,23 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		return explainDenied(err, rendered.namespace, rendered)
 	}
 
-	// Decided here, but shown after the plan.
-	var moveErr error
+	// Decided here, but shown after the plan. A refusal (namespace move, or a
+	// secret prune the server blocked while the key is unusable) stops the cast
+	// before any apply and exits non-zero on a dry run.
+	var refuseErr error
 	if !opts.move {
-		moveErr = refuseMove(plan, opts.overrideNamespace)
+		refuseErr = refuseMove(plan, opts.overrideNamespace)
+	}
+	if refuseErr == nil {
+		refuseErr = refuseKeyBlockedSecretPrune(plan)
 	}
 
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).
 	if opts.dryRun {
 		if opts.outputJSON {
 			out := buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)
-			if moveErr != nil {
-				out.Applyable, out.Refused = false, moveErr.Error()
+			if refuseErr != nil {
+				out.Applyable, out.Refused = false, refuseErr.Error()
 			}
 			return writeCastJSON(out)
 		}
@@ -233,8 +238,8 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
 		printUpdateWarnings(os.Stdout, rendered.updateWarnings())
-		if moveErr != nil {
-			return moveErr
+		if refuseErr != nil {
+			return refuseErr
 		}
 		fmt.Println(format.Dim("dry-run: nothing was applied. Re-run without --dry-run to apply."))
 		return nil
@@ -259,8 +264,8 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; pass --adopt to take ownership")
 	}
-	if moveErr != nil {
-		return moveErr
+	if refuseErr != nil {
+		return refuseErr
 	}
 	ok, err := confirmApply(plan, opts)
 	if err != nil {

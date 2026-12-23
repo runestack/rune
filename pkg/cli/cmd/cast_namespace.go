@@ -172,6 +172,34 @@ func refuseMove(plan *client.Plan, overridden bool) error {
 		strings.Join(moves, "\n  - "), why, keep)
 }
 
+// refuseKeyBlockedSecretPrune returns an error when the plan would delete a
+// secret that the server flagged as refused because the master key is unusable.
+// The server attaches that reason as a Note to the secret's prune change; the
+// plan block above already prints it and names the secret. Mirrors refuseMove:
+// the cast is not applied, the dry run exits non-zero, and the confirm is
+// skipped — so a wrong key can't delete a secret the right key could open, and
+// a missing key can't leave the release changed with the secret stranded.
+func refuseKeyBlockedSecretPrune(plan *client.Plan) error {
+	var secrets []string
+	for _, ch := range plan.Changes {
+		if ch.Action != "prune" || ch.ResourceType != "secret" {
+			continue
+		}
+		for _, n := range ch.Notes {
+			if strings.Contains(n, "master key is unusable") {
+				secrets = append(secrets, ch.Name)
+				break
+			}
+		}
+	}
+	if len(secrets) == 0 {
+		return nil
+	}
+	return fmt.Errorf("this would delete secret(s) %s while the secret master key is unusable, so nothing was applied.\n"+
+		"Restore the key, or delete those secrets by name first, then cast again",
+		strings.Join(secrets, ", "))
+}
+
 // keepAdvice says how to cast without moving anything, and why it may be needed.
 func keepAdvice(plan *client.Plan) (why, keep string) {
 	for _, ch := range plan.Changes {

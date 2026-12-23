@@ -359,8 +359,16 @@ func TestList_MalformedRecordSkippedAndNamed(t *testing.T) {
 		t.Fatalf("the good secret must still be listed, got %v", names)
 	}
 	var partial *PartialDecryptError
-	if !errors.As(err, &partial) || len(partial.Undecryptable)+len(partial.Damaged) == 0 {
-		t.Fatalf("the bad record must be named, got %v", err)
+	if !errors.As(err, &partial) {
+		t.Fatalf("the bad record must be reported, got %v", err)
+	}
+	// A record with no name can't be addressed, so it counts as damaged, not
+	// undecryptable (the key is fine).
+	if !contains(partial.Damaged, "default/<malformed record>") {
+		t.Fatalf("a nameless record must be named among the damaged, got %v", partial.Damaged)
+	}
+	if len(partial.Undecryptable) != 0 {
+		t.Fatalf("a nameless record is not an undecryptable one, got %v", partial.Undecryptable)
 	}
 }
 

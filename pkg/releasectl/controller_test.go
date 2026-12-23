@@ -413,6 +413,113 @@ func TestCast_RefusesSecretPruneWhileKeyBlocked(t *testing.T) {
 	}
 }
 
+// A secret now owned by a same-named release in another namespace must not
+// block this release's uninstall: the refusal keys off name AND namespace, so
+// it never tells the operator to delete another release's secret.
+func TestUninstall_SkipsSecretOwnedByAnotherNamespacesRelease(t *testing.T) {
+	c, _, gate := newGatedController(t)
+	ctx := context.Background()
+	sref := svcRef("default", "web")
+	scrref := secretRef("default", "creds")
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}}}
+	payloads := Payloads{
+		Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
+		Secrets:  map[string]*types.Secret{scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}},
+	}
+	if _, _, err := c.Cast(ctx, spec, payloads); err != nil {
+		t.Fatalf("cast: %v", err)
+	}
+	// A release of the same name in another namespace took the secret over
+	// (deleted + recreated it): restamp the stored owner to app in "other".
+	if err := c.secrets.Update(ctx, "default", "creds", &types.Secret{
+		Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"},
+		OwnedBy: &types.OwnedBy{Release: "app", Namespace: "other", Revision: 1, Manager: types.ManagerRuneset},
+	}); err != nil {
+		t.Fatalf("restamp owner: %v", err)
+	}
+
+	gate.Set(false, "the secret master key is missing")
+
+	// default/app no longer owns the secret, so its uninstall must not refuse and
+	// must prune the service.
+	if err := c.Uninstall(ctx, "default", "app", UninstallOptions{}); err != nil {
+		t.Fatalf("uninstall should skip a secret owned by another namespace's release: %v", err)
+	}
+	if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr == nil {
+		t.Fatal("service should have been pruned")
+	}
+}
+
+// corruptSecret replaces a stored secret with a record that won't deserialize,
+// so GetOwner (a plain read, no decrypt) returns a hard error.
+func corruptSecret(t *testing.T, st store.Store, ns, name string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := st.Delete(ctx, types.ResourceTypeSecret, ns, name); err != nil {
+		t.Fatalf("delete before corrupt: %v", err)
+	}
+	if err := st.Create(ctx, types.ResourceTypeSecret, ns, name, map[string]any{
+		"namespace": ns, "name": name, "version": "not-an-int",
+	}); err != nil {
+		t.Fatalf("plant corrupt record: %v", err)
+	}
+}
+
+// A read error while checking secret ownership must surface, not be swallowed
+// into a silent skip — otherwise a record the check can't read would slip past
+// the key-block guard.
+func TestUninstall_SurfacesGetOwnerError(t *testing.T) {
+	c, st, gate := newGatedController(t)
+	ctx := context.Background()
+	sref := svcRef("default", "web")
+	scrref := secretRef("default", "creds")
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}}}
+	payloads := Payloads{
+		Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
+		Secrets:  map[string]*types.Secret{scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}},
+	}
+	if _, _, err := c.Cast(ctx, spec, payloads); err != nil {
+		t.Fatalf("cast: %v", err)
+	}
+	corruptSecret(t, st, "default", "creds")
+	gate.Set(false, "the secret master key is missing")
+
+	err := c.Uninstall(ctx, "default", "app", UninstallOptions{})
+	if err == nil || !strings.Contains(err.Error(), "check secret") {
+		t.Fatalf("uninstall should surface the ownership-read error, got %v", err)
+	}
+}
+
+func TestCast_SurfacesGetOwnerError(t *testing.T) {
+	c, st, gate := newGatedController(t)
+	ctx := context.Background()
+	sref := svcRef("default", "web")
+	scrref := secretRef("default", "creds")
+	withSecret := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}}}
+	payloads := Payloads{
+		Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
+		Secrets:  map[string]*types.Secret{scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}},
+	}
+	if _, _, err := c.Cast(ctx, withSecret, payloads); err != nil {
+		t.Fatalf("initial cast: %v", err)
+	}
+	corruptSecret(t, st, "default", "creds")
+	gate.Set(false, "the secret master key is missing")
+
+	// A cast that drops the secret would prune it. Reading its record fails (the
+	// plan build reaches it before the ownership check), so the cast must surface
+	// an error, never silently proceed to delete a secret it couldn't verify.
+	dropSecret := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}}}
+	svcOnly := Payloads{Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}}}
+	if _, _, err := c.Cast(ctx, dropSecret, svcOnly); err == nil {
+		t.Fatal("cast should surface the secret-read error, not silently drop the secret")
+	}
+}
+
 // TestPlan_NoApply computes a plan without persisting or applying anything.
 func TestPlan_NoApply(t *testing.T) {
 	c, _ := newTestController(t)

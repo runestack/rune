@@ -580,10 +580,12 @@ func handleSecretGet(cmd *cobra.Command, opts *getOptions, resourceName string) 
 		}
 	}
 
-	// The master key is unusable: names are listed but their data is not. Say so
-	// on stderr, leaving stdout (table/json/yaml) as just the resources.
+	// The server explains anything it couldn't fully return — a locked key, a
+	// wrong key for some records, or damaged records — and those are distinct
+	// cases, so print its message as-is on stderr rather than forcing one wording
+	// onto all of them. stdout (table/json/yaml) stays just the resources.
 	if lockReason != "" {
-		fmt.Fprintf(os.Stderr, "note: secret data is locked and not shown — %s\n", lockReason)
+		fmt.Fprintf(os.Stderr, "note: %s\n", lockReason)
 	}
 
 	// Apply limit if specified

@@ -92,6 +92,11 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 		}
 		fmt.Fprintln(w, "  pass --adopt to take ownership.")
 	}
+	// Per-change notes (e.g. that a secret prune would be refused while the key
+	// is unusable) belong in the preview too, not only in the applied summary —
+	// otherwise a dry run, the confirm screen and the rollback preview don't show
+	// that the cast will be refused.
+	printPlanNotes(w, plan)
 	return destructive
 }
 
