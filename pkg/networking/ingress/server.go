@@ -519,10 +519,15 @@ func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string)
 		Host:   upstreamTarget,
 	}
 	rp := httputil.NewSingleHostReverseProxy(upstream)
-	rp.Transport = retryOnce{next: s.upstreams}
+	retry := retryOnce{next: s.upstreams}
 	if o, ok := s.cfg.UpstreamResolver.(UpstreamRetrier); ok {
-		rp.Transport = retryOnce{next: s.upstreams, other: o.ResolveOther}
+		retry.other = o.ResolveOther
+		retry.rescued = func(failed, other string) {
+			s.cfg.Logger.Debug("instance unreachable, request sent to another",
+				log.Str("host", r.Host), log.Str("failed", failed), log.Str("other", other))
+		}
 	}
+	rp.Transport = retry
 	rp.ErrorLog = nil
 	rp.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
 		s.cfg.Logger.Warn("ingress proxy error",

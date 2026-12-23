@@ -69,6 +69,29 @@ func TestIngressTargetOther_NamesAnotherInstance(t *testing.T) {
 	_ = conn.Close()
 }
 
+// An instance that isn't healthy is never the other one.
+func TestIngressTargetOther_OnlyHealthy(t *testing.T) {
+	sick, _ := serving(t, "sick")
+	sick.Healthy = false
+	dp, failed, eps := startWithInstances(t, refusing(t, "refuses"), sick)
+	_, ok := dp.IngressTargetOther(failed)
+	assert.False(t, ok, "chose an instance that isn't healthy")
+
+	good, _ := serving(t, "serves")
+	dp.cache.Set("id-a", append(eps, withPortOf(eps[0], good)))
+	other, ok := dp.IngressTargetOther(failed)
+	require.True(t, ok)
+	assert.Equal(t, nameOf(t, dp, withPortOf(eps[0], good)), other)
+}
+
+// withPortOf gives ep the same service port as like, listening on its own.
+func withPortOf(like, ep types.Endpoint) types.Endpoint {
+	own := like.Ports[0]
+	own.TargetPort = ep.Port
+	ep.Ports = []types.ServicePort{own}
+	return ep
+}
+
 func TestIngressTargetOther_NoneLeft(t *testing.T) {
 	dp, failed, _ := startWithInstances(t, refusing(t, "only"))
 	_, ok := dp.IngressTargetOther(failed)

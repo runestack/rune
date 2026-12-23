@@ -22,11 +22,13 @@ type UpstreamRetrier interface {
 }
 
 // dialBudget bounds all dials for one request together, so that a second try
-// doesn't make the client wait twice as long. The first gets firstDial of it,
-// so that an instance that doesn't answer at all leaves time for another.
+// doesn't make the client wait twice as long. When another instance could
+// follow, the first gets firstDial of it, so that an instance that doesn't
+// answer at all leaves time for another. firstDial still covers Linux's second
+// SYN repeat at 3 s, and what is left covers the second dial's first at 1 s.
 const (
 	dialBudget = 5 * time.Second
-	firstDial  = 3 * time.Second
+	firstDial  = 3500 * time.Millisecond
 )
 
 // dialScope travels with a request to the transport's dial, which runs apart
@@ -39,17 +41,28 @@ type dialScope struct {
 type dialScopeKey struct{}
 
 // retryOnce sends a request to another instance when the first couldn't be
-// connected to. Nothing of the request was sent then, so even a POST may be
-// repeated: its body can't be replayed, so the transport never sends it twice. The second try goes by the other instance's own name, so that the
-// transport pools its connection under the instance it belongs to.
+// connected to. Usually nothing of the request was sent then, so even a POST
+// may be repeated: a body can't be replayed, so the transport never sends one
+// twice. A request without a body that the transport judged safe to repeat
+// may already have reached an instance on a pooled connection that then died,
+// and can reach two. The second try goes by the other instance's own name, so
+// that the transport pools its connection under the instance it belongs to.
 type retryOnce struct {
-	next  http.RoundTripper
-	other func(failed string) (string, bool)
+	next    http.RoundTripper
+	other   func(failed string) (string, bool)
+	rescued func(failed, other string)
 }
 
 func (r retryOnce) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
-	scope := dialScope{req: req.Context(), by: start.Add(firstDial)}
+	scope := dialScope{req: req.Context(), by: start.Add(dialBudget)}
+	canRetry := false
+	if r.other != nil {
+		_, canRetry = r.other(req.URL.Host)
+	}
+	if canRetry {
+		scope.by = start.Add(firstDial)
+	}
 	var body *heldBody
 	first := req.Clone(context.WithValue(req.Context(), dialScopeKey{}, scope))
 	if req.Body != nil && req.Body != http.NoBody {
@@ -57,7 +70,7 @@ func (r retryOnce) RoundTrip(req *http.Request) (*http.Response, error) {
 		first.Body = body
 	}
 	resp, err := r.next.RoundTrip(first)
-	if err == nil || r.other == nil || !errors.Is(err, ErrUpstreamUnreachable) ||
+	if err == nil || !canRetry || !errors.Is(err, ErrUpstreamUnreachable) ||
 		req.Context().Err() != nil {
 		body.pass(true)
 		return resp, err
@@ -74,7 +87,11 @@ func (r retryOnce) RoundTrip(req *http.Request) (*http.Response, error) {
 		body.pass(false) // the transport closed it for the failed try
 		second.Body = body
 	}
-	return r.next.RoundTrip(second)
+	resp, err = r.next.RoundTrip(second)
+	if err == nil && r.rescued != nil {
+		r.rescued(req.URL.Host, host)
+	}
+	return resp, err
 }
 
 // heldBody is a request body whose Close waits until it is known whether

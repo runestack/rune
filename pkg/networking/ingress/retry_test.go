@@ -358,3 +358,17 @@ func TestRetry_AfterAnInstanceThatDoesNotAnswer(t *testing.T) {
 	assert.EqualValues(t, 1, b.requests.Load())
 	assert.Less(t, time.Since(start), dialBudget)
 }
+
+// With no other instance to follow, the one dial gets the whole limit, as it
+// did before.
+func TestRetry_WholeBudgetWithoutAnother(t *testing.T) {
+	var deadlines []time.Time
+	resolver := &instances{first: "a.rune-ingress:80"}
+	dialer := dialingResolverWithOther{instances: resolver, seen: func(ctx context.Context) {
+		d, _ := ctx.Deadline()
+		deadlines = append(deadlines, d)
+	}}
+	send(t, startIngress(t, dialer), "GET", nil)
+	require.Len(t, deadlines, 1)
+	assert.WithinDuration(t, time.Now().Add(dialBudget), deadlines[0], time.Second)
+}
