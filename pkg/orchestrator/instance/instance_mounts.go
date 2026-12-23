@@ -572,5 +572,5 @@ func (b *mountBinder) checkVolumeUsers(ctx context.Context, vol types.Volume, in
 // compare-and-set decides between it and this bind; refusing each other
 // instead would leave two such writers both refused on every retry.
 func stillBinding(in types.Instance, vol types.Volume) bool {
-	return in.Status == types.InstanceStatusPending && vol.BoundClaim != types.NS(in.Namespace)+"/"+in.Name
+	return in.Status == types.InstanceStatusPending && beforeMain(&in) && vol.BoundClaim != types.NS(in.Namespace)+"/"+in.Name
 }
