@@ -12,6 +12,7 @@ import (
 
 	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 )
 
 // envResolver owns environment preparation and {{...}} template
@@ -62,6 +63,10 @@ func (r *envResolver) resolveEnvVars(ctx context.Context, service *types.Service
 			return nil, nil, fmt.Errorf("failed to interpolate env %s: %w", types.QuoteEnvName(key), err)
 		}
 		envVars[key] = resolved
+		// A short one is only recognized as a whole value, not inside a URL.
+		if slices.ContainsFunc(used, func(v string) bool { return !utils.HiddenAnywhere(v) }) {
+			secrets = append(secrets, resolved)
+		}
 	}
 
 	// Add built-in environment variables

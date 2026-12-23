@@ -9,6 +9,7 @@ import (
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/log"
+	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
@@ -233,6 +234,9 @@ func (s *InstanceService) start(ctx context.Context, instance *types.Instance) (
 		return nil, err
 	}
 	if err := runnerToUse.Start(ctx, instance); err != nil {
+		var service types.Service
+		_ = s.store.Get(ctx, types.ResourceTypeService, instance.Namespace, instance.ServiceName, &service) // without it, more is hidden
+		err = instancectl.HideInstanceSecrets(err, instance, &service)
 		s.logger.Error("Failed to start instance", log.Str("id", instance.ID), log.Err(err))
 		return nil, status.Errorf(codes.Internal, "failed to start instance: %v", err)
 	}

@@ -20,6 +20,8 @@ func TestHideValues(t *testing.T) {
 		"8 characters":             {"at 12345678 now", "at *** now", []string{"12345678"}},
 		"7 characters":             {"at 1234567 now", "at 1234567 now", []string{"1234567"}},
 		"short, as a value":        {`PW=4829 and "4829"`, `PW=*** and "***"`, []string{"4829"}},
+		"short, twice":             {"A=x1=x1=x1 B=x1", "A=***=***=*** B=***", []string{"x1"}},
+		"word of the login hint":   {"403 Forbidden", "403 Forbidden", []string{"Forbidden"}},
 		"short, in a word":         {"PW=dockerd", "PW=dockerd", []string{"docker"}},
 		"short, special character": {"PW=a.b PW=axb", "PW=*** PW=axb", []string{"a.b"}},
 		"newline at the end":       {"PW=hunter2-value.", "PW=***.", []string{"hunter2-value\n"}},

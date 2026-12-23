@@ -590,16 +590,20 @@ var (
 
 const unauthorizedPhrase = "unauthorized"
 
+// An image pull's error is checked for these, to add a hint about the login.
+var loginPhrases = []string{"authentication required", "forbidden"}
+
 func containsAny(text string, phrases []string) bool {
 	return slices.ContainsFunc(phrases, func(p string) bool { return strings.Contains(text, p) })
 }
 
-// InReasonPhrase reports whether text is a phrase that DeriveServiceReason looks
-// for, or a part of one. A message without it could get another reason.
+// InReasonPhrase reports whether text is a phrase that DeriveServiceReason or the
+// check for a refused registry login looks for, or a part of one. A message
+// without it could get another reason.
 func InReasonPhrase(text string) bool {
 	text = strings.ToLower(text)
 	return slices.ContainsFunc(slices.Concat(imagePhrases, memoryPhrases, healthPhrases, placePhrases, configPhrases,
-		missingPhrases, restartPhrases, []string{unauthorizedPhrase}),
+		missingPhrases, restartPhrases, []string{unauthorizedPhrase}, loginPhrases),
 		func(p string) bool { return strings.Contains(p, text) })
 }
 

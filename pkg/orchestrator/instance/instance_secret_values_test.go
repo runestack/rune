@@ -193,3 +193,21 @@ func TestRetryCreateInstance_HidesSecretsInErrors(t *testing.T) {
 		assert.NotContains(t, text, "hunter2")
 	}
 }
+
+// Short, or a word of the message, a secret inside a longer value isn't
+// recognized, so the whole value is hidden.
+func TestResolveEnvVars_HidesAValueWithAShortSecret(t *testing.T) {
+	ctx, testStore, _, controller := setupTestController(t)
+	require.NoError(t, repos.NewSecretRepo(testStore).CreateRef(ctx, types.FormatRef(types.ResourceTypeSecret, "default", "s"),
+		&types.Secret{ID: "s", Name: "s", Namespace: "default", Data: map[string]string{
+			"short": "abc123", "newline": "abc456\n\n\n", "word": "schedule", "long": "hunter2-long"}}))
+	for ref, want := range map[string]string{
+		"short": "bad URL=***", "newline": "bad URL=***", "word": "bad URL=***",
+		"long": "bad URL=db://u:***@h/db",
+	} {
+		service := &types.Service{Name: "web", Namespace: "default", Env: map[string]string{"URL": "db://u:{{secret:s/" + ref + "}}@h/db"}}
+		env, secrets, err := controller.env.resolveEnvVars(ctx, service, &types.Instance{ID: "i"})
+		require.NoError(t, err)
+		assert.Equal(t, want, hideSecrets(errors.New("bad URL="+env["URL"]), secrets, service).Error(), ref)
+	}
+}

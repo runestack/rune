@@ -43,17 +43,26 @@ func HideValues(err error, values []string, visible string) error {
 	}
 	msg := err.Error()
 	for _, v := range hiddenForms(values, visible) {
-		if len(v) >= minHiddenAnywhere && !types.InReasonPhrase(v) {
+		if HiddenAnywhere(v) {
 			msg = strings.ReplaceAll(msg, v, hiddenValue)
 			continue
 		}
 		asValue := regexp.MustCompile(`(["=])` + regexp.QuoteMeta(v) + `(\W|$)`)
-		msg = asValue.ReplaceAllString(msg, "${1}"+hiddenValue+"${2}")
+		for range 2 { // in "A=x=x" the first match takes the second "="
+			msg = asValue.ReplaceAllString(msg, "${1}"+hiddenValue+"${2}")
+		}
 	}
 	if msg == err.Error() {
 		return err
 	}
 	return &hiddenValueError{msg: msg, err: err}
+}
+
+// HiddenAnywhere reports whether HideValues replaces value wherever it stands,
+// rather than only after a "=" and in double quotes.
+func HiddenAnywhere(value string) bool {
+	value = strings.TrimSpace(value)
+	return len(value) >= minHiddenAnywhere && !types.InReasonPhrase(value)
 }
 
 // hiddenForms returns the ways a message may write each value or a part of it,

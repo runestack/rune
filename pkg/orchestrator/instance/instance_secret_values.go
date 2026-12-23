@@ -3,6 +3,8 @@ package instance
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/types"
@@ -40,4 +42,18 @@ func hideSecrets(err error, secrets []string, service *types.Service) error {
 	spec.ID, spec.Metadata = "", nil                                    // a short number is easily in an ID or a time by chance
 	visible, _ := json.Marshal(&spec)
 	return utils.HideValues(err, secrets, string(visible))
+}
+
+// HideInstanceSecrets removes from err what the stored instance was given and
+// service doesn't show.
+func HideInstanceSecrets(err error, instance *types.Instance, service *types.Service) error {
+	env := maps.Clone(instance.Environment)
+	delete(env, "RUNE_INSTANCE_ID")
+	values := slices.Collect(maps.Values(env))
+	if instance.Metadata != nil {
+		for _, mount := range instance.Metadata.SecretMounts {
+			values = slices.AppendSeq(values, maps.Values(mount.Data))
+		}
+	}
+	return hideSecrets(err, values, service)
 }
