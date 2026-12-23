@@ -42,6 +42,9 @@ service:
 			require.Equal(t, tc.served, list.Contains(url), list.String())
 			require.Equal(t, !tc.served, list.Contains("not served"), list.String())
 
+			ingress := c.CLI.MustRun(t, "get", "ingress")
+			require.Equal(t, !tc.served, ingress.Contains("web.example.com (not served)"), ingress.String())
+
 			desc := c.CLI.MustRun(t, "describe", "service", "web")
 			require.True(t, desc.Contains(url), desc.String())
 			require.Equal(t, !tc.served, desc.Contains(warning), desc.String())

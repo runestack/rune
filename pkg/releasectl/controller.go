@@ -954,7 +954,6 @@ func resetObservedState(svc *types.Service) {
 func sanitizeServerFields(svc *types.Service) {
 	resetObservedState(svc)
 	svc.IngressCert = nil
-	svc.ExposeUnserved = false
 	// Identity is the server's to mint. A payload naming an existing service's
 	// ID adopts its instances, collides with it in the dataplane's per-ID
 	// registration map, and shares its VIP allocation.
@@ -1285,7 +1284,6 @@ func carryServerState(stored, rendered *types.Service) error {
 
 	resetObservedState(rendered)
 	rendered.IngressCert = stored.IngressCert // async TLS state, never in a payload
-	rendered.ExposeUnserved = stored.ExposeUnserved
 
 	// A rendered payload has no VIP, so a wholesale overwrite drops it.
 	rendered.Discovery = types.MergeServiceDiscovery(stored.Discovery, rendered.Discovery)
