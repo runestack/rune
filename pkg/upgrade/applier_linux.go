@@ -310,6 +310,9 @@ func (a *Applier) conclude(ctx context.Context, p *pending) error {
 		p.Note = joinNotes(p.Note, err.Error())
 	}
 	_ = writeResult("success", p.From, p.To, p.Note)
+	// Before the record: a work directory without one means that nothing was
+	// replaced, and a power cut must not leave that behind.
+	_ = os.RemoveAll(workDir())
 	if err := p.discard(); err != nil {
 		return err
 	}

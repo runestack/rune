@@ -156,6 +156,7 @@ func (p *pending) discard() error {
 		return err
 	}
 	_ = os.RemoveAll(backupDir()) // the next upgrade tries again
+	_ = syncDir(stateDir)         // or a power cut brings them back
 	return nil
 }
 
@@ -284,7 +285,8 @@ func replaceSynced(dst string, mode os.FileMode, fill func(*os.File) error) (err
 	return syncDir(filepath.Dir(dst))
 }
 
-func syncDir(dir string) error {
+// syncDir is a variable only for tests.
+var syncDir = func(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
