@@ -39,6 +39,9 @@ release "$silent" "$work/brokenbins"
 chatty=v0.0.1-dev.903 # a release whose runed logs a lot before it says why it exits
 printf '#!/bin/sh\n[ "$1" = --version ] || { sleep 2; seq -f "line %%.0f" 600; echo "ERR the reason"; exit 1; }\n' > "$work/brokenbins/runed"
 release "$chatty" "$work/brokenbins"
+noisy=v0.0.1-dev.904 # a release whose runed logs another error after the one about the port
+printf '#!/bin/sh\n[ "$1" = --version ] || { sleep 2; echo "ERR Failed to start agent error=\\"listen tcp :80: bind: address already in use\\""; echo "ERR Instance watch channel closed, restarting watch"; exit 1; }\n' > "$work/brokenbins/runed"
+release "$noisy" "$work/brokenbins"
 rel=$work/rel/$version
 marker=$(sed -n "s/.*\(rune-upgrade-applier-[0-9a-f]*\).*/\1/p" "$here/upgrade-server.sh")
 older=v0.0.1-dev.899 # a release from before `rune upgrade`
@@ -210,6 +213,8 @@ check "names the process in the last line" eval 'tail -n 1 "$out" | grep -qF "Po
 use=$silent run install-server.sh
 check "exits non-zero, when a later build doesn't start" test "$rc" -ne 0
 check "doesn't blame a port that is free by now" not said "already in use"
+hold "" 80; use=$noisy run install-server.sh; release_port
+check "names the process, with another error after the port's" eval 'tail -n 1 "$out" | grep -qF "Port 80 is already in use by python3 (pid $holder)."'
 host_network
 wipe; hold 127.0.0.1 7861; run install-server.sh; release_port
 check "refuses a taken HTTP port" said "port 7861 is already in use by python3 (pid $holder)"

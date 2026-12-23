@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/test/e2e/harness"
 )
@@ -222,8 +223,15 @@ func rollbackAsksBeforePruning(c rollbackCase) {
 
 	c.rollback("--yes")
 	c.live("one")
-	if res := c.cli.Run(c.T, "get", "service", c.release+"-db"); res.ExitCode == 0 {
-		c.Errorf("%s-db is still there:\n%s", c.release, res.Stdout)
+	// The rollback only starts the deletion of a service.
+	for end := time.Now().Add(harness.DefaultConvergeTimeout); ; time.Sleep(100 * time.Millisecond) {
+		res := c.cli.Run(c.T, "get", "service", c.release+"-db")
+		if res.ExitCode != 0 && res.Contains("not found") {
+			break
+		}
+		if time.Now().After(end) {
+			c.Fatalf("%s-db is still there: %s", c.release, res)
+		}
 	}
 }
 

@@ -183,7 +183,7 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, 
 
 	fmt.Printf("Client  %s (%s/%s)\n", clientVer, runtime.GOOS, runtime.GOARCH)
 	if plan.doServer {
-		fmt.Printf("Server  %s (%s/%s) — context %q\n", server.GetVersion(), server.GetOs(), server.GetArch(), currentContextName())
+		fmt.Printf("Server  %s (%s/%s) — context %q\n", server.GetVersion(), server.GetOs(), server.GetArch(), upgradeContextName())
 	}
 	fmt.Printf("Target  %s\n\n", target)
 
@@ -617,7 +617,7 @@ func (w *serverWatch) diagnosis(event string) error {
 	if w.from == "" && w.version != w.target {
 		w.from = w.version // joined late, when the new version answered already
 	}
-	return watchTimeoutDiagnosis(currentContextName(), w.from, w.target, w.version, w.ready, event)
+	return watchTimeoutDiagnosis(upgradeContextName(), w.from, w.target, w.version, w.ready, event)
 }
 
 // upgradeSettled is how long the new version must answer without a break if the
@@ -804,7 +804,7 @@ func confirmPrompt(q string) bool {
 	return answer == "y" || answer == "yes"
 }
 
-func currentContextName() string {
+func upgradeContextName() string {
 	if n := viper.GetString("current-context"); n != "" {
 		return n
 	}

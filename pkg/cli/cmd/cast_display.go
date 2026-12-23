@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -254,6 +255,17 @@ type castReleaseResult struct {
 	Revision int
 	Status   string
 	Owns     []castJSONResource
+}
+
+// writeDryRunJSON fails if the cast would be refused, as a dry run without JSON does.
+func writeDryRunJSON(out castJSONOutput, refused error) error {
+	if refused != nil {
+		out.Applyable, out.Refused = false, refused.Error()
+	}
+	if err := writeCastJSON(out); err != nil || refused == nil {
+		return err
+	}
+	return errors.New("") // printed after the JSON, which has the reason
 }
 
 // writeCastJSON emits the structured output to stdout.

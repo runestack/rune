@@ -80,6 +80,9 @@ type ScalingOperation struct {
 
 	// Reason for failure/cancellation if applicable
 	FailureReason string `json:"failure_reason,omitempty"`
+
+	// SupersededBy is the ID of the later request that cancelled this one.
+	SupersededBy string `json:"superseded_by,omitempty"`
 }
 
 // GetMetadata returns the resource metadata.
@@ -92,6 +95,9 @@ func (s *ScalingOperation) GetMetadata() *ScalingOperationMetadata {
 
 // ScalingOperationParams encapsulates parameters for creating a scaling operation
 type ScalingOperationParams struct {
+	// ID names the operation, so the caller can follow it. Generated if empty.
+	ID string
+
 	// Current scale of the service
 	CurrentScale int
 

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/orderedlog"
 	"github.com/runestack/rune/pkg/types"
 )
@@ -333,9 +334,12 @@ func (a *Allocator) flushReady(now time.Time) {
 			continue
 		}
 		if err := a.propose(a.ctx, &releaseOp{ServiceID: serviceID}); err != nil {
-			a.log.Warn("vip: release propose failed; will retry",
-				log.Str("service_id", serviceID), log.Err(err))
-			// Left in pending, so the next tick tries again.
+			// Left in pending, so the next tick tries again. The store itself
+			// logs that the disk is full.
+			if !errors.Is(err, store.ErrDiskSpace) {
+				a.log.Warn("vip: release propose failed; will retry",
+					log.Str("service_id", serviceID), log.Err(err))
+			}
 			continue
 		}
 		delete(a.pending, serviceID)
@@ -344,9 +348,16 @@ func (a *Allocator) flushReady(now time.Time) {
 
 // propose commits op, and only then updates state.
 func (a *Allocator) propose(ctx context.Context, op orderedlog.Op) error {
+	// Wait for space before the lock, and refuse under it: a proposal that
+	// waits must not hold up the others.
+	if w, ok := a.olog.(interface{ AwaitWrite(context.Context) error }); ok {
+		if err := w.AwaitWrite(ctx); err != nil {
+			return err
+		}
+	}
 	a.proposeMu.Lock()
 	defer a.proposeMu.Unlock()
-	if _, err := a.olog.Propose(ctx, op); err != nil {
+	if _, err := a.olog.Propose(store.RefuseWhenFull(ctx), op); err != nil {
 		return err
 	}
 	a.mu.Lock()
