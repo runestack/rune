@@ -1,0 +1,248 @@
+package scaling
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
+	"github.com/stretchr/testify/require"
+)
+
+// The newest request for a service's scale wins, whatever is still pending
+// when it arrives.
+
+func newestTestService(scale int) *types.Service {
+	return &types.Service{ID: "web-id", Name: "web", Namespace: "default", Scale: scale,
+		Metadata: &types.ServiceMetadata{Generation: 1}}
+}
+
+// startScaling creates a store holding web at scale, and a running controller.
+func startScaling(t *testing.T, scale int) (*store.TestStore, Controller) {
+	t.Helper()
+	st := store.NewTestStore()
+	require.NoError(t, st.Create(context.Background(), types.ResourceTypeService, "default", "web", newestTestService(scale)))
+	c := NewController(st, log.NewTestLogger())
+	require.NoError(t, c.Start(context.Background()))
+	return st, c
+}
+
+func scaleTo(t *testing.T, c Controller, from, target int, gradual bool) {
+	t.Helper()
+	require.NoError(t, c.CreateScalingOperation(context.Background(), newestTestService(from), types.ScalingOperationParams{
+		CurrentScale: from, TargetScale: target, StepSize: 1, IntervalSeconds: 5, IsGradual: gradual}))
+}
+
+func requireCancelled(t *testing.T, st *store.TestStore, target int, reason string) {
+	t.Helper()
+	var ops []types.ScalingOperation
+	require.NoError(t, st.List(context.Background(), types.ResourceTypeScalingOperation, "default", &ops))
+	for _, op := range ops {
+		if op.TargetScale == target {
+			require.Equal(t, types.ScalingOperationStatusCancelled, op.Status, op.FailureReason)
+			require.Contains(t, op.FailureReason, reason)
+			return
+		}
+	}
+	t.Fatalf("no operation to scale to %d", target)
+}
+
+// While a gradual 5 → 0 stands at 3, a request for 3 (or any other scale) is
+// where the service stays.
+func TestScaling_ARequestDuringAGradualOneWins(t *testing.T) {
+	for _, target := range []int{3, 1} {
+		synctest.Test(t, func(t *testing.T) {
+			st, c := startScaling(t, 5)
+			scaleTo(t, c, 5, 0, true)
+			time.Sleep(6 * time.Second) // the first step at once, the second after 5s
+			require.Equal(t, 3, scalingTestScale(t, st, "default", "web"))
+
+			scaleTo(t, c, 3, target, false)
+			time.Sleep(time.Minute)
+			c.Stop()
+			require.Equal(t, target, scalingTestScale(t, st, "default", "web"))
+			requireCancelled(t, st, 0, "superseded by a later request to scale to")
+			require.True(t, noScalingOpsInProgress(t, st, "default"))
+		})
+	}
+}
+
+// A cast or release that changes the scale stops a gradual operation.
+func TestScaling_AGradualOperationStopsWhenSomethingElseScales(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, c := startScaling(t, 5)
+		scaleTo(t, c, 5, 0, true)
+		time.Sleep(6 * time.Second)
+		var svc types.Service
+		require.NoError(t, st.UpdateFunc(context.Background(), types.ResourceTypeService, "default", "web", &svc, func() error {
+			svc.Scale = 4
+			svc.Metadata.Generation++
+			return nil
+		}))
+		time.Sleep(time.Minute)
+		c.Stop()
+		require.Equal(t, 4, scalingTestScale(t, st, "default", "web"))
+		requireCancelled(t, st, 0, "the scale was changed to 4 by another request")
+	})
+}
+
+// A restart cancels a stop that has not finished: one not yet applied, and a
+// gradual one part way. It leaves an operation to another scale alone.
+func TestScaling_CancelPendingStops(t *testing.T) {
+	t.Run("not yet applied", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			st := store.NewTestStore()
+			require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(1)))
+			require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", "stop", &types.ScalingOperation{
+				ID: "stop", Namespace: "default", ServiceName: "web", ServiceID: "web-id", CurrentScale: 1, TargetScale: 0,
+				StartTime: time.Now(), Status: types.ScalingOperationStatusInProgress, Mode: types.ScalingModeImmediate}))
+			c := NewController(st, log.NewTestLogger())
+			require.NoError(t, c.CancelPendingStops(ctx, "default", "web"))
+			require.NoError(t, c.Start(ctx))
+			time.Sleep(time.Minute)
+			c.Stop()
+			require.Equal(t, 1, scalingTestScale(t, st, "default", "web"))
+			requireCancelled(t, st, 0, "superseded by a restart")
+		})
+	})
+	t.Run("gradual, part way", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st, c := startScaling(t, 5)
+			scaleTo(t, c, 5, 0, true)
+			time.Sleep(6 * time.Second)
+			require.NoError(t, c.CancelPendingStops(context.Background(), "default", "web"))
+			time.Sleep(time.Minute)
+			c.Stop()
+			require.Equal(t, 3, scalingTestScale(t, st, "default", "web"))
+			requireCancelled(t, st, 0, "superseded by a restart")
+		})
+	})
+	t.Run("to another scale", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st, c := startScaling(t, 0)
+			scaleTo(t, c, 0, 5, true)
+			time.Sleep(6 * time.Second)
+			require.NoError(t, c.CancelPendingStops(context.Background(), "default", "web"))
+			time.Sleep(time.Minute)
+			c.Stop()
+			require.Equal(t, 5, scalingTestScale(t, st, "default", "web"))
+		})
+	})
+}
+
+// At the next start, including the first after an upgrade, only a service's
+// newest request resumes, and a gradual one only where its own steps left the
+// service.
+func TestScaling_RecoveryResumesOnlyTheNewestRequest(t *testing.T) {
+	type stored struct {
+		target, from int
+		mode         types.ScalingMode
+		status       types.ScalingOperationStatus
+	}
+	inProgress, completed := types.ScalingOperationStatusInProgress, types.ScalingOperationStatusCompleted
+	gradual, immediate := types.ScalingModeGradual, types.ScalingModeImmediate
+	for name, tc := range map[string]struct {
+		scale     int
+		ops       []stored // oldest first
+		want      int
+		cancelled int // target of the operation that must not resume, or -1
+		reason    string
+	}{
+		"a later request completed": {5, []stored{{0, 5, gradual, inProgress}, {5, 3, immediate, completed}}, 5, 0,
+			"superseded by a later request to scale to 5"},
+		"two pending, down then up": {1, []stored{{0, 1, immediate, inProgress}, {1, 1, immediate, inProgress}}, 1, 0,
+			"superseded by a later request to scale to 1"},
+		"two pending, up then down": {1, []stored{{2, 1, immediate, inProgress}, {0, 1, immediate, inProgress}}, 0, 2,
+			"superseded by a later request to scale to 0"},
+		"scaled since by something else": {9, []stored{{0, 5, gradual, inProgress}}, 9, 0,
+			"the scale was changed to 9 by another request"},
+		"where its own step left it": {4, []stored{{0, 5, gradual, inProgress}}, 0, -1, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				st := store.NewTestStore()
+				require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(tc.scale)))
+				start := time.Now().Add(-time.Minute)
+				for i, s := range tc.ops {
+					id := "op-" + string(rune('a'+i))
+					require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", id, &types.ScalingOperation{
+						ID: id, Namespace: "default", ServiceName: "web", CurrentScale: s.from, TargetScale: s.target,
+						StepSize: 1, Interval: 5, StartTime: start.Add(time.Duration(i) * time.Second), Status: s.status, Mode: s.mode}))
+				}
+				c := NewController(st, log.NewTestLogger())
+				require.NoError(t, c.Start(ctx))
+				time.Sleep(time.Minute)
+				c.Stop()
+				require.Equal(t, tc.want, scalingTestScale(t, st, "default", "web"))
+				require.True(t, noScalingOpsInProgress(t, st, "default"))
+				if tc.cancelled >= 0 {
+					requireCancelled(t, st, tc.cancelled, tc.reason)
+				}
+			})
+		})
+	}
+}
+
+// A cast landing between a step's read of the service and its write.
+func TestScaling_AGradualStepDoesNotOverwriteAConcurrentScale(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st := &afterGet{TestStore: store.NewTestStore()}
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(5)))
+		c := NewController(st, log.NewTestLogger())
+		require.NoError(t, c.Start(ctx))
+		scaleTo(t, c, 5, 0, true)
+		time.Sleep(6 * time.Second)
+		cast := func() {
+			var svc types.Service
+			require.NoError(t, st.TestStore.UpdateFunc(ctx, types.ResourceTypeService, "default", "web", &svc, func() error {
+				svc.Scale = 4
+				return nil
+			}))
+		}
+		st.then.Store(&cast) // at the next step's read
+		time.Sleep(time.Minute)
+		c.Stop()
+		require.Equal(t, 4, scalingTestScale(t, st.TestStore, "default", "web"))
+		requireCancelled(t, st.TestStore, 0, "the scale was changed to 4 by another request")
+	})
+}
+
+// afterWatch runs then once, when the controller opens its watch: after it
+// has listed the operations to recover, before it recovers them.
+type afterWatch struct {
+	*store.TestStore
+	then func()
+}
+
+func (s *afterWatch) Watch(ctx context.Context, rt types.ResourceType, ns string) (<-chan store.WatchEvent, error) {
+	if s.then != nil {
+		s.then()
+		s.then = nil
+	}
+	return s.TestStore.Watch(ctx, rt, ns)
+}
+
+// A restart in the moment the controller starts.
+func TestScaling_RecoveryDoesNotResumeAnOperationCancelledSince(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st := &afterWatch{TestStore: store.NewTestStore()}
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(1)))
+		require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", "stop", &types.ScalingOperation{
+			ID: "stop", Namespace: "default", ServiceName: "web", ServiceID: "web-id", CurrentScale: 1, TargetScale: 0,
+			StartTime: time.Now(), Status: types.ScalingOperationStatusInProgress, Mode: types.ScalingModeImmediate}))
+		c := NewController(st, log.NewTestLogger())
+		st.then = func() { require.NoError(t, c.CancelPendingStops(ctx, "default", "web")) }
+		require.NoError(t, c.Start(ctx))
+		time.Sleep(time.Minute)
+		c.Stop()
+		require.Equal(t, 1, scalingTestScale(t, st.TestStore, "default", "web"))
+		requireCancelled(t, st.TestStore, 0, "superseded by a restart")
+	})
+}

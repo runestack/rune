@@ -928,20 +928,11 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 		}
 	}
 
-	// Check if we're already at the target scale
-	if currentScale == targetScale {
-		// Convert service to proto and return it
-		return &generated.ServiceResponse{
-			Service: client.ServiceToProto(service),
-			Status: &generated.Status{
-				Code:    int32(codes.OK),
-				Message: fmt.Sprintf("Service already at scale %d", targetScale),
-			},
-		}, nil
-	}
-
-	// Create scaling parameters
+	// An operation is created even at the target scale: it supersedes any
+	// earlier request still in progress, which would otherwise move the
+	// service away again.
 	params := types.ScalingOperationParams{
+		ID:              fmt.Sprintf("scale-%s-%d", service.Name, time.Now().UnixNano()),
 		CurrentScale:    currentScale,
 		TargetScale:     targetScale,
 		StepSize:        1,  // Default step size
@@ -965,12 +956,16 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 		return nil, status.Errorf(codes.Internal, "failed to initiate scaling: %v", err)
 	}
 
-	// Convert current service to proto and return it
+	message := fmt.Sprintf("Scaling operation initiated to %d", targetScale)
+	if currentScale == targetScale {
+		message = fmt.Sprintf("Service already at scale %d", targetScale)
+	}
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(service),
+		Service:            client.ServiceToProto(service),
+		ScalingOperationId: params.ID,
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
-			Message: fmt.Sprintf("Scaling operation initiated to %d", targetScale),
+			Message: message,
 		},
 	}, nil
 }
@@ -1186,6 +1181,17 @@ func (s *ServiceService) WatchScaling(req *generated.WatchScalingRequest, stream
 			return nil
 
 		case <-ticker.C:
+			// The operation is read before the service, so that a completed
+			// one's scale is already written.
+			var op *types.ScalingOperation
+			if req.OperationId != "" {
+				got, err := s.orchestrator.GetScalingOperation(ctx, namespace, req.OperationId)
+				if err != nil {
+					s.logger.Debug("Scaling operation not readable", log.Str("operation_id", req.OperationId), log.Err(err))
+				}
+				op = got
+			}
+
 			// Get current service state
 			service, err := s.orchestrator.GetService(ctx, namespace, req.ServiceName)
 			if err != nil {
@@ -1194,6 +1200,14 @@ func (s *ServiceService) WatchScaling(req *generated.WatchScalingRequest, stream
 				}
 				s.logger.Error("Failed to get service for scaling watch", log.Err(err))
 				return status.Errorf(codes.Internal, "failed to get service: %v", err)
+			}
+
+			if why := scaleRequestEnded(op, service); why != "" {
+				return stream.Send(&generated.ScalingStatusResponse{
+					CurrentScale: utils.ToInt32NonNegative(service.Scale),
+					TargetScale:  req.TargetScale,
+					Status:       &generated.Status{Code: int32(codes.Aborted), Message: why},
+				})
 			}
 
 			// Get and count instances
@@ -1245,6 +1259,25 @@ func (s *ServiceService) WatchScaling(req *generated.WatchScalingRequest, stream
 			}
 		}
 	}
+}
+
+// scaleRequestEnded says why the request behind op will not complete, if it
+// won't: a later request superseded it, it failed, or the service was scaled
+// again after it completed.
+func scaleRequestEnded(op *types.ScalingOperation, service *types.Service) string {
+	if op == nil {
+		return ""
+	}
+	switch {
+	case op.Status == types.ScalingOperationStatusCancelled:
+		return fmt.Sprintf("scaling %s to %d stopped: %s", service.Name, op.TargetScale, op.FailureReason)
+	case op.Status == types.ScalingOperationStatusFailed:
+		return fmt.Sprintf("scaling %s to %d failed: %s", service.Name, op.TargetScale, op.FailureReason)
+	case op.Status == types.ScalingOperationStatusCompleted && service.Scale != op.TargetScale:
+		return fmt.Sprintf("scaling %s to %d stopped: the scale was changed to %d by another request",
+			service.Name, op.TargetScale, service.Scale)
+	}
+	return ""
 }
 
 // isScalingComplete determines if scaling is complete based on service state and target.

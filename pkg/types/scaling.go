@@ -92,6 +92,9 @@ func (s *ScalingOperation) GetMetadata() *ScalingOperationMetadata {
 
 // ScalingOperationParams encapsulates parameters for creating a scaling operation
 type ScalingOperationParams struct {
+	// ID names the operation, so the caller can follow it. Generated if empty.
+	ID string
+
 	// Current scale of the service
 	CurrentScale int
 
