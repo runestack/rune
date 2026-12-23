@@ -162,6 +162,21 @@ func (s *DockerExecStream) Write(p []byte) (n int, err error) {
 	return s.hijackedResp.Conn.Write(p)
 }
 
+// CloseStdin closes only the sending half of the connection, so the
+// process sees the end of its input while its output keeps coming. With a
+// terminal Docker would close the output instead, so it gets Ctrl-D, which
+// the terminal turns into end-of-input.
+func (s *DockerExecStream) CloseStdin() error {
+	if s.closed.Load() {
+		return errStreamClosed
+	}
+	if s.tty {
+		_, err := s.hijackedResp.Conn.Write([]byte{4})
+		return err
+	}
+	return s.hijackedResp.CloseWrite()
+}
+
 // Read reads data from the standard output of the process.
 func (s *DockerExecStream) Read(p []byte) (n int, err error) {
 	if s.closed.Load() {

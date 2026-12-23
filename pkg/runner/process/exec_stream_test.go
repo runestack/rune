@@ -388,3 +388,62 @@ func TestProcessExecStreamBlockedWriteDoesNotWedgeClose(t *testing.T) {
 		t.Fatal("Close is stuck behind a blocked Write")
 	}
 }
+
+// A command that reads its input to the end answers only once stdin is
+// closed, and its output and exit code still arrive after that.
+func TestProcessExecStream_CloseStdinEndsInput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stream, err := NewProcessExecStream(ctx, "test", runner.ExecOptions{
+		Command: []string{"sh", "-c", "wc -c; exit 3"},
+	}, log.NewLogger())
+	require.NoError(t, err)
+	defer stream.Close()
+
+	_, err = stream.Write([]byte("hello\n"))
+	require.NoError(t, err)
+	require.NoError(t, stream.CloseStdin())
+	require.NoError(t, stream.CloseStdin(), "closing twice is harmless")
+
+	out := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(stream)
+		out <- string(b)
+	}()
+	select {
+	case got := <-out:
+		require.Equal(t, "6", strings.TrimSpace(got))
+	case <-time.After(10 * time.Second):
+		t.Fatal("the command never saw the end of its input")
+	}
+	code, err := stream.ExitCode()
+	require.NoError(t, err)
+	require.Equal(t, 3, code)
+}
+
+// A child left running in the background keeps the output pipe open. The
+// stream still ends soon after the command does.
+func TestProcessExecStream_OutputEndsAfterExit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stream, err := NewProcessExecStream(ctx, "test", runner.ExecOptions{
+		Command: []string{"sh", "-c", "sleep 30 & echo hi; exit 3"},
+	}, log.NewLogger())
+	require.NoError(t, err)
+	defer stream.Close()
+
+	out := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(stream)
+		out <- string(b)
+	}()
+	select {
+	case got := <-out:
+		require.Equal(t, "hi\n", got)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the output never ended")
+	}
+	code, err := stream.ExitCode()
+	require.NoError(t, err)
+	require.Equal(t, 3, code)
+}

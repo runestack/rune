@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/runner"
@@ -42,6 +43,10 @@ type ProcessExecStream struct {
 	// runner has no PTY, so Ctrl-D must be turned into end-of-input here.
 	tty bool
 }
+
+// outputAfterExit is how long output is still read once the command has
+// ended, the same as Docker allows.
+const outputAfterExit = 2 * time.Second
 
 // NewProcessExecStream creates a new ProcessExecStream.
 func NewProcessExecStream(
@@ -153,6 +158,10 @@ func NewProcessExecStream(
 		// Write parked on a full stdin pipe (a grandchild holding it,
 		// not reading) returns then rather than at Close.
 		closeFiles(stream.stdin)
+		// A child left running in the background can hold the output pipes
+		// open long after the command has ended. As Docker does, its output
+		// gets a moment and then the stream ends.
+		time.AfterFunc(outputAfterExit, func() { closeFiles(stream.stdout, stream.stderr) })
 
 		stream.exitCodeMutex.Lock()
 		defer stream.exitCodeMutex.Unlock()
@@ -198,6 +207,14 @@ func (s *ProcessExecStream) Write(p []byte) (n int, err error) {
 		return 1, nil
 	}
 	return s.stdin.Write(p)
+}
+
+// CloseStdin closes the write end of the process's stdin pipe.
+func (s *ProcessExecStream) CloseStdin() error {
+	if err := s.stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		return err
+	}
+	return nil
 }
 
 // Read reads data from the standard output of the process.
