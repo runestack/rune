@@ -86,7 +86,14 @@ func performHandoff(ctx context.Context, base, token string) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	httpClient := &http.Client{Timeout: 10 * time.Second}
+	httpClient := &http.Client{
+		Timeout: 10 * time.Second,
+		// Never follow a redirect: the bearer would be resent to the redirect
+		// target, which may be another scheme or host.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return fmt.Errorf("dashboard redirected; refusing to resend the token to the redirect target")
+		},
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("failed to reach dashboard at %s: %w", base, err)
@@ -114,8 +121,28 @@ func warnIfPlaintextHandoff(base string) {
 		"warning: sending the dashboard bearer token over plaintext to %s; use an https:// --url.\n", base)
 }
 
+// uiURLAllowedUnderTLS reports whether a --url may receive the token from a
+// TLS context: https to anywhere, or plaintext http to loopback only.
+func uiURLAllowedUnderTLS(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return true
+	}
+	return isLoopbackAddress(u.Host)
+}
+
 // runUIDirect signs in against an already-reachable dashboard URL and exits.
 func runUIDirect(ctx context.Context, base, token string, noOpen bool) error {
+	// A context that asks for TLS must not hand its token to a plaintext --url on
+	// a non-loopback host. Plaintext http to loopback is allowed (e.g. an SSH
+	// tunnel): it never leaves the machine. The default
+	// tunnel (no --url) is unaffected — this guards only the operator-supplied one.
+	if contextAsksTLS() && !uiURLAllowedUnderTLS(base) {
+		return fmt.Errorf("refusing to hand the session token to %s over plaintext: the current context uses TLS — use an https:// --url (plaintext is allowed only to loopback)", base)
+	}
 	warnIfPlaintextHandoff(base)
 	loginURL, err := performHandoff(ctx, base, token)
 	if err != nil {

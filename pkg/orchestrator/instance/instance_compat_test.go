@@ -1,9 +1,11 @@
 package instance
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
 )
@@ -172,8 +174,7 @@ func TestIsInstanceCompatibleWithService_VanishedContainerStillTriggersRecreate(
 		ContainerEverCreatedAt: &created, // container did exist
 		Metadata:               &types.InstanceMetadata{ServiceGeneration: 1},
 	}
-	// Container is gone: runner.Status will return error.
-	testRunner.ErrorToReturn = assert.AnError
+	testRunner.ErrorToReturn = fmt.Errorf("inspect: %w", errdefs.ErrNotFound)
 
 	ok, reason := controller.IsInstanceCompatibleWithService(ctx, vanished, service)
 	assert.False(t, ok, "vanished-container records must trigger recreate so the workload recovers")

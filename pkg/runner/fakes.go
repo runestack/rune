@@ -15,6 +15,7 @@ type FakeExecStream struct {
 	StderrReader  io.Reader
 	ExitCodeVal   int
 	SignalsSent   []string
+	StdinClosed   bool
 	InputCapture  []byte
 	Closed        bool
 	mu            sync.Mutex
@@ -102,6 +103,14 @@ func (s *FakeExecStream) Signal(sigName string) error {
 	}
 
 	s.SignalsSent = append(s.SignalsSent, sigName)
+	return nil
+}
+
+// CloseStdin records that the input has ended.
+func (s *FakeExecStream) CloseStdin() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.StdinClosed = true
 	return nil
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 	"github.com/spf13/cobra"
 )
 
@@ -28,6 +29,11 @@ type castOptions struct {
 	recursiveDir    bool
 	forceGeneration bool
 	createNamespace bool
+	namespaceGiven  bool // namespace comes from -n, not from the context or default
+	move            bool // let resources change namespace (--move)
+
+	// Put everything in the release's namespace, whatever the file says.
+	overrideNamespace bool
 
 	// Runeset / release flags
 	valuesFiles []string
@@ -78,13 +84,17 @@ func newCastCmd() *cobra.Command {
 		Args:         cobra.MinimumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			opts.namespaceGiven = opts.namespace != ""
+			if opts.overrideNamespace && !opts.namespaceGiven {
+				return errors.New("--override-namespace needs -n, to say which namespace to use")
+			}
 			opts.namespace = releaseNamespace(opts.namespace)
 			return runCast(cmd.Context(), args, opts)
 		},
 	}
 
 	// Local flags for the cast command
-	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "", "Namespace to deploy the service in (overrides existing namespace if specified)")
+	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "", "Namespace for the release, and for resources that don't name one (default: the one in runeset.yaml, then the context's)")
 	cmd.Flags().StringVar(&opts.tag, "tag", "", "Tag for this deployment (e.g., 'stable', 'canary')")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Validate the service definition without deploying it")
 	cmd.Flags().BoolVar(&opts.detach, "detach", false, "Detach from the deployment and return immediately")
@@ -105,6 +115,8 @@ func newCastCmd() *cobra.Command {
 
 	// Stateful-release flags (CAST_REFACTOR_PLAN §7)
 	cmd.Flags().BoolVar(&opts.adopt, "adopt", false, "Take over resources that are unmanaged or owned by another release")
+	cmd.Flags().BoolVar(&opts.overrideNamespace, "override-namespace", false, "Put every resource in the namespace given with -n, also those that name another one. References between them aren't changed")
+	cmd.Flags().BoolVar(&opts.move, "move", false, "Let resources move to another namespace: the old ones are deleted, and their data isn't moved")
 	cmd.Flags().BoolVar(&opts.atomic, "atomic", false, "Roll back this cast's changes if it fails (note: a verify timeout also triggers rollback)")
 	cmd.Flags().BoolVar(&opts.yes, "yes", false, "Skip the confirmation prompt for plans that prune, adopt or stop keeping volumes")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output format: json (emit structured plan + result)")
@@ -167,6 +179,9 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	if err := rendered.lint(); err != nil {
 		return err
 	}
+	if err := rendered.refuseDuplicates(opts.overrideNamespace); err != nil {
+		return err
+	}
 
 	spec := rendered.toReleaseSpec(rc.releaseName, rc.source, opts)
 
@@ -179,6 +194,15 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	defer apiClient.Close()
 	rcl := client.NewReleaseClient(apiClient)
 
+	if opts.namespaceGiven {
+		err = refuseContradiction(rcl, rc.releaseName, opts.namespace, utils.PickFirstNonEmpty(rendered.manifest.Namespace, releaseNamespace("")), rendered)
+	} else {
+		err = refuseSecondRelease(rcl, rc.releaseName, opts.namespace, rendered)
+	}
+	if err != nil {
+		return err
+	}
+
 	// Resolve cast-time `{{ secret:... }}` templates in secret payloads before
 	// shipping them (RUNE-105). Out-of-release components are revealed via the API.
 	if err := rendered.resolveSecretTemplates(apiClient); err != nil {
@@ -187,18 +211,31 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	plan, err := rcl.PlanSpec(spec)
 	if err != nil {
-		return err
+		return explainDenied(err, rendered.namespace, rendered)
+	}
+
+	// Decided here, but shown after the plan.
+	var moveErr error
+	if !opts.move {
+		moveErr = refuseMove(plan, opts.overrideNamespace)
 	}
 
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).
 	if opts.dryRun {
 		if opts.outputJSON {
-			return writeCastJSON(buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil))
+			out := buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)
+			if moveErr != nil {
+				out.Applyable, out.Refused = false, moveErr.Error()
+			}
+			return writeCastJSON(out)
 		}
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
 		printUpdateWarnings(os.Stdout, rendered.updateWarnings())
+		if moveErr != nil {
+			return moveErr
+		}
 		fmt.Println(format.Dim("dry-run: nothing was applied. Re-run without --dry-run to apply."))
 		return nil
 	}
@@ -221,6 +258,9 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	}
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; pass --adopt to take ownership")
+	}
+	if moveErr != nil {
+		return moveErr
 	}
 	ok, err := confirmApply(plan, opts)
 	if err != nil {

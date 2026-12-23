@@ -15,6 +15,7 @@ import (
 	"github.com/runestack/rune/pkg/storage/driver/local"
 	"github.com/runestack/rune/pkg/storage/driverparams"
 	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
 	"google.golang.org/grpc"
 )
 
@@ -52,6 +53,10 @@ type Options struct {
 	// runed to plug in WatchService (RUNE-028) without forcing the
 	// API server to depend on every networking-layer package.
 	ExtraGRPCRegistrars []func(grpc.ServiceRegistrar)
+
+	// Warnings are asked on every `rune status` for what the operator should
+	// act on.
+	Warnings []func() []types.Warning
 
 	// NetworkStatusProvider, if set, is wired into AdminService so
 	// the NetworkStatus RPC can report ClusterNetwork CIDR + VIP
@@ -239,6 +244,17 @@ func WithExtraGRPCRegistrar(reg func(grpc.ServiceRegistrar)) Option {
 	return func(opts *Options) {
 		if reg != nil {
 			opts.ExtraGRPCRegistrars = append(opts.ExtraGRPCRegistrars, reg)
+		}
+	}
+}
+
+// WithWarnings adds a source of warnings for `rune status` and the dashboard.
+// It is called on every request, so it should report what is already known. See
+// types.Warning for what the texts must not contain.
+func WithWarnings(source func() []types.Warning) Option {
+	return func(opts *Options) {
+		if source != nil {
+			opts.Warnings = append(opts.Warnings, source)
 		}
 	}
 }
