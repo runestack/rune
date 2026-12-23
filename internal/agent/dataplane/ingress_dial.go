@@ -108,10 +108,10 @@ func (l *listener) dialIngress(ctx context.Context, instance string) (net.Conn, 
 	}
 	stopCut := context.AfterFunc(l.cut, end)
 	// Only the instance's side is seen here, so the ingress's own reads and
-	// writes tell who spoke last, and an answer it hasn't read yet counts as
-	// waiting.
+	// writes tell who spoke last. Until it reads again, the ingress may still
+	// hold an answer for a client that stopped reading: that counts as waiting.
 	ended := make(chan struct{})
-	waiting := func() bool { return !c.instanceSpokeLast.Load() || unread(conn) > 0 }
+	waiting := func() bool { return !c.instanceSpokeLast.Load() || c.reading.Load() == 0 || unread(conn) > 0 }
 	stopIdle := context.AfterFunc(l.stopping, func() { closeWhenIdle(ended, waiting, end, conn) })
 	c.done = func() {
 		close(ended)
@@ -166,9 +166,12 @@ type ingressConn struct {
 	done  func()
 
 	instanceSpokeLast atomic.Bool
+	reading           atomic.Int32
 }
 
 func (c *ingressConn) Read(b []byte) (int, error) {
+	c.reading.Add(1)
+	defer c.reading.Add(-1)
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		c.instanceSpokeLast.Store(true)

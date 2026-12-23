@@ -169,14 +169,18 @@ func TestDrain_KeepsIdleConnections(t *testing.T) {
 }
 
 // A connection the dataplane made for the ingress is seen from the instance's
-// side only. Once its answer has been read and nothing moves, it is cut at
-// stop; a request still waiting for its answer, or an answer the ingress
-// stopped reading, as for a client that stopped reading, keeps the whole drain.
+// side only. Once the ingress has passed on an answer and waits for more, with
+// nothing moving, it is cut at stop. A request still waiting for its answer,
+// or an answer the ingress still holds for a client that stopped reading,
+// keeps the whole drain.
 func TestStop_IngressConnections(t *testing.T) {
-	for name, tc := range map[string]struct{ answered, more, cut bool }{
-		"answer read, then idle": {answered: true, cut: true},
-		"waiting for an answer":  {},
-		"more not read":          {answered: true, more: true},
+	for name, tc := range map[string]struct {
+		answered, again, passedOn, cut bool
+	}{
+		"answer passed on, then idle": {answered: true, passedOn: true, cut: true},
+		"waiting for an answer":       {},
+		"asked again after an answer": {answered: true, again: true, passedOn: true},
+		"answer not passed on":        {answered: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			shortIdleAtStop(t, 300*time.Millisecond)
@@ -185,14 +189,29 @@ func TestStop_IngressConnections(t *testing.T) {
 			dp.markFresh()
 			conn, instance := dialThroughIngress(t, dp, svc.Ports[0].Port, upstreams)
 			roundTripOn(t, conn, instance)
+			_ = conn.SetDeadline(time.Time{})
 			_ = instance.SetDeadline(time.Time{})
 			if tc.answered {
 				_, _ = instance.Write([]byte("answer"))
 				_, err := io.ReadFull(conn, make([]byte, 6))
 				require.NoError(t, err)
 			}
-			if tc.more {
-				_, _ = instance.Write([]byte("answer"))
+			if tc.again {
+				_, _ = conn.Write([]byte("x"))
+				_, err := instance.Read(make([]byte, 1))
+				require.NoError(t, err)
+			}
+			// The ingress always has a read waiting once it has passed
+			// everything on.
+			next := make(chan error, 1)
+			readNext := func() {
+				go func() {
+					_, err := io.ReadFull(conn, make([]byte, 6))
+					next <- err
+				}()
+			}
+			if tc.passedOn {
+				readNext()
 			}
 
 			start := time.Now()
@@ -204,16 +223,20 @@ func TestStop_IngressConnections(t *testing.T) {
 				return
 			}
 			time.Sleep(5 * idleAtStop)
-			if !tc.more {
-				_, _ = instance.Write([]byte("answer"))
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			_, err := io.ReadFull(conn, make([]byte, 6))
-			assert.NoError(t, err, "the answer was cut")
 			select {
 			case <-stopped:
-				t.Fatal("stopped while the ingress waited for an answer")
+				t.Fatal("stopped while the ingress was not done")
 			default:
+			}
+			_, _ = instance.Write([]byte("answer"))
+			if !tc.passedOn {
+				readNext()
+			}
+			select {
+			case err := <-next:
+				assert.NoError(t, err, "the connection was cut")
+			case <-time.After(2 * time.Second):
+				t.Fatal("no answer")
 			}
 			_ = conn.Close()
 			_ = instance.Close()
