@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -48,6 +49,10 @@ type ExecOptions struct {
 	// the inner command runs against the same state without re-triggering
 	// the original crash. Only valid for instance-ID targets.
 	Debug bool
+	// Stdin asks the non-interactive session to forward this process's stdin
+	// (when it is not a terminal) to the remote command and close the send
+	// side at EOF. Off by default so ordinary exec invocations never read it.
+	Stdin bool
 }
 
 // ExecSession represents an active exec session.
@@ -55,6 +60,36 @@ type ExecSession struct {
 	stream generated.ExecService_StreamExecClient
 	client *ExecClient
 	logger log.Logger
+
+	// sendMu serializes stream.Send and CloseSend: concurrent Send calls on a
+	// gRPC client stream are not safe, and nothing may be sent after CloseSend.
+	sendMu     sync.Mutex
+	sendClosed bool
+	stdin      bool
+}
+
+// ErrSendClosed is returned when a frame is sent after the send side closed.
+var ErrSendClosed = errors.New("exec stream send side is closed")
+
+// send writes one request frame unless the send side has already closed.
+func (s *ExecSession) send(req *generated.ExecRequest) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.sendClosed {
+		return ErrSendClosed
+	}
+	return s.stream.Send(req)
+}
+
+// closeSend marks the send side closed and closes it once.
+func (s *ExecSession) closeSend() error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.sendClosed {
+		return nil
+	}
+	s.sendClosed = true
+	return s.stream.CloseSend()
 }
 
 // NewExecSession creates a new exec session.
@@ -73,6 +108,7 @@ func (e *ExecClient) NewExecSession(ctx context.Context) (*ExecSession, error) {
 
 // InitializeInstanceTarget initializes the exec session with the given options.
 func (s *ExecSession) InitializeInstanceTarget(target string, namespace string, options *ExecOptions) error {
+	s.stdin = options.Stdin
 	initReq := &generated.ExecInitRequest{
 		Target: &generated.ExecInitRequest_InstanceId{
 			InstanceId: target,
@@ -100,7 +136,7 @@ func (s *ExecSession) InitializeInstanceTarget(target string, namespace string, 
 		},
 	}
 
-	if err := s.stream.Send(req); err != nil {
+	if err := s.send(req); err != nil {
 		return fmt.Errorf("failed to send exec init request: %w", err)
 	}
 
@@ -109,6 +145,7 @@ func (s *ExecSession) InitializeInstanceTarget(target string, namespace string, 
 
 // InitializeServiceTarget initializes the exec session with the given options.
 func (s *ExecSession) InitializeServiceTarget(target string, namespace string, options *ExecOptions) error {
+	s.stdin = options.Stdin
 	initReq := &generated.ExecInitRequest{
 		Target: &generated.ExecInitRequest_ServiceName{
 			ServiceName: target,
@@ -135,7 +172,7 @@ func (s *ExecSession) InitializeServiceTarget(target string, namespace string, o
 		},
 	}
 
-	if err := s.stream.Send(req); err != nil {
+	if err := s.send(req); err != nil {
 		return fmt.Errorf("failed to send exec init request: %w", err)
 	}
 
@@ -197,7 +234,7 @@ func (s *ExecSession) RunInteractive() error {
 					},
 				}
 
-				if err := s.stream.Send(req); err != nil {
+				if err := s.send(req); err != nil {
 					errChan <- fmt.Errorf("failed to send stdin: %w", err)
 					return
 				}
@@ -271,7 +308,7 @@ func (s *ExecSession) RunInteractive() error {
 							},
 						},
 					}
-					if err := s.stream.Send(req); err != nil {
+					if err := s.send(req); err != nil {
 						errChan <- fmt.Errorf("failed to send resize: %w", err)
 						return
 					}
@@ -284,18 +321,19 @@ func (s *ExecSession) RunInteractive() error {
 	err = <-errChan
 
 	// Close stdin stream to signal server that we're done
-	if closeErr := s.stream.CloseSend(); closeErr != nil {
+	if closeErr := s.closeSend(); closeErr != nil {
 		s.logger.Debug("CLIENT: Error closing stream", log.Err(closeErr))
 	}
 
 	return err
 }
 
-// RunNonInteractive runs a non-interactive exec session. When stdin is not a
-// terminal (a pipe, a file or /dev/null), its contents are forwarded to the
-// remote process and the send side is closed at EOF so reads finish.
+// RunNonInteractive runs a non-interactive exec session. When the session was
+// started with Stdin (-i/--stdin) and this process's stdin is not a terminal
+// (a pipe, a file or /dev/null), its contents are forwarded to the remote
+// process and the send side is closed at EOF so reads finish.
 func (s *ExecSession) RunNonInteractive() error {
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
+	if s.stdin && !term.IsTerminal(int(os.Stdin.Fd())) {
 		go s.forwardStdin(os.Stdin)
 	}
 	return s.runNonInteractive()
@@ -313,7 +351,7 @@ func (s *ExecSession) forwardStdin(r io.Reader) {
 					Stdin: buf[:n],
 				},
 			}
-			if sendErr := s.stream.Send(req); sendErr != nil {
+			if sendErr := s.send(req); sendErr != nil {
 				return
 			}
 		}
@@ -321,7 +359,7 @@ func (s *ExecSession) forwardStdin(r io.Reader) {
 			if err != io.EOF {
 				s.logger.Debug("stdin read error", log.Err(err))
 			}
-			if closeErr := s.stream.CloseSend(); closeErr != nil && !errors.Is(closeErr, io.EOF) {
+			if closeErr := s.closeSend(); closeErr != nil && !errors.Is(closeErr, io.EOF) {
 				s.logger.Debug("CLIENT: Error closing stdin stream", log.Err(closeErr))
 			}
 			return
@@ -336,7 +374,10 @@ func (s *ExecSession) SendSignal(name string) error {
 			Signal: &generated.Signal{Name: name},
 		},
 	}
-	if err := s.stream.Send(req); err != nil && !errors.Is(err, io.EOF) {
+	if err := s.send(req); err != nil && !errors.Is(err, io.EOF) {
+		if errors.Is(err, ErrSendClosed) {
+			return ErrSendClosed
+		}
 		return fmt.Errorf("failed to send signal %s: %w", name, err)
 	}
 	return nil
@@ -383,7 +424,7 @@ func (s *ExecSession) handleResponse(resp *generated.ExecResponse) error {
 
 // Close closes the exec session.
 func (s *ExecSession) Close() error {
-	if err := s.stream.CloseSend(); err != nil && !errors.Is(err, io.EOF) {
+	if err := s.closeSend(); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
 	return nil

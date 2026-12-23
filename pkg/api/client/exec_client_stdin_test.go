@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -91,7 +92,7 @@ func TestRunNonInteractiveForwardsStdin(t *testing.T) {
 	_ = w.Close()
 
 	stream := newFakeExecStream()
-	session := &ExecSession{stream: stream}
+	session := &ExecSession{stream: stream, stdin: true}
 	if err := session.RunNonInteractive(); err != nil {
 		t.Fatalf("RunNonInteractive: %v", err)
 	}
@@ -100,5 +101,43 @@ func TestRunNonInteractiveForwardsStdin(t *testing.T) {
 	}
 	if !stream.wasClosed() {
 		t.Fatal("stdin send side was not closed after EOF")
+	}
+}
+
+func TestRunNonInteractiveDoesNotReadStdinWithoutFlag(t *testing.T) {
+	oldStdin := os.Stdin
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdin = r
+	defer func() {
+		os.Stdin = oldStdin
+		_ = r.Close()
+	}()
+	if _, err := io.WriteString(w, "should not be read\n"); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_ = w.Close()
+
+	stream := newFakeExecStream()
+	session := &ExecSession{stream: stream}
+	if err := session.RunNonInteractive(); err != nil {
+		t.Fatalf("RunNonInteractive: %v", err)
+	}
+	if got := stream.stdinText(); got != "" {
+		t.Fatalf("stdin forwarded without -i/--stdin: %q", got)
+	}
+	if stream.wasClosed() {
+		t.Fatal("send side was closed without -i/--stdin")
+	}
+}
+
+func TestSendSignalAfterStdinEOFDoesNotSend(t *testing.T) {
+	stream := newFakeExecStream()
+	session := &ExecSession{stream: stream, stdin: true}
+	session.forwardStdin(strings.NewReader("select 42;\n"))
+	if err := session.SendSignal("SIGINT"); !errors.Is(err, ErrSendClosed) {
+		t.Fatalf("SendSignal after CloseSend = %v, want ErrSendClosed", err)
 	}
 }

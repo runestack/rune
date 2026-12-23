@@ -23,6 +23,7 @@ type parsedExecOptions struct {
 	env     map[string]string
 	tty     bool
 	timeout time.Duration
+	stdin   bool
 }
 
 type execOptions struct {
@@ -34,6 +35,7 @@ type execOptions struct {
 	noTTY   bool
 	timeout string
 	debug   bool
+	stdin   bool
 }
 
 // execCmd represents the exec command
@@ -99,6 +101,7 @@ Examples:
 	cmd.Flags().BoolVarP(&opts.tty, "tty", "t", false, "allocate a pseudo-TTY (defaults to true for interactive commands)")
 	cmd.Flags().BoolVar(&opts.noTTY, "no-tty", false, "disable TTY allocation for non-interactive commands")
 	cmd.Flags().StringVar(&opts.timeout, "timeout", "5m", "timeout for the exec session")
+	cmd.Flags().BoolVarP(&opts.stdin, "stdin", "i", false, "read stdin and send it to the remote command (closes at EOF)")
 	cmd.Flags().BoolVar(&opts.debug, "debug", false, "spawn an inspection container for a Failed instance (postmortem); replaces the entrypoint with `sleep infinity` so the inner app does not re-run. Requires an instance ID, not a service name")
 	cmd.Flags().StringVar(&opts.addressOverride, "api-server", "", "address of the API server")
 
@@ -213,6 +216,7 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 		TTY:        parsedOpts.tty,
 		Timeout:    parsedOpts.timeout,
 		Debug:      opts.debug,
+		Stdin:      parsedOpts.stdin,
 	}
 
 	// Set terminal size if TTY is enabled
@@ -262,13 +266,28 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 // relayExecSignals forwards local SIGINT/SIGTERM to the remote process until
 // the exec session ends.
 func relayExecSignals(sigChan <-chan os.Signal, done <-chan struct{}, send func(string) error) {
+	interrupts := 0
 	for {
 		select {
 		case sig, ok := <-sigChan:
 			if !ok || sig == nil {
 				return
 			}
-			_ = send(execSignalName(sig))
+			if sig == syscall.SIGINT {
+				interrupts++
+				// A second Ctrl-C, or one after the stream's send side closed
+				// (stdin reached EOF), ends the CLI locally instead of trying
+				// to send on a closed stream.
+				if interrupts > 1 {
+					os.Exit(130)
+				}
+			}
+			if err := send(execSignalName(sig)); err != nil {
+				if sig == syscall.SIGINT {
+					os.Exit(130)
+				}
+				return
+			}
 		case <-done:
 			return
 		}
@@ -299,6 +318,7 @@ func parseExecOptions(opts *execOptions) (*parsedExecOptions, error) {
 	parsedOpts := &parsedExecOptions{
 		workdir: opts.workdir,
 		tty:     opts.tty,
+		stdin:   opts.stdin,
 	}
 
 	// Parse timeout
