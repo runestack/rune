@@ -456,7 +456,14 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	// Stores a copy so subsequent mutations to `merged` don't leak.
 	vol.DriverParameters = copyStringMap(merged)
 	c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-	return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters, withInitializing)
+	err = c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters, withInitializing)
+	if store.IsNotFoundError(err) {
+		// Unlike a restored copy, the storage may have been there before.
+		c.logger.Warn("Volume deleted during provisioning; its storage is left behind",
+			log.Str("namespace", vol.Namespace), log.Str("name", vol.Name),
+			log.Str("handle", vol.Handle))
+	}
+	return err
 }
 
 // handleProvisionFail records a Provision attempt failure, schedules a
@@ -1174,11 +1181,15 @@ func withDriverParameters(stored, vol *types.Volume) {
 // writing it whole would undo whatever was written meanwhile, such as a
 // release adopting the volume or a cast resizing it. Only the lifecycle
 // fields, a defaulted StorageClassName and the fields named in also come from
-// vol. On success vol is refreshed to what was stored.
+// vol. On success vol is refreshed to what was stored. If vol was deleted, it
+// fails as not found, also if there is a new volume with that name.
 func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, status types.VolumeStatus, reason, message string, also ...provisioned) error {
 	prev := vol.Status
 	var stored types.Volume
 	err := c.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
+		if !stored.CreatedAt.Equal(vol.CreatedAt) {
+			return fmt.Errorf("%w: it was deleted, and there is a new one with that name", store.ErrNotFound)
+		}
 		status, reason, message := status, reason, message
 		switch {
 		case stored.StorageClassName == "":
@@ -1203,13 +1214,6 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 		return nil
 	}, store.WithSource(store.EventSourceVolumeController))
 	if err != nil {
-		if store.IsNotFoundError(err) && vol.Handle != "" {
-			// Deleted while provisioning: the row stays gone, but the driver
-			// already made storage that nothing now tracks.
-			c.logger.Warn("Volume deleted during provisioning; its storage is left behind",
-				log.Str("namespace", vol.Namespace), log.Str("name", vol.Name),
-				log.Str("handle", vol.Handle))
-		}
 		return fmt.Errorf("update volume %s/%s: %w", vol.Namespace, vol.Name, err)
 	}
 	*vol = stored

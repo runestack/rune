@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +131,23 @@ func TestRestore_VolumeDeletedMeanwhile(t *testing.T) {
 	f.create(types.ReclaimPolicyRetain, "")
 	<-restored
 	f.waitFor(types.VolumeStatusAvailable)
+	f.requireRow("old")
+}
+
+// The new volume is there before the earlier restore could be recorded. It gets
+// a restore of its own.
+func TestRestore_VolumeMadeAgainMeanwhile(t *testing.T) {
+	f := newRestoreFixture(t)
+	var restores atomic.Int32
+	f.restoring = func() {
+		if restores.Add(1) == 1 {
+			f.delete()
+			f.create(types.ReclaimPolicyRetain, "")
+		}
+	}
+	f.create(types.ReclaimPolicyRetain, "")
+	f.waitFor(types.VolumeStatusAvailable)
+	require.EqualValues(t, 2, restores.Load())
 	f.requireRow("old")
 }
 
