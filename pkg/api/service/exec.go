@@ -331,13 +331,23 @@ func (s *ExecService) startIOHandlers(stream generated.ExecService_StreamExecSer
 
 // handleStdin processes stdin requests from the client
 func (s *ExecService) handleStdin(stream generated.ExecService_StreamExecServer, execStream types.ExecStream, doneCh chan<- error, errorCh chan<- error, ctx context.Context) {
+	inputEnded := false
 	defer func() {
-		doneCh <- nil
+		if !inputEnded {
+			doneCh <- nil
+		}
 	}()
 
 	for {
 		req, err := stream.Recv()
 		if err == io.EOF {
+			// The client has sent all its input. The process gets to see
+			// that, and the session goes on until its output ends: a
+			// command such as `wc -c` only answers then.
+			inputEnded = true
+			if err := execStream.CloseStdin(); err != nil && !isBenignStreamError(err) {
+				s.logger.Warn("Failed to close exec stdin", log.Err(err))
+			}
 			return
 		}
 		if err != nil {
@@ -498,7 +508,7 @@ func (s *ExecService) waitForCompletion(doneCh <-chan error, errorCh <-chan erro
 	case err := <-errorCh:
 		finalErr = err
 	case <-doneCh:
-		// stdin closed; stdout may still be draining
+		// The client went away without ending its input.
 	case <-ctx.Done():
 	}
 
