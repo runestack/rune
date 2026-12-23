@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/pkg/api/authctx"
 	"github.com/runestack/rune/pkg/api/generated"
@@ -106,6 +107,44 @@ func TestCancelRelease_Answers(t *testing.T) {
 	err = <-waiting
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Equal(t, "cancelled by `rune release cancel`", status.Convert(err).Message(), "the CLI prints it as it is")
+}
+
+// deafOrch goes on when the cast is cancelled.
+type deafOrch struct{ *holdingOrch }
+
+func (o deafOrch) CreateService(ctx context.Context, svc *types.Service) error {
+	return o.holdingOrch.CreateService(context.WithoutCancel(ctx), svc)
+}
+
+func TestCancelRelease_OnAFullDisk(t *testing.T) {
+	ctx := context.Background()
+	var free atomic.Uint64
+	free.Store(100)
+	st := store.OpenTestBadgerStore(t, &free)
+	o := deafOrch{&holdingOrch{FakeOrchestrator: orchestrator.NewFakeOrchestrator(), entered: make(chan struct{}), release: make(chan struct{})}}
+	s := NewReleaseService(releasectl.NewController(o, st, log.NewTestLogger()), st, log.NewTestLogger())
+	req := &generated.CancelReleaseRequest{Namespace: "default", Name: "app"}
+
+	go func() { _, _ = s.Cast(ctx, webCastRequest(t, false)) }()
+	var resp *generated.CancelReleaseResponse
+	require.Eventually(t, func() (ok bool) {
+		var err error
+		resp, err = s.CancelRelease(ctx, req)
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond)
+	require.True(t, resp.Unrecorded, "it waited for space to write its release")
+
+	free.Store(2000)
+	cast := webCastRequest(t, true)
+	cast.Spec.Atomic = true
+	_, err := s.Cast(ctx, cast)
+	require.NoError(t, err)
+	<-o.entered
+	free.Store(100)
+	_, err = s.CancelRelease(ctx, req)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "its rollback waits for disk space")
+	close(o.release)
 }
 
 type onlyDeployer struct{}

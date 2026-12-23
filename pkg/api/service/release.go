@@ -271,10 +271,10 @@ func (s *ReleaseService) CancelRelease(ctx context.Context, req *generated.Cance
 	done, err := s.ctl.Cancel(ctx, req.GetNamespace(), req.GetName(), int(req.GetRevision()))
 	switch {
 	case err == nil:
-		return &generated.CancelReleaseResponse{Revision: int32(done.Revision), RolledBack: done.RolledBack}, nil //nolint:gosec // revision is a small monotonic counter
+		return &generated.CancelReleaseResponse{Revision: int32(done.Revision), RolledBack: done.RolledBack, Unrecorded: done.Unrecorded}, nil //nolint:gosec // revision is a small monotonic counter
 	case errors.Is(err, releasectl.ErrCancelDenied):
 		return nil, status.Error(codes.PermissionDenied, err.Error())
-	case errors.Is(err, releasectl.ErrNotCancelled), errors.Is(err, release.ErrRollbackIncomplete):
+	case errors.Is(err, releasectl.ErrNotCancelled), errors.Is(err, releasectl.ErrStillStopping), errors.Is(err, release.ErrRollbackIncomplete):
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	case ctx.Err() != nil:
 		return nil, status.FromContextError(ctx.Err()).Err()

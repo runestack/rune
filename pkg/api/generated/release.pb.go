@@ -1152,7 +1152,9 @@ type CancelReleaseResponse struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Revision int32                  `protobuf:"varint,1,opt,name=revision,proto3" json:"revision,omitempty"`
 	// The cast was atomic, and all of its changes were undone.
-	RolledBack    bool `protobuf:"varint,2,opt,name=rolled_back,json=rolledBack,proto3" json:"rolled_back,omitempty"`
+	RolledBack bool `protobuf:"varint,2,opt,name=rolled_back,json=rolledBack,proto3" json:"rolled_back,omitempty"`
+	// It had changed nothing yet, not even the release.
+	Unrecorded    bool `protobuf:"varint,3,opt,name=unrecorded,proto3" json:"unrecorded,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1197,6 +1199,13 @@ func (x *CancelReleaseResponse) GetRevision() int32 {
 func (x *CancelReleaseResponse) GetRolledBack() bool {
 	if x != nil {
 		return x.RolledBack
+	}
+	return false
+}
+
+func (x *CancelReleaseResponse) GetUnrecorded() bool {
+	if x != nil {
+		return x.Unrecorded
 	}
 	return false
 }
@@ -2103,11 +2112,14 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"\x14CancelReleaseRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1a\n" +
-	"\brevision\x18\x03 \x01(\x05R\brevision\"T\n" +
+	"\brevision\x18\x03 \x01(\x05R\brevision\"t\n" +
 	"\x15CancelReleaseResponse\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x05R\brevision\x12\x1f\n" +
 	"\vrolled_back\x18\x02 \x01(\bR\n" +
-	"rolledBack\"\\\n" +
+	"rolledBack\x12\x1e\n" +
+	"\n" +
+	"unrecorded\x18\x03 \x01(\bR\n" +
+	"unrecorded\"\\\n" +
 	"\fPlanResponse\x12\"\n" +
 	"\x04plan\x18\x01 \x01(\v2\x0e.rune.api.PlanR\x04plan\x12(\n" +
 	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"d\n" +

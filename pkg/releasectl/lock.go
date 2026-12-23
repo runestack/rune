@@ -66,18 +66,22 @@ type releaseHold struct {
 	// cancellable is closed once admit and atomic are set, which is when the
 	// cast itself has been admitted.
 	cancellable chan struct{}
+	allowOnce   sync.Once
 	admit       func(context.Context) error
 	atomic      bool
 
-	// done is closed when the hold ends, after err is set.
-	done chan struct{}
-	err  error
+	// done is closed when the hold ends, after err and recorded are set.
+	done     chan struct{}
+	err      error
+	recorded bool // the cast has written its release
 }
 
 // allowCancel lets whom admit lets cancel the cast from now on.
 func (h *releaseHold) allowCancel(atomic bool, admit func(context.Context) error) {
-	h.admit, h.atomic = admit, atomic
-	close(h.cancellable)
+	h.allowOnce.Do(func() {
+		h.admit, h.atomic = admit, atomic
+		close(h.cancellable)
+	})
 }
 
 // bind returns a context that also ends when the hold's cast is cancelled.

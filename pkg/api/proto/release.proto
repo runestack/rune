@@ -184,6 +184,8 @@ message CancelReleaseResponse {
   int32 revision = 1;
   // The cast was atomic, and all of its changes were undone.
   bool rolled_back = 2;
+  // It had changed nothing yet, not even the release.
+  bool unrecorded = 3;
 }
 
 message PlanResponse {
