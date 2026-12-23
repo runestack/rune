@@ -110,6 +110,7 @@ type fakeServer struct {
 	down           bool
 	events         []*generated.Event // instead of event
 	noEvents       bool               // ListEvents fails
+	noAfterSeq     bool               // an older server: the newest events, no LastSeq
 }
 
 func (f *fakeServer) start(t *testing.T) (api *client.Client, stop func()) {
@@ -138,6 +139,9 @@ func (f *fakeServer) GetServerVersion(context.Context, *generated.GetServerVersi
 func (f *fakeServer) ListEvents(_ context.Context, req *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
 	if f.noEvents {
 		return nil, status.Error(codes.Unavailable, "no events")
+	}
+	if f.events != nil && f.noAfterSeq {
+		return &generated.ListEventsResponse{Events: f.events[:min(int(req.GetLimit()), len(f.events))]}, nil
 	}
 	if f.events != nil {
 		return listLike(f.events, req), nil
@@ -288,6 +292,87 @@ func TestCheckDecided(t *testing.T) {
 				t.Errorf("undecided %v, %v", p.undecided, err)
 			}
 		})
+	}
+}
+
+const joinFrom, joinTarget = "v0.0.1-dev.150", "v0.0.1-dev.151"
+
+func joinAt(ago time.Duration) string { return time.Now().Add(-ago).UTC().Format(time.RFC3339) }
+
+func joinStaging(seq int64) *generated.Event {
+	return &generated.Event{Seq: seq, Reason: "UpgradeStaged", LastSeen: joinAt(time.Minute),
+		Message: "Server upgrade to " + joinTarget + " staged by admin; applying now (the server will restart)"}
+}
+
+func joinOutcome(seq int64, reason string, ago time.Duration) *generated.Event {
+	word := map[string]string{"UpgradeRolledBack": "rolled-back", "UpgradeApplied": "success"}[reason]
+	return &generated.Event{Seq: seq, Reason: reason, LastSeen: joinAt(ago), Message: "Server upgrade " + word + ": " + joinFrom + " -> " + joinTarget}
+}
+
+// joinUpgrade runs checkDecided against a server whose last upgrade, to the
+// target, is staged and undecided, after an older attempt that rolled back.
+func joinUpgrade(t *testing.T, staged, older *generated.Event, noAfterSeq bool) eventBaseline {
+	t.Helper()
+	yes := true
+	api, _ := (&fakeServer{events: []*generated.Event{staged, older}, noAfterSeq: noAfterSeq}).start(t)
+	p := upgradePlan{target: joinTarget, server: &generated.GetServerVersionResponse{Version: joinTarget, Ready: &yes}}
+	if err := p.checkDecided(api); err != nil || !p.undecided {
+		t.Fatalf("not joined: %v %v", p.undecided, err)
+	}
+	return p.since
+}
+
+// joinPoll polls once from that baseline, with the target answering well only
+// now, so that staying up decides nothing.
+func joinPoll(t *testing.T, since eventBaseline, version string, events []*generated.Event, noAfterSeq bool) (bool, error) {
+	t.Helper()
+	yes := true
+	api, _ := (&fakeServer{version: version, ready: &yes, events: events, noAfterSeq: noAfterSeq}).start(t)
+	w := serverWatch{api: api, from: joinFrom, target: joinTarget, version: joinTarget, since: since, goodSince: time.Now(), cameUp: true}
+	return w.poll(t.Context(), true)
+}
+
+// A second rune upgrade that joins one in progress decides from the host's
+// outcome, never an older attempt's for the same target. checkDecided and
+// readAttempt were each right alone, so the join goes through both.
+func TestUpgrade_JoinedSeesTheHostsOutcome(t *testing.T) {
+	older := joinOutcome(5, "UpgradeRolledBack", time.Hour)
+	since := joinUpgrade(t, joinStaging(7), older, false)
+
+	rolledBack := joinOutcome(9, "UpgradeRolledBack", 0)
+	rolledBack.Message += " (stopped 9s after it was ready)"
+	done, err := joinPoll(t, since, joinFrom, []*generated.Event{rolledBack, joinStaging(7), older}, false)
+	for _, want := range []string{"rolled back to " + joinFrom, "wrote meanwhile is kept", "stopped 9s after it was ready"} {
+		if !done || err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("rolled back, want %q: %v %v", want, done, err)
+		}
+	}
+	if done, err := joinPoll(t, since, joinTarget, []*generated.Event{joinOutcome(9, "UpgradeApplied", 0), joinStaging(7), older}, false); !done || err != nil {
+		t.Fatalf("kept: %v %v", done, err)
+	}
+	if done, err := joinPoll(t, since, joinTarget, []*generated.Event{joinStaging(7), older}, false); done {
+		t.Fatalf("decided from an older attempt's outcome: %v", err)
+	}
+	events := []*generated.Event{joinOutcome(2009, "UpgradeApplied", 0)}
+	for s := int64(2008); s >= 8; s-- { // a busy restart, newest first
+		events = append(events, &generated.Event{Seq: s, Reason: "Started", LastSeen: joinAt(30 * time.Second)})
+	}
+	if done, err := joinPoll(t, since, joinTarget, append(events, joinStaging(7), older), false); !done || err != nil {
+		t.Fatalf("the outcome pages after the staging: %v %v", done, err)
+	}
+}
+
+// A server whose events carry no number: the staging counts by when it was
+// last seen, and an older attempt's outcome still doesn't.
+func TestUpgrade_JoinedWithoutEventNumbers(t *testing.T) {
+	staged, older := joinStaging(0), joinOutcome(0, "UpgradeRolledBack", time.Hour)
+	since := joinUpgrade(t, staged, older, true)
+	if done, err := joinPoll(t, since, joinTarget, []*generated.Event{staged, older}, true); done {
+		t.Fatalf("decided from the older outcome: %v", err)
+	}
+	done, err := joinPoll(t, since, joinFrom, []*generated.Event{joinOutcome(0, "UpgradeRolledBack", 0), staged, older}, true)
+	if !done || err == nil || !strings.Contains(err.Error(), "rolled back to "+joinFrom) {
+		t.Fatalf("rolled back: %v %v", done, err)
 	}
 }
 

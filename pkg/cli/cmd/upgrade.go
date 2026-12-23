@@ -207,7 +207,7 @@ func (p *upgradePlan) checkDecided(api *client.Client) error {
 		p.undecided = p.server.Ready != nil && !p.server.GetReady()
 		p.since = eventSeqBaseline(api)
 	case strings.Contains(staged.GetMessage(), "upgrade to "+p.target+" "):
-		p.undecided, p.since = true, baselineOf(staged)
+		p.undecided, p.since = true, justBefore(staged)
 	case age < upgradeWatchLimit:
 		return errors.New("another upgrade is in progress on the server; wait for it, then retry")
 	}
@@ -420,6 +420,20 @@ func listEvents(api *client.Client, limit int32) []*generated.Event {
 
 func baselineOf(e *generated.Event) eventBaseline {
 	return eventBaseline{seq: e.GetSeq(), lastSeen: e.GetLastSeen()}
+}
+
+// justBefore is the baseline of an upgrade that is joined: its staging counts,
+// and tells its outcome from an older attempt's. Without a number, the second
+// before the staging was last seen.
+func justBefore(staged *generated.Event) eventBaseline {
+	if staged.GetSeq() > 0 {
+		return eventBaseline{seq: staged.GetSeq() - 1}
+	}
+	t, err := time.Parse(time.RFC3339, staged.GetLastSeen())
+	if err != nil {
+		return eventBaseline{seq: -1}
+	}
+	return eventBaseline{lastSeen: t.Add(-time.Second).UTC().Format(time.RFC3339)}
 }
 
 // unfinishedUpgrade returns the event of the last upgrade that was staged, if no
