@@ -151,7 +151,7 @@ func newSnapshotDeleteCmd() *cobra.Command {
 		Aliases: []string{"remove", "rm"},
 		Short:   "Delete a snapshot by name",
 		Long: `Marks the named Snapshot for deletion. The snapshot controller then
-calls Driver.DeleteSnapshot and removes the row.`,
+removes its data and the row. If that fails, the row stays, with the reason.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ns = effectiveCmdNS(ns)
@@ -163,7 +163,7 @@ calls Driver.DeleteSnapshot and removes the row.`,
 			if err := client.NewSnapshotClient(api).DeleteSnapshot(ns, args[0]); err != nil {
 				return err
 			}
-			fmt.Printf("Snapshot %s/%s deleted\n", ns, args[0])
+			fmt.Printf("Deleting snapshot %s/%s\n", ns, args[0])
 			return nil
 		},
 	}

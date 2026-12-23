@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/storage/driver"
 	"github.com/runestack/rune/pkg/storage/driver/local"
 	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -179,4 +181,119 @@ func TestSnapshotController_DeletingDrivesDriverThenRemovesRow(t *testing.T) {
 	if _, err := os.Stat(ready.Handle); !os.IsNotExist(err) {
 		t.Fatalf("expected snapshot dir to be removed, stat err=%v", err)
 	}
+}
+
+func waitForPhase(t *testing.T, ts *store.TestStore, name string, phase types.SnapshotPhase) *types.Snapshot {
+	t.Helper()
+	var got *types.Snapshot
+	waitFor(t, 3*time.Second, func() error {
+		if got = loadSnapshot(t, ts, "default", name); got.Phase != phase {
+			return errors.New("phase: " + string(got.Phase) + " " + got.Message)
+		}
+		return nil
+	})
+	return got
+}
+
+func pendingSnapshot(name string) *types.Snapshot {
+	return &types.Snapshot{ID: name, Name: name, Namespace: "default", SourceVolume: "data", Phase: types.SnapshotPhasePending}
+}
+
+func deleteSnapshot(t *testing.T, ts *store.TestStore, name string) {
+	t.Helper()
+	require.NoError(t, repos.NewSnapshotRepo(ts).UpdateFunc(context.Background(), "default", name, func(s *types.Snapshot) error {
+		s.Phase = types.SnapshotPhaseDeleting
+		return nil
+	}))
+}
+
+func TestSnapshotController_DeletesTheFilesOfAFailedSnapshot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete everything")
+	}
+	ctx, ts, _, snapRoot := setupSnapshotController(t)
+	stuck := filepath.Join(snapRoot, "default", "failed", "stuck")
+	require.NoError(t, os.MkdirAll(stuck, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(stuck, "file"), nil, 0o600))
+	require.NoError(t, os.Chmod(stuck, 0o500))
+	snap := pendingSnapshot("failed")
+	snap.Phase, snap.Driver = types.SnapshotPhaseFailed, local.DriverNameLocal
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap))
+
+	deleteSnapshot(t, ts, "failed")
+	got := waitForPhase(t, ts, "failed", types.SnapshotPhaseFailed)
+	require.Equal(t, "DeleteSnapshotFailed", got.Reason)
+	require.Contains(t, got.Message, "permission denied")
+
+	require.NoError(t, os.Chmod(filepath.Join(snapRoot, "default", ".unfinished", "failed", "deleted", "stuck"), 0o700))
+	deleteSnapshot(t, ts, "failed")
+	waitFor(t, 3*time.Second, func() error { return snapshotMissing(t, ts, "default", "failed") })
+	require.NoDirExists(t, filepath.Join(snapRoot, "default", ".unfinished"))
+	require.NoDirExists(t, filepath.Join(snapRoot, "default", "failed"))
+}
+
+func TestSnapshotController_DeletesAFailedSnapshotWithoutADriver(t *testing.T) {
+	ctx, ts, _, _ := setupSnapshotController(t)
+	for name, driverName := range map[string]string{"none": "", "unknown": "gone", "others": local.DriverNameLocalHost} {
+		snap := pendingSnapshot(name)
+		snap.Phase, snap.Driver = types.SnapshotPhaseFailed, driverName
+		require.NoError(t, ts.Create(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap))
+		deleteSnapshot(t, ts, name)
+		waitFor(t, 3*time.Second, func() error { return snapshotMissing(t, ts, "default", name) })
+	}
+}
+
+func TestSnapshotController_CleansUpAtStart(t *testing.T) {
+	root := t.TempDir()
+	half := filepath.Join(root, ".snapshots", "default", ".unfinished", "cut-off", "new", "half")
+	require.NoError(t, os.MkdirAll(half, 0o750))
+	ts := store.NewTestStore()
+	snap := pendingSnapshot("cut-off")
+	snap.Phase, snap.Driver = types.SnapshotPhaseCreating, local.DriverNameLocal
+	require.NoError(t, ts.Create(context.Background(), types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap))
+	ctrl, err := NewSnapshotController(SnapshotOptions{Store: ts, Logger: log.NewLogger(),
+		DriverConfigs: map[string]map[string]any{local.DriverNameLocal: {"localVolumeRoot": root}}})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Start(context.Background()))
+	defer func() { _ = ctrl.Stop() }()
+	waitFor(t, 3*time.Second, func() error {
+		if _, err := os.Stat(filepath.Join(root, ".snapshots", "default", ".unfinished")); !os.IsNotExist(err) {
+			return errors.New("still there")
+		}
+		return nil
+	})
+}
+
+// slowSnapshotDriver lets a test act while a snapshot is being taken.
+type slowSnapshotDriver struct {
+	driver.Driver
+	started, goOn chan struct{}
+}
+
+func (d *slowSnapshotDriver) Snapshot(ctx context.Context, opctx driver.OpContext, req driver.SnapshotRequest) (driver.SnapshotHandle, error) {
+	d.started <- struct{}{}
+	<-d.goOn
+	return d.Driver.Snapshot(ctx, opctx, req)
+}
+
+func TestSnapshotController_DeletedWhileItIsTaken(t *testing.T) {
+	ctx, ts, ctrl, snapRoot := setupSnapshotController(t)
+	putStorageClass(t, ts, "sc-snap", local.DriverNameLocal)
+	seedProvisionedVolume(t, ts, "default", "data", "sc-snap", filepath.Dir(snapRoot))
+	c := ctrl.(*snapshotController)
+	real, err := c.driverFor(local.DriverNameLocal)
+	require.NoError(t, err)
+	slow := &slowSnapshotDriver{Driver: real, started: make(chan struct{}), goOn: make(chan struct{})}
+	c.driverMu.Lock()
+	c.drivers[local.DriverNameLocal] = slow
+	c.driverMu.Unlock()
+
+	snap := pendingSnapshot("nightly")
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap))
+	<-slow.started
+	require.Equal(t, types.SnapshotPhaseCreating, loadSnapshot(t, ts, "default", "nightly").Phase)
+	deleteSnapshot(t, ts, "nightly")
+	slow.goOn <- struct{}{}
+	waitFor(t, 3*time.Second, func() error { return snapshotMissing(t, ts, "default", "nightly") })
+	require.NoDirExists(t, filepath.Join(snapRoot, "default", "nightly"))
 }

@@ -140,29 +140,16 @@ func (s *SnapshotService) DeleteSnapshot(ctx context.Context, req *generated.Del
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
 	ns := types.NS(req.Namespace)
-	// Two-phase delete: flip to Deleting (so the controller drives
-	// driver.DeleteSnapshot), and then the controller removes the row
-	// once the driver call succeeds. Falls through to a hard delete if
-	// the snapshot is already in a non-driver-owned state (Pending or
-	// Failed with no Handle).
-	snap, err := s.repo.Get(ctx, ns, req.Name)
+	// The controller does the rest and then removes the record. That also goes
+	// for a snapshot without a handle: a failed one can have files on disk.
+	err := s.repo.UpdateFunc(ctx, ns, req.Name, func(snap *types.Snapshot) error {
+		snap.Phase, snap.Reason, snap.Message = types.SnapshotPhaseDeleting, "", ""
+		return nil
+	}, store.WithSource(store.EventSourceAPI))
 	if err != nil {
 		if store.IsNotFoundError(err) {
 			return nil, status.Errorf(codes.NotFound, "snapshot not found: %s/%s", req.Namespace, req.Name)
 		}
-		return nil, status.Errorf(codes.Internal, "get: %v", err)
-	}
-	if snap.Handle == "" || snap.Phase == types.SnapshotPhasePending || snap.Phase == types.SnapshotPhaseFailed {
-		// Nothing for the driver to delete. Drop the row immediately.
-		if err := s.repo.Delete(ctx, ns, req.Name); err != nil {
-			return nil, status.Errorf(codes.Internal, "delete: %v", err)
-		}
-		return &generated.Status{Code: int32(codes.OK)}, nil
-	}
-	snap.Phase = types.SnapshotPhaseDeleting
-	snap.Reason = ""
-	snap.Message = ""
-	if err := s.repo.Update(ctx, snap, store.WithSource(store.EventSourceAPI)); err != nil {
 		return nil, status.Errorf(codes.Internal, "update: %v", err)
 	}
 	return &generated.Status{Code: int32(codes.OK)}, nil

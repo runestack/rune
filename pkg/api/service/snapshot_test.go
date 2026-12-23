@@ -80,14 +80,6 @@ func TestSnapshotServiceCRUD(t *testing.T) {
 	if len(listResp.Snapshots) != 1 {
 		t.Fatalf("list: want 1, got %d", len(listResp.Snapshots))
 	}
-
-	// Delete on a Pending snapshot (no Handle) hard-deletes the row.
-	if _, err := svc.DeleteSnapshot(ctx, &generated.DeleteSnapshotRequest{Name: "snap1", Namespace: "prod"}); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	if _, err := svc.GetSnapshot(ctx, &generated.GetSnapshotRequest{Name: "snap1", Namespace: "prod"}); err == nil {
-		t.Fatalf("expected NotFound after delete")
-	}
 }
 
 func TestSnapshotServiceCreateMissingSource(t *testing.T) {
@@ -121,29 +113,41 @@ func TestSnapshotServiceDeleteTwoPhase(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	// Promote to Ready with a Handle so Delete takes the two-phase path.
 	repo := repos.NewSnapshotRepo(st)
-	cur, err := repo.Get(ctx, "prod", "snap1")
-	if err != nil {
-		t.Fatalf("get: %v", err)
+	for _, tc := range []struct {
+		phase  types.SnapshotPhase
+		handle string
+	}{
+		{types.SnapshotPhasePending, ""},
+		{types.SnapshotPhaseCreating, ""},
+		{types.SnapshotPhaseReady, "/tmp/snap1"},
+		{types.SnapshotPhaseFailed, ""}, // can have files on disk
+		{types.SnapshotPhaseFailed, "/tmp/snap1"},
+		{types.SnapshotPhaseDeleting, "/tmp/snap1"},
+	} {
+		cur, err := repo.Get(ctx, "prod", "snap1")
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		cur.Phase, cur.Handle, cur.Driver, cur.Reason, cur.Message = tc.phase, tc.handle, "local", "Old", "old"
+		if err := repo.Update(ctx, cur); err != nil {
+			t.Fatalf("update: %v", err)
+		}
+		if _, err := svc.DeleteSnapshot(ctx, &generated.DeleteSnapshotRequest{Name: "snap1", Namespace: "prod"}); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		// The controller removes the row.
+		got, err := repo.Get(ctx, "prod", "snap1")
+		if err != nil {
+			t.Fatalf("%s: get after delete: %v", tc.phase, err)
+		}
+		if got.Phase != types.SnapshotPhaseDeleting || got.Handle != tc.handle || got.Reason != "" || got.Message != "" {
+			t.Fatalf("%s: got %+v", tc.phase, got)
+		}
 	}
-	cur.Phase = types.SnapshotPhaseReady
-	cur.Handle = "/tmp/snap1"
-	cur.Driver = "local"
-	if err := repo.Update(ctx, cur); err != nil {
-		t.Fatalf("promote: %v", err)
-	}
-
-	if _, err := svc.DeleteSnapshot(ctx, &generated.DeleteSnapshotRequest{Name: "snap1", Namespace: "prod"}); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	// Row must still exist, in phase Deleting (controller does the rest).
-	got, err := repo.Get(ctx, "prod", "snap1")
-	if err != nil {
-		t.Fatalf("get after delete: %v", err)
-	}
-	if got.Phase != types.SnapshotPhaseDeleting {
-		t.Fatalf("phase: want Deleting, got %q", got.Phase)
+	_, err := svc.DeleteSnapshot(ctx, &generated.DeleteSnapshotRequest{Name: "ghost", Namespace: "prod"})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("missing snapshot: %v", err)
 	}
 }
 
