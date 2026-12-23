@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/release"
@@ -46,6 +47,32 @@ func (c *Controller) serviceNotes(ctx context.Context, p Payloads) map[string][]
 		}
 	}
 	return notes
+}
+
+// addSkippedInitSteps notes the init steps that didn't run since started because
+// their volume holds data: the service may be running on a volume that was never
+// initialized.
+func (c *Controller) addSkippedInitSteps(ctx context.Context, notes map[string][]string, p Payloads, started time.Time) {
+	for key, svc := range p.Services {
+		if svc == nil || len(svc.InitSteps) == 0 {
+			continue
+		}
+		instances, err := c.orch.ListInstances(ctx, svc.Namespace)
+		if err != nil {
+			c.log.Warn("Cannot tell whether init steps were skipped", log.Str("service", svc.Name), log.Err(err))
+			continue
+		}
+		for _, in := range instances {
+			if in.ServiceName != svc.Name {
+				continue
+			}
+			for _, st := range in.InitStates {
+				if st.Reason == types.InitStepReasonVolumeInUse && !st.FinishedAt.Before(started) {
+					notes[key] = append(notes[key], fmt.Sprintf("init step %q didn't run on %s: %s", st.Name, in.Name, st.Message))
+				}
+			}
+		}
+	}
 }
 
 // annotatePlan attaches the notes to the plan's changes for those services.

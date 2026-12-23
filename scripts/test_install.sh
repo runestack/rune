@@ -37,7 +37,7 @@ silent=v0.0.1-dev.902 # a release whose runed exits without a word
 printf '#!/bin/sh\n[ "$1" = --version ] || { sleep 2; exit 1; }\n' > "$work/brokenbins/runed"
 release "$silent" "$work/brokenbins"
 chatty=v0.0.1-dev.903 # a release whose runed logs a lot before it says why it exits
-printf '#!/bin/sh\n[ "$1" = --version ] || { seq -f "line %%.0f" 600; sleep 2; echo "ERR the reason"; exit 1; }\n' > "$work/brokenbins/runed"
+printf '#!/bin/sh\n[ "$1" = --version ] || { sleep 2; seq -f "line %%.0f" 600; echo "ERR the reason"; exit 1; }\n' > "$work/brokenbins/runed"
 release "$chatty" "$work/brokenbins"
 rel=$work/rel/$version
 # Docker lowers this inside containers, which hides a runed without
@@ -45,7 +45,7 @@ rel=$work/rel/$version
 sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
 for s in install-server.sh install.sh install-cli.sh upgrade-server.sh; do
   sed -E -e "s#https://github.com/(runestack/rune|\\$\{REPO\})/releases/download/#file://$work/rel/#" \
-    -e "s#https://raw.githubusercontent.com/runestack/rune/dev/scripts/#file://$work/#" "$here/$s" > "$work/$s"
+    -e "s#https://raw.githubusercontent.com/runestack/rune/released/scripts/#file://$work/#" "$here/$s" > "$work/$s"
   grep -q "file://$work/" "$work/$s" || { echo "$s: download URL not found; the test would hit GitHub" >&2; exit 2; }
 done
 
@@ -58,7 +58,7 @@ check() { # check <name> <command...>
   [ -z "$shown" ] || return 0
   shown=1
   { cat "$out"; echo "--- runed's log"; journalctl -u runed --no-pager -o cat --since "@$began"
-    echo "--- who is listening"; ss -Hltnp; } 2>&1 | sed 's/^/       | /'
+    echo "--- who is listening"; "${ns[@]}" ss -Hltnp; } 2>&1 | sed 's/^/       | /'
 }
 not() { ! "$@"; }
 quiet() { "$@" > /dev/null 2>&1; }
@@ -74,14 +74,33 @@ wipe() {
   rm -rf /etc/rune /var/lib/rune /etc/systemd/system/runed.service* /usr/local/bin/rune /usr/local/bin/runed /usr/local/bin/.rune*.bak
   systemctl daemon-reload
 }
+# own_network gives runed and the scripts a network of their own, because the host
+# may use :80 or :443 itself: GitHub's runners sometimes do.
+ns=()
+own_network() {
+  ns=(nsenter --net=/run/netns/rune-test)
+  ip netns add rune-test
+  "${ns[@]}" ip link set lo up
+  "${ns[@]}" ip link add docker0 type dummy # runed serves DNS on Docker's address
+  "${ns[@]}" ip addr add 172.17.0.1/16 dev docker0
+  "${ns[@]}" ip link set docker0 up
+  "${ns[@]}" sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
+  mkdir -p /run/systemd/system/runed.service.d
+  printf '[Service]\nNetworkNamespacePath=/run/netns/rune-test\n' > /run/systemd/system/runed.service.d/net.conf
+}
+host_network() {
+  wipe
+  rm -r /run/systemd/system/runed.service.d; systemctl daemon-reload
+  ip netns del rune-test; ns=()
+}
 run() { # run <script> [args...]; sets rc
   local script=$work/$1; shift
   began=$(date +%s) shown=""
   if head -n 1 "$script" | grep -q '^#!/bin/sh'; then
     # As users run it: piped, into the shell Debian and Ubuntu call sh.
-    cat "$script" | dash -s -- --version "${use:-$version}" "$@" > "$out" 2>&1
+    cat "$script" | "${ns[@]}" dash -s -- --version "${use:-$version}" "$@" > "$out" 2>&1
   else
-    bash "$script" --version "${use:-$version}" "$@" > "$out" 2>&1
+    "${ns[@]}" bash "$script" --version "${use:-$version}" "$@" > "$out" 2>&1
   fi
   rc=$?
 }
@@ -99,7 +118,10 @@ change_owners() { # of the binaries and their backups
 }
 lints() { /usr/local/bin/rune lint "$1" > "$out" 2>&1; }
 stays_up() { # the same process for longer than RestartSec
-  local before; before=$(pid)
+  local before
+  for _ in 1 2 3 4 5; do # right after a start, systemd hasn't executed it yet
+    before=$(pid); [ "$before" = 0 ] || break; sleep 1
+  done
   sleep 7
   [ "$before" != 0 ] && [ "$(pid)" = "$before" ] && systemctl is-active --quiet runed
 }
@@ -158,11 +180,11 @@ check "does not claim success" not said "completed successfully"
 
 echo "--- install-server.sh says who has a port that runed needs"
 hold() { # hold <address> <port>; sets holder
-  python3 -c 'import signal, socket, sys; s = socket.create_server((sys.argv[1], int(sys.argv[2]))); signal.pause()' "$@" &
+  "${ns[@]}" python3 -c 'import signal, socket, sys; s = socket.create_server((sys.argv[1], int(sys.argv[2]))); signal.pause()' "$@" &
   holder=$!; sleep 1
 }
 release_port() { kill "$holder"; wait "$holder" 2>/dev/null; }
-wipe; hold "" 80; run install-server.sh --edge
+wipe; own_network; hold "" 80; run install-server.sh --edge
 check "exits non-zero" test "$rc" -ne 0
 check "names the process" said "port 80 is already in use by python3 (pid $holder)"
 check "installed nothing" not test -e /usr/local/bin/runed -o -e /etc/rune
@@ -173,6 +195,7 @@ check "names the process in the last line" eval 'tail -n 1 "$out" | grep -qF "Po
 use=$silent run install-server.sh
 check "exits non-zero, when a later build doesn't start" test "$rc" -ne 0
 check "doesn't blame a port that is free by now" not said "already in use"
+host_network
 wipe; hold 127.0.0.1 7861; run install-server.sh; release_port
 check "refuses a taken HTTP port" said "port 7861 is already in use by python3 (pid $holder)"
 hold "$(hostname -I | cut -d' ' -f1)" 7861; run install-server.sh; release_port
@@ -275,7 +298,7 @@ check "prints the error" said "Failed to read runefile"
 check "does not claim success" not said "completed successfully"
 
 echo "--- install.sh passes its flags on"
-wipe; run install.sh --edge --acme-email ops@example.com --grpc-port 7873
+wipe; own_network; run install.sh --edge --acme-email ops@example.com --grpc-port 7873
 check "exits zero" test "$rc" -eq 0
 check "role is edge" grep -q '^role = "edge"' "$runefile"
 check "email is written" grep -q '^email = "ops@example.com"' "$runefile"
@@ -288,6 +311,7 @@ check "it did cost runed its capabilities" not has_net_admin
 run install-server.sh --edge
 check "exits zero" test "$rc" -eq 0
 check "runed can create service VIPs" has_net_admin
+host_network
 
 echo "--- a corrupt download installs nothing"
 wipe; cp "$rel/checksums.txt" "$work/good"; sed -i 's/^[0-9a-f]\{8\}/00000000/' "$rel/checksums.txt"; mkdir "$work/tmp"; TMPDIR=$work/tmp run install-server.sh

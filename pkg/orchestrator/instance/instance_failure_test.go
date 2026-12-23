@@ -341,9 +341,8 @@ func TestRetryCreateInstance_RemoveFailureKeepsRecordedID(t *testing.T) {
 	assert.Equal(t, "container-2", storedOnly(ctx, t, testStore).ContainerID)
 }
 
-// An operator restart resets the attempt budget even when the old
-// container cannot be removed, so the record is not straight back to Stalled.
-func TestRestartInstance_RemoveFailureStillResetsAttempts(t *testing.T) {
+// Any other restart leaves the backoff of an instance without a container alone.
+func TestRestartInstance_OnlyAnOperatorResetsAttempts(t *testing.T) {
 	ctx, testStore, controller, _, r := setupStartFailing(t)
 	rec := storedOnly(ctx, t, testStore)
 	require.NoError(t, testStore.UpdateFunc(ctx, types.ResourceTypeInstance, "default", rec.ID, &rec, func() error {
@@ -352,13 +351,15 @@ func TestRestartInstance_RemoveFailureStillResetsAttempts(t *testing.T) {
 		rec.NextCreateAttemptAt = nil
 		return nil
 	}))
-	r.removeErr = assert.AnError
 
-	_ = controller.RestartInstance(ctx, &rec, RestartReasonManual)
+	require.NoError(t, controller.RestartInstance(ctx, &rec, RestartReasonHealthCheckFailure))
+	assert.Equal(t, types.InstanceStatusStalled, storedOnly(ctx, t, testStore).Status)
+	require.NoError(t, controller.RestartInstance(ctx, &rec, RestartReasonManual))
 	got := storedOnly(ctx, t, testStore)
-	assert.Equal(t, 1, got.CreateAttempts)
+	assert.Zero(t, got.CreateAttempts)
 	assert.Equal(t, types.InstanceStatusFailed, got.Status)
-	assert.Equal(t, "container-1", got.ContainerID)
+	assert.Equal(t, "container-1", got.ContainerID, "the retry has to remove it")
+	assert.Equal(t, 1, r.created)
 }
 
 // The running check must not leak a label-healed container's IP onto the

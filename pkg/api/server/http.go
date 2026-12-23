@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,12 +13,16 @@ import (
 
 	"connectrpc.com/vanguard"
 	"connectrpc.com/vanguard/vanguardgrpc"
+	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store/repos"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -32,11 +37,73 @@ var jsonCodecOnce sync.Once
 
 func registerJSONCodec() {
 	jsonCodecOnce.Do(func() {
-		encoding.RegisterCodec(vanguardgrpc.NewCodec(&vanguard.JSONCodec{
+		encoding.RegisterCodec(strictPolicyCodec{vanguardgrpc.NewCodec(&vanguard.JSONCodec{
 			MarshalOptions:   protojson.MarshalOptions{EmitUnpopulated: true},
 			UnmarshalOptions: protojson.UnmarshalOptions{DiscardUnknown: true},
-		}))
+		})})
 	})
+}
+
+// strictPolicyCodec decodes a PolicyCreate/PolicyUpdate request body strictly —
+// an unknown or duplicate field, or an explicit empty/null rule namespace, is
+// refused rather than dropped, because an empty rule namespace means every
+// namespace. Every other message decodes through the lenient codec, so a
+// dashboard sending a field this build doesn't know keeps working. The check
+// lives in the codec rather than an HTTP middleware, so it covers every JSON
+// framing the transcoder decodes with this codec (grpc-web+json, grpc+json,
+// gzipped, chunked, h2c).
+type strictPolicyCodec struct{ encoding.Codec }
+
+func (c strictPolicyCodec) Unmarshal(data []byte, v any) error {
+	switch v.(type) {
+	case *generated.PolicyCreateRequest, *generated.PolicyUpdateRequest:
+		if err := protojson.Unmarshal(data, v.(proto.Message)); err != nil {
+			return status.Error(codes.InvalidArgument, policyFieldError(err))
+		}
+		if err := refuseEmptyRuleNamespaceInRequest(data); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+		return nil
+	}
+	return c.Codec.Unmarshal(data, v)
+}
+
+// policyFieldError turns protojson's terse message into one that names the fields
+// a policy accepts when the cause is an unknown field.
+func policyFieldError(err error) string {
+	if strings.Contains(err.Error(), "unknown field") {
+		return fmt.Sprintf("%v (a policy accepts only name, description, and rules; each rule: resource, verbs, namespace)", err)
+	}
+	return err.Error()
+}
+
+// refuseEmptyRuleNamespaceInRequest rejects a rule that sets its namespace to ""
+// or null (as opposed to leaving it out). Both decode to the empty string, which
+// the authorizer reads as every namespace; "*" is the explicit way to say that.
+// Scanned on the raw bytes, where an explicit empty and an omitted one differ.
+func refuseEmptyRuleNamespaceInRequest(body []byte) error {
+	var d struct {
+		Policy struct {
+			// A map per rule, not a struct, so a present-but-null namespace is seen
+			// as present: JSON null would nil a *json.RawMessage field and read as
+			// absent (= the legitimate cluster-wide case).
+			Rules []map[string]json.RawMessage `json:"rules"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal(body, &d); err != nil {
+		return nil // a malformed body is reported by the typed parse
+	}
+	for i, r := range d.Policy.Rules {
+		ns, ok := r["namespace"]
+		if !ok {
+			continue
+		}
+		switch tok := strings.TrimSpace(string(ns)); tok {
+		case `""`, `null`:
+			return fmt.Errorf("policy rule %d sets namespace to %s; omit it or use \"*\" to mean all namespaces", i+1, tok)
+		}
+	}
+	return nil
 }
 
 // startHTTPServer brings up the dashboard HTTP serving layer on HTTPAddr

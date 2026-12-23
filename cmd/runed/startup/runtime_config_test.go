@@ -158,7 +158,9 @@ func resetRuntimeConfigState(t *testing.T) *Flags {
 	viper.Reset()
 	// Reset the flag set so flag.Visit returns no flags as "set" by
 	// default. Tests that need a flag-set state call flag.Set after
-	// this hook.
+	// this hook. The testing package needs its own set back.
+	old := flag.CommandLine
+	t.Cleanup(func() { flag.CommandLine = old })
 	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
 	return DefineFlags(flag.CommandLine)
 }

@@ -117,12 +117,14 @@ func registerDataplane(b *boot, cp *controlPlane, a *agent.Agent, n *node) error
 	if b.flags.DevMode {
 		dpMode = dataplane.ModeDev
 	}
-	// On an edge node the ingress owns :80/:443; the dataplane must
-	// not open VIP listeners there or it collides with the ingress
-	// wildcard bind and fails the whole ingress subsystem.
 	var reservedPorts []int
 	if types.IsEdgeNode(a.Identity().Labels) {
-		reservedPorts = ingressReservedPorts(b.flags.IngressHTTP, b.flags.IngressHTTPS, b.flags.DevMode)
+		reservedPorts = ingressWildcardPorts(b.flags.IngressHTTP, b.flags.IngressHTTPS, b.flags.DevMode)
+	}
+	network, _ := cp.vip.Status()
+	_, serviceRange, rerr := net.ParseCIDR(network.CIDR)
+	if rerr != nil {
+		return fmt.Errorf("dataplane: service range: %w", rerr)
 	}
 	dp, derr := dataplane.New(dataplane.Config{
 		OrderedLog:        cp.olog,
@@ -131,6 +133,7 @@ func registerDataplane(b *boot, cp *controlPlane, a *agent.Agent, n *node) error
 		Node:              dataplane.StaticNodeID(a.Identity().NodeID),
 		Mode:              dpMode,
 		ReservedHostPorts: reservedPorts,
+		ServiceRange:      serviceRange,
 		Logger:            b.logger,
 	})
 	if derr != nil {
@@ -298,6 +301,7 @@ func registerIngress(b *boot, cp *controlPlane, a *agent.Agent, n *node) error {
 		Router:            router,
 		Store:             cp.store,
 		Cache:             n.dataplane.Cache(),
+		NodeID:            a.Identity().NodeID,
 		ACME:              orch,
 		Secrets:           repos.NewSecretRepo(cp.store),
 		Certs:             acmeCertStoreWithReload{store: certStore, loader: loader},
@@ -314,6 +318,7 @@ func registerIngress(b *boot, cp *controlPlane, a *agent.Agent, n *node) error {
 		HTTPAddr:         httpAddr,
 		HTTPSAddr:        httpsAddr,
 		UpstreamResolver: ictl,
+		TakeConn:         n.dataplane.TakeConn,
 		Logger:           b.logger.WithComponent("ingress"),
 	})
 	if ierr != nil {
@@ -529,8 +534,7 @@ func dnsBridgeBindAddrs(logger log.Logger) []string {
 }
 
 // ingressReservedPorts returns the host ports the edge ingress binds
-// (HTTP + HTTPS). The dataplane must not open VIP listeners on them —
-// see dataplane.Config.ReservedHostPorts.
+// (HTTP + HTTPS).
 func ingressReservedPorts(httpAddr, httpsAddr string, dev bool) []int {
 	httpDefault, httpsDefault := 80, 443
 	if dev {
@@ -540,6 +544,20 @@ func ingressReservedPorts(httpAddr, httpsAddr string, dev bool) []int {
 		addrPortOr(httpAddr, httpDefault),
 		addrPortOr(httpsAddr, httpsDefault),
 	}
+}
+
+// ingressWildcardPorts returns those of the ingress's ports that it binds on
+// every address, where no VIP can be bound as well.
+func ingressWildcardPorts(httpAddr, httpsAddr string, dev bool) []int {
+	ports := ingressReservedPorts(httpAddr, httpsAddr, dev)
+	var out []int
+	for i, addr := range []string{httpAddr, httpsAddr} {
+		host, _, err := net.SplitHostPort(addr)
+		if ip := net.ParseIP(host); err != nil || host == "" || (ip != nil && ip.IsUnspecified()) {
+			out = append(out, ports[i])
+		}
+	}
+	return out
 }
 
 // addrPortOr extracts the port from a "host:port" bind address,
