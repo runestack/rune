@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -29,11 +30,14 @@ func stoppingIngress(t *testing.T, upstream http.Handler) (*Subsystem, *log.Test
 	router := NewRouter()
 	router.Apply([]Route{{Host: "a.test", Service: "api", Namespace: "prod", Port: 80}})
 	logger := log.NewTestLogger()
+	certs := acme.NewMemCertStore()
+	crt, key := generateSelfSignedCert(t, "a.test")
+	require.NoError(t, certs.Set(context.Background(), "a.test", crt, key))
 	sub, err := New(Config{
 		TakeConn:   takeNone,
 		Router:     router,
 		Challenges: NewMemChallengeStore(),
-		Certs:      NewCertLoader(acme.NewMemCertStore()),
+		Certs:      NewCertLoader(certs),
 		HTTPAddr:   "127.0.0.1:0",
 		HTTPSAddr:  "127.0.0.1:0",
 		UpstreamResolver: FuncResolver(func(string, string, int) (string, bool) {
@@ -119,6 +123,26 @@ func within[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
+// askTLS is ask over HTTPS, as HTTP/2.
+func askTLS(sub *Subsystem, path string) <-chan answer {
+	got := make(chan answer, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", "https://"+sub.HTTPSAddr()+path, nil)
+		req.Host = "a.test"
+		client := &http.Client{Transport: &http.Transport{
+			TLSClientConfig:   &tls.Config{ServerName: "a.test", InsecureSkipVerify: true}, //nolint:gosec // a test's own certificate
+			ForceAttemptHTTP2: true,
+		}}
+		resp, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		got <- answer{resp, err}
+	}()
+	return got
+}
+
 func stillRunning(t *testing.T, logger *log.TestLogger) []log.TestEntry {
 	t.Helper()
 	var found []log.TestEntry
@@ -131,14 +155,16 @@ func stillRunning(t *testing.T, logger *log.TestLogger) []log.TestEntry {
 }
 
 // A request that outlasts the whole budget doesn't hold up the stop: the
-// ingress waits for half, says once what it left running, and leaves the rest
-// of the time, and the request, to the dataplane.
+// ingress waits for half, says once what it left running, on HTTP and HTTPS,
+// and leaves the rest of the time to the dataplane. The ingress doesn't end
+// the request itself.
 func TestStop_LeavesTheDataplaneHalf(t *testing.T) {
-	asked, release := make(chan struct{}, 3), make(chan struct{})
+	asked, release := make(chan struct{}, 4), make(chan struct{})
 	sub, logger := stoppingIngress(t, held(asked, release))
 	// Asking to upgrade without being switched is an ordinary request.
 	got, cut, notSwitched := ask(sub, "/"), ask(sub, "/cut"), ask(sub, "/", "Upgrade", "h2c")
-	for range 3 {
+	secure := askTLS(sub, "/")
+	for range 4 {
 		within(t, asked)
 	}
 	rawRequest(t, sub, "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n", http.StatusSwitchingProtocols)
@@ -153,7 +179,7 @@ func TestStop_LeavesTheDataplaneHalf(t *testing.T) {
 
 	logged := stillRunning(t, logger)
 	require.Len(t, logged, 1)
-	assert.Contains(t, logged[0].Fields, log.Int("requests", 3), "upgrades aren't requests still running")
+	assert.Contains(t, logged[0].Fields, log.Int("requests", 4), "upgrades aren't requests still running")
 
 	<-ctx.Done()
 	select {
@@ -162,10 +188,13 @@ func TestStop_LeavesTheDataplaneHalf(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(release)
-	for _, ch := range []<-chan answer{got, notSwitched} {
+	for _, ch := range []<-chan answer{got, notSwitched, secure} {
 		a := within(t, ch)
 		require.NoError(t, a.err)
 		assert.Equal(t, http.StatusOK, a.resp.StatusCode)
+		if ch == secure {
+			assert.Equal(t, 2, a.resp.ProtoMajor, "not HTTP/2")
+		}
 	}
 	a := within(t, cut)
 	require.NoError(t, a.err)
@@ -266,8 +295,9 @@ func rawRequest(t *testing.T, sub *Subsystem, req string, want int) net.Conn {
 	return conn
 }
 
-// A client reading a large answer slowly gets all of it, even when it reads on
-// past the ingress's share of the stop.
+// A client reading a large answer slowly isn't cut by the ingress when it reads
+// on past the ingress's share of the stop. (Through the dataplane, it is cut
+// if the answer hasn't left the instance when the dataplane's time is up.)
 func TestStop_SlowReaderGetsTheWholeAnswer(t *testing.T) {
 	big := bytes.Repeat([]byte("0123456789abcdef"), 1<<19) // 8 MiB
 	sub, _ := stoppingIngress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
