@@ -300,3 +300,14 @@ func TestCast_OverrideNamespaceNeedsN(t *testing.T) {
 	cmd.SetArgs([]string{"nothing.yaml", "--override-namespace"})
 	require.ErrorContains(t, cmd.Execute(), "--override-namespace needs -n")
 }
+
+// The server can't see how the namespaces were chosen, so it's told.
+func TestToReleaseSpec_Namespaces(t *testing.T) {
+	r := &renderedRelease{}
+	spec := r.toReleaseSpec("app", types.ReleaseSource{}, &castOptions{})
+	require.True(t, spec.FileNamespaces)
+	require.False(t, spec.Move)
+	spec = r.toReleaseSpec("app", types.ReleaseSource{}, &castOptions{overrideNamespace: true, move: true})
+	require.False(t, spec.FileNamespaces)
+	require.True(t, spec.Move)
+}

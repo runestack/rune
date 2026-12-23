@@ -9,6 +9,7 @@ package release
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"time"
 
@@ -152,6 +153,28 @@ func (p *Plan) HasPrune() bool {
 		}
 	}
 	return false
+}
+
+// Moves lists what the plan replaces with a resource of the same name in another
+// namespace. With fileNamespaces, one that the release already has there isn't a
+// move: the file names both, or did. Otherwise the client may have put it there.
+func (p *Plan) Moves(fileNamespaces bool) []string {
+	from := map[string]string{}
+	for _, ch := range p.Changes {
+		if ch.Action == ActionPrune {
+			from[string(ch.Ref.ResourceType)+" "+ch.Ref.Name] = ch.Ref.Namespace
+		}
+	}
+	var moves []string
+	for _, ch := range p.Changes {
+		if ch.Action != ActionCreate && ch.Action != ActionAdopt && (ch.Action != ActionUpdate || fileNamespaces) {
+			continue
+		}
+		if old, ok := from[string(ch.Ref.ResourceType)+" "+ch.Ref.Name]; ok {
+			moves = append(moves, fmt.Sprintf("%s %s: %s → %s", ch.Ref.ResourceType, ch.Ref.Name, old, ch.Ref.Namespace))
+		}
+	}
+	return moves
 }
 
 // LiveState is the observed live state of a single resource.

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -149,33 +150,11 @@ func unresolvedNamespaces(cf *types.CastFile) []string {
 	return errs
 }
 
-// movedResources lists what plan replaces with a resource of the same name in
-// another namespace. The other one may exist already if overridden, as the file
-// didn't name it.
-func movedResources(plan *client.Plan, overridden bool) []string {
-	from := map[string]string{}
-	for _, ch := range plan.Changes {
-		if ch.Action == "prune" {
-			from[ch.ResourceType+" "+ch.Name] = ch.Namespace
-		}
-	}
-	var moves []string
-	for _, ch := range plan.Changes {
-		if ch.Action != "create" && ch.Action != "adopt" && (ch.Action != "update" || !overridden) {
-			continue
-		}
-		if old, ok := from[ch.ResourceType+" "+ch.Name]; ok {
-			moves = append(moves, fmt.Sprintf("%s %s: %s → %s", ch.ResourceType, ch.Name, old, ch.Namespace))
-		}
-	}
-	return moves
-}
-
 // refuseMove returns an error if plan moves a resource to another namespace.
 // That looks like a small edit to the file, but it deletes the old resource,
 // volumes included.
 func refuseMove(plan *client.Plan, overridden bool) error {
-	moves := movedResources(plan, overridden)
+	moves := plan.Expected().Moves(!overridden)
 	if len(moves) == 0 {
 		return nil
 	}
@@ -183,10 +162,9 @@ func refuseMove(plan *client.Plan, overridden bool) error {
 	if !overridden {
 		why, keep = keepAdvice(plan)
 	}
-	return fmt.Errorf("this would move resources to another namespace, nothing was applied:\n  - %s\n"+
-		"The old ones would be deleted, and their data isn't moved.%s\n"+
+	return fmt.Errorf("%w:\n  - %s\nThe old ones would be deleted, and their data isn't moved.%s\n"+
 		"To keep them where they are, %s. To move them, cast with --move",
-		strings.Join(moves, "\n  - "), why, keep)
+		release.ErrMoves, strings.Join(moves, "\n  - "), why, keep)
 }
 
 // keepAdvice says how to cast without moving anything, and why it may be needed.

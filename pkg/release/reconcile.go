@@ -33,6 +33,10 @@ var ErrPlanChanged = errors.New("the plan has changed since it was made")
 // chose to keep, if the caller hasn't agreed to that.
 var ErrEndsKeep = errors.New("this cast would use volumes that are kept on purpose, and end that")
 
+// ErrMoves is returned for a cast that would move resources to another namespace,
+// if the caller hasn't agreed to that.
+var ErrMoves = errors.New("this would move resources to another namespace, nothing was applied")
+
 // ErrReleaseConflict is returned when the stored release record is not at the
 // revision a write expected: another writer changed it since it was read.
 var ErrReleaseConflict = errors.New("release record changed concurrently")
@@ -67,6 +71,11 @@ type ReleaseSpec struct {
 	// EndKeep agrees to all of the plan's EndsKeep. Expected agrees to those that
 	// it has.
 	EndKeep bool
+	// Move agrees that resources move to another namespace.
+	Move bool
+	// FileNamespaces says that each resource is in the namespace its file names.
+	// Clients that ignore those don't set it.
+	FileNamespaces bool
 
 	// Detach requests create/update-only async completion (Decision C3). A
 	// detach spec whose plan prunes is rejected with ErrDetachWouldPrune.
@@ -166,8 +175,23 @@ func (s *ReleaseSpec) agreedTo(plan *Plan) error {
 	return nil
 }
 
+// refuseMoves returns an error if plan moves resources and s doesn't allow that.
+// The client checks this too, but an older one doesn't, and would move them itself.
+func (s *ReleaseSpec) refuseMoves(plan *Plan) error {
+	if s.Move {
+		return nil
+	}
+	moves := plan.Moves(s.FileNamespaces)
+	if len(moves) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w:\n  - %s\nThe old ones would be deleted, and their data isn't moved.\n"+
+		"If you didn't change the namespace, your rune is probably too old to read the one in the file: "+
+		"update it to the server's version and cast again.\nTo move them, cast with --move", ErrMoves, strings.Join(moves, "\n  - "))
+}
+
 // Prepare runs the 3-way plan, validates it (admit when non-nil, the expected
-// plan, conflicts, detach-prune), and writes the pending release intent. It does NOT mutate the cluster — that is
+// plan, conflicts, detach-prune, moves), and writes the pending release intent. It does NOT mutate the cluster — that is
 // the returned PreparedCast.Execute closure's job. On a validation error it
 // still returns a PreparedCast carrying the Plan (Release nil) so callers can
 // surface it.
@@ -205,6 +229,9 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	}
 	if spec.Detach && plan.HasPrune() {
 		return &PreparedCast{Plan: plan}, ErrDetachWouldPrune
+	}
+	if err := spec.refuseMoves(plan); err != nil {
+		return &PreparedCast{Plan: plan}, err
 	}
 
 	revision, expect := 1, 0

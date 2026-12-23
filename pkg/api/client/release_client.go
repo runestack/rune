@@ -354,6 +354,8 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		Detach:         spec.Detach,
 		Atomic:         spec.Atomic,
 		EndKeep:        spec.EndKeep,
+		Move:           spec.Move,
+		FileNamespaces: spec.FileNamespaces,
 	}
 	if len(spec.Values) > 0 {
 		if b, err := json.Marshal(spec.Values); err == nil {
