@@ -80,6 +80,21 @@ func TestNamespaceUpdateDelete_AllowLegacyAllName(t *testing.T) {
 	}
 }
 
+// The built-in namespaces system and default can be neither updated nor deleted.
+// This guard is easy to drop unnoticed, so pin it directly.
+func TestNamespace_BuiltinsCannotBeModifiedOrDeleted(t *testing.T) {
+	ctx := context.Background()
+	r := NewNamespaceRepo(store.NewTestStore())
+	for _, name := range []string{"system", "default"} {
+		if err := r.Update(ctx, &types.Namespace{Name: name}); err == nil {
+			t.Errorf("Update accepted built-in namespace %q", name)
+		}
+		if err := r.Delete(ctx, name); err == nil {
+			t.Errorf("Delete accepted built-in namespace %q", name)
+		}
+	}
+}
+
 // Reconciling or editing a policy that already carries a legacy "all" rule must
 // not fail: only a NEWLY introduced "all"-scoped rule is refused on update.
 func TestPolicyUpdate_ToleratesPreexistingAllRule(t *testing.T) {
