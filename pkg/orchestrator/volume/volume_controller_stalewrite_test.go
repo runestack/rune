@@ -105,6 +105,20 @@ func TestUpdateStatus_DoesNotResurrectADeletedVolume(t *testing.T) {
 	assert.Error(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got), "the row stays gone")
 }
 
+// Nor does the write land on a new volume with that name.
+func TestUpdateStatus_LeavesAVolumeMadeAgainAlone(t *testing.T) {
+	ctx, ts, c, held := staleWriteSetup(t)
+	again := loadVolume(t, ts, "default", "data")
+	again.CreatedAt = held.CreatedAt.Add(time.Millisecond)
+	require.NoError(t, ts.Delete(ctx, types.ResourceTypeVolume, "default", "data"))
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", again))
+
+	held.Handle = "/old"
+	err := c.updateStatus(ctx, held, types.VolumeStatusAvailable, "", "", withHandle)
+	require.True(t, store.IsNotFoundError(err), "%v", err)
+	require.Equal(t, again, loadVolume(t, ts, "default", "data"))
+}
+
 // restoreDriver restores from a snapshot to a fixed handle.
 type restoreDriver struct{ *retryTestDriver }
 

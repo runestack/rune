@@ -46,6 +46,24 @@ func VolumeUsers(vol Volume, instances []Instance, excludeID string) []Instance 
 	return users
 }
 
+// NeedsVolume reports whether s mounts v, also while it has no instance that
+// does: a service that is paused, failed or scaled to 0 comes back for its data.
+// One that is being deleted needs nothing.
+func (s *Service) NeedsVolume(v *Volume) bool {
+	if s.Metadata != nil && s.Metadata.DeletionTimestamp != nil {
+		return false
+	}
+	for _, m := range s.Volumes {
+		if m.Claim == nil {
+			continue
+		}
+		if ns, name := m.Claim.Volume(s.Namespace); NS(ns) == NS(v.Namespace) && name == v.Name {
+			return true
+		}
+	}
+	return NS(s.Namespace) == NS(v.Namespace) && s.TemplateAtAnyScale(v.Name) != nil
+}
+
 // InstanceMayRun reports whether an instance in this status may have a
 // container running, or be about to start one. Unknown statuses count as
 // running.

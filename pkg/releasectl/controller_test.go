@@ -156,6 +156,43 @@ func TestUninstall_SoftMarks(t *testing.T) {
 	}
 }
 
+// An uninstall also removes what an earlier cast didn't get to prune.
+func TestUninstall_RemovesPendingPrunes(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	web, old := secretRef("default", "web"), secretRef("default", "old")
+	payloads := Payloads{Secrets: map[string]*types.Secret{
+		web.Key(): {Name: "web", Namespace: "default", Type: "static"},
+		old.Key(): {Name: "old", Namespace: "default", Type: "static"},
+	}}
+	if _, _, err := c.Cast(ctx, release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: web}, {Ref: old}}}, payloads); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.releases.UpdateFunc(ctx, "default", "app", func(r *types.Release) error {
+		r.Owns, r.PendingPrune = []types.OwnerRef{web}, []types.OwnerRef{old}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Uninstall(ctx, "default", "app", UninstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"web", "old"} {
+		if _, err := c.secrets.Get(ctx, "default", name); err == nil {
+			t.Errorf("secret %s is still there", name)
+		}
+	}
+	rec, err := c.releases.GetByName(ctx, "default", "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Cleanup()) != 0 {
+		t.Errorf("the record still lists %v", rec.Cleanup())
+	}
+}
+
 // TestUninstall_Purge removes the record entirely.
 func TestUninstall_Purge(t *testing.T) {
 	c, _ := newTestController(t)

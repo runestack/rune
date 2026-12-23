@@ -39,8 +39,8 @@ func (c *Controller) dataLoss(ctx context.Context, ref types.OwnerRef) (string, 
 	var deleted, refilled []string
 	owner := ref.Namespace + "/" + ref.Name
 	for _, v := range vols {
-		if v.OwnerService != owner || v.Handle == "" {
-			continue // not its volume, or one that never held data
+		if !v.MadeBy(owner) || v.Kept != nil || v.Handle == "" {
+			continue // it doesn't go with the service, or never held data
 		}
 		class, err := c.classes.Get(ctx, v.StorageClassName)
 		if err != nil {
@@ -56,17 +56,17 @@ func (c *Controller) dataLoss(ctx context.Context, ref types.OwnerRef) (string, 
 	slices.Sort(deleted)
 	slices.Sort(refilled)
 	// The snapshot goes first: casting the service again, which the other
-	// reason suggests, would overwrite what those volumes still hold.
+	// reason suggests, would not bring back what those volumes still hold.
 	var why []string
 	if len(refilled) > 0 {
-		why = append(why, fmt.Sprintf("the data of %s is kept, but creating the service again fills it from a snapshot, over newer data. "+
-			"Before you cast it again, remove %s from its volume or storage class, or save the data",
+		why = append(why, fmt.Sprintf("the data of %s is kept, but the service doesn't get it back while a snapshot is to be restored. "+
+			"Before you cast it again, remove %s from its volume or storage class",
 			strings.Join(refilled, ", "), types.RestoreFromSnapshotParam))
 	}
 	if len(deleted) > 0 {
 		s := fmt.Sprintf("the data of %s is deleted with it (reclaimPolicy: delete)", strings.Join(deleted, ", "))
 		if len(refilled) == 0 {
-			s += ". Cast it again to start with empty volumes. To keep the data of a snapshot, first run " +
+			s += ". Cast it again to start without it. To keep the data of a snapshot, first run " +
 				"`rune snapshot restore <snapshot> -n " + ref.Namespace + " --as <volume> --storage-class <its class>` for each volume"
 		}
 		why = append(why, s)
