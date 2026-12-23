@@ -155,7 +155,16 @@ func New(cfg Config) (*Subsystem, error) {
 	upstreams := http.DefaultTransport.(*http.Transport).Clone()
 	upstreams.Proxy = nil // services are reached directly, whatever HTTP_PROXY says
 	if d, ok := cfg.UpstreamResolver.(UpstreamDialer); ok {
-		upstreams.DialContext = d.DialUpstream
+		upstreams.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// A dial is worth finishing only while its client waits.
+			if scope, ok := ctx.Value(dialScopeKey{}).(dialScope); ok {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, scope.by)
+				defer cancel()
+				defer context.AfterFunc(scope.req, cancel)()
+			}
+			return d.DialUpstream(ctx, network, addr)
+		}
 	}
 	return &Subsystem{
 		cfg:       cfg,
@@ -541,7 +550,15 @@ func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string)
 		Host:   upstreamTarget,
 	}
 	rp := httputil.NewSingleHostReverseProxy(upstream)
-	rp.Transport = s.upstreams
+	retry := retryOnce{next: s.upstreams}
+	if o, ok := s.cfg.UpstreamResolver.(UpstreamRetrier); ok {
+		retry.other = o.ResolveOther
+		retry.rescued = func(failed, other string) {
+			s.cfg.Logger.Debug("instance unreachable, request sent to another",
+				log.Str("host", r.Host), log.Str("failed", failed), log.Str("other", other))
+		}
+	}
+	rp.Transport = retry
 	rp.ErrorLog = nil
 	rp.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
 		logf := s.cfg.Logger.Warn

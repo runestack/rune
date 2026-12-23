@@ -117,3 +117,42 @@ func TestServer_DialsThroughTheResolver(t *testing.T) {
 		t.Fatalf("status %d, dialled %q", resp.StatusCode, asked)
 	}
 }
+
+// A dial for a request the client gave up on ends with it.
+func TestServer_DialEndsWithItsRequest(t *testing.T) {
+	ended := make(chan struct{})
+	router := NewRouter()
+	router.Apply([]Route{{Host: "a.test", Service: "api", Namespace: "prod", Port: 80}})
+	sub, err := New(Config{
+		TakeConn:   takeNone,
+		Router:     router,
+		Challenges: NewMemChallengeStore(),
+		Certs:      NewCertLoader(acme.NewMemCertStore()),
+		HTTPAddr:   "127.0.0.1:0",
+		UpstreamResolver: dialingResolver{target: "0a000007.80.svc-id.rune-ingress:3000",
+			dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				<-ctx.Done()
+				close(ended)
+				return nil, ctx.Err()
+			}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Stop(context.Background()) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+sub.httpLn.Addr().String()+"/", nil)
+	req.Host = "a.test"
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		_ = resp.Body.Close()
+	}
+	select {
+	case <-ended:
+	case <-time.After(time.Second): // well before the dial's own limit
+		t.Fatal("the dial went on after the client left")
+	}
+}

@@ -4,11 +4,13 @@ package blockfs
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -103,6 +105,53 @@ func TestLinux_EnsureFormatted(t *testing.T) {
 		out, _ := exec.Command("blkid", "-p", dev).CombinedOutput()
 		assert.NotContains(t, string(out), "TYPE=", "nothing may have been formatted")
 	})
+}
+
+// A disk whose partition is mounted, as the host's own is, is refused before
+// anything opens it.
+func TestLinux_CheckUnused(t *testing.T) {
+	requireLoop(t)
+	blank, _ := loopImage(t)
+	require.NoError(t, CheckUnused(blank), "a blank disk")
+
+	dev, part := partitionedLoop(t)
+	run(t, "mkfs.ext4", "-q", "-F", part)
+	mnt := t.TempDir()
+	run(t, "mount", part, mnt)
+	t.Cleanup(func() { _ = exec.Command("umount", mnt).Run() })
+	err := CheckUnused(dev)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "partitions mounted at "+mnt)
+	require.NoError(t, EnsureFormatted(context.Background(), "test", part, "ext4"), "a mounted filesystem is left alone")
+}
+
+// partitionedLoop attaches an image with one partition. Without udev, as in a
+// container, it makes the partition's node itself.
+func partitionedLoop(t *testing.T) (dev, part string) {
+	t.Helper()
+	img := filepath.Join(t.TempDir(), "parted.img")
+	f, err := os.Create(img)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(32<<20))
+	require.NoError(t, f.Close())
+	run(t, "sh", "-c", "echo ',,L' | sfdisk -q "+img)
+	dev = run(t, "losetup", "--find", "--show", "--partscan", img)
+	t.Cleanup(func() { _ = exec.Command("losetup", "-d", dev).Run() })
+	part = dev + "p1"
+	for i := 0; i < 20; i++ {
+		if _, err := os.Stat(part); err == nil {
+			return dev, part
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	b, err := os.ReadFile(filepath.Join("/sys/class/block", filepath.Base(part), "dev"))
+	require.NoError(t, err, "the kernel didn't scan the partition")
+	var major, minor uint32
+	_, err = fmt.Sscanf(strings.TrimSpace(string(b)), "%d:%d", &major, &minor)
+	require.NoError(t, err)
+	require.NoError(t, unix.Mknod(part, unix.S_IFBLK|0o660, int(unix.Mkdev(major, minor))))
+	t.Cleanup(func() { _ = os.Remove(part) })
+	return dev, part
 }
 
 func loopImage(t *testing.T) (dev, img string) {

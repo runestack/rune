@@ -101,6 +101,19 @@ type Driver interface {
 	Expand(ctx context.Context, opctx OpContext, handle VolumeHandle, newSize string) error
 }
 
+// SnapshotCleaner is implemented by a driver whose failed or interrupted
+// snapshots can leave something behind that no handle leads to.
+type SnapshotCleaner interface {
+	// DeleteFailedSnapshot removes unfinished work on snap, which has no handle.
+	// It leaves a finished snapshot of that name, which is another one, and
+	// returns where that is. MUST be idempotent.
+	DeleteFailedSnapshot(ctx context.Context, snap *types.Snapshot) (other string, err error)
+
+	// CleanUpSnapshots removes unfinished work from before runed started, and
+	// only that. It is called before the first snapshot is taken or deleted.
+	CleanUpSnapshots(ctx context.Context) error
+}
+
 // OpContext is the per-call context every Driver method receives as the
 // second positional argument (after ctx). The controller / agent builds
 // it before each call so drivers can consult per-class / per-volume
