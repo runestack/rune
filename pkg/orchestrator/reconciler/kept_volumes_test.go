@@ -190,18 +190,18 @@ func TestCleanupServiceVolumesKeepsWhatAnotherServiceNeeds(t *testing.T) {
 	now := time.Now()
 	for name, tc := range map[string]struct {
 		user *types.Service
-		kept bool
+		who  string // needs the volume, or empty if it goes
 	}{
-		"scaled to 0": {&types.Service{Status: types.ServiceStatusRunning}, true},
-		"failed":      {&types.Service{Status: types.ServiceStatusFailed, Scale: 1}, true},
-		"deleted":     {&types.Service{Metadata: &types.ServiceMetadata{DeletionTimestamp: &now}}, false},
+		"scaled to 0": {&types.Service{Namespace: "default", Status: types.ServiceStatusRunning}, "service default/report"},
+		"failed":      {&types.Service{Namespace: "other", Status: types.ServiceStatusFailed, Scale: 1}, "a service in another namespace"},
+		"deleted":     {&types.Service{Namespace: "other", Metadata: &types.ServiceMetadata{DeletionTimestamp: &now}}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ts := store.NewTestStore()
 			db := &types.Service{Name: "db", Namespace: "default",
 				Metadata: &types.ServiceMetadata{DeletionTimestamp: &now, Finalizers: []types.FinalizerType{types.FinalizerTypeVolumeCleanup}},
 				Volumes:  []types.VolumeMount{{Name: "data", ClaimTemplate: &types.VolumeClaimTemplate{}}}}
-			tc.user.Name, tc.user.Namespace = "report", "other"
+			tc.user.Name = "report"
 			tc.user.Volumes = []types.VolumeMount{{Name: "d", Claim: &types.VolumeClaim{Name: "default/data-db-0"}}}
 			for _, svc := range []*types.Service{db, tc.user} {
 				require.NoError(t, ts.Create(ctx, types.ResourceTypeService, svc.Namespace, svc.Name, svc))
@@ -216,7 +216,7 @@ func TestCleanupServiceVolumesKeepsWhatAnotherServiceNeeds(t *testing.T) {
 			var got types.Volume
 			require.ErrorIs(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data-db-1", &got), store.ErrNotFound)
 			err := ts.Get(ctx, types.ResourceTypeVolume, "default", "data-db-0", &got)
-			if !tc.kept {
+			if tc.who == "" {
 				require.ErrorIs(t, err, store.ErrNotFound)
 				require.Empty(t, seen.messages)
 				return
@@ -226,7 +226,7 @@ func TestCleanupServiceVolumesKeepsWhatAnotherServiceNeeds(t *testing.T) {
 			require.Contains(t, got.Kept.Why(), "as another service needed it")
 			require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
 			require.Len(t, seen.messages, 1)
-			require.Contains(t, seen.messages[0], "Volume data-db-0: kept, though service default/db, which made it, was deleted: service other/report needs it")
+			require.Contains(t, seen.messages[0], "Volume data-db-0: kept, though service default/db, which made it, was deleted: "+tc.who+" needs it")
 		})
 	}
 }

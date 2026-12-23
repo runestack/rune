@@ -359,7 +359,7 @@ func (r *Reconciler) keepIfNeeded(ctx context.Context, v *types.Volume, keep boo
 		return nil
 	}
 	user, err := r.serviceNeeding(ctx, v)
-	if err != nil || user == "" {
+	if err != nil || user == nil {
 		return err
 	}
 	if err := r.keepVolume(ctx, v, true); err != nil {
@@ -369,29 +369,34 @@ func (r *Reconciler) keepIfNeeded(ctx context.Context, v *types.Volume, keep boo
 	return nil
 }
 
-// serviceNeeding names a service that needs v, or returns "".
-func (r *Reconciler) serviceNeeding(ctx context.Context, v *types.Volume) (string, error) {
+// serviceNeeding returns a service that needs v, or nil.
+func (r *Reconciler) serviceNeeding(ctx context.Context, v *types.Volume) (*types.Service, error) {
 	var services []types.Service
 	if err := r.store.ListAll(ctx, types.ResourceTypeService, &services); err != nil {
-		return "", fmt.Errorf("list services to check who needs volume %s: %w", v.Name, err)
+		return nil, fmt.Errorf("list services to check who needs volume %s: %w", v.Name, err)
 	}
 	for i := range services {
 		if services[i].NeedsVolume(v) {
-			return services[i].Namespace + "/" + services[i].Name, nil
+			return &services[i], nil
 		}
 	}
-	return "", nil
+	return nil, nil
 }
 
-func (r *Reconciler) emitVolumeKept(ctx context.Context, v *types.Volume, user string) {
+func (r *Reconciler) emitVolumeKept(ctx context.Context, v *types.Volume, user *types.Service) {
+	name := user.Namespace + "/" + user.Name
 	r.logger.Info("Keeping a volume that another service needs",
-		log.Str("volume", v.Namespace+"/"+v.Name), log.Str("needed_by", user))
+		log.Str("volume", v.Namespace+"/"+v.Name), log.Str("needed_by", name))
 	if r.events == nil {
 		return
 	}
+	who := "service " + name
+	if types.NS(user.Namespace) != types.NS(v.Namespace) {
+		who = "a service in another namespace" // who reads this event may not see that service
+	}
 	if err := r.events.Emit(ctx, types.Event{
 		Namespace: v.Namespace, Kind: "Volume", Name: v.Name, UID: v.ID, Level: types.EventLevelWarn, Reason: "VolumeKept",
-		Message: fmt.Sprintf("kept, though service %s, which made it, was deleted: service %s needs it. If nothing does any more, delete it with 'rune volume delete'", v.OwnerService, user),
+		Message: fmt.Sprintf("kept, though service %s, which made it, was deleted: %s needs it. If nothing does any more, delete it with 'rune volume delete'", v.OwnerService, who),
 	}); err != nil {
 		r.logger.Warn("Failed to emit volume event", log.Str("volume", v.Name), log.Err(err))
 	}
