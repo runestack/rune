@@ -74,7 +74,7 @@ func TestReleaseService_RollbackKnowsLocalVolumesArePreserved(t *testing.T) {
 		rs := newReleaseService(orch, st, service.NewVolumeService(st, logger), nil, preserve, logger)
 
 		db, err := json.Marshal(&types.Service{Name: "db", Namespace: "default", Image: "pg:1", Scale: 1, Volumes: []types.VolumeMount{{
-			Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{StorageClassName: "local", Size: "1Gi", AccessMode: types.AccessModeRWO}}}})
+			Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{StorageClassName: "local", Size: "1Gi", AccessMode: types.AccessModeRWO, ReclaimPolicy: types.ReclaimPolicyDelete}}}})
 		require.NoError(t, err)
 		spec := &generated.ReleaseSpec{Name: "app", Namespace: "default", Atomic: true,
 			Resources: []*generated.OwnerRef{

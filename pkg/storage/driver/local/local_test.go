@@ -332,3 +332,43 @@ func sprintfInt(n int) string {
 	}
 	return string(digits)
 }
+
+// Data from before is reported, but not what an earlier attempt for the same
+// volume left: an empty directory.
+func TestLocalReportsExistingData(t *testing.T) {
+	d, root := newManagedDriver(t)
+	opctx := driver.OpContext{Volume: &types.Volume{Name: "data", Namespace: "default", AccessMode: types.AccessModeRWO}}
+	provision := func() bool {
+		t.Helper()
+		found := false
+		if _, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{FoundExisting: func() { found = true }}); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	for range 2 {
+		if provision() {
+			t.Fatal("an empty directory was reported")
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "default", "data", "db"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !provision() {
+		t.Fatal("existing data wasn't reported")
+	}
+	if _, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{}); err != nil {
+		t.Fatal("nobody asks:", err)
+	}
+	if os.Geteuid() == 0 {
+		return
+	}
+	dir := filepath.Join(root, "default", "data")
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o750) }()
+	if !provision() {
+		t.Fatal("what can't be read may be data")
+	}
+}

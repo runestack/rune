@@ -33,7 +33,12 @@ type ReleaseService struct {
 	ctl    *releasectl.Controller
 	repo   *repos.ReleaseRepo
 	logger log.Logger
+
+	noIngress bool
 }
+
+// SetNoIngress says that no node has the edge role.
+func (s *ReleaseService) SetNoIngress(v bool) { s.noIngress = v }
 
 // NewReleaseService builds the service from a constructed controller and store.
 func NewReleaseService(ctl *releasectl.Controller, coreStore store.Store, logger log.Logger) *ReleaseService {
@@ -69,7 +74,7 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 		if errors.Is(err, types.ErrReservedLabel) || errors.Is(err, releasectl.ErrInvalidPayload) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		if errors.Is(err, releasectl.ErrReleaseBusy) {
+		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, release.ErrEndsKeep) {
 			// Unprefixed: CI logs show it as the whole failure.
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
@@ -103,7 +108,7 @@ func (s *ReleaseService) Plan(ctx context.Context, req *generated.PlanRequest) (
 		}
 		return nil, status.Errorf(codes.Internal, "plan: %v", err)
 	}
-	return &generated.PlanResponse{Plan: toProtoPlan(plan), Status: &generated.Status{Code: int32(codes.OK)}}, nil
+	return &generated.PlanResponse{Plan: toProtoPlan(plan), Status: &generated.Status{Code: int32(codes.OK)}, NoIngress: s.noIngress}, nil
 }
 
 // ListReleases returns releases, optionally across all namespaces.
@@ -137,7 +142,19 @@ func (s *ReleaseService) GetRelease(ctx context.Context, req *generated.GetRelea
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "get release: %v", err)
 	}
-	return &generated.ReleaseResponse{Release: toProtoRelease(rel), Status: &generated.Status{Code: int32(codes.OK)}}, nil
+	resp := &generated.ReleaseResponse{
+		Release: toProtoRelease(rel), Status: &generated.Status{Code: int32(codes.OK)}, CanKeepVolumes: true,
+	}
+	if req.GetStrays() {
+		strays, err := s.ctl.Strays(ctx, rel)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "look for strays: %v", err)
+		}
+		for _, ref := range strays {
+			resp.Strays = append(resp.Strays, toProtoOwnerRef(ref))
+		}
+	}
+	return resp, nil
 }
 
 // History returns the revision log of a release, newest first.
@@ -220,19 +237,27 @@ func (s *ReleaseService) releaseAtRevision(ctx context.Context, namespace, name 
 }
 
 // DeleteRelease uninstalls a release (soft by default, --purge to forget — D4).
-func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.DeleteReleaseRequest) (*generated.Status, error) {
+func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.DeleteReleaseRequest) (*generated.DeleteReleaseResponse, error) {
 	if req == nil || req.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
+	out := &generated.DeleteReleaseResponse{Code: int32(codes.OK)}
 	err := s.ctl.Uninstall(ctx, req.Namespace, req.Name, releasectl.UninstallOptions{
 		KeepVolumes: req.GetKeepVolumes(),
 		Purge:       req.GetPurge(),
+		OnKept: func(vols []*types.Volume) {
+			for _, v := range vols {
+				out.KeptVolumes = append(out.KeptVolumes, &generated.KeptVolume{
+					Namespace: v.Namespace, Name: v.Name, Size: v.Size, Since: v.Kept.Since.Format(time.RFC3339),
+				})
+			}
+		},
 	})
 	if err != nil {
 		if authz.IsDenied(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
-		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, types.ErrVolumesNotKept) {
+		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, types.ErrVolumesNotKept) || errors.Is(err, types.ErrVolumesNeeded) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
 		if errors.Is(err, release.ErrReleaseConflict) {
@@ -240,7 +265,7 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		}
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}
-	return &generated.Status{Code: int32(codes.OK)}, nil
+	return out, nil
 }
 
 // Rollback rolls a release forward to a prior revision.
@@ -269,6 +294,7 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 		Detach:         p.GetDetach(),
 		Atomic:         p.GetAtomic(),
 		Expected:       protoToExpectedPlan(p.GetExpectedPlan()),
+		EndKeep:        p.GetEndKeep(),
 	}
 	mf, err := protoToManifest(p.GetManifest())
 	if err != nil {
@@ -282,6 +308,18 @@ func protoToSpec(p *generated.ReleaseSpec) (release.ReleaseSpec, error) {
 	}
 	for _, ref := range p.GetResources() {
 		spec.Resources = append(spec.Resources, release.DesiredResource{Ref: protoToOwnerRef(ref)})
+	}
+	for _, m := range p.GetMounts() {
+		if spec.Mounts == nil {
+			spec.Mounts, spec.Options.Uses = map[string]release.Mounted{}, map[string]release.Uses{}
+		}
+		key := protoToOwnerRef(m.GetService()).Key()
+		mounted := release.Mounted{Claimed: protoToOwnerRefs(m.GetVolumes()), Made: protoToOwnerRefs(m.GetMade())}
+		uses := release.Uses{Volumes: mounted.Claimed, Templates: map[string]types.ReclaimPolicy{}}
+		for mount, policy := range m.GetTemplates() {
+			uses.Templates[mount] = types.ReclaimPolicy(policy)
+		}
+		spec.Mounts[key], spec.Options.Uses[key] = mounted, uses
 	}
 	return spec, nil
 }
@@ -298,6 +336,8 @@ func protoToExpectedPlan(p *generated.Plan) *release.Plan {
 			Ref:    protoToOwnerRef(ch.GetRef()),
 			Action: protoToAction(ch.GetAction()),
 			Owner:  ch.GetOwner(),
+
+			EndsKeep: protoToOwnerRefs(ch.GetEndsKeep()),
 		})
 	}
 	return out
@@ -417,6 +457,14 @@ func protoToOwnerRef(p *generated.OwnerRef) types.OwnerRef {
 	}
 }
 
+func protoToOwnerRefs(refs []*generated.OwnerRef) []types.OwnerRef {
+	var out []types.OwnerRef
+	for _, p := range refs {
+		out = append(out, protoToOwnerRef(p))
+	}
+	return out
+}
+
 func toProtoRelease(r *types.Release) *generated.Release {
 	if r == nil {
 		return nil
@@ -437,6 +485,9 @@ func toProtoRelease(r *types.Release) *generated.Release {
 	out.HasValues = len(r.Values) > 0
 	for _, ref := range r.Owns {
 		out.Owns = append(out.Owns, toProtoOwnerRef(ref))
+	}
+	for _, ref := range r.PendingPrune {
+		out.PendingPrune = append(out.PendingPrune, toProtoOwnerRef(ref))
 	}
 	for _, ref := range r.References {
 		out.References = append(out.References, toProtoOwnerRef(ref))
@@ -494,6 +545,9 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 			Action: toProtoAction(ch.Action),
 			Notes:  ch.Notes,
 			Owner:  ch.Owner,
+		}
+		for _, v := range ch.EndsKeep {
+			pc.EndsKeep = append(pc.EndsKeep, toProtoOwnerRef(v))
 		}
 		if ch.Conflict != nil {
 			pc.ConflictReason = ch.Conflict.Reason

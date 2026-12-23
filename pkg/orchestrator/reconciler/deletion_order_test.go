@@ -19,11 +19,11 @@ type onVolumeDelete struct {
 	before func()
 }
 
-func (s *onVolumeDelete) Delete(ctx context.Context, rt types.ResourceType, ns, name string) error {
+func (s *onVolumeDelete) DeleteFunc(ctx context.Context, rt types.ResourceType, ns, name string, target any, check func() error, opts ...store.UpdateOption) error {
 	if rt == types.ResourceTypeVolume {
 		s.before()
 	}
-	return s.Store.Delete(ctx, rt, ns, name)
+	return s.Store.DeleteFunc(ctx, rt, ns, name, target, check, opts...)
 }
 
 func volumeTeardown(t *testing.T) (*store.TestStore, *Reconciler, func() *types.Service) {
@@ -85,4 +85,41 @@ func TestReconcileDeletion_ALiftedTeardownDeletesNoVolumes(t *testing.T) {
 	r.store = &onVolumeDelete{Store: st, before: func() { t.Error("deleted a volume of a restored service") }}
 	require.NoError(t, r.reconcileDeletion(ctx, read))
 	assert.Nil(t, stored().Metadata.DeletionTimestamp)
+}
+
+// Volumes that stay are no reason to refuse a rollback.
+func TestReconcileDeletion_KeptVolumesAreNotRecordedAsGoing(t *testing.T) {
+	for name, change := range map[string]func(*types.Volume){
+		"kept":     func(v *types.Volume) { v.Keep(time.Now()) },
+		"declared": func(v *types.Volume) { v.OwnedBy = &types.OwnedBy{Release: "app", Namespace: "default"} },
+	} {
+		ctx := context.Background()
+		st, r, stored := volumeTeardown(t)
+		for _, name := range []string{"data-db-0", "data-db-1"} {
+			var v types.Volume
+			require.NoError(t, st.UpdateFunc(ctx, types.ResourceTypeVolume, "default", name, &v, func() error { change(&v); return nil }))
+		}
+		recorded := false
+		r.store = &onServiceWrite{Store: st, after: func() { recorded = recorded || stored().Metadata.DeletingVolumes }}
+		require.NoError(t, r.reconcileDeletion(ctx, stored()), name)
+		require.NoError(t, r.reconcileDeletion(ctx, stored()), name)
+		assert.False(t, recorded, name)
+		var vols []types.Volume
+		require.NoError(t, st.List(ctx, types.ResourceTypeVolume, "default", &vols))
+		assert.Len(t, vols, 2, name)
+	}
+}
+
+// onServiceWrite calls back after a service was updated.
+type onServiceWrite struct {
+	store.Store
+	after func()
+}
+
+func (s *onServiceWrite) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target any, mutate func() error, opts ...store.UpdateOption) error {
+	err := s.Store.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+	if rt == types.ResourceTypeService {
+		s.after()
+	}
+	return err
 }

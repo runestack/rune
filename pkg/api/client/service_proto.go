@@ -238,7 +238,7 @@ func ServiceToProto(service *types.Service) *generated.Service {
 	}
 
 	// Convert status
-	switch service.Status {
+	switch service.Status.Shown() {
 	case types.ServiceStatusPending:
 		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_PENDING
 	case types.ServiceStatusRunning:
@@ -247,6 +247,10 @@ func ServiceToProto(service *types.Service) *generated.Service {
 		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_UPDATING
 	case types.ServiceStatusFailed:
 		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_FAILED
+	case types.ServiceStatusStopping:
+		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_STOPPING
+	case types.ServiceStatusDeleting:
+		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_DELETING
 	default:
 		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_UNSPECIFIED
 	}
@@ -673,6 +677,10 @@ func ProtoToService(proto *generated.Service) (*types.Service, error) {
 		service.Status = types.ServiceStatusDeploying
 	case generated.ServiceStatus_SERVICE_STATUS_FAILED:
 		service.Status = types.ServiceStatusFailed
+	case generated.ServiceStatus_SERVICE_STATUS_STOPPING:
+		service.Status = types.ServiceStatusStopping
+	case generated.ServiceStatus_SERVICE_STATUS_DELETING:
+		service.Status = types.ServiceStatusDeleting
 	default:
 		service.Status = types.ServiceStatusPending
 	}
@@ -769,6 +777,7 @@ func ProtoToService(proto *generated.Service) (*types.Service, error) {
 		service.NetworkPolicy = networkPolicyFromProto(proto.NetworkPolicy)
 	}
 
+	service.ExposeUnserved = proto.ExposeUnserved
 	if len(proto.Instances) > 0 {
 		service.Instances = make([]types.Instance, 0, len(proto.Instances))
 		for _, pi := range proto.Instances {

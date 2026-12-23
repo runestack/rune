@@ -99,6 +99,7 @@ func (d *doVolumeDriver) Provision(ctx context.Context, opctx driver.OpContext, 
 			if lookupErr != nil {
 				return "", fmt.Errorf("dovolume: createVolume conflict for %q; lookup of existing volume failed: %w", doName, lookupErr)
 			}
+			req.Found()
 			return driver.VolumeHandle(existing.ID), nil
 		}
 		return "", fmt.Errorf("dovolume: createVolume: %w", err)

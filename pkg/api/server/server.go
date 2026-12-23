@@ -296,6 +296,9 @@ func (s *APIServer) Prepare() error {
 	if s.options.NetworkStatusProvider != nil {
 		s.adminService.SetNetworkStatusProvider(s.options.NetworkStatusProvider)
 	}
+	s.serviceService.SetNoIngress(s.options.NoIngress)
+	s.releaseService.SetNoIngress(s.options.NoIngress)
+	s.describeService.SetNoIngress(s.options.NoIngress)
 	if s.options.VIPAllocator != nil {
 		s.serviceService.SetVIPAllocator(s.options.VIPAllocator)
 	}
