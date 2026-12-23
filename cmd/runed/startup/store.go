@@ -1,6 +1,7 @@
 package startup
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,44 +48,26 @@ func mustOpenStore(b *boot) *controlPlane {
 	}
 	closers.push("state-store", func() { stateStore.Close() })
 
-	// Decide once whether the configured master key may be used, before any
-	// subsystem reads a secret. A missing or wrong key does not stop the daemon;
-	// it only blocks secret reads and writes until the key is restored.
-	keyBytes, keyUsable, keyReason := decideSecretKey(b.ctx, stateStore, appCfg, logger)
-	keyGate.Set(keyUsable, keyReason)
-	if keyUsable && len(keyBytes) == 32 {
-		// Hand the key validated (or generated) at startup to every SecretRepo
-		// built from this store, so none re-reads the key file on first use —
-		// which could mint a new key if the file was removed or swapped while
-		// runed ran, stranding the secrets written under it. Set before the
-		// registry bootstrap below creates the first repo.
-		stateStore.SetKEKBytes(keyBytes)
-	}
-	if !keyUsable {
-		logger.Error("Secret master key unavailable — secret reads and writes are blocked until runed is restarted with the key restored", log.Str("reason", keyReason))
-	}
-
 	// Dev-mode storage overlay: when --dev-mode is on, force the
 	// local/local-host drivers into a laptop-friendly layout —
 	// allowCreateMissing=true and a default ~/.rune/volumes root
 	// that's mkdir'able under the developer's home (the production
 	// /var/lib/rune/volumes default usually requires root). Operator
-	// config wins; we never overwrite explicit values.
+	// config wins; we never overwrite explicit values. Independent of the key
+	// decision, so it runs either way.
 	if b.flags.DevMode && appCfg != nil {
 		applyDevModeStorageOverlay(&appCfg.Storage, logger)
 	}
 
-	// Bootstrap and resolve registry secrets into viper before runner init.
-	// Registry credentials are secrets, so when the master key is unavailable
-	// they cannot be read or written — log it and start without them rather
-	// than take the whole node down; a pull may fail, but the node still runs.
-	if keyUsable {
-		if err := bootstrapAndResolveRegistryAuth(appCfg, stateStore, logger); err != nil {
-			logger.Error("Failed to bootstrap/resolve registry auth", log.Err(err))
-			os.Exit(1)
-		}
-	} else {
-		logger.Warn("Starting without registry credentials because the secret master key is unavailable", log.Str("reason", keyReason))
+	// Decide the master key, publish the verdict to the gate, hand a usable key
+	// to the store, and bootstrap registry auth only when the key is usable. This
+	// is the one block that makes the key gate real, so it lives in a tested
+	// function; a registry-bootstrap failure is fatal, a missing/wrong key is not.
+	if err := secretKeyStartup(b.ctx, stateStore, appCfg, keyGate, logger, func() error {
+		return bootstrapAndResolveRegistryAuth(appCfg, stateStore, logger)
+	}); err != nil {
+		logger.Error("Failed to bootstrap/resolve registry auth", log.Err(err))
+		os.Exit(1)
 	}
 
 	return &controlPlane{store: stateStore, cfg: appCfg}
@@ -102,6 +85,33 @@ func loadRunefile(logger log.Logger, path string) (*config.Config, error) {
 			log.Str("path", path), log.Str("keys", strings.Join(unknown, ", ")))
 	}
 	return appCfg, nil
+}
+
+// secretKeyStartup is the block that makes the key gate real: it decides whether
+// the configured master key may be used, publishes the verdict to keyGate
+// (shared by pointer with every SecretRepo built from the store), hands a usable
+// key to the store so no repo re-reads the key file on first use, and bootstraps
+// registry auth only when the key is usable. bootstrapRegistries is injected so
+// this is testable without a real registry. It returns an error only for a
+// registry-bootstrap failure (fatal to the caller); a missing or wrong key is
+// not an error — it blocks secret reads/writes and leaves the rest serving.
+func secretKeyStartup(ctx context.Context, st store.Store, appCfg *config.Config, keyGate *store.SecretKeyGate, logger log.Logger, bootstrapRegistries func() error) error {
+	keyBytes, keyUsable, keyReason := decideSecretKey(ctx, st, appCfg, logger)
+	keyGate.Set(keyUsable, keyReason)
+	if keyUsable && len(keyBytes) == 32 {
+		// Set before the first SecretRepo is built (registry bootstrap below), so
+		// none re-reads the key file — which could mint a new key if the file was
+		// swapped while runed ran, stranding the secrets written under it.
+		st.SetKEKBytes(keyBytes)
+	}
+	if !keyUsable {
+		logger.Error("Secret master key unavailable — secret reads and writes are blocked until runed is restarted with the key restored", log.Str("reason", keyReason))
+		logger.Warn("Starting without registry credentials because the secret master key is unavailable", log.Str("reason", keyReason))
+		return nil
+	}
+	// Registry credentials are secrets, so resolve them only with a usable key,
+	// and only after it is set on the store.
+	return bootstrapRegistries()
 }
 
 func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string, keyGate *store.SecretKeyGate) (store.Store, string, error) {

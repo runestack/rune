@@ -107,14 +107,26 @@ func decideSecretKey(ctx context.Context, st store.Store, cfg *config.Config, lo
 // must decrypt at least one, or it is the wrong key and writing under it would
 // strand the real secrets. A warning lists any individual records the key can't
 // open while others can; those stay unavailable until their own key is restored.
+// Damaged records (ones that don't deserialize at all) are counted apart: when
+// every record is damaged the key is not at fault, so the operator is pointed at
+// the store rather than told to restore a different key.
 func probeKeyAgainstStoredSecrets(ctx context.Context, st store.Store, key []byte, where string, total int, logger log.Logger) ([]byte, bool, string) {
 	probe := repos.NewSecretRepo(st, repos.WithKEKBytes(key))
-	readable, unreadable, _, err := probe.ProbeDecryptable(ctx)
+	readable, unreadable, damaged, _, err := probe.ProbeDecryptable(ctx)
 	if err != nil {
 		logger.Error("Could not check stored secrets against the master key", log.Err(err))
 		return nil, false, "could not check stored secrets against the master key; restart runed once the store is readable"
 	}
+	if len(damaged) > 0 {
+		logger.Error("Some stored secret records are damaged and cannot be read", log.Str("keyAt", where), log.Any("records", damaged))
+	}
 	if readable == 0 {
+		// Nothing opened. If every record that failed is damaged (none is merely
+		// the wrong key), it is a store problem, not a key mismatch — don't send
+		// the operator to restore a different key.
+		if len(unreadable) == 0 && len(damaged) > 0 {
+			return nil, false, "stored secret records are damaged and can't be read; this is not a key problem. runed's log names them — restore the store from backup or remove the damaged records, then restart runed"
+		}
 		logger.Error("The secret master key cannot decrypt any stored secret", log.Str("keyAt", where), log.Int("secrets", total))
 		return nil, false, "the secret master key doesn't fit the stored secrets; reads and writes are blocked. Restore the correct key and restart runed"
 	}

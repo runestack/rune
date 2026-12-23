@@ -92,6 +92,15 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	if err := c.admission.AdmitReleaseChanges(ctx, prunes); err != nil {
 		return err
 	}
+	// Refuse before touching anything if this would delete secrets while the
+	// master key is unusable. Deletes don't consult the gate, so without this an
+	// uninstall with a missing key would delete the services and then stop at the
+	// first secret (leaving the release half-gone), and with a wrong key it would
+	// delete secrets the correct key could still have opened. A release with no
+	// secrets, or a usable key (even with one record it can't read), is unaffected.
+	if err := c.refuseSecretPruneWhileKeyBlocked(prunes); err != nil {
+		return err
+	}
 	if opts.KeepVolumes {
 		if err := c.checkVolumesKept(ctx, rel, opts.Purge); err != nil {
 			return err
@@ -165,6 +174,22 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
 	}
 	return err
+}
+
+// refuseSecretPruneWhileKeyBlocked refuses, before anything is pruned, an
+// uninstall that would delete secrets while the master key is unusable. It
+// returns nil when the key is usable or the plan deletes no secret.
+func (c *Controller) refuseSecretPruneWhileKeyBlocked(prunes []release.PlannedChange) error {
+	reason := c.secrets.KeyBlockedReason()
+	if reason == "" {
+		return nil
+	}
+	for _, p := range prunes {
+		if p.Ref.ResourceType == types.ResourceTypeSecret {
+			return fmt.Errorf("refusing to uninstall: it would delete secrets while the secret master key is unusable (%s); restore the key, or delete those secrets by name first, then repeat this command", reason)
+		}
+	}
+	return nil
 }
 
 // checkVolumesKept refuses if uninstalling rel can't keep all its volumes.

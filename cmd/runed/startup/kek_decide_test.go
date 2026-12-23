@@ -244,3 +244,92 @@ func TestSetKEKBytes_SharesKeyWithRepos(t *testing.T) {
 		t.Fatalf("decrypt mismatch: %+v", got.Data)
 	}
 }
+
+// When every stored record is damaged (none merely written under another key),
+// the key is not at fault: the reason must point at the store, not tell the
+// operator to restore a different key.
+func TestDecideSecretKey_AllRecordsDamaged_BlamesStoreNotKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kek.b64")
+	writeKeyFile(t, path, 0xA)
+	st := store.NewTestStore()
+	for _, n := range []string{"a", "b"} {
+		if err := st.Create(context.Background(), types.ResourceTypeSecret, "default", n, map[string]any{
+			"namespace": "default", "name": n, "version": "not-an-int",
+		}); err != nil {
+			t.Fatalf("plant damaged record: %v", err)
+		}
+	}
+	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	if usable {
+		t.Fatal("an all-damaged store must be unusable")
+	}
+	if strings.Contains(reason, "doesn't fit") || strings.Contains(reason, "correct key") {
+		t.Fatalf("reason wrongly blames the key: %q", reason)
+	}
+	if !strings.Contains(reason, "damaged") {
+		t.Fatalf("reason should name the damaged records: %q", reason)
+	}
+}
+
+// spyStore records whether SetKEKBytes was called, so the startup wiring test
+// can catch its removal.
+type spyStore struct {
+	store.Store
+	kekSet bool
+}
+
+func (s *spyStore) SetKEKBytes(k []byte) {
+	s.kekSet = true
+	s.Store.SetKEKBytes(k)
+}
+
+// secretKeyStartup is the block that makes the gate real: with a usable key it
+// sets the gate usable, hands the key to the store, and bootstraps registries.
+func TestSecretKeyStartup_UsableSetsKeyAndBootstraps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kek.b64")
+	writeKeyFile(t, path, 0xA)
+	st := &spyStore{Store: store.NewTestStore()} // empty store + key present = usable
+	gate := &store.SecretKeyGate{}
+	bootstrapped := false
+
+	err := secretKeyStartup(context.Background(), st, fileKeyConfig(path), gate, log.NewTestLogger(),
+		func() error { bootstrapped = true; return nil })
+	if err != nil {
+		t.Fatalf("startup: %v", err)
+	}
+	if gate.Blocked() != "" {
+		t.Fatalf("gate should be usable, got %q", gate.Blocked())
+	}
+	if !st.kekSet {
+		t.Fatal("SetKEKBytes was not called for a usable key")
+	}
+	if !bootstrapped {
+		t.Fatal("registries were not bootstrapped for a usable key")
+	}
+}
+
+// With a missing key and secrets present the key is unusable: the gate blocks,
+// no key is set on the store, and registries are not bootstrapped — but startup
+// does not error (the daemon still serves).
+func TestSecretKeyStartup_BlockedSkipsKeyAndRegistries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "absent.b64") // never written => key missing
+	st := &spyStore{Store: store.NewTestStore()}
+	seedSecret(t, st.Store, keyBytes(0xA), "default", "s") // a secret exists
+	gate := &store.SecretKeyGate{}
+	bootstrapped := false
+
+	err := secretKeyStartup(context.Background(), st, fileKeyConfig(path), gate, log.NewTestLogger(),
+		func() error { bootstrapped = true; return nil })
+	if err != nil {
+		t.Fatalf("a blocked key must not error: %v", err)
+	}
+	if gate.Blocked() == "" {
+		t.Fatal("gate should be blocked for a missing key with secrets present")
+	}
+	if st.kekSet {
+		t.Fatal("SetKEKBytes must not be called while blocked")
+	}
+	if bootstrapped {
+		t.Fatal("registries must not be bootstrapped while blocked")
+	}
+}

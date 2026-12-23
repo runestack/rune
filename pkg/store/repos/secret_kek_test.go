@@ -46,20 +46,20 @@ func TestProbeDecryptable_OpensNoneSomeAll(t *testing.T) {
 	mustCreate(t, a, "default", "two")
 
 	// keyA opens both.
-	if r, u, total, err := a.ProbeDecryptable(ctx); err != nil || r != 2 || len(u) != 0 || total != 2 {
-		t.Fatalf("keyA probe = (r=%d u=%v total=%d err=%v), want (2, [], 2, nil)", r, u, total, err)
+	if r, u, d, total, err := a.ProbeDecryptable(ctx); err != nil || r != 2 || len(u) != 0 || len(d) != 0 || total != 2 {
+		t.Fatalf("keyA probe = (r=%d u=%v d=%v total=%d err=%v), want (2, [], [], 2, nil)", r, u, d, total, err)
 	}
 	// keyB opens none of them.
 	b := repoWith(st, keyB, nil)
-	if r, u, total, err := b.ProbeDecryptable(ctx); err != nil || r != 0 || len(u) != 2 || total != 2 {
-		t.Fatalf("keyB probe = (r=%d u=%v total=%d err=%v), want (0, 2 names, 2, nil)", r, u, total, err)
+	if r, u, d, total, err := b.ProbeDecryptable(ctx); err != nil || r != 0 || len(u) != 2 || len(d) != 0 || total != 2 {
+		t.Fatalf("keyB probe = (r=%d u=%v d=%v total=%d err=%v), want (0, 2 names, [], 2, nil)", r, u, d, total, err)
 	}
 	// A split store: add one under keyB, so keyA opens 2 of 3, keyB opens 1 of 3.
 	mustCreate(t, b, "default", "three")
-	if r, _, total, _ := a.ProbeDecryptable(ctx); r != 2 || total != 3 {
+	if r, _, _, total, _ := a.ProbeDecryptable(ctx); r != 2 || total != 3 {
 		t.Fatalf("keyA split probe = (r=%d total=%d), want (2, 3)", r, total)
 	}
-	if r, _, total, _ := b.ProbeDecryptable(ctx); r != 1 || total != 3 {
+	if r, _, _, total, _ := b.ProbeDecryptable(ctx); r != 1 || total != 3 {
 		t.Fatalf("keyB split probe = (r=%d total=%d), want (1, 3)", r, total)
 	}
 }
@@ -361,6 +361,37 @@ func TestList_MalformedRecordSkippedAndNamed(t *testing.T) {
 	}
 }
 
+// A record with a damaged field is skipped and named rather than failing the
+// whole namespace, so `get secrets` still lists the sound ones (the dev bug was
+// that one bad record took the whole list down).
+func TestList_DamagedRecordSkippedAndNamed(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	key := keyOf(0xA)
+	mustCreate(t, repoWith(st, key, nil), "default", "good")
+	if err := st.Create(ctx, types.ResourceTypeSecret, "default", "damaged", map[string]any{
+		"namespace": "default", "name": "damaged", "version": "not-an-int",
+	}); err != nil {
+		t.Fatalf("plant damaged record: %v", err)
+	}
+
+	out, err := repoWith(st, key, nil).List(ctx, "default")
+	var partial *PartialDecryptError
+	if !errors.As(err, &partial) {
+		t.Fatalf("List err = %v, want PartialDecryptError", err)
+	}
+	names := make([]string, 0, len(out))
+	for _, s := range out {
+		names = append(names, s.Name)
+	}
+	if !contains(names, "good") {
+		t.Fatalf("the good secret must still be listed, got %v", names)
+	}
+	if !contains(partial.Names, "default/damaged") {
+		t.Fatalf("the damaged record must be named, got %v", partial.Names)
+	}
+}
+
 func contains(ss []string, want string) bool {
 	for _, s := range ss {
 		if s == want {
@@ -453,10 +484,11 @@ func TestGet_MissingReportsNotFoundWhileBlocked(t *testing.T) {
 	}
 }
 
-// One record with a damaged field must not fail the whole probe: it is counted
-// as unreadable (like a wrong-key record), so the sound secrets still make the
-// key usable rather than one bad row blocking every secret at startup.
-func TestProbeDecryptable_DamagedRecordCountedUnreadable(t *testing.T) {
+// A record with a damaged field is counted as damaged (not unreadable) and does
+// not fail the whole probe: the sound secret still makes the key usable, and the
+// caller can tell a corrupt record from a wrong-key one. The damaged label
+// carries the record's namespace/name when those fields survived.
+func TestProbeDecryptable_DamagedRecordCountedSeparately(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewTestStore()
 	key := keyOf(0xA)
@@ -468,12 +500,15 @@ func TestProbeDecryptable_DamagedRecordCountedUnreadable(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("plant damaged record: %v", err)
 	}
-	r, u, total, err := repoWith(st, key, nil).ProbeDecryptable(ctx)
+	r, u, d, total, err := repoWith(st, key, nil).ProbeDecryptable(ctx)
 	if err != nil {
 		t.Fatalf("ProbeDecryptable must tolerate a damaged record, got err %v", err)
 	}
-	if r != 1 || total != 2 || len(u) != 1 {
-		t.Fatalf("probe = (readable=%d unreadable=%v total=%d), want (1, 1 entry, 2)", r, u, total)
+	if r != 1 || total != 2 || len(u) != 0 || len(d) != 1 {
+		t.Fatalf("probe = (readable=%d unreadable=%v damaged=%v total=%d), want (1, [], 1 entry, 2)", r, u, d, total)
+	}
+	if d[0] != "default/damaged" {
+		t.Fatalf("damaged label = %q, want default/damaged", d[0])
 	}
 }
 
@@ -483,7 +518,7 @@ func TestProbeDecryptable_ListError(t *testing.T) {
 	ctx := context.Background()
 	boom := errors.New("store unavailable")
 	r := repoWith(errListAllStore{Store: store.NewTestStore(), err: boom}, keyOf(0xA), nil)
-	if _, _, _, err := r.ProbeDecryptable(ctx); !errors.Is(err, boom) {
+	if _, _, _, _, err := r.ProbeDecryptable(ctx); !errors.Is(err, boom) {
 		t.Fatalf("ProbeDecryptable store error = %v, want %v", err, boom)
 	}
 }

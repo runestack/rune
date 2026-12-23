@@ -3,6 +3,7 @@ package releasectl
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +38,30 @@ func newTestController(t *testing.T) (*Controller, *store.TestStore) {
 	c.teardownWait = 1500 * time.Millisecond
 	c.teardownPoll = 50 * time.Millisecond
 	return c, st
+}
+
+// newGatedController is newTestController with a shared SecretKeyGate the test
+// can flip, so an uninstall can be driven with the master key blocked after a
+// release already exists.
+func newGatedController(t *testing.T) (*Controller, *store.SecretKeyGate) {
+	t.Helper()
+	kek, err := crypto.RandomBytes(32)
+	if err != nil {
+		t.Fatalf("generate KEK: %v", err)
+	}
+	gate := &store.SecretKeyGate{}
+	gate.Set(true, "") // usable during setup
+	st := store.NewTestStoreWithOptions(store.StoreOptions{
+		KEKBytes:                kek,
+		SecretEncryptionEnabled: true,
+		KEKGate:                 gate,
+		SecretLimits:            store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256},
+	})
+	c := NewController(orchestrator.NewFakeOrchestrator(), st, log.NewTestLogger())
+	c.verifyTimeout = 2 * time.Second
+	c.teardownWait = 1500 * time.Millisecond
+	c.teardownPoll = 50 * time.Millisecond
+	return c, gate
 }
 
 func svcRef(ns, name string) types.OwnerRef {
@@ -244,6 +269,74 @@ func TestCastAndUninstall_HandleUndecryptableSecret(t *testing.T) {
 	}
 	if _, err := c.secrets.Get(ctx, "default", "creds"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("creds after uninstall = %v, want ErrNotFound (deleted)", err)
+	}
+}
+
+// An uninstall that would delete secrets while the master key is unusable must
+// refuse before anything is pruned — for both a missing and a wrong key — so it
+// can't delete the services and then stop at the first secret, nor delete
+// secrets the correct key could still have opened. The services must remain.
+func TestUninstall_RefusesSecretPruneWhileKeyBlocked(t *testing.T) {
+	for _, tc := range []struct{ name, reason string }{
+		{"missing key", "the secret master key is missing"},
+		{"wrong key", "the secret master key doesn't fit the stored secrets"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, gate := newGatedController(t)
+			ctx := context.Background()
+			sref := svcRef("default", "web")
+			scrref := secretRef("default", "creds")
+			spec := release.ReleaseSpec{Name: "app", Namespace: "default",
+				Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}}}
+			payloads := Payloads{
+				Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
+				Secrets:  map[string]*types.Secret{scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}},
+			}
+			if _, _, err := c.Cast(ctx, spec, payloads); err != nil {
+				t.Fatalf("cast: %v", err)
+			}
+
+			gate.Set(false, tc.reason) // the key goes unusable after the release exists
+
+			err := c.Uninstall(ctx, "default", "app", UninstallOptions{})
+			if err == nil {
+				t.Fatal("Uninstall should refuse while the key is blocked and the release has secrets")
+			}
+			if !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("error %q should carry the gate reason %q", err.Error(), tc.reason)
+			}
+			if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr != nil {
+				t.Fatalf("service should remain after a refusal: %v", gerr)
+			}
+			rel, gerr := c.releases.GetByName(ctx, "default", "app")
+			if gerr != nil {
+				t.Fatalf("release should remain after a refusal: %v", gerr)
+			}
+			if rel.Status == types.ReleaseStatusUninstalled || rel.Status == types.ReleaseStatusUninstalling {
+				t.Fatalf("release status changed to %q despite the refusal", rel.Status)
+			}
+		})
+	}
+}
+
+// A release with no secrets uninstalls normally even while the key is blocked:
+// deletes need no key, and the refusal is only for secrets.
+func TestUninstall_SecretlessReleaseProceedsWhileKeyBlocked(t *testing.T) {
+	c, gate := newGatedController(t)
+	ctx := context.Background()
+	sref := svcRef("default", "web")
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}}}
+	payloads := Payloads{Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}}}
+	if _, _, err := c.Cast(ctx, spec, payloads); err != nil {
+		t.Fatalf("cast: %v", err)
+	}
+	gate.Set(false, "the secret master key is missing")
+	if err := c.Uninstall(ctx, "default", "app", UninstallOptions{}); err != nil {
+		t.Fatalf("uninstall of a secretless release should proceed while blocked: %v", err)
+	}
+	if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr == nil {
+		t.Fatal("service should have been pruned")
 	}
 }
 

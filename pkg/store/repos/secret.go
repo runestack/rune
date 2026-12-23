@@ -62,6 +62,15 @@ func (r *SecretRepo) keyBlocked() error {
 	return nil
 }
 
+// KeyBlockedReason returns the operator-facing reason the master key is unusable,
+// or "" when it is usable. A caller about to delete secrets uses it to refuse
+// before anything is removed, rather than stop half-way: deletes don't consult
+// the gate (a lost key can always be cleared), so a destructive op spanning
+// secrets must check this itself.
+func (r *SecretRepo) KeyBlockedReason() string {
+	return r.keyGate.Blocked()
+}
+
 func WithSecretLimits(limits store.Limits) SecretOption {
 	return func(r *SecretRepo) {
 		r.secretLimits = limits
@@ -466,13 +475,22 @@ func (r *SecretRepo) List(ctx context.Context, namespace string) ([]*types.Secre
 	// (Get/Reveal), so nothing is read under an untrusted key.
 	blocked := r.keyBlocked()
 
-	var storedList []types.StoredSecret
-	if err := r.base.core.List(ctx, types.ResourceTypeSecret, namespace, &storedList); err != nil {
+	// Read raw records and deserialize one at a time: a single record with a
+	// damaged field would fail a typed list of the whole namespace, hiding every
+	// other secret. A record that won't deserialize is skipped and named, the
+	// same as a nameless one, so one bad row doesn't take down `get secrets`.
+	var rawList []json.RawMessage
+	if err := r.base.core.List(ctx, types.ResourceTypeSecret, namespace, &rawList); err != nil {
 		return nil, err
 	}
-	out := make([]*types.Secret, 0, len(storedList))
+	out := make([]*types.Secret, 0, len(rawList))
 	var failed []string
-	for _, rec := range storedList {
+	for _, raw := range rawList {
+		var rec types.StoredSecret
+		if derr := json.Unmarshal(raw, &rec); derr != nil {
+			failed = append(failed, rawSecretLabel(raw))
+			continue
+		}
 		// A record with no name can't be addressed by a later get or delete, so
 		// skip it rather than emit a nameless entry; name it among the failures.
 		if rec.Name == "" {
@@ -503,25 +521,23 @@ func (r *SecretRepo) List(ctx context.Context, namespace string) ([]*types.Secre
 }
 
 // ProbeDecryptable reports how the repo's current key fares against every stored
-// secret in every namespace: readable is the count it decrypts, unreadable names
-// ("namespace/name") the rest, total is how many were seen. It drives the startup
-// decision to treat a key as usable (it opens at least one) or wrong (it opens
-// none). It ignores the key gate — it is what the gate's verdict is built from.
-func (r *SecretRepo) ProbeDecryptable(ctx context.Context) (readable int, unreadable []string, total int, err error) {
-	// Read records as raw JSON and deserialize one at a time: a single record
-	// with a damaged field would fail a typed ListAll of the whole set, which at
-	// startup would make the key look unusable and block every secret — worse
-	// than before the gate, where the sound secrets still worked. A record that
-	// won't deserialize is counted as unreadable here, the same way List keeps a
-	// malformed record out without failing the whole list.
+// secret in every namespace: readable is the count it decrypts; unreadable names
+// ("namespace/name") the records that parse but this key can't open; damaged
+// names the records that don't deserialize at all (a bad field type); total is
+// how many were seen. It drives the startup decision to treat a key as usable
+// (it opens at least one) or wrong (it opens none). Keeping damaged apart from
+// unreadable lets the caller tell "wrong key" from "corrupt records", which need
+// opposite remedies. It ignores the key gate — it is what the verdict is built
+// from. Reading one record at a time means one damaged row doesn't fail the probe.
+func (r *SecretRepo) ProbeDecryptable(ctx context.Context) (readable int, unreadable, damaged []string, total int, err error) {
 	var rawList []json.RawMessage
 	if err := r.base.core.ListAll(ctx, types.ResourceTypeSecret, &rawList); err != nil {
-		return 0, nil, 0, err
+		return 0, nil, nil, 0, err
 	}
 	for _, raw := range rawList {
 		var rec types.StoredSecret
 		if derr := json.Unmarshal(raw, &rec); derr != nil {
-			unreadable = append(unreadable, "<malformed record>")
+			damaged = append(damaged, rawSecretLabel(raw))
 			continue
 		}
 		if _, derr := r.decryptSecret(rec); derr != nil {
@@ -530,7 +546,21 @@ func (r *SecretRepo) ProbeDecryptable(ctx context.Context) (readable int, unread
 		}
 		readable++
 	}
-	return readable, unreadable, len(rawList), nil
+	return readable, unreadable, damaged, len(rawList), nil
+}
+
+// rawSecretLabel extracts a best-effort "namespace/name" from a stored record
+// that did not deserialize as a StoredSecret, for logging and listing. A record
+// whose own name or namespace field is the damaged one yields a placeholder.
+func rawSecretLabel(raw json.RawMessage) string {
+	var id struct {
+		Namespace string `json:"namespace"`
+		Name      string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &id); err != nil || (id.Namespace == "" && id.Name == "") {
+		return "<unidentified damaged record>"
+	}
+	return id.Namespace + "/" + id.Name
 }
 
 // storedSecretMetadata builds a Secret from the plaintext fields of a stored
