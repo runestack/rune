@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -37,6 +38,8 @@ type HealthService struct {
 	store   store.Store
 	runners RunnerHealthReporter
 	logger  log.Logger
+
+	ready atomic.Bool
 
 	// Optional cached capacity (single-node MVP)
 	capacityCPU float64
@@ -362,6 +365,7 @@ func (s *HealthService) getStoreHealth(ctx context.Context, _ *generated.GetHeal
 // binary. Intentionally cheap and unauthenticated so `rune version` can
 // report it before the user has logged in.
 func (s *HealthService) GetServerVersion(_ context.Context, _ *generated.GetServerVersionRequest) (*generated.GetServerVersionResponse, error) {
+	ready := s.ready.Load()
 	return &generated.GetServerVersionResponse{
 		Version:   version.Version,
 		Commit:    version.Commit,
@@ -369,8 +373,18 @@ func (s *HealthService) GetServerVersion(_ context.Context, _ *generated.GetServ
 		GoVersion: runtime.Version(),
 		Os:        runtime.GOOS,
 		Arch:      runtime.GOARCH,
+		Ready:     &ready,
 	}, nil
 }
+
+// SetReady marks startup complete through the node phase. The control
+// plane serves before the dataplane/volumes/ingress start, so upgrade
+// verification (and anything else equating "answers" with "healthy") needs
+// this bit, not just a version match. It must stay an in-memory atomic —
+// GetServerVersion is public on every transport because it is free to
+// serve, and a probe here would hand unauthenticated callers a
+// store-hammering primitive.
+func (s *HealthService) SetReady(v bool) { s.ready.Store(v) }
 
 // getServiceHealth retrieves health for a service or services.
 func (s *HealthService) getServiceHealth(ctx context.Context, req *generated.GetHealthRequest) (*generated.GetHealthResponse, error) {
