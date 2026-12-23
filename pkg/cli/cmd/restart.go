@@ -217,8 +217,8 @@ func restartStopped(svc *types.Service, namespace string) error {
 	if svc.Scale != 0 {
 		return nil
 	}
-	return fmt.Errorf("restart of %s ended: the service was stopped while it restarted; "+
-		"start it with `rune restart %s -n %s`", svc.Name, svc.Name, namespace)
+	return fmt.Errorf("restart of %s ended: the service was stopped while it restarted — "+
+		"run `rune restart %s -n %s` to start it", svc.Name, svc.Name, namespace)
 }
 
 // restartProblems summarizes non-Running replacement instances for the
