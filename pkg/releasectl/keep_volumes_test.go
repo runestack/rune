@@ -1133,7 +1133,11 @@ func TestPlan_NamesTheVolumesItStopsKeeping(t *testing.T) {
 	shown.Changes[0].EndsKeep = nil
 	spec.Expected = &shown
 	_, _, err = f.c.Cast(ci, spec, payload())
-	require.ErrorIs(t, err, release.ErrPlanChanged)
+	require.ErrorIs(t, err, release.ErrEndsKeep)
+	require.ErrorContains(t, err, "default/data-db-0")
+	shown.Changes[0].EndsKeep = append(slices.Clone(plan.Changes[0].EndsKeep), volRef("data-db-4"))
+	_, _, err = f.c.Cast(ci, spec, payload())
+	require.ErrorIs(t, err, release.ErrEndsKeep)
 	all := []string{"data-db-0", "data-db-1", "data-db-2", "data-db-4", "shared", "claimed"}
 	require.Equal(t, all, f.marked(all...))
 
@@ -1207,6 +1211,47 @@ func TestCast_SaysThatAVolumeHadData(t *testing.T) {
 	plan, err = f.cast("app", nil, db)
 	require.NoError(t, err)
 	require.NotContains(t, strings.Join(notesOf(plan, svcRef("default", "db")), " "), "had data from before")
+}
+
+// Its file says delete at every cast, and would delete data that nobody has
+// decided on.
+func TestCast_KeepsStorageThatADeclaredVolumeFound(t *testing.T) {
+	f := newKeptFixture(t)
+	noAgreement := func(s *release.ReleaseSpec) { s.EndKeep, s.Options.Adopt = false, true }
+	const stays = "had data from before, so it stays, though its reclaimPolicy is delete"
+	f.orch.verifying = func() {
+		var v types.Volume
+		require.NoError(t, f.st.UpdateFunc(f.ctx, types.ResourceTypeVolume, "default", "shared", &v, func() error {
+			v.Keep(time.Now())
+			v.Kept.Leftover, v.Kept.Found = true, true
+			return nil
+		}))
+	}
+	cast := func(policy types.ReclaimPolicy) string {
+		v := declaredVolume("shared")
+		v.ReclaimPolicy = policy
+		plan, err := f.cast("app", noAgreement, f.service("db", 1), v)
+		require.NoError(t, err)
+		require.Empty(t, plan.Changes[1].EndsKeep)
+		return strings.Join(notesOf(plan, volRef("shared")), "; ")
+	}
+	require.Contains(t, cast(types.ReclaimPolicyDelete), stays)
+	for range 2 {
+		notes := cast(types.ReclaimPolicyDelete)
+		require.Contains(t, notes, "as it has data from before, so it stays, though")
+		require.NotContains(t, notes, stays, "the plan has said so")
+		require.Equal(t, []string{"shared"}, f.marked("shared"))
+	}
+	kept, err := f.uninstall("app", false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"shared"}, kept)
+	require.Contains(t, cast(types.ReclaimPolicyDelete), "so it stays, though")
+
+	cast(types.ReclaimPolicyRetain)
+	got, err := f.c.volumes.Get(f.ctx, "default", "shared")
+	require.NoError(t, err)
+	require.Nil(t, got.Kept)
+	require.Equal(t, types.ReclaimPolicyRetain, got.ReclaimPolicy)
 }
 
 // Another release's file decides on a volume that it declares.

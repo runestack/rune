@@ -52,6 +52,9 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	if err := c.findEndsKeep(ctx, plan, spec.Mounts, c.admission.AdmitReleaseReads); err != nil {
 		return nil, err
 	}
+	if err := c.findOtherUsers(ctx, plan); err != nil {
+		return nil, err
+	}
 	var declared []types.OwnerRef
 	for _, d := range spec.Resources {
 		if d.Ref.ResourceType == types.ResourceTypeVolume {

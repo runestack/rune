@@ -112,9 +112,14 @@ func (p *Plan) endsKeep() []string {
 // Same reports whether both plans do the same things to the same revision. Times
 // are compared in seconds, which is what the API carries.
 func (p *Plan) Same(other *Plan) bool {
+	return p.sameChanges(other) && slices.Equal(p.endsKeep(), other.endsKeep())
+}
+
+// sameChanges is Same without EndsKeep, which older clients don't know.
+func (p *Plan) sameChanges(other *Plan) bool {
 	return p.Revision == other.Revision && p.CreatedAt.Unix() == other.CreatedAt.Unix() &&
 		slices.EqualFunc(p.Changes, other.Changes, func(a, b PlannedChange) bool {
-			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner && slices.Equal(a.EndsKeep, b.EndsKeep)
+			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner
 		})
 }
 
@@ -332,19 +337,25 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 // inUse is the conflict of deleting a volume that a service of the same cast
 // needs, or nil.
 func inUse(ref types.OwnerRef, state LiveState, desired []DesiredResource, opts Options) *Conflict {
-	if !state.Exists || state.Kept || ref.ResourceType != types.ResourceTypeVolume {
+	if !state.Exists || ref.ResourceType != types.ResourceTypeVolume {
 		return nil
 	}
 	for _, d := range desired {
+		// A kept volume isn't deleted, but a claimTemplate ends that it is kept.
 		_, ok := opts.template(d.Ref, ref)
-		if !ok && !slices.Contains(opts.Uses[d.Ref.Key()].Volumes, ref) {
+		if !ok && (state.Kept || !slices.Contains(opts.Uses[d.Ref.Key()].Volumes, ref)) {
 			continue
 		}
-		return &Conflict{OwnedBy: state.OwnedBy, Reason: "the release no longer declares this volume, which would delete it, but service " +
-			d.Ref.Namespace + "/" + d.Ref.Name + " still needs it; declare it again, or first move it to a release of its own: " +
-			"cast a file with only the volume, with --adopt and another --release"}
+		return VolumeNeeded(state.OwnedBy, "service "+d.Ref.Namespace+"/"+d.Ref.Name)
 	}
 	return nil
+}
+
+// VolumeNeeded is the conflict of deleting a volume that who still needs.
+func VolumeNeeded(owner *types.OwnedBy, who string) *Conflict {
+	return &Conflict{OwnedBy: owner, Reason: "the release no longer declares this volume, so its data could be deleted, but " +
+		who + " still needs it; declare it again, or first move it to a release of its own: " +
+		"cast a file with only the volume, with --adopt and another --release"}
 }
 
 // OwnerName identifies the release that owns a resource, empty for none.

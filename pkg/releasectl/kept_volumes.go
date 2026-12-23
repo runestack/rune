@@ -157,6 +157,9 @@ func (a *applier) endKeep(ctx context.Context, plan *release.Plan) {
 			// The apply has already put the file's policy into the mark.
 			var ended *types.VolumeKept
 			ended, err = a.endKeepOf(ctx, ch.Ref, asked, nil)
+			if ended == nil && err == nil {
+				err = a.noteStays(ctx, ch.Ref)
+			}
 			a.noteFound(ch.Ref, ch.Ref, ended)
 		case ch.Ref.ResourceType == types.ResourceTypeService:
 			err = a.endKeepOfService(ctx, ch.Ref, asked)
@@ -190,6 +193,25 @@ func (a *applier) noteFound(change, volume types.OwnerRef, ended *types.VolumeKe
 	if ended.ReclaimPolicy == types.ReclaimPolicyDelete {
 		note = fmt.Sprintf("volume %s/%s had data from before; its reclaimPolicy, delete, applies to that too from now on", volume.Namespace, volume.Name)
 	}
+	a.note(change, note)
+}
+
+// noteStays notes that the volume found old storage during this cast.
+func (a *applier) noteStays(ctx context.Context, volume types.OwnerRef) error {
+	v, err := a.c.volumes.Get(ctx, volume.Namespace, volume.Name)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err == nil && v.Kept != nil && v.Kept.Stays() && !v.Kept.Since.Before(a.started) {
+		a.note(volume, "it had data from before, "+staysUntil)
+	}
+	return err
+}
+
+// staysUntil says how a mark ends that no cast does (VolumeKept.Stays).
+const staysUntil = "so it stays, though its reclaimPolicy is delete, until you delete it with 'rune volume delete' or set the policy to retain"
+
+func (a *applier) note(change types.OwnerRef, note string) {
 	if a.found == nil {
 		a.found = map[string][]string{}
 	}
@@ -298,7 +320,7 @@ func (a *applier) endKeepOf(ctx context.Context, ref types.OwnerRef, asked map[t
 			return false
 		}
 		v.TakeRetain(tmpl)
-		return true
+		return !v.Kept.Stays()
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, nil
@@ -419,13 +441,20 @@ func (c *Controller) keptMounts(ctx context.Context, services map[string]*types.
 	return out, nil
 }
 
+func keptNote(k *types.VolumeKept) string {
+	if k.Stays() {
+		return "kept " + k.Why() + ", " + staysUntil
+	}
+	return "kept " + k.Why() + "; this cast uses it, so once it is deployed, its reclaimPolicy applies again"
+}
+
 // keptNotes says, by resource key, which volumes of a cast are kept: declared
 // ones, and those its services mount, unless the caller may not read them.
 func (c *Controller) keptNotes(ctx context.Context, declared []types.OwnerRef, mounts map[string]release.Mounted) map[string][]string {
 	notes := map[string][]string{}
 	for _, ref := range declared {
 		if v := c.keptVolume(ctx, ref); v != nil {
-			notes[ref.Key()] = []string{"kept " + v.Kept.Why() + "; this cast uses it, so once it is deployed, its reclaimPolicy applies again"}
+			notes[ref.Key()] = []string{keptNote(v.Kept)}
 		}
 	}
 	list := func(refs []types.OwnerRef, policy bool) string {

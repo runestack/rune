@@ -193,7 +193,15 @@ type VolumeKept struct {
 	// volume has data from before the cast that uses it. The next cast that is
 	// deployed ends it, without asking.
 	Leftover bool `json:"leftover,omitempty" yaml:"leftover,omitempty"`
+
+	// Found says that the storage was there before the volume, so nobody has said
+	// yet that it may be deleted. With ReclaimPolicy delete, no cast ends such a
+	// Leftover mark, as the same file would delete the data later on.
+	Found bool `json:"found,omitempty" yaml:"found,omitempty"`
 }
+
+// Stays reports whether a deployed cast leaves the mark.
+func (k *VolumeKept) Stays() bool { return k.Found && k.ReclaimPolicy == ReclaimPolicyDelete }
 
 // SinceText is Since as messages give it.
 func (k *VolumeKept) SinceText() string { return k.Since.UTC().Format("2006-01-02 15:04 UTC") }
@@ -220,7 +228,7 @@ func (v *Volume) KeptText() string {
 func (v *Volume) Keep(at time.Time) bool {
 	if v.Kept != nil {
 		changed := v.Kept.Leftover
-		v.Kept.Leftover = false
+		v.Kept.Leftover, v.Kept.Found = false, false
 		if changed {
 			v.UpdatedAt = at
 		}
@@ -800,7 +808,7 @@ func CarryVolumeKept(stored, v *Volume) {
 	}
 	v.Kept, v.ReclaimPolicy = nil, policy
 	if stored.Kept != nil {
-		v.Kept = &VolumeKept{Since: stored.Kept.Since, ReclaimPolicy: policy, Leftover: stored.Kept.Leftover}
+		v.Kept = &VolumeKept{Since: stored.Kept.Since, ReclaimPolicy: policy, Leftover: stored.Kept.Leftover, Found: stored.Kept.Found}
 		v.ReclaimPolicy = ReclaimPolicyRetain
 	}
 }

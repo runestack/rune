@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,9 +17,9 @@ import (
 // unresolved ownership conflicts (resource owned elsewhere, no --adopt).
 var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --adopt or resolve ownership")
 
-// ErrVolumeInUse is returned when a plan would delete a volume that a service of
-// the same cast uses.
-var ErrVolumeInUse = errors.New("the cast would delete a volume that it needs")
+// ErrVolumeInUse is returned when a plan drops a volume that a service
+// still mounts.
+var ErrVolumeInUse = errors.New("the cast would drop a volume that is still needed")
 
 // ErrDetachWouldPrune is returned when --detach is requested for a plan that
 // would delete resources (Decision C3: detach is create/update-only).
@@ -146,6 +147,25 @@ type PreparedCast struct {
 // Pending release and no bumped revision behind.
 type Admit func(ctx context.Context, plan *Plan) error
 
+// agreedTo checks that plan does nothing that the caller of s would have to be
+// asked about once more.
+func (s *ReleaseSpec) agreedTo(plan *Plan) error {
+	if s.Expected != nil && !plan.sameChanges(s.Expected) {
+		return ErrPlanChanged
+	}
+	ends := plan.endsKeep()
+	switch {
+	case s.Expected != nil && slices.Equal(ends, s.Expected.endsKeep()):
+		return nil
+	case len(ends) > 0 && !s.EndKeep:
+		return fmt.Errorf("%w: %s. Nothing was applied. Cast again to see the plan and be asked. "+
+			"If rune doesn't ask, it is too old for that, so update it", ErrEndsKeep, strings.Join(ends, ", "))
+	case s.Expected != nil:
+		return ErrPlanChanged
+	}
+	return nil
+}
+
 // Prepare runs the 3-way plan, validates it (admit when non-nil, the expected
 // plan, conflicts, detach-prune), and writes the pending release intent. It does NOT mutate the cluster — that is
 // the returned PreparedCast.Execute closure's job. On a validation error it
@@ -172,17 +192,13 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 			return nil, err
 		}
 	}
-	if spec.Expected != nil && !plan.Same(spec.Expected) {
-		return &PreparedCast{Plan: plan}, ErrPlanChanged
+	if err := spec.agreedTo(plan); err != nil {
+		return &PreparedCast{Plan: plan}, err
 	}
 	for _, ch := range plan.Changes {
 		if ch.Action == ActionPrune && ch.Conflict != nil {
 			return &PreparedCast{Plan: plan}, fmt.Errorf("%w: %s: %s", ErrVolumeInUse, ch.Ref.Key(), ch.Conflict.Reason)
 		}
-	}
-	if ends := plan.endsKeep(); len(ends) > 0 && spec.Expected == nil && !spec.EndKeep {
-		return &PreparedCast{Plan: plan}, fmt.Errorf("%w: %s. Nothing was applied. Cast again to see the plan and be asked. "+
-			"If rune doesn't ask, it is too old for that, so update it", ErrEndsKeep, strings.Join(ends, ", "))
 	}
 	if !plan.Applyable() {
 		return &PreparedCast{Plan: plan}, ErrConflicts

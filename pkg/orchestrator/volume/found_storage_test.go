@@ -47,9 +47,9 @@ func TestVolumeController_KeepsStorageItFinds(t *testing.T) {
 		empty bool
 		want  *types.VolumeKept // without Since
 	}{
-		"from-template":     {vol: types.Volume{OwnerService: "default/db", ReclaimPolicy: types.ReclaimPolicyDelete}, want: &types.VolumeKept{Leftover: true, ReclaimPolicy: types.ReclaimPolicyRetain}},
-		"declared":          {vol: types.Volume{OwnedBy: release, ReclaimPolicy: types.ReclaimPolicyDelete}, want: &types.VolumeKept{Leftover: true, ReclaimPolicy: types.ReclaimPolicyDelete}},
-		"declared-template": {vol: types.Volume{OwnedBy: release, OwnerService: "default/db", ReclaimPolicy: types.ReclaimPolicyDelete}, want: &types.VolumeKept{Leftover: true, ReclaimPolicy: types.ReclaimPolicyDelete}},
+		"from-template":     {vol: types.Volume{OwnerService: "default/db", ReclaimPolicy: types.ReclaimPolicyDelete}, want: &types.VolumeKept{Leftover: true, Found: true, ReclaimPolicy: types.ReclaimPolicyRetain}},
+		"declared":          {vol: types.Volume{OwnedBy: release, ReclaimPolicy: types.ReclaimPolicyDelete}, want: &types.VolumeKept{Leftover: true, Found: true, ReclaimPolicy: types.ReclaimPolicyDelete}},
+		"declared-template": {vol: types.Volume{OwnedBy: release, OwnerService: "default/db", ReclaimPolicy: types.ReclaimPolicyDelete}, want: &types.VolumeKept{Leftover: true, Found: true, ReclaimPolicy: types.ReclaimPolicyDelete}},
 		"stays-anyway":      {vol: types.Volume{OwnerService: "default/db", ReclaimPolicy: types.ReclaimPolicyRetain}},
 		"stays-by-default":  {vol: types.Volume{OwnerService: "default/db"}},
 		"new":               {vol: types.Volume{OwnerService: "default/db", ReclaimPolicy: types.ReclaimPolicyDelete}, empty: true},
