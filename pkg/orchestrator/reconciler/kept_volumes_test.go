@@ -198,7 +198,8 @@ func TestCleanupServiceVolumesKeepsWhatAnotherServiceNeeds(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ts := store.NewTestStore()
-			db := &types.Service{Name: "db", Namespace: "default", Metadata: &types.ServiceMetadata{DeletionTimestamp: &now},
+			db := &types.Service{Name: "db", Namespace: "default",
+				Metadata: &types.ServiceMetadata{DeletionTimestamp: &now, Finalizers: []types.FinalizerType{types.FinalizerTypeVolumeCleanup}},
 				Volumes: []types.VolumeMount{{Name: "data", ClaimTemplate: &types.VolumeClaimTemplate{}}}}
 			tc.user.Name, tc.user.Namespace = "report", "other"
 			tc.user.Volumes = []types.VolumeMount{{Name: "d", Claim: &types.VolumeClaim{Name: "default/data-db-0"}}}
