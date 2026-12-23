@@ -200,7 +200,7 @@ func (c *Controller) DialUpstream(ctx context.Context, _, addr string) (net.Conn
 		conn, err = (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
 	}
 	// A dial cut short by its time limit failed; one cancelled because the
-	// request ended did not.
+	// request ended, or the ingress stopped, did not.
 	if err != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		err = fmt.Errorf("%w: %w", ingress.ErrUpstreamUnreachable, err)
 	}
