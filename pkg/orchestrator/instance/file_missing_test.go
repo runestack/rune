@@ -310,6 +310,9 @@ func TestFileMissing_LeavesAReadOnlyMountClosed(t *testing.T) {
 }
 
 func TestFileMissing_InOneOfTwoClosedVolumes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a directory that is closed to others")
+	}
 	for _, known := range []string{"data", "other"} {
 		t.Run(known, func(t *testing.T) {
 			f, start, calls := newFileMissing(t)
