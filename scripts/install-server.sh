@@ -506,6 +506,23 @@ require_runed_up() {
   runed_log | tail -n 15 >&2 || true
   die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
 }
+
+# ensure_disk_group gives runed the disk group if its unit runs it as a user
+# without it. Block devices are root:disk 0660, and runed opens a cloud disk
+# to check and format it before mounting it. A drop-in, so that a unit someone
+# changed stays as it is; systemd adds its groups to the unit's.
+ensure_disk_group() {
+  local user groups
+  user=$(systemctl show -p User --value runed 2>/dev/null)
+  case "$user" in "" | root) return 0 ;; esac
+  groups=$(systemctl show -p SupplementaryGroups --value runed 2>/dev/null)
+  case " $groups " in *" disk "*) return 0 ;; esac
+  getent group disk >/dev/null || return 0
+  mkdir -p /etc/systemd/system/runed.service.d
+  printf '[Service]\nSupplementaryGroups=disk\n' > /etc/systemd/system/runed.service.d/disk.conf
+  systemctl daemon-reload
+  log "Gave runed the disk group, for block volumes: /etc/systemd/system/runed.service.d/disk.conf"
+}
 # <<< runed checks
 
 # require_free_ports dies if something else has a port that a new runefile will
@@ -605,9 +622,10 @@ Wants=network-online.target
 Type=simple
 User=${RUNE_USER}
 Group=${RUNE_GROUP}
-# Grants access to /var/run/docker.sock without putting docker as
-# the primary group of the rune user. Required for the Docker runner.
-SupplementaryGroups=docker
+# docker: /var/run/docker.sock, for the Docker runner, without making
+# docker the rune user's primary group. disk: block devices, which runed
+# opens to check and format a cloud disk before it mounts it.
+SupplementaryGroups=docker disk
 # Ensure non-interactive stdin under systemd
 StandardInput=null
 # --config makes the runefile path visible in 'systemctl status runed'.
@@ -634,11 +652,9 @@ WantedBy=multi-user.target
 UNIT
   fi
 
-  # SupplementaryGroups=docker is baked into the canonical unit
-  # above; no drop-in override is needed.
-
-
   systemctl daemon-reload
+  # A unit kept from an older install may lack it.
+  ensure_disk_group
   set_file_caps /usr/local/bin/runed
   warn_if_no_vips
   systemctl enable runed

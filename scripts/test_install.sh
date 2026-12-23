@@ -502,6 +502,43 @@ check "root owned the backups" test -e "$work/backed-up"
 check "root owns what it put back" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 
+echo "--- runed's unit can format and mount a cloud disk"
+# The driver's own code, run with the unit's user, groups and capabilities, on
+# a device that is root:disk 0660 like a cloud disk. Built by CI next to the
+# binaries: go test -c -o bin/dovolume.test ./pkg/storage/driver/dovolume
+as_runed() { # as_runed <supplementary groups> <command...>
+  local groups=$1; shift
+  systemd-run --quiet --wait --pipe --collect -p User=rune -p Group=rune -p "SupplementaryGroups=$groups" \
+    -p "AmbientCapabilities=$(systemctl show -p AmbientCapabilities --value runed)" \
+    -p "CapabilityBoundingSet=$(systemctl show -p CapabilityBoundingSet --value runed)" \
+    -E RUNE_TEST_BLOCK_DEVICE="$disk" -E RUNE_TEST_MOUNT_DIR="$work/mnt" "$@"
+}
+mounts_disk() { # mounts_disk <supplementary groups>
+  as_runed "$1" "$work/dovolume.test" -test.run TestDevice_MountWithTheServiceRights -test.v > "$out" 2>&1 && said "--- PASS"
+}
+wipe; run install-server.sh
+check "the unit gives runed the disk group" grep -q '^SupplementaryGroups=docker disk$' /etc/systemd/system/runed.service
+cp "$bins/dovolume.test" "$work/" && chmod 0755 "$work" "$work/dovolume.test"
+mkdir -p "$work/mnt" && chown rune:rune "$work/mnt"
+truncate -s 64M "$work/disk.img"; disk=$(losetup -f --show "$work/disk.img")
+chown root:disk "$disk"; chmod 0660 "$disk"
+check "without the disk group it can't" not mounts_disk docker
+check "with the unit's groups it can" mounts_disk "$(systemctl show -p SupplementaryGroups --value runed)"
+losetup -d "$disk"
+
+echo "--- both scripts give an older unit the disk group, and leave the unit as it is"
+for s in upgrade-server.sh install-server.sh; do
+  wipe; run install-server.sh
+  sed -i 's/^SupplementaryGroups=docker disk$/SupplementaryGroups=docker/' /etc/systemd/system/runed.service
+  echo '# operator edit' >> /etc/systemd/system/runed.service; systemctl daemon-reload; systemctl restart runed
+  unit=$(sum /etc/systemd/system/runed.service)
+  run "$s"
+  check "$s exits zero" test "$rc" -eq 0
+  check "$s added the group" grep -qw disk <(systemctl show -p SupplementaryGroups --value runed)
+  check "$s kept the unit" test "$(sum /etc/systemd/system/runed.service)" = "$unit"
+  check "$s: runed has the group" grep -qw "$(getent group disk | cut -d: -f3)" <(awk '/^Groups/' "/proc/$(pid)/status")
+done
+
 wipe; rm -rf "$work"
 echo "=== $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

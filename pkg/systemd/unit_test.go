@@ -26,7 +26,7 @@ func TestRenderString_Defaults(t *testing.T) {
 		"Restart=on-failure",
 		"AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_ADMIN CAP_CHOWN CAP_FOWNER CAP_NET_ADMIN",
 		"CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_ADMIN CAP_CHOWN CAP_FOWNER CAP_NET_ADMIN",
-		"SupplementaryGroups=docker",
+		"SupplementaryGroups=docker disk",
 		"[Install]",
 		"WantedBy=multi-user.target",
 	}

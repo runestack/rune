@@ -92,12 +92,11 @@ Wants=network-online.target
 Type=simple
 User={{.User}}
 Group={{.Group}}
-# Grants access to /var/run/docker.sock without putting docker as
-# the primary group of the rune user. Required for the Docker runner;
-# baked in here so it survives upgrade-server.sh --refresh-unit (the
-# previous workaround was a /etc/systemd/system/runed.service.d
-# drop-in that operators kept losing on upgrades).
-SupplementaryGroups=docker
+# docker: /var/run/docker.sock, for the Docker runner, without making
+# docker the rune user's primary group. disk: block devices, which runed
+# opens to check and format a cloud disk before it mounts it. Here, not
+# in a drop-in, so that upgrade-server.sh --refresh-unit keeps them.
+SupplementaryGroups=docker disk
 # Ensure non-interactive stdin under systemd
 StandardInput=null
 # --config makes the runefile path visible in 'systemctl status runed'.
