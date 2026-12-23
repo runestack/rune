@@ -172,8 +172,8 @@ func (s *DockerExecStream) Write(p []byte) (n int, err error) {
 // CloseStdin closes only the sending half of the connection, so the
 // process sees the end of its input while its output keeps coming. With a
 // terminal Docker would close the output instead, so it gets Ctrl-D, which
-// the terminal turns into end-of-input. A program in raw mode reads that
-// as a plain byte and keeps running.
+// the terminal turns into end-of-input. A program in raw mode, such as a
+// shell with line editing, reads that as a plain byte and keeps running.
 func (s *DockerExecStream) CloseStdin() error {
 	if s.closed.Load() {
 		return errStreamClosed

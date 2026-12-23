@@ -444,14 +444,45 @@ func TestProcessExecStream_SlowReaderGetsAllOutput(t *testing.T) {
 	require.Equal(t, 3, code)
 }
 
-// A child that keeps writing can't hold the stream open past the limit.
-func TestProcessExecStream_OutputLimitAfterExit(t *testing.T) {
-	old := outputAfterExitLimit
-	outputAfterExitLimit = time.Second
-	t.Cleanup(func() { outputAfterExitLimit = old })
-	stream := startProcess(t, "(while :; do echo x; sleep 0.1; done) & exit 3")
+// Output already in the pipe when the limit passes still arrives.
+func TestProcessExecStream_OutputInPipeAtLimitArrives(t *testing.T) {
+	setOutputLimits(t, 500*time.Millisecond, outputPastLimitMax)
+	stream := startProcess(t, "head -c 16000 /dev/zero; exit 3")
+	select {
+	case <-stream.doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the command did not end")
+	}
+	time.Sleep(time.Second)
+	got, code := readAllWithin(t, stream, 10*time.Second)
+	require.Len(t, got, 16000)
+	require.Equal(t, 3, code)
+}
+
+// A child that keeps writing can't hold the stream open, and the cut-off
+// is reported on stderr.
+func TestProcessExecStream_OutputCutOffIsReported(t *testing.T) {
+	setOutputLimits(t, 300*time.Millisecond, 4096)
+	stream := startProcess(t, "yes & exit 3")
+	stderr := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(stream.Stderr())
+		stderr <- string(b)
+	}()
 	_, code := readAllWithin(t, stream, 10*time.Second)
 	require.Equal(t, 3, code)
+	select {
+	case got := <-stderr:
+		require.Equal(t, cutOffNote, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stderr never ended")
+	}
+}
+
+func setOutputLimits(t *testing.T, limit time.Duration, pastLimitMax int64) {
+	oldLimit, oldMax := outputAfterExitLimit, outputPastLimitMax
+	outputAfterExitLimit, outputPastLimitMax = limit, pastLimitMax
+	t.Cleanup(func() { outputAfterExitLimit, outputPastLimitMax = oldLimit, oldMax })
 }
 
 func startProcess(t *testing.T, script string) *ProcessExecStream {
