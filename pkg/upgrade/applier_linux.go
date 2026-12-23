@@ -446,7 +446,11 @@ func (a *Applier) checkPermit(target, installed string) error {
 		return err
 	}
 	if permit != target {
-		return fmt.Errorf("%s, so it takes root's permission, once; run:  %s   and retry within an hour", whyPermit(target, installed), PermitCommand(target))
+		why := whyPermit(target, installed)
+		if v, _, _ := readPermitFile(permitPath); v == target {
+			why += ", and the permission for it isn't from the last hour"
+		}
+		return fmt.Errorf("%s, so it takes root's permission, once; run:  %s   and retry within an hour", why, PermitCommand(target))
 	}
 	return nil
 }
@@ -743,7 +747,7 @@ func waitHealthy(ctx context.Context, address func() (string, error), version st
 		}
 	}
 	logf("the server answers as %s; watching it for %s", version, holdDown)
-	if err := s.hold(ctx, ask, readRunedState, holdDown, holdPoll); err != nil {
+	if err := s.hold(ctx, ask, runedStateNow, holdDown, holdPoll); err != nil {
 		return err
 	}
 	logf("the server stayed healthy as %s for %s", version, holdDown)
@@ -755,14 +759,18 @@ var holdPoll = 3 * time.Second
 
 // hold watches a server that has just answered well, for d. It gives up at the
 // first restart or wrong version, so that a crash rolls back at once, and after
-// three looks in a row without a good answer.
-func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersionResponse, state func() runedState, d, poll time.Duration) error {
-	before := state()
+// three looks in a row without a good answer. A look that ends the watch on a
+// bad answer is followed by more, until one is good or there are three.
+func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersionResponse, state func() (runedState, error), d, poll time.Duration) error {
+	// A state systemd didn't give is no evidence of a restart, so the first
+	// good one is what later ones are compared with.
+	before, err := state()
+	known := err == nil
 	end := time.Now().Add(d)
 	bad := 0
 	for {
 		wait := poll
-		if left := time.Until(end); left < wait {
+		if left := time.Until(end); left > 0 && left < wait {
 			wait = left
 		}
 		select {
@@ -770,25 +778,26 @@ func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersion
 			return ctx.Err()
 		case <-time.After(wait):
 		}
-		now := state()
-		if now.failed || now.restarts != before.restarts || (before.pid != 0 && now.pid != before.pid) {
+		now, err := state()
+		switch {
+		case err != nil:
+		case !known:
+			before, known = now, true
+		case now.failed || now.restarts != before.restarts || (before.pid != 0 && now.pid != before.pid):
 			return fmt.Errorf("runed restarted within %s of answering as %s", d, s.version)
 		}
 		resp := ask()
 		switch {
 		case resp != nil && !s.right(resp):
 			return fmt.Errorf("the server answered as %s, then as %q", s.version, resp.GetVersion())
-		case s.good(resp):
+		case s.good(resp) && err == nil:
 			bad = 0
 		default:
 			if bad++; bad >= 3 {
 				return fmt.Errorf("the server answered as %s, then stopped answering well within %s", s.version, d)
 			}
 		}
-		if !time.Now().Before(end) {
-			if bad > 0 {
-				return fmt.Errorf("the server answered as %s but did not stay up for %s", s.version, d)
-			}
+		if bad == 0 && !time.Now().Before(end) {
 			return nil
 		}
 	}
@@ -888,8 +897,17 @@ type runedState struct {
 }
 
 func readRunedState() runedState {
-	out, _ := exec.Command("systemctl", "show", runedUnit, "-p", "NRestarts", "-p", "ActiveState", "-p", "MainPID", "-p", "NeedDaemonReload").Output()
+	s, _ := runedStateNow()
+	return s
+}
+
+// runedStateNow is runed's state, or why systemctl didn't give it.
+func runedStateNow() (runedState, error) {
+	out, err := exec.Command("systemctl", "show", runedUnit, "-p", "NRestarts", "-p", "ActiveState", "-p", "MainPID", "-p", "NeedDaemonReload").Output()
 	var s runedState
+	if err != nil {
+		return s, err
+	}
 	for _, line := range strings.Split(string(out), "\n") {
 		switch k, v, _ := strings.Cut(line, "="); k {
 		case "NRestarts":
@@ -902,7 +920,7 @@ func readRunedState() runedState {
 			s.needsReload = v == "yes"
 		}
 	}
-	return s
+	return s, nil
 }
 
 // systemctl is a variable only for tests.

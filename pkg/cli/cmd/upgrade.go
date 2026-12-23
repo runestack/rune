@@ -32,16 +32,17 @@ type upgradeOptions struct {
 // budget: the default 30s call timeout would cancel the download before the
 // retry ever ran. The watch deadline is derived from the applier's worst
 // case — checksum fetch (up to 4m) + swap + verify (3m) + watching the new
-// version (1m) + a rollback restart and its verify (1m) — with margin. While the new server
-// answers but is still starting, the host waits longer, and so does the CLI.
+// version (1m) + a rollback restart and its verify (1m) — with margin for two
+// stops that take systemd's full 90 s. While the new server answers but is
+// still starting, the host waits longer, and so does the CLI.
 // All are deliberately constants, not flags: on expiry the output names what to
 // check.
 const (
 	upgradeStageTimeout  = 6 * time.Minute
-	upgradeWatchDeadline = 12 * time.Minute
+	upgradeWatchDeadline = 13 * time.Minute
 	// After the new server last answered as still starting: the host may wait
 	// three more minutes, watch it for one, and then roll back.
-	upgradeStartingGrace = 7 * time.Minute
+	upgradeStartingGrace = 8 * time.Minute
 	upgradeWatchLimit    = upgradeWatchDeadline + upgrade.StartingBudget
 )
 

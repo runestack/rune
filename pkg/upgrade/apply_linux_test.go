@@ -463,12 +463,12 @@ func TestApply_Refuses(t *testing.T) {
 			h.write(t, "etc/allow-downgrade", older)
 			old := time.Now().Add(-PermitLifetime - time.Minute)
 			must(t, os.Chtimes(h.path("etc/allow-downgrade"), old, old))
-		}, "echo " + older + " | sudo tee "},
+		}, "isn't from the last hour; run:  echo " + older + " | sudo tee "},
 		"a permit written in the future": {older, func(t *testing.T, h *host) {
 			h.write(t, "etc/allow-downgrade", older)
 			later := time.Now().Add(time.Hour)
 			must(t, os.Chtimes(h.path("etc/allow-downgrade"), later, later))
-		}, "echo " + older + " | sudo tee "},
+		}, "isn't from the last hour; run:  echo " + older + " | sudo tee "},
 		"a permit that others can write": {older, func(t *testing.T, h *host) {
 			h.write(t, "etc/allow-downgrade", older)
 			must(t, os.Chmod(h.path("etc/allow-downgrade"), 0o666))
@@ -794,33 +794,46 @@ func TestStart_Hold(t *testing.T) {
 	starting := &generated.GetServerVersionResponse{Version: after, Ready: &no}
 	oldOne := &generated.GetServerVersionResponse{Version: before, Ready: &yes}
 	const poll, d = time.Millisecond, 50 * time.Millisecond
+	type looks = []*generated.GetServerVersionResponse // then up, for as long as it takes
+	running := runedState{pid: 1, restarts: 2}         // two restarts before it answered
+	unknown := errors.New("systemctl: Failed to connect to bus")
 	for _, c := range []struct {
-		name    string
-		looks   []*generated.GetServerVersionResponse // then up
-		restart int                                   // at this look, 0 for none
-		err     string
+		name   string
+		looks  looks
+		states map[int]runedState // by look, else running; look 0 is before the first
+		errs   map[int]bool       // looks at which systemctl gives no state
+		err    string
 	}{
-		{"stays up", nil, 0, ""},
-		{"a crash after 20 s", []*generated.GetServerVersionResponse{up, up}, 3, "restarted"},
-		{"the old version again", []*generated.GetServerVersionResponse{up, oldOne}, 0, "then as"},
-		{"silent three times", []*generated.GetServerVersionResponse{up, nil, starting, nil}, 0, "stopped answering"},
-		{"silent once", []*generated.GetServerVersionResponse{nil}, 0, ""},
+		{"stays up", nil, nil, nil, ""},
+		{"a crash after 20 s", looks{up, up}, map[int]runedState{3: {pid: 2, restarts: 3}}, nil, "restarted"},
+		{"restarted, same count", nil, map[int]runedState{2: {pid: 7, restarts: 2}}, nil, "restarted"},
+		{"systemd gave up", nil, map[int]runedState{2: {restarts: 2, failed: true}}, nil, "restarted"},
+		{"the old version again", looks{up, oldOne}, nil, nil, "then as"},
+		{"silent three times", looks{up, nil, starting, nil}, nil, nil, "stopped answering"},
+		{"silent once", looks{nil}, nil, nil, ""},
+		{"systemd didn't answer once", nil, nil, map[int]bool{2: true}, ""},
+		{"systemd didn't answer at first", nil, nil, map[int]bool{0: true}, ""},
+		{"systemd never answers", nil, nil, map[int]bool{1: true, 2: true, 3: true}, "stopped answering"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := newStart(after, true, verifyBudget, time.Now(), runedState{})
-			n := 0
+			n, asked := 0, 0 // state reads, answers
 			ask := func() *generated.GetServerVersionResponse {
-				defer func() { n++ }()
-				if n < len(c.looks) {
-					return c.looks[n]
+				defer func() { asked++ }()
+				if asked < len(c.looks) {
+					return c.looks[asked]
 				}
 				return up
 			}
-			state := func() runedState {
-				if c.restart != 0 && n >= c.restart-1 {
-					return runedState{restarts: 1, pid: 2}
+			state := func() (runedState, error) {
+				defer func() { n++ }()
+				if c.errs[n] {
+					return runedState{}, unknown
 				}
-				return runedState{pid: 1}
+				if st, ok := c.states[n]; ok {
+					return st, nil
+				}
+				return running, nil
 			}
 			began := time.Now()
 			err := s.hold(t.Context(), ask, state, d, poll)
@@ -833,6 +846,20 @@ func TestStart_Hold(t *testing.T) {
 				t.Errorf("gave up only at the end, after %s", time.Since(began))
 			}
 		})
+	}
+
+	// A bad look that ends the watch is followed by more, not taken as a crash.
+	s := newStart(after, true, verifyBudget, time.Now(), runedState{})
+	end, missed := time.Now().Add(d), false
+	ask := func() *generated.GetServerVersionResponse {
+		if time.Now().Before(end) || missed {
+			return up
+		}
+		missed = true
+		return nil
+	}
+	if err := s.hold(t.Context(), ask, func() (runedState, error) { return running, nil }, d, poll); err != nil {
+		t.Errorf("a miss at the end: want kept, got %v", err)
 	}
 }
 
