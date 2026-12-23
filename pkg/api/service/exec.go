@@ -308,7 +308,9 @@ func (s *ExecService) runExecSession(stream generated.ExecService_StreamExecServ
 	ctx := stream.Context()
 
 	// stdout, stderr and the exit code are sent from different goroutines.
-	stream = &lockedSender{ExecService_StreamExecServer: stream}
+	sender := &lockedSender{ExecService_StreamExecServer: stream}
+	defer sender.end()
+	stream = sender
 
 	// Set up channels for coordination
 	doneCh := make(chan error, 1)
@@ -323,16 +325,30 @@ func (s *ExecService) runExecSession(stream generated.ExecService_StreamExecServ
 }
 
 // lockedSender lets several goroutines send on one stream, which gRPC
-// doesn't allow by itself.
+// doesn't allow by itself. Once the session has returned it refuses: a
+// handler may still hold output it read, and gRPC allows no Send after the
+// call has ended.
 type lockedSender struct {
 	generated.ExecService_StreamExecServer
-	mu sync.Mutex
+	mu    sync.Mutex
+	ended bool
 }
+
+var errSessionEnded = errors.New("exec session has ended")
 
 func (l *lockedSender) Send(resp *generated.ExecResponse) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.ended {
+		return errSessionEnded
+	}
 	return l.ExecService_StreamExecServer.Send(resp)
+}
+
+func (l *lockedSender) end() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ended = true
 }
 
 // startIOHandlers starts the stdin and stdout handlers
@@ -483,6 +499,9 @@ func (s *ExecService) handleStdout(stream generated.ExecService_StreamExecServer
 					s.logger.Debug("Exec stdout stream closed by client", log.Err(err))
 					return
 				}
+				if errors.Is(err, errSessionEnded) {
+					return // nobody reads errorCh any more
+				}
 				s.logger.Warn("Failed to send stdout", log.Err(err))
 				errorCh <- fmt.Errorf("failed to send stdout: %w", err)
 				return
@@ -502,7 +521,9 @@ func (s *ExecService) handleStderr(stream generated.ExecService_StreamExecServer
 		n, err := r.Read(buf)
 		if n > 0 {
 			if err := stream.Send(&generated.ExecResponse{Response: &generated.ExecResponse_Stderr{Stderr: buf[:n]}}); err != nil {
-				s.logger.Warn("Failed to send stderr", log.Err(err))
+				if !errors.Is(err, errSessionEnded) {
+					s.logger.Warn("Failed to send stderr", log.Err(err))
+				}
 				return
 			}
 		}
@@ -549,8 +570,9 @@ func (s *ExecService) waitForCompletion(doneCh <-chan error, errorCh <-chan erro
 // stderrWait bounds how long the exit code waits for stderr once stdout
 // has ended. Docker ends stderr with stdout. The process runtime may read
 // it for up to 30 s after the command, when something the command left
-// running still writes, and then adds a note if it cut output off; the
-// wait outlasts that.
+// running still writes, and then adds a note if it cut output off. The
+// wait outlasts that as long as stdout doesn't end before the command and
+// the client keeps up.
 const stderrWait = 40 * time.Second
 
 // waitForStderr waits until stderr has been sent: the exit code ends the

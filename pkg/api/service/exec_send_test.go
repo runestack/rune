@@ -18,14 +18,17 @@ import (
 	"github.com/runestack/rune/pkg/orchestrator"
 )
 
-// frameRecorder is the client side of StreamExec. It notes whether two
-// sends ever overlapped, which gRPC doesn't allow on one stream.
+// frameRecorder fakes the server's end of StreamExec. It notes whether two
+// sends ever overlapped, which gRPC doesn't allow on one stream, and any
+// send after the session has returned.
 type frameRecorder struct {
 	grpc.ServerStream
 	ctx context.Context
 
 	inFlight   atomic.Int32
 	overlapped atomic.Bool
+	returned   atomic.Bool
+	sentLate   atomic.Bool
 
 	mu        sync.Mutex
 	stderr    bytes.Buffer
@@ -42,6 +45,9 @@ func (f *frameRecorder) Recv() (*generated.ExecRequest, error) {
 }
 
 func (f *frameRecorder) Send(resp *generated.ExecResponse) error {
+	if f.returned.Load() {
+		f.sentLate.Store(true)
+	}
 	if f.inFlight.Add(1) > 1 {
 		f.overlapped.Store(true)
 	}
@@ -156,4 +162,21 @@ func TestExecSession_FailureDoesNotWaitForStderr(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the failed session waited for stderr")
 	}
+}
+
+// Output a handler has already read is not sent once the session has
+// returned, here after stdout failed while stderr kept coming.
+func TestExecSession_NoSendAfterReturn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &frameRecorder{ctx: ctx}
+	svc := NewExecService(log.NewLogger(), orchestrator.NewFakeOrchestrator())
+	err := svc.runExecSession(f, &twoStreamProcess{
+		stdout: failingReader{},
+		stderr: &chunks{text: "err", n: 2000},
+	})
+	f.returned.Store(true)
+	require.Error(t, err)
+	time.Sleep(200 * time.Millisecond)
+	require.False(t, f.sentLate.Load(), "a frame was sent after the session returned")
 }
