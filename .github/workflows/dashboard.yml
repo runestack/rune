@@ -1,0 +1,42 @@
+name: Dashboard
+
+# The same build as release.yml, so that a type error shows up in the PR and
+# not while a release is being built. Only when something it builds from
+# changes: no branch requires this check, so a skipped run holds up nothing.
+on:
+  push:
+    branches: [ dev ]
+    paths: &paths
+      - 'web/**'
+      - 'pkg/api/proto/**'
+      - 'pkg/api/server/uiassets/**'
+      - 'Makefile'
+      - '.github/workflows/dashboard.yml'
+  pull_request:
+    paths: *paths
+
+# Runs on PRs from forks too.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Dashboard build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '29.3'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Type check and build
+        # npm ci, the generated clients, then tsc -b and vite build.
+        run: make ui
