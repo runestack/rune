@@ -169,3 +169,47 @@ func TestBeforeMain_AStoppedWhileDownRecordHasRun(t *testing.T) {
 	assert.True(t, stillBinding(types.Instance{Namespace: "default", Name: "api-0",
 		Status: types.InstanceStatusPending}, vol))
 }
+
+// A container created between the two reads is not taken for one that has
+// gone: the record has changed since the store was read.
+func TestMarkStoppedWhileDown_SkipsARecordChangedBetweenTheReads(t *testing.T) {
+	f := newDownFixture(t)
+	f.seed(t, "1", "")
+	rm := manager.NewTestRunnerManager(nil)
+	rm.SetDockerRunner(&listHook{TestRunner: f.docker, before: func() {
+		inst, err := f.st.GetInstanceByID(f.ctx, "default", "1")
+		require.NoError(t, err)
+		inst.ContainerID = "c-new"
+		require.NoError(t, f.st.Update(f.ctx, types.ResourceTypeInstance, "default", "1", inst))
+	}})
+	rm.SetProcessRunner(runner.NewTestRunner())
+	f.c = NewController(f.st, rm, log.NewTestLogger(), WithNodeID("node-1"))
+
+	changed, told, err := f.c.MarkStoppedWhileDown(f.ctx, f.since)
+	require.NoError(t, err)
+	require.True(t, told)
+	assert.Empty(t, changed)
+	assert.Equal(t, types.InstanceStatusRunning, f.status(t, "1"))
+}
+
+type listHook struct {
+	*runner.TestRunner
+	before func()
+}
+
+func (r *listHook) List(ctx context.Context, namespace string) ([]*types.Instance, error) {
+	r.before()
+	return r.TestRunner.List(ctx, namespace)
+}
+
+// A table without Docker's containers would replace the published one and
+// drop every identity in it.
+func TestRepublishLocalInstances_KeepsTheTableWhenARunnerCannotList(t *testing.T) {
+	f := newDownFixture(t)
+	pub := &tablePublisher{seqPublisher: seqPublisher{log: &seqLog{}}}
+	f.c.SetEndpointPublisher(pub, "node-1")
+	f.docker.ErrorToReturn = errors.New("context deadline exceeded")
+
+	f.c.republishLocalInstances(f.ctx)
+	assert.Nil(t, pub.last)
+}

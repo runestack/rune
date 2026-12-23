@@ -290,9 +290,16 @@ func (c *Controller) republishLocalInstances(ctx context.Context) {
 	case <-ctx.Done():
 		return
 	}
-	running, _, err := c.CollectRunningInstances(ctx)
+	running, unknown, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		c.logger.Warn("republishLocalInstances: collectRunning failed", log.Err(err))
+		return
+	}
+	// Without a runner's containers the table would replace the one
+	// published, and drop every identity it holds.
+	if len(unknown) > 0 {
+		c.logger.Warn("Not republishing local instances: a runner could not list its containers",
+			log.Any("runners", unknown))
 		return
 	}
 	table := make(map[string]types.InstanceIdentity, len(running))

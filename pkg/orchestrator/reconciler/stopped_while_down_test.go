@@ -218,7 +218,11 @@ func TestStart_ChecksOnceDockerAnswers(t *testing.T) {
 	defer func(d time.Duration) { startupRetryInterval = d }(startupRetryInterval)
 	startupRetryInterval = 10 * time.Millisecond
 	r, st, tr, eps, _ := startFixture(t, types.InstanceStatusStopped)
-	tr.ErrorToReturn = errors.New("Cannot connect to the Docker daemon")
+	down := &dockerDown{TestRunner: tr}
+	refused := errors.New("Cannot connect to the Docker daemon")
+	down.err.Store(&refused)
+	useRunner(r, st, down)
+	r.instanceController.(*instancectl.Controller).SetEndpointPublisher(eps, types.LocalNodeIDFallback)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() { cancel(); r.wg.Wait() }()
 
@@ -229,7 +233,7 @@ func TestStart_ChecksOnceDockerAnswers(t *testing.T) {
 	}
 	assert.Empty(t, eps.published())
 
-	tr.ErrorToReturn = nil
+	down.err.Store(nil)
 	require.Eventually(t, func() bool {
 		for _, inst := range liveInstances(t, ctx, st) {
 			if inst.Status != types.InstanceStatusPending {
@@ -278,4 +282,41 @@ func (s *refuseInstances) UpdateFunc(ctx context.Context, rt types.ResourceType,
 		return fmt.Errorf("update instance: %w", store.ErrDiskSpace)
 	}
 	return s.TestStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// dockerDown is a Docker that may not answer.
+type dockerDown struct {
+	*runner.TestRunner
+	err atomic.Pointer[error]
+}
+
+func (d *dockerDown) List(ctx context.Context, namespace string) ([]*types.Instance, error) {
+	if err := d.err.Load(); err != nil {
+		return nil, *err
+	}
+	return d.TestRunner.List(ctx, namespace)
+}
+
+// After a reboot, a dependent is started again as soon as before: its
+// dependency's record, marked at start, counts as the Running one it was.
+func TestDependenciesReady_AStoppedWhileDownDependencyCountsAsBefore(t *testing.T) {
+	ctx := context.Background()
+	st := setupStore(t)
+	rec := New(st, instancectl.NewFakeController(), health.NewFakeController(), log.NewTestLogger())
+	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "db", &types.Service{Name: "db", Namespace: "default", Scale: 1}))
+	api := &types.Service{Name: "api", Namespace: "default", Scale: 1,
+		Dependencies: []types.DependencyRef{{Service: "db", Namespace: "default"}}}
+	db := &types.Instance{ID: "db-1", Name: "db-1", Namespace: "default", ServiceName: "db",
+		Status: types.InstanceStatusPending, StatusReason: instancectl.ReasonStoppedWhileDown}
+	require.NoError(t, st.Create(ctx, types.ResourceTypeInstance, "default", db.ID, db))
+
+	ready, err := rec.dependenciesReady(ctx, api)
+	require.NoError(t, err)
+	assert.True(t, ready)
+
+	db.StatusReason = ""
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", db.ID, db))
+	ready, err = rec.dependenciesReady(ctx, api)
+	require.NoError(t, err)
+	assert.False(t, ready, "one being created")
 }

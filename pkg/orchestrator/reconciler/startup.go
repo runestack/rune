@@ -10,10 +10,6 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// startupCheckTimeout bounds how long runed's start waits for Docker. The API
-// opens only after it.
-const startupCheckTimeout = 5 * time.Second
-
 // startupRetryInterval is how often a check that Docker could not answer is
 // tried again.
 var startupRetryInterval = 2 * time.Second
@@ -42,23 +38,24 @@ func (r *Reconciler) checkStoppedWhileDown(ctx context.Context, since time.Time)
 	}()
 }
 
-// markStoppedWhileDown tells whether the check ran. Before the workers start,
+// markStoppedWhileDown tells whether to stop trying: the check ran, or runed
+// is stopping. Before the workers start,
 // it also sets the status of the services it changed, which otherwise waits
 // for their reconcile; afterwards it leaves that to the reconcile, the only
 // writer of a service's status then.
 func (r *Reconciler) markStoppedWhileDown(ctx context.Context, since time.Time, beforeWorkers bool) bool {
-	if beforeWorkers {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, startupCheckTimeout)
-		defer cancel()
-	} else if err := store.DiskGuardOf(r.store).AwaitWrite(ctx); err != nil {
-		return ctx.Err() != nil
+	if !beforeWorkers {
+		if err := store.DiskGuardOf(r.store).AwaitWrite(ctx); err != nil {
+			return ctx.Err() != nil
+		}
 	}
 	changed, told, err := r.instanceController.MarkStoppedWhileDown(store.RefuseWhenFull(ctx), since)
 	if !told || errors.Is(err, store.ErrDiskSpace) {
 		return false
 	}
 	if err != nil {
+		// Some instances could not be marked; their services' reconcile
+		// corrects them as it did before.
 		r.logger.Warn("Could not check which containers stopped while runed was down", log.Err(err))
 	}
 	for _, svc := range changed {

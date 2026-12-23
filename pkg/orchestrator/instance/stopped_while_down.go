@@ -12,6 +12,10 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
+// StoppedWhileDownListTimeout bounds how long runed's start waits for Docker.
+// The API opens only after it.
+const StoppedWhileDownListTimeout = 5 * time.Second
+
 // ReasonStoppedWhileDown is the status reason of an instance whose container
 // stopped while runed was not running.
 const ReasonStoppedWhileDown = "ContainerStopped"
@@ -23,21 +27,26 @@ const ReasonStoppedWhileDown = "ContainerStopped"
 // ready and receive traffic. Only records created before since are looked at:
 // anything newer was written by this runed, which knows.
 //
-// told is false if Docker could not be asked. Nothing is written then: runed
+// told is false if Docker or the store could not be asked. Nothing is written then: runed
 // knows nothing, and withdrawing every endpoint would turn a slow Docker into
 // an outage. It returns the services it changed.
 func (c *Controller) MarkStoppedWhileDown(ctx context.Context, since time.Time) (changed []*types.Service, told bool, err error) {
 	if _, err := c.runnerManager.GetDockerRunner(); err != nil {
 		return nil, false, nil
 	}
+	// The store first: a record that changes after it was read is skipped by
+	// the write, so a container created between the two reads is never taken
+	// for one that has gone.
 	listedAt := time.Now()
-	listed, unknown, err := c.CollectRunningInstances(ctx)
-	if err != nil || slices.Contains(unknown, types.RunnerTypeDocker) {
-		return nil, false, nil
-	}
 	var all []types.Instance
 	if err := c.store.ListAll(ctx, types.ResourceTypeInstance, &all); err != nil {
-		return nil, true, fmt.Errorf("list instances: %w", err)
+		return nil, false, fmt.Errorf("list instances: %w", err)
+	}
+	listCtx, cancel := context.WithTimeout(ctx, StoppedWhileDownListTimeout)
+	listed, unknown, err := c.CollectRunningInstances(listCtx)
+	cancel()
+	if err != nil || slices.Contains(unknown, types.RunnerTypeDocker) {
+		return nil, false, nil
 	}
 
 	changed, err = c.markAllStoppedWhileDown(ctx, all, listed, since, listedAt)
@@ -140,5 +149,11 @@ func (c *Controller) markStoppedWhileDown(ctx context.Context, inst *types.Insta
 // its volumes: it counts as the Running record it was.
 func beforeMain(in *types.Instance) bool {
 	return in.Status == types.InstanceStatusInitializing ||
-		(in.Status == types.InstanceStatusPending && in.StatusReason != ReasonStoppedWhileDown)
+		(in.Status == types.InstanceStatusPending && !StoppedWhileDown(in))
+}
+
+// StoppedWhileDown tells whether in was marked Pending at start because its
+// container stopped while runed was down.
+func StoppedWhileDown(in *types.Instance) bool {
+	return in.Status == types.InstanceStatusPending && in.StatusReason == ReasonStoppedWhileDown
 }
