@@ -195,7 +195,7 @@ func (s *DescribeService) describeInstance(ctx context.Context, ns, name string)
 			ref.Unresolved = true
 			ref.Detail = fmt.Sprintf("[unresolved: %v]", err)
 		} else {
-			ref.Status = string(svc.Status)
+			ref.Status = string(svc.Status.Shown())
 			ref.StatusReason = svc.StatusReason
 		}
 		res.References = append(res.References, ref)
@@ -227,7 +227,7 @@ func (s *DescribeService) describeService(ctx context.Context, ns, name string) 
 		Kind:      "Service",
 		Name:      svc.Name,
 		Namespace: svc.Namespace,
-		Status:    string(svc.Status),
+		Status:    string(svc.Status.Shown()),
 		Reason:    svc.StatusReason,
 		Message:   svc.StatusMessage,
 	}

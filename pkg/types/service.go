@@ -511,9 +511,22 @@ const (
 	// ServiceStatusFailed indicates the service failed to deploy or run.
 	ServiceStatusFailed ServiceStatus = "Failed"
 
-	// ServiceStatusDeleted indicates the service has been deleted.
+	// ServiceStatusDeleted indicates the service has been deleted. Its record
+	// stays until the cleanup is done, and until then users see Deleting.
 	ServiceStatusDeleted ServiceStatus = "Deleted"
+
+	// ServiceStatusDeleting is how the API shows ServiceStatusDeleted. It is
+	// never stored.
+	ServiceStatusDeleting ServiceStatus = "Deleting"
 )
+
+// Shown is the status as users see it.
+func (s ServiceStatus) Shown() ServiceStatus {
+	if s == ServiceStatusDeleted {
+		return ServiceStatusDeleting
+	}
+	return s
+}
 
 // Well-known StatusReason values for Service.StatusReason. The reconciler
 // derives one of these from the worst-instance state. Keep this set small
