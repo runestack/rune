@@ -3,6 +3,7 @@
 package dataplane
 
 import (
+	"io"
 	"net"
 	"time"
 )
@@ -14,4 +15,6 @@ func undelivered(net.Conn) int { return 0 }
 // idleFor reports no connection idle here, so the stop waits for all of them.
 func idleFor(net.Conn) time.Duration { return 0 }
 
-func spokeLast(net.Conn) bool { return false }
+// copyNoting copies without noting who spoke: idleFor never lets the stop cut
+// a connection here.
+func copyNoting(to, from net.Conn, _ func()) (int64, error) { return io.Copy(to, from) }

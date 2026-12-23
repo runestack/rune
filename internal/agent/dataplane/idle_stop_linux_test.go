@@ -115,9 +115,10 @@ func TestStop_KeepsDownloads(t *testing.T) {
 }
 
 // A client that sent a request and waits for its answer, such as a slow query,
-// looks idle too, but it spoke last.
+// looks idle too, but it spoke last. Right after an answer, as a query does
+// after BEGIN, both often fall within one tick of the kernel's clock.
 func TestStop_WaitsForSlowAnswers(t *testing.T) {
-	for name, earlier := range map[string]bool{"the first request": false, "after an earlier answer": true} {
+	for name, earlier := range map[string]time.Duration{"the first request": -1, "a while after an answer": 900 * time.Millisecond, "right after an answer": 0} {
 		t.Run(name, func(t *testing.T) {
 			shortIdleAtStop(t, 300*time.Millisecond)
 			target, upstreams := startUpstream(t)
@@ -135,9 +136,9 @@ func TestStop_WaitsForSlowAnswers(t *testing.T) {
 					require.NoError(t, err)
 				}
 			}
-			if earlier {
+			if earlier >= 0 {
 				ask(true)
-				time.Sleep(3 * idleAtStop)
+				time.Sleep(earlier)
 			}
 			ask(false)
 

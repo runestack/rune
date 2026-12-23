@@ -569,11 +569,12 @@ func (l *listener) handleTCP(client net.Conn) {
 	defer stopCut()
 	ended := make(chan struct{})
 	defer close(ended)
-	stopIdle := context.AfterFunc(l.stopping, func() { closeWhenIdle(ended, client, upstream) })
+	var clientSpokeLast atomic.Bool
+	stopIdle := context.AfterFunc(l.stopping, func() { closeWhenIdle(ended, client, upstream, &clientSpokeLast) })
 	defer stopIdle()
 
 	l.metrics.incTotal(l.service, "tcp", "ok")
-	pipe(l.cut, client, upstream)
+	pipe(l.cut, client, upstream, &clientSpokeLast)
 }
 
 // idleAtStop is how long a connection may carry nothing once runed stops. An
@@ -584,7 +585,7 @@ var idleAtStop = 2 * time.Second
 // closeWhenIdle resets client and upstream once neither has carried data for
 // idleAtStop, unless the client spoke last: then it is probably waiting for an
 // answer, such as a slow query's, and gets the whole drain.
-func closeWhenIdle(ended <-chan struct{}, client, upstream net.Conn) {
+func closeWhenIdle(ended <-chan struct{}, client, upstream net.Conn, clientSpokeLast *atomic.Bool) {
 	tick := time.NewTicker(idleAtStop / 8)
 	defer tick.Stop()
 	for {
@@ -593,7 +594,7 @@ func closeWhenIdle(ended <-chan struct{}, client, upstream net.Conn) {
 			return
 		case <-tick.C:
 		}
-		if idleFor(client) >= idleAtStop && idleFor(upstream) >= idleAtStop && !spokeLast(client) {
+		if idleFor(client) >= idleAtStop && idleFor(upstream) >= idleAtStop && !clientSpokeLast.Load() {
 			reset(client, upstream)
 			return
 		}
