@@ -36,7 +36,11 @@ func readLiveUnit() (LiveUnit, error) {
 	if err != nil {
 		return LiveUnit{}, fmt.Errorf("systemctl show %s: %w", runedUnit, err)
 	}
-	// systemctl doesn't show what an EnvironmentFile= sets. The process has it.
+	// systemctl doesn't show what an EnvironmentFile= sets. The process has it,
+	// and can change it, like the runefile, which its user owns. So the data
+	// directory and the address of the health check are the service user's to
+	// choose; root takes nothing from the staging directory on trust, and the
+	// health check trusts that user anyway, since the new runed runs as it.
 	env, _ := os.ReadFile(filepath.Join("/proc", ParseLiveUnit(string(out), nil).MainPID, "environ"))
 	return ParseLiveUnit(string(out), strings.Split(string(env), "\x00")), nil
 }

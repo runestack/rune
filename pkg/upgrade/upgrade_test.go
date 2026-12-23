@@ -3,13 +3,18 @@ package upgrade
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/runestack/rune/pkg/events"
+	"github.com/runestack/rune/pkg/types"
 )
 
 func TestParseChecksums_DistPrefixAndLookup(t *testing.T) {
@@ -47,6 +52,31 @@ func TestCompareVersions_DevPrereleaseIsNumeric(t *testing.T) {
 	}
 	if _, err := ParseVersion("dev"); err == nil {
 		t.Fatal("a from-source \"dev\" version must not parse")
+	}
+}
+
+func TestCheckTarget_OnlyReleaseTags(t *testing.T) {
+	for _, v := range []string{"v0.0.1-dev.153", "v0.0.1-dev.0", "v0.1.0", "v1.0.0", "v10.20.30-dev.4"} {
+		if err := CheckTarget(v); err != nil {
+			t.Errorf("%s refused: %v", v, err)
+		}
+	}
+	// A label that sorts after "dev" would count as newer than any dev.N.
+	for _, v := range []string{"v0.0.1-test.1", "v0.0.1-rc.1", "v0.0.1-dev.1.2", "v0.0.1-dev", "0.0.1-dev.153",
+		"v0.0.1-dev.153+build", "v0.0.1-dev.01", "v01.0.0", "v0.0.1-dev.153-3-gabc1234", "dev", "latest", ""} {
+		if err := CheckTarget(v); err == nil {
+			t.Errorf("%q accepted", v)
+		}
+	}
+}
+
+func TestResolveNewest_SkipsOtherTags(t *testing.T) {
+	list := `[{"tag_name":"v0.0.1-test.1","assets":[{"name":"checksums.txt"},{"name":"a"}]},
+		{"tag_name":"v0.0.1-dev.154","assets":[{"name":"checksums.txt"},{"name":"a"}]}]`
+	hc := &http.Client{Transport: serveFiles{"releases": []byte(list)}}
+	got, err := ResolveNewest(t.Context(), hc, "a")
+	if err != nil || got != "v0.0.1-dev.154" {
+		t.Fatalf("got %q, %v; want v0.0.1-dev.154", got, err)
 	}
 }
 
@@ -230,5 +260,28 @@ func TestExecStartFlag_ValuesAndPrecedence(t *testing.T) {
 	cfg = ParseLiveUnit("ExecStart={ path=/x ; argv[]=/x --config /etc/a.toml --config /etc/b.toml }\n", nil).ConfigPath
 	if cfg != "/etc/b.toml" {
 		t.Fatalf("last occurrence must win, got %q", cfg)
+	}
+}
+
+// emitted records events; the rest of events.EventLog isn't used here.
+type emitted struct {
+	events.EventLog
+	got []types.Event
+}
+
+func (e *emitted) Emit(_ context.Context, ev types.Event) error {
+	e.got = append(e.got, ev)
+	return nil
+}
+
+func TestStage_RecordsARefusal(t *testing.T) {
+	log := &emitted{}
+	s := &Stager{DataDir: t.TempDir(), NodeID: "n1", EventLog: log}
+	if err := s.Stage(t.Context(), "v0.0.1-test.1", strings.Repeat("a", 64), "alice"); err == nil {
+		t.Fatal("staged a tag that isn't a release")
+	}
+	if len(log.got) != 1 || log.got[0].Reason != "UpgradeNotStaged" || log.got[0].Level != types.EventLevelWarn ||
+		!strings.Contains(log.got[0].Message, "alice") {
+		t.Fatalf("events: %+v", log.got)
 	}
 }

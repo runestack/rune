@@ -64,16 +64,14 @@ func untarBinary(tarball, name, dst string) error {
 	return untarBinaries(tarball, map[string]string{name: dst})
 }
 
-func copyExecutable(src, dst string) error {
+// copyExecutable copies src into out, makes it executable and closes it.
+func copyExecutable(src string, out *os.File) error {
 	in, err := os.Open(src)
 	if err != nil {
+		out.Close()
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-	if err != nil {
-		return err
-	}
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		return err

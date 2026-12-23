@@ -101,7 +101,23 @@ type Stager struct {
 // the CLI resolved from checksums.txt; the stager enforces it so obviously
 // bad bytes fail minutes earlier than the applier's own independent
 // re-verification would catch them.
+//
+// A refusal or failure is recorded as an event as well as returned, so the
+// server's own record shows who tried what, not only the caller's terminal.
 func (s *Stager) Stage(ctx context.Context, version, sha256, requester string) error {
+	err := s.stage(ctx, version, sha256, requester)
+	if err != nil {
+		shown := version
+		if len(shown) > 64 {
+			shown = shown[:64] + "..."
+		}
+		s.emitLevel(types.EventLevelWarn, "UpgradeNotStaged",
+			SanitizeServerDetail(fmt.Sprintf("Server upgrade to %q requested by %s wasn't staged: %v", shown, requester, err)))
+	}
+	return err
+}
+
+func (s *Stager) stage(ctx context.Context, version, sha256, requester string) error {
 	if err := s.checkRequest(version, sha256); err != nil {
 		return err
 	}
@@ -206,7 +222,7 @@ func (s *Stager) checkRequest(version, sha256 string) error {
 	if _, err := os.Stat("/run/systemd/system"); err != nil {
 		return &PreconditionError{Reason: ReasonNoSystemd, Detail: "this server isn't running under systemd"}
 	}
-	if _, err := ParseVersion(version); err != nil {
+	if err := CheckTarget(version); err != nil {
 		return fmt.Errorf("invalid target version: %w", err)
 	}
 	if len(sha256) != 64 {
@@ -340,6 +356,10 @@ func (s *Stager) httpClient() *http.Client {
 }
 
 func (s *Stager) emit(reason, message string) {
+	s.emitLevel(types.EventLevelInfo, reason, message)
+}
+
+func (s *Stager) emitLevel(level types.EventLevel, reason, message string) {
 	if s.EventLog == nil {
 		return
 	}
@@ -347,7 +367,7 @@ func (s *Stager) emit(reason, message string) {
 	_ = s.EventLog.Emit(context.Background(), types.Event{
 		Kind:      "Node",
 		Name:      s.NodeID,
-		Level:     types.EventLevelInfo,
+		Level:     level,
 		Reason:    reason,
 		Message:   message,
 		FirstSeen: now,

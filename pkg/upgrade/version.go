@@ -22,6 +22,20 @@ func ParseVersion(s string) (*semver.Version, error) {
 	return v, nil
 }
 
+// releaseTag is the shape of the tags Rune releases: vX.Y.Z-dev.N, and later
+// vX.Y.Z. Any other prerelease label would still compare as a version, so a
+// tag such as v0.0.1-test.1 would count as newer than dev.150 and go in
+// without root's permission.
+var releaseTag = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-dev\.(0|[1-9][0-9]*))?$`)
+
+// CheckTarget refuses a version that isn't a release tag.
+func CheckTarget(s string) error {
+	if !releaseTag.MatchString(s) {
+		return fmt.Errorf("%q isn't a Rune release; releases are named like v0.0.1-dev.153 or v0.1.0", s)
+	}
+	return nil
+}
+
 // CompareVersions returns -1/0/1 for a<b, a==b, a>b.
 func CompareVersions(a, b string) (int, error) {
 	av, err := ParseVersion(a)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 )
 
 // applierMarker tells a release that can apply upgrades from one that can't,
@@ -93,14 +94,23 @@ func PermitCommand(target string) string {
 	return fmt.Sprintf("echo %s | sudo tee %s", target, permitPath)
 }
 
-// readPermit returns the version root allows to go back to, "" if none. A
-// permit that anyone else could have written is an error.
+// PermitLifetime is how long a permit counts after root wrote it. One left
+// behind must not let whoever can stage an upgrade go back much later.
+const PermitLifetime = time.Hour
+
+// readPermit returns the version root allows to go back to, "" if none or if
+// it is older than PermitLifetime. A permit that anyone else could have
+// written is an error.
 func readPermit(path string) (string, error) {
-	if _, err := os.Lstat(path); os.IsNotExist(err) {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
 		return "", nil
 	}
 	if err := checkRootOwned(path); err != nil {
 		return "", err
+	}
+	if time.Since(fi.ModTime()) > PermitLifetime {
+		return "", nil
 	}
 	b, err := os.ReadFile(path)
 	return strings.TrimSpace(string(b)), err

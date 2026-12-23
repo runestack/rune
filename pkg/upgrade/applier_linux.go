@@ -441,7 +441,7 @@ func (a *Applier) checkPermit(target, installed string) error {
 		return err
 	}
 	if permit != target {
-		return fmt.Errorf("%s, so it takes root's permission, once; run:  %s   and retry", whyPermit(target, installed), PermitCommand(target))
+		return fmt.Errorf("%s, so it takes root's permission, once; run:  %s   and retry within an hour", whyPermit(target, installed), PermitCommand(target))
 	}
 	return nil
 }
@@ -885,7 +885,7 @@ func parseManifest(b []byte) (*Manifest, error) {
 	// its checksums from — the anchor for everything it installs. A version
 	// that is not a semver tag could redirect that fetch, so it never
 	// reaches DownloadURL unparsed.
-	if _, err := ParseVersion(m.Version); err != nil {
+	if err := CheckTarget(m.Version); err != nil {
 		return nil, fmt.Errorf("upgrade manifest: %w", err)
 	}
 	return &m, nil

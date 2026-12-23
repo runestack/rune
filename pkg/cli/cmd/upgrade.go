@@ -163,7 +163,7 @@ func buildUpgradePlan(ctx context.Context, hc *http.Client, api *client.Client, 
 			return nil, err
 		}
 	}
-	if _, err := upgrade.ParseVersion(target); err != nil {
+	if err := upgrade.CheckTarget(target); err != nil {
 		return nil, err
 	}
 	checksums, err := upgrade.FetchChecksums(ctx, hc, target)
@@ -390,7 +390,7 @@ func classifyStageError(err error, target string) (skipped string, hard error) {
 	case upgrade.ReasonUnitsStopped:
 		return "", withCommand("the server's upgrade helper is stopped. Run this on the host, then retry:", "sudo systemctl enable --now "+upgrade.UpgradePathUnit)
 	case upgrade.ReasonNeedsPermit:
-		return "", withCommand("root must allow a downgrade on the host. Run this there, then retry. It works once, for this version:", upgrade.PermitCommand(target))
+		return "", withCommand("root must allow a downgrade on the host. Run this there, then retry within an hour. It works once, for this version:", upgrade.PermitCommand(target))
 	default:
 		return "", fmt.Errorf("the host isn't ready for the upgrade. The server says: %q", msg)
 	}

@@ -459,6 +459,11 @@ func TestApply_Refuses(t *testing.T) {
 		"a permit for another version": {older, func(t *testing.T, h *host) {
 			h.write(t, "etc/allow-downgrade", before)
 		}, "echo " + older + " | sudo tee "},
+		"a permit older than an hour": {older, func(t *testing.T, h *host) {
+			h.write(t, "etc/allow-downgrade", older)
+			old := time.Now().Add(-PermitLifetime - time.Minute)
+			must(t, os.Chtimes(h.path("etc/allow-downgrade"), old, old))
+		}, "echo " + older + " | sudo tee "},
 		"a permit that others can write": {older, func(t *testing.T, h *host) {
 			h.write(t, "etc/allow-downgrade", older)
 			must(t, os.Chmod(h.path("etc/allow-downgrade"), 0o666))

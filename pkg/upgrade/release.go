@@ -87,6 +87,9 @@ func ResolveNewest(ctx context.Context, hc *http.Client, required ...string) (st
 	}
 	want := append([]string{ChecksumsAsset}, required...)
 	for _, r := range releases {
+		if CheckTarget(r.TagName) != nil {
+			continue
+		}
 		have := make(map[string]bool, len(r.Assets))
 		for _, a := range r.Assets {
 			have[a.Name] = true

@@ -34,11 +34,14 @@ func OwnPath() (string, error) {
 	return filepath.EvalSymlinks(exe)
 }
 
+// ownPath is OwnPath, a variable only for tests.
+var ownPath = OwnPath
+
 // SelfUpdate downloads the CLI tarball for this platform, verifies it
 // against the provided digest, and atomically replaces the running binary
 // (write beside it, rename over — the standard self-replace).
 func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (string, error) {
-	exe, err := OwnPath()
+	exe, err := ownPath()
 	if err != nil {
 		return "", err
 	}
@@ -70,13 +73,19 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 		return exe, err
 	}
 
-	staged := filepath.Join(filepath.Dir(exe), ".rune.new")
-	err = copyExecutable(newBin, staged)
+	// A new file with a name nobody can guess: the directory may be writable by
+	// others, and a link planted under a fixed name would redirect the write.
+	staged, err := os.CreateTemp(filepath.Dir(exe), ".rune.new-*")
 	if err == nil {
-		err = os.Rename(staged, exe)
+		err = copyExecutable(newBin, staged)
+		if err == nil {
+			err = os.Rename(staged.Name(), exe)
+		}
+		if err != nil {
+			_ = os.Remove(staged.Name())
+		}
 	}
 	if err != nil {
-		_ = os.Remove(staged)
 		if errors.Is(err, fs.ErrPermission) {
 			return exe, &ErrBinaryNotWritable{Path: exe, Err: err}
 		}
