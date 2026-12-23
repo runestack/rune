@@ -90,6 +90,11 @@ type Recorder struct {
 	// — small per-entry footprint; an LRU eviction is a follow-up if
 	// keyspace cardinality ever bites.
 	cache map[cacheKey][]types.Event
+	// loaded holds the rings that have the stored events of an earlier run.
+	// Until then a ring holds only what was emitted since.
+	loaded map[cacheKey]bool
+	// readStored reads the newest stored events of a resource.
+	readStored func(ck cacheKey, limit int) ([]types.Event, error)
 }
 
 type cacheKey struct{ ns, kind, name string }
@@ -114,7 +119,9 @@ func NewRecorder(db *badger.DB, logger log.Logger, opts Options) (*Recorder, err
 		ring:   opts.RingPerKey,
 		check:  opts.CheckWrite,
 		cache:  make(map[cacheKey][]types.Event),
+		loaded: make(map[cacheKey]bool),
 	}
+	r.readStored = r.storedEvents
 	if err := r.restoreNextSeq(); err != nil {
 		return nil, fmt.Errorf("restore Seq: %w", err)
 	}
@@ -176,7 +183,14 @@ func (r *Recorder) Emit(ctx context.Context, e types.Event) error {
 	defer r.mu.Unlock()
 
 	ck := cacheKey{e.Namespace, e.Kind, e.Name}
-	ring := r.cache[ck]
+	ring, err := r.ringFor(ck)
+	if err != nil {
+		// The new event still goes into the ring and the store, and the
+		// stored ones join it once a read works. Only a fold into one of
+		// them is missed.
+		r.logger.Warn("Could not read stored events; emitting without them",
+			log.Str("kind", e.Kind), log.Str("name", e.Name), log.Err(err))
+	}
 
 	// Fold check: an event identical to the previous one replaces it.
 	if n := len(ring); n > 0 && sameFoldKey(ring[n-1], e) {
@@ -211,6 +225,10 @@ func (r *Recorder) Emit(ctx context.Context, e types.Event) error {
 		ring = ring[len(ring)-r.ring:]
 	}
 	r.cache[ck] = ring
+	if err == nil {
+		// The ring has what was stored, if anything was.
+		r.loaded[ck] = true
+	}
 
 	return r.persist(e)
 }
@@ -257,20 +275,61 @@ func (r *Recorder) ListByResource(ctx context.Context, ns, kind, name string, li
 		limit = r.ring
 	}
 	r.mu.Lock()
-	ring := r.cache[cacheKey{ns, kind, name}]
-	if len(ring) > 0 {
-		out := make([]types.Event, 0, min(limit, len(ring)))
-		// Newest first.
-		for i := len(ring) - 1; i >= 0 && len(out) < limit; i-- {
-			out = append(out, ring[i])
-		}
-		r.mu.Unlock()
-		return out, nil
+	defer r.mu.Unlock()
+	ring, err := r.ringFor(cacheKey{ns, kind, name})
+	if err != nil {
+		// The ring alone would pass for all the events there are.
+		return nil, fmt.Errorf("read stored events: %w", err)
 	}
-	r.mu.Unlock()
+	out := make([]types.Event, 0, min(limit, len(ring)))
+	// Newest first.
+	for i := len(ring) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, ring[i])
+	}
+	return out, nil
+}
 
-	// Cache miss — scan the by-resource keyspace.
-	prefix := []byte(byResourcePrefix + ns + "/" + kind + "/" + name + "/")
+// ringFor returns the ring of ck, first adding the events an earlier run
+// stored. On an error it returns the ring as it is, and tries again next time.
+// Caller must hold r.mu.
+func (r *Recorder) ringFor(ck cacheKey) ([]types.Event, error) {
+	ring := r.cache[ck]
+	if r.loaded[ck] {
+		return ring, nil
+	}
+	stored, err := r.readStored(ck, r.ring)
+	if err != nil {
+		return ring, err
+	}
+	if len(stored) == 0 && len(ring) == 0 {
+		// Nothing to keep, so a list of a name that has no events leaves
+		// nothing behind.
+		return nil, nil
+	}
+	// The ring may hold events emitted since, some of them stored: by Seq,
+	// each once.
+	seen := make(map[int64]bool, len(ring))
+	for _, e := range ring {
+		seen[e.Seq] = true
+	}
+	merged := make([]types.Event, 0, len(stored)+len(ring))
+	for _, e := range stored {
+		if !seen[e.Seq] {
+			merged = append(merged, e)
+		}
+	}
+	merged = append(merged, ring...)
+	slices.SortFunc(merged, func(a, b types.Event) int { return cmp.Compare(a.Seq, b.Seq) })
+	if len(merged) > r.ring {
+		merged = merged[len(merged)-r.ring:]
+	}
+	r.cache[ck], r.loaded[ck] = merged, true
+	return merged, nil
+}
+
+// storedEvents reads the limit newest stored events of ck, newest first.
+func (r *Recorder) storedEvents(ck cacheKey, limit int) ([]types.Event, error) {
+	prefix := []byte(byResourcePrefix + ck.ns + "/" + ck.kind + "/" + ck.name + "/")
 	var out []types.Event
 	err := r.db.View(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.IteratorOptions{Prefix: prefix, Reverse: true, PrefetchValues: true, PrefetchSize: limit})
@@ -278,9 +337,15 @@ func (r *Recorder) ListByResource(ctx context.Context, ns, kind, name string, li
 		// Reverse iteration needs a seek past the upper bound.
 		seekKey := append(append([]byte{}, prefix...), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
 		for it.Seek(seekKey); it.ValidForPrefix(prefix) && len(out) < limit; it.Next() {
-			var ev types.Event
-			if err := it.Item().Value(func(v []byte) error { return json.Unmarshal(v, &ev) }); err != nil {
-				return err
+			if len(it.Item().Key()) != len(prefix)+8 {
+				continue // a longer name that starts with this one and a "/"
+			}
+			ev, err := decodeEvent(it.Item())
+			if err != nil {
+				// Failing the read for it would fail it every time.
+				r.logger.Warn("Skipping a stored event that does not decode",
+					log.Str("kind", ck.kind), log.Str("name", ck.name), log.Err(err))
+				continue
 			}
 			out = append(out, ev)
 		}

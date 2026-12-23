@@ -26,6 +26,13 @@ func newTestRecorder(t *testing.T) *Recorder {
 	return r
 }
 
+// forgetRings drops what the recorder holds in memory, as a restart does.
+func forgetRings(r *Recorder) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cache, r.loaded = map[cacheKey][]types.Event{}, map[cacheKey]bool{}
+}
+
 func mkEvent(reason, msg string) types.Event {
 	return types.Event{
 		Namespace: "shared", Kind: "Instance", Name: "flo-0",
@@ -73,11 +80,10 @@ func TestRecorder_Fold(t *testing.T) {
 	all, _, err := r.ListLatest(ctx, "", 10)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{4, 2}, seqsOf(all))
-	r.cache = map[cacheKey][]types.Event{} // read it from the store
+	forgetRings(r) // read it from the store
 	stored, err := r.ListByResource(ctx, "shared", "Instance", "flo-0", 10)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{4}, seqsOf(stored))
-	r.cache = map[cacheKey][]types.Event{{"shared", "Instance", "flo-0"}: stored}
 
 	got, err := r.ListByResource(ctx, "shared", "Instance", "flo-0", 10)
 	require.NoError(t, err)
