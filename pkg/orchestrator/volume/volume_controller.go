@@ -456,7 +456,7 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	}
 	if found && vol.Kept != nil {
 		c.emit(types.EventLevelWarn, vol, "ExistingStorageFound",
-			"the volume's storage was there before. It stays until a cast that uses the volume is deployed; then the volume's reclaimPolicy applies to it: "+vol.Handle)
+			"the volume's storage was there before. It stays unless someone deletes the volume by name: "+vol.Handle)
 	}
 	return nil
 }
@@ -1133,16 +1133,17 @@ func withDriverParameters(stored, vol *types.Volume) {
 }
 
 // keepFoundStorage marks a volume whose storage was there before it, which was
-// then left on purpose. Otherwise a cast that fails would destroy it along with
-// the volume. For a claimTemplate, nobody asked for this data to be deleted
-// later either: its name is all that the template has in common with it.
+// then left on purpose. Otherwise a cast that fails, or a later delete, would
+// destroy it along with the volume. A claimTemplate's delete never replaces
+// retain, so that is enough there once the mark ends. The file of a declared
+// volume sets its policy at every cast, so its mark stays.
 func keepFoundStorage(stored, _ *types.Volume) {
 	if stored.OwnReclaimPolicy() != types.ReclaimPolicyDelete {
 		return // the storage outlives the volume anyway
 	}
 	if stored.Kept == nil {
 		stored.Keep(time.Now().UTC())
-		stored.Kept.Leftover = true
+		stored.Kept.Leftover, stored.Kept.Found = true, true
 	}
 	if stored.OwnerService != "" && stored.OwnedBy == nil {
 		stored.Kept.ReclaimPolicy = types.ReclaimPolicyRetain
