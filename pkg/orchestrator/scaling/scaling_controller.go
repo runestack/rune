@@ -121,11 +121,13 @@ func (c *scalingController) Start(ctx context.Context) error {
 		c.watchScalingOperations()
 	}()
 
-	// Recover any in-progress scaling operations that might have been interrupted by a server restart
+	// Recover any in-progress scaling operations that might have been
+	// interrupted by a server restart, then delete old finished ones.
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
 		c.recoverInProgressOperations(c.ctx, interrupted)
+		c.pruneLoop(c.ctx)
 	}()
 
 	return nil
@@ -187,6 +189,11 @@ func (c *scalingController) watchScalingOperations() {
 
 // Process a scaling operation event
 func (c *scalingController) processScalingOperationEvent(ctx context.Context, event store.WatchEvent) {
+	// Only a new operation is acted on. A delete's record is no operation on
+	// Badger, which sends it as a map.
+	if event.Type != store.WatchEventCreated {
+		return
+	}
 	scalingOp, ok := event.Resource.(*types.ScalingOperation)
 	if !ok {
 		c.logger.Error("Failed to convert event resource to ScalingOperation",
@@ -195,7 +202,7 @@ func (c *scalingController) processScalingOperationEvent(ctx context.Context, ev
 	}
 
 	// For newly created operations, start the scaling process
-	if event.Type == store.WatchEventCreated && scalingOp.Status == types.ScalingOperationStatusInProgress {
+	if scalingOp.Status == types.ScalingOperationStatusInProgress {
 		c.logger.Info("Processing new scaling operation",
 			log.Str("service", scalingOp.ServiceName),
 			log.Str("operation_id", scalingOp.ID),
