@@ -834,10 +834,11 @@ func TestStart_Hold(t *testing.T) {
 		{"silent once", looks{nil}, nil, nil, ""},
 		{"systemd didn't answer once", nil, nil, map[int]bool{2: true}, ""},
 		{"systemd didn't answer at first", nil, nil, map[int]bool{0: true}, ""},
+		{"a restart while systemd didn't answer", nil, map[int]runedState{1: {pid: 2, restarts: 3}}, map[int]bool{0: true}, "restarted"},
 		{"systemd never answers", nil, nil, map[int]bool{1: true, 2: true, 3: true}, "stopped answering"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s := newStart(after, true, verifyBudget, time.Now(), runedState{})
+			s := newStart(after, true, verifyBudget, time.Now(), running)
 			n, asked := 0, 0 // state reads, answers
 			ask := func() *generated.GetServerVersionResponse {
 				defer func() { asked++ }()

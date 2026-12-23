@@ -109,6 +109,7 @@ type fakeServer struct {
 	ready          *bool
 	down           bool
 	events         []*generated.Event // instead of event
+	noEvents       bool               // ListEvents fails
 }
 
 func (f *fakeServer) start(t *testing.T) (api *client.Client, stop func()) {
@@ -135,6 +136,9 @@ func (f *fakeServer) GetServerVersion(context.Context, *generated.GetServerVersi
 }
 
 func (f *fakeServer) ListEvents(_ context.Context, req *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
+	if f.noEvents {
+		return nil, status.Error(codes.Unavailable, "no events")
+	}
 	if f.events != nil {
 		return listLike(f.events, req), nil
 	}
@@ -214,10 +218,12 @@ func TestServerWatch(t *testing.T) {
 		{"an outcome with nothing staged", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
 			{Seq: 2, Reason: "UpgradeFailed", Message: "Server upgrade failed: " + from + " -> " + target}}}, 0, false, ""},
 		{"refused while staging", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
-			{Seq: 2, Reason: "UpgradeNotStaged", Message: "host-not-ready: the disk is full"}}}, 0, true, "disk is full"},
+			{Seq: 2, Reason: "UpgradeNotStaged", Message: "Server upgrade requested by admin to " + target + " wasn't staged: reason=host-not-ready: the disk is full"}}}, 0, true, "disk is full"},
+		{"another target refused", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
+			{Seq: 2, Reason: "UpgradeNotStaged", Message: "Server upgrade requested by bob to v0.0.1-dev.152 wasn't staged: reason=host-not-ready: the disk is full"}}}, 0, false, ""},
 		{"failed before the version was known", &fakeServer{version: from, ready: &yes, event: "UpgradeFailed"}, 0, true, "UpgradeFailed"},
 		{"another request, refused while this one stages", &fakeServer{version: from, ready: &yes, events: []*generated.Event{
-			{Seq: 2, Reason: "UpgradeNotStaged", Message: "Server upgrade requested by bob wasn't staged: reason=upgrade-in-progress: staging " + target}}}, 0, false, ""},
+			{Seq: 2, Reason: "UpgradeNotStaged", Message: "Server upgrade requested by bob to " + target + " wasn't staged: reason=upgrade-in-progress: staging " + target}}}, 0, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			c.server.staged = target
@@ -282,6 +288,39 @@ func TestCheckDecided(t *testing.T) {
 				t.Errorf("undecided %v, %v", p.undecided, err)
 			}
 		})
+	}
+}
+
+// Staying up is no decision while the host can still report one: a restart
+// too short for the CLI to see makes it roll back after the CLI's own wait.
+func TestServerWatch_WaitsForTheHost(t *testing.T) {
+	const from, target = "v0.0.1-dev.150", "v0.0.1-dev.151"
+	yes := true
+	staged := &generated.Event{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + target + " staged by admin; applying now"}
+	server := &fakeServer{version: target, ready: &yes, events: []*generated.Event{staged}}
+	api, _ := server.start(t)
+	w := serverWatch{api: api, from: from, target: target, version: target, goodSince: time.Now().Add(-upgradeSettled - time.Minute), cameUp: true}
+	if done, err := w.poll(t.Context(), true); done || err != nil {
+		t.Fatalf("decided without the host: %v %v", done, err)
+	}
+	server.events = []*generated.Event{{Seq: 2, Reason: "UpgradeRolledBack", Message: "Server upgrade rolled-back: " + from + " -> " + target}, staged}
+	if done, err := w.poll(t.Context(), true); !done || err == nil || !strings.Contains(err.Error(), "UpgradeRolledBack") {
+		t.Fatalf("the rollback: %v %v", done, err)
+	}
+
+	// A downgrade may go to a release that reports nothing.
+	server.events = []*generated.Event{{Seq: 1, Reason: "UpgradeStaged", Message: "Server upgrade to " + from + " staged by admin; applying now"}}
+	server.version = from
+	w = serverWatch{api: api, from: target, target: from, version: from, goodSince: time.Now().Add(-upgradeSettled - time.Second), cameUp: true}
+	if done, err := w.poll(t.Context(), true); !done || err != nil {
+		t.Fatalf("a downgrade that stayed up: %v %v", done, err)
+	}
+
+	// Without events, nobody can say.
+	server.noEvents = true
+	w = serverWatch{api: api, from: target, target: from, version: from, goodSince: time.Now().Add(-upgradeSettled - time.Second), cameUp: true}
+	if done, err := w.poll(t.Context(), true); !done || err == nil || !strings.Contains(err.Error(), "isn't known") {
+		t.Fatalf("no events: %v %v", done, err)
 	}
 }
 

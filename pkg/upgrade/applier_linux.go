@@ -238,7 +238,7 @@ func (a *Applier) prepare(ctx context.Context, m *Manifest, tarball string) (p *
 	}
 	// Run as root, like the applier: it's the release's own runed, by its
 	// checksum, and it only parses its flags.
-	if err := checkRuns(ctx, m.Version, newRuned, "-version"); err != nil {
+	if err := checkRuns(ctx, m.Version, newRuned, nil, "-version"); err != nil {
 		return p, "", err
 	}
 	if p.RunedSHA, err = SHA256File(newRuned); err != nil {
@@ -738,11 +738,15 @@ func waitHealthy(ctx context.Context, address func() (string, error), version st
 	}
 	s := newStart(version, requireReady, budget, time.Now(), readRunedState())
 	for {
-		up, err := s.look(time.Now(), ask(), readRunedState())
+		state, stateErr := runedStateNow()
+		up, err := s.look(time.Now(), ask(), state)
 		if err != nil {
 			return err
 		}
 		if up {
+			if stateErr == nil {
+				s.atReady = &state
+			}
 			break
 		}
 		select {
@@ -767,10 +771,16 @@ var holdPoll = 3 * time.Second
 // three looks in a row without a good answer. A look that ends the watch on a
 // bad answer is followed by more, until one is good or there are three.
 func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersionResponse, state func() (runedState, error), d, poll time.Duration) error {
-	// A state systemd didn't give is no evidence of a restart, so the first
-	// good one is what later ones are compared with.
+	// A state systemd didn't give is no evidence of a restart. Without one now,
+	// the count when it answered ready is what later ones are compared with,
+	// or else the count when it was started.
 	before, err := state()
-	known := err == nil
+	if err != nil {
+		before = runedState{restarts: s.restarts}
+		if s.atReady != nil {
+			before = *s.atReady
+		}
+	}
 	end := time.Now().Add(d)
 	bad := 0
 	for {
@@ -786,8 +796,8 @@ func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersion
 		now, err := state()
 		switch {
 		case err != nil:
-		case !known:
-			before, known = now, true
+		case before.pid == 0 && now.restarts == before.restarts && !now.failed:
+			before = now // the pid it answered with wasn't known
 		case now.failed || now.restarts != before.restarts || (before.pid != 0 && now.pid != before.pid):
 			return fmt.Errorf("runed restarted within %s of answering as %s", d, s.version)
 		}
@@ -815,7 +825,8 @@ type start struct {
 	budget       time.Duration // for a server that doesn't answer as version
 
 	began, deadline time.Time
-	restarts        int // systemd's count at the beginning
+	restarts        int         // systemd's count at the beginning
+	atReady         *runedState // systemd's state when it first answered ready, if it said
 	// starting is since when the server answers as version but isn't ready.
 	starting, logged time.Time
 }

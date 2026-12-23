@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -49,6 +50,7 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 	if err != nil {
 		return "", err
 	}
+	removeLeftovers(filepath.Dir(exe))
 
 	asset := CLIAsset(runtime.GOOS, runtime.GOARCH)
 	resp, err := fetchWithRetry(ctx, hc, DownloadURL(tag, asset))
@@ -83,8 +85,9 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 	if err == nil {
 		err = copyExecutable(newBin, staged)
 		if err == nil {
-			// Where it will run, not in the temp dir, which may be noexec.
-			err = checkRuns(ctx, tag, staged.Name(), "version", "--client")
+			// Where it will run, not in the temp dir, which may be noexec. With
+			// an empty home: the user's config is no business of this check.
+			err = checkRuns(ctx, tag, staged.Name(), []string{"HOME=" + tmpDir, "RUNE_CLI_CONFIG=" + filepath.Join(tmpDir, "none.yaml")}, "version", "--client")
 		}
 		if err == nil {
 			err = os.Rename(staged.Name(), exe)
@@ -105,17 +108,38 @@ func SelfUpdate(ctx context.Context, hc *http.Client, tag, wantSHA string) (stri
 // checkRuns runs a new binary's version command before it replaces anything,
 // so that a release built for another machine, or one that says it is another
 // version, is refused while the old binary is still in place.
-func checkRuns(ctx context.Context, version, path string, args ...string) error {
+func checkRuns(ctx context.Context, version, path string, env []string, args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...) // #nosec G204 -- a binary whose checksum the release vouched for
 	cmd.Dir = filepath.Dir(path)
-	out, err := cmd.Output()
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if said := firstLine(strings.TrimSpace(string(out))); said != "" {
+			err = fmt.Errorf("%w: %s", err, said)
+		}
 		return fmt.Errorf("the new %s doesn't run here, so nothing was replaced: %w", filepath.Base(path), err)
 	}
 	if !slices.Contains(strings.Fields(string(out)), version) {
 		return fmt.Errorf("the new %s doesn't say it is %s, so nothing was replaced: %q", filepath.Base(path), version, firstLine(strings.TrimSpace(string(out))))
 	}
 	return nil
+}
+
+// removeLeftovers removes what an update that was cut short left beside the
+// binary: only our own regular files, and only ones old enough that no update
+// can still be writing them.
+func removeLeftovers(dir string) {
+	left, _ := filepath.Glob(filepath.Join(dir, ".rune.new-*"))
+	for _, p := range left {
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.Mode().IsRegular() || time.Since(fi.ModTime()) < time.Hour {
+			continue
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int64(st.Uid) != int64(os.Getuid()) {
+			continue
+		}
+		_ = os.Remove(p)
+	}
 }

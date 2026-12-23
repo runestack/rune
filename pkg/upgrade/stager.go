@@ -107,7 +107,11 @@ type Stager struct {
 func (s *Stager) Stage(ctx context.Context, version, sha256, requester string) error {
 	err := s.stage(ctx, version, sha256, requester)
 	if err != nil {
-		msg := fmt.Sprintf("Server upgrade requested by %s wasn't staged: %v", requester, err)
+		v := version
+		if len(v) > 80 {
+			v = v[:80] + "..."
+		}
+		msg := fmt.Sprintf("Server upgrade requested by %s to %s wasn't staged: %v", requester, v, err)
 		if len(msg) > 512 { // the error may quote whatever version was sent
 			msg = msg[:512] + "..."
 		}

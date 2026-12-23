@@ -543,9 +543,14 @@ func (w *serverWatch) poll(ctx context.Context, checkEvents bool) (done bool, er
 	}
 	event := a.outcome
 	applied := strings.HasPrefix(event, eventApplied)
-	if good && (applied || (event == "" && time.Since(w.goodSince) > upgradeSettled)) {
+	if good && applied {
 		printWatchSuccess(w.target, w.downFor, event)
 		return true, nil
+	}
+	if good && event == "" {
+		if done, err := w.settled(a); done {
+			return done, err
+		}
 	}
 	if event != "" && !applied {
 		return true, w.diagnosis(event)
@@ -637,10 +642,30 @@ func (w *serverWatch) diagnosis(event string) error {
 	return watchTimeoutDiagnosis(upgradeContextName(), w.from, w.target, w.version, w.ready, event)
 }
 
-// upgradeSettled is how long the new version must answer without a break if the
-// host doesn't say that it's sure, as after a downgrade to a release that has
-// no such event. It is longer than the host watches a new version.
-const upgradeSettled = upgrade.HoldDown + 20*time.Second
+// upgradeSettled is how long the new version must answer without a break when
+// no decision of the host's will come. It is longer than the host can take to
+// decide: its minute starts when it sees ready itself, a bad look extends it,
+// and installing the new applier and reporting the result follow.
+const upgradeSettled = 3 * time.Minute
+
+// settled decides about a new version that answers well but has no outcome
+// yet. The host may still roll it back after a restart too short for the CLI
+// to see, so only a target that can't report its outcome counts as kept by
+// staying up: a downgrade, to a release that may have no result watcher.
+func (w *serverWatch) settled(a attempt) (bool, error) {
+	older, err := upgrade.IsOlder(w.target, w.from)
+	reports := err == nil && !older
+	switch {
+	case a.listed && a.staged && reports, time.Since(w.goodSince) <= upgradeSettled:
+		return false, nil
+	case !a.listed:
+		return true, fmt.Errorf("the server runs %s and has answered for %s, but its events can't be read, so whether the host keeps it isn't known — on %s check: journalctl -u runed-upgrade -n 30",
+			w.target, time.Since(w.goodSince).Round(time.Second), upgradeContextName())
+	}
+	fmt.Printf("  server: the host doesn't report its decision for %s; it has stayed up for %s\n", w.target, upgradeSettled)
+	printWatchSuccess(w.target, w.downFor, "")
+	return true, nil
+}
 
 func humanMinutes(d time.Duration) string {
 	if d == time.Minute {
@@ -673,6 +698,8 @@ func watchTimeoutDiagnosis(host, fromVersion, target, lastVersion string, lastRe
 	switch {
 	case lastVersion == target && terminalEvent != "":
 		return fmt.Errorf("the host gave up on %s — see: journalctl -u runed-upgrade on %s\n(%s)", target, host, terminalEvent)
+	case lastVersion == target && lastReady:
+		return fmt.Errorf("the server runs %s, but the host hasn't recorded whether it keeps it — on %s check: journalctl -u runed-upgrade -n 30", target, host)
 	case lastVersion == target && !lastReady:
 		return fmt.Errorf("the server runs %s but hasn't finished starting, and the host hasn't decided about it — on %s check: journalctl -u runed -u runed-upgrade -n 80", target, host)
 	case lastVersion == fromVersion && strings.Contains(terminalEvent, "rolled-back"):
@@ -733,8 +760,10 @@ func readAttempt(api *client.Client, since eventBaseline, target string) attempt
 // counts reports whether e is this attempt's outcome.
 func (a attempt) counts(e *generated.Event, staged eventBaseline, target string) bool {
 	if e.GetReason() == "UpgradeNotStaged" {
-		// Not another request's "already in progress", which may be this one.
-		return !a.staged && upgrade.PreconditionReason(e.GetMessage()) != upgrade.ReasonInProgress
+		// For this target, and not another request's "already in progress",
+		// which may be this one.
+		return !a.staged && strings.Contains(e.GetMessage(), " to "+target+" wasn't staged") &&
+			upgrade.PreconditionReason(e.GetMessage()) != upgrade.ReasonInProgress
 	}
 	return isUpgradeOutcome(e) && a.staged && staged.newerThan(e.GetSeq(), e.GetLastSeen()) && namesTarget(e.GetMessage(), target)
 }
