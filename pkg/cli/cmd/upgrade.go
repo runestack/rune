@@ -210,7 +210,9 @@ func (p *upgradePlan) checkDecided(api *client.Client) error {
 	events, err := nodeEvents(api)
 	if err != nil {
 		if code := status.Code(err); !reportsOutcome(p.target) && (code == codes.Unimplemented || code == codes.NotFound) {
-			// Too old to name its node, and no host watches such a release.
+			// Releases before dev.147 can't name their node, so a downgrade to
+			// one that the host still watches looks like a calm server: a
+			// second rune upgrade then reports it as done.
 			p.undecided = p.server.Ready != nil && !p.server.GetReady()
 			return nil
 		}
@@ -351,7 +353,7 @@ func (p *upgradePlan) lastWord(skipped string) error {
 	var unknown cantTellError
 	if errors.As(p.serverUnknown, &unknown) {
 		// Not zero, so a script doesn't take the server as done.
-		return fmt.Errorf("the CLI is on %s now. The server is on it too, but its upgrade can still be rolled back: %s", p.target, unknown.why)
+		return fmt.Errorf("the CLI is on %s now. The server answers as %s too, but whether it stays on it can't be told (it may have just been upgraded): %s", p.target, p.target, unknown.why)
 	}
 	if skipped != "" {
 		// Not a failure: nothing here is for this user to fix.
