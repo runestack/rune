@@ -146,18 +146,6 @@ func TestCast_AKeptVolumeIsNoReasonToRefuse(t *testing.T) {
 	require.Equal(t, []string{"shared"}, f.marked("shared"))
 }
 
-// The template ends that it is kept, and then nothing would list the volume.
-func TestCast_RefusesToDropAKeptVolumeOfATemplate(t *testing.T) {
-	f := newKeptFixture(t)
-	_, err := f.cast("app", nil, f.service("db", 1), declaredVolume("data-db-0"))
-	require.NoError(t, err)
-	_, err = f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
-	require.NoError(t, err)
-	_, err = f.cast("app", nil, f.service("db", 1))
-	require.ErrorIs(t, err, release.ErrVolumeInUse)
-	require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0"))
-}
-
 // Its mark ends with the template's policy, as for any volume of the service.
 func TestCast_AKeptVolumeGoesBackToo(t *testing.T) {
 	f := newKeptFixture(t)
@@ -296,15 +284,29 @@ func TestFindOtherUsers(t *testing.T) {
 	}
 }
 
-// A volume declared first, then found by a claimTemplate of that name.
-func TestCast_RefusesForAVolumeOfATemplateThatDidNotMakeIt(t *testing.T) {
-	f := newKeptFixture(t)
-	_, err := f.cast("app", nil, f.service("db", 1), declaredVolume("data-db-0"))
-	require.NoError(t, err)
+// A volume declared first, then found by a claimTemplate of that name. No service
+// made it, but the one with the template is the only one it can go to.
+func TestCast_AVolumeDeclaredFirstGoesToTheTemplatesService(t *testing.T) {
 	for _, scale := range []int{1, 0} {
-		require.False(t, f.preview("app", f.service("db", scale)).Applyable())
-		_, err = f.cast("app", nil, f.service("db", scale))
-		require.ErrorIs(t, err, release.ErrVolumeInUse)
+		for _, kept := range []bool{false, true} {
+			f := newKeptFixture(t)
+			_, err := f.cast("app", nil, f.service("db", 1), declaredVolume("data-db-0"))
+			require.NoError(t, err)
+			if kept {
+				_, err = f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
+				require.NoError(t, err)
+			}
+			shown := f.preview("app", f.service("db", scale))
+			require.True(t, shown.Applyable())
+			require.Contains(t, notesOf(shown, svcRef("default", "db")), "volume default/data-db-0 isn't declared any more; it stays, and goes with this service from now on")
+			_, err = f.cast("app", nil, f.service("db", scale))
+			require.NoError(t, err)
+			require.True(t, f.volume("data-db-0").MadeBy("default/db"))
+			require.Equal(t, kept && scale == 0, f.volume("data-db-0").Kept != nil)
+
+			_, err = f.cast("app", nil, f.service("db", scale))
+			require.NoError(t, err, "nothing is left of the declaration")
+		}
 	}
 }
 
@@ -330,4 +332,94 @@ func TestCast_AMissingVolumeIsNoReasonToRefuse(t *testing.T) {
 	require.True(t, f.preview("app", claiming("web", "shared")).Applyable())
 	_, err = f.cast("app", nil, claiming("web", "shared"))
 	require.NoError(t, err)
+}
+
+// Another release's cast claims the volume while this one waits for its services.
+func TestCast_KeepsAVolumeThatIsNeededMeanwhile(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, declaredVolume("shared"), declaredVolume("unused"), claiming("own", "shared"))
+	require.NoError(t, err)
+	paused := claiming("web", "shared")
+	paused.Scale = 0
+	f.orch.verifying = func() { require.NoError(t, f.orch.CreateService(f.ctx, paused)) }
+	plan, err := f.cast("app", nil, f.service("db", 1))
+	require.NoError(t, err)
+	require.Nil(t, f.volume("unused"))
+	require.Equal(t, []string{"shared"}, f.marked("shared"))
+	require.True(t, f.volume("shared").Kept.Leftover)
+	require.Contains(t, notesOf(plan, volRef("shared")), "service default/web needs it")
+}
+
+// The service's teardown keeps such a volume; the plan says so before.
+func TestPlan_NamesWhoNeedsAVolumeOfADeletedService(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, f.service("db", 1))
+	require.NoError(t, err)
+	f.made("data-db-0", "default/db")
+	f.made("data-db-1", "default/db")
+	_, err = f.cast("other", nil, claiming("web", "data-db-0"))
+	require.NoError(t, err)
+	plan := f.preview("app", f.service("new", 1))
+	require.True(t, plan.Applyable())
+	require.Equal(t, []string{"volume default/data-db-0 stays: service default/web of release default/other needs it"}, notesOf(plan, svcRef("default", "db")))
+
+	f.c.SetAdmission(authz.NewGate(volumeRights{}))
+	f.ctx = authctx.WithSubject(f.ctx, "ci")
+	require.Empty(t, notesOf(f.preview("app", f.service("new", 1)), svcRef("default", "db")))
+}
+
+func TestUninstall_RefusesIfAnotherServiceNeedsAVolume(t *testing.T) {
+	for name, volume := range map[string]string{"declared": "shared", "made": "data-db-0"} {
+		t.Run(name, func(t *testing.T) {
+			f := newKeptFixture(t)
+			_, err := f.cast("app", nil, declaredVolume("shared"), f.service("db", 1), claiming("own", "shared"))
+			require.NoError(t, err)
+			f.made("data-db-0", "default/db")
+			paused := claiming("web", volume)
+			paused.Scale = 0
+			_, err = f.cast("other", nil, paused)
+			require.NoError(t, err)
+
+			_, err = f.uninstall("app", false)
+			require.ErrorIs(t, err, types.ErrVolumesNeeded)
+			require.ErrorContains(t, err, "service default/web of release default/other needs volume default/"+volume)
+			require.Equal(t, types.ReleaseStatusDeployed, f.release("app").Status)
+			_, err = f.orch.GetService(f.ctx, "default", "db")
+			require.NoError(t, err)
+
+			kept, err := f.uninstall("app", true)
+			require.NoError(t, err)
+			require.Contains(t, kept, volume)
+			require.NotNil(t, f.volume(volume))
+		})
+	}
+}
+
+func TestUninstall_KeepsAVolumeThatIsNeededMeanwhile(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, declaredVolume("shared"), claiming("own", "shared"))
+	require.NoError(t, err)
+	f.orch.before = func(*types.DeletionRequest) error {
+		f.orch.before = nil
+		return f.orch.CreateService(f.ctx, claiming("web", "shared"))
+	}
+	kept, err := f.uninstall("app", false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"shared"}, kept)
+	require.Equal(t, []string{"shared"}, f.marked("shared"))
+}
+
+func TestUninstall_DeletesNoVolumeIfItCannotTellWhoNeedsIt(t *testing.T) {
+	f := newKeptFixture(t)
+	_, err := f.cast("app", nil, declaredVolume("shared"), claiming("own", "shared"))
+	require.NoError(t, err)
+	f.orch.before = func(*types.DeletionRequest) error { f.orch.unlisted = true; return nil }
+	_, err = f.uninstall("app", false)
+	require.ErrorContains(t, err, "disk error")
+	require.NotNil(t, f.volume("shared"))
+
+	f.orch.unlisted, f.orch.before = false, nil
+	_, err = f.uninstall("app", false)
+	require.NoError(t, err)
+	require.Nil(t, f.volume("shared"))
 }

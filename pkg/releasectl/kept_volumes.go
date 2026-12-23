@@ -179,6 +179,11 @@ func (a *applier) giveBackReturned(ctx context.Context, r release.ReturnedVolume
 	if err != nil {
 		return err
 	}
+	if svc.TemplateAtAnyScale(v.Name) != nil {
+		if v, err = a.c.volumes.SetMaker(ctx, v.Namespace, v.Name, svc.Namespace+"/"+svc.Name); err != nil {
+			return err
+		}
+	}
 	_, err = a.giveBack(ctx, v, svc)
 	return err
 }

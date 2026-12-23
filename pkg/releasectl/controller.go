@@ -483,6 +483,8 @@ type applier struct {
 	// found has notes about data that this cast only came across, by the key of
 	// the change.
 	found map[string][]string
+	// spared are volumes that weren't deleted, as a service needs them.
+	spared []*types.Volume
 
 	// pre holds the pre-image of every resource this cast has touched, keyed
 	// by OwnerRef.Key(), captured on the read-before-write each Apply/Prune
@@ -927,6 +929,9 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 			return check(cur.OwnedBy)
 		})
 	case types.ResourceTypeVolume:
+		if kept, err := a.keepIfNeeded(ctx, ref); err != nil || kept {
+			return outcomeOnPurpose, err
+		}
 		// TODO: honor reclaim policy (retain → release, not destroy)
 		// before deleting the volume record.
 		err = a.c.volumes.DeleteIf(ctx, ref.Namespace, ref.Name, func(cur *types.Volume) error {

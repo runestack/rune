@@ -226,15 +226,15 @@ func TestBuildPlan_PrunesAVolumeOfThatNameElsewhere(t *testing.T) {
 	ours := &types.OwnedBy{Release: "rel", Namespace: "default"}
 	db := types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: "default", Name: "db"}
 	uses := map[string]Uses{db.Key(): {Templates: map[string]types.ReclaimPolicy{"data": types.ReclaimPolicyDelete}}}
-	for namespace, refused := range map[string]bool{"default": true, "other": false} {
+	for namespace, returned := range map[string]bool{"default": true, "other": false} {
 		vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: namespace, Name: "data-db-7"}
 		live := fakeLive{db.Key(): {Exists: true, OwnedBy: ours}, vol.Key(): {Exists: true, OwnedBy: ours}}
 		p, err := BuildPlan("rel", "default", desired(db), &types.Release{Owns: []types.OwnerRef{db, vol}}, live, Options{Uses: uses})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Applyable() == refused || !p.HasPrune() {
-			t.Errorf("%s: %+v", namespace, p.Changes)
+		if !p.Applyable() || p.HasPrune() == returned || (len(p.Returned) == 1) != returned {
+			t.Errorf("%s: %+v", namespace, p)
 		}
 	}
 }

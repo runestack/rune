@@ -79,3 +79,14 @@ func TestVolumeRepo_Keep(t *testing.T) {
 	_, err = r.EndKeep(ctx, "default", "none", yes)
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
+
+func TestVolumeRepo_SetMaker(t *testing.T) {
+	ctx := context.Background()
+	r := NewVolumeRepo(store.NewTestStore())
+	require.NoError(t, r.Create(ctx, &types.Volume{Name: "data-db-0", Namespace: "default", StorageClassName: "a"}))
+	for _, service := range []string{"default/db", "default/other"} {
+		v, err := r.SetMaker(ctx, "default", "data-db-0", service)
+		require.NoError(t, err)
+		require.Equal(t, "default/db", v.OwnerService, "the first one stays")
+	}
+}

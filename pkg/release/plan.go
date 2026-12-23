@@ -80,7 +80,8 @@ type Plan struct {
 	Returned []ReturnedVolume
 }
 
-// ReturnedVolume is a volume that goes with the service that made it again.
+// ReturnedVolume is a volume that goes with the service whose claimTemplate
+// makes it.
 type ReturnedVolume struct {
 	Volume, Service types.OwnerRef
 	// Retain means that the service's claimTemplate says so, and the volume takes
@@ -318,9 +319,9 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 			if state.Exists && !state.OwnedBy.IsRelease(releaseName, namespace) {
 				continue
 			}
-			if desiredKeys[state.MadeBy.Key()] {
-				policy, _ := opts.template(state.MadeBy, ref)
-				plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: state.MadeBy, Retain: policy == types.ReclaimPolicyRetain})
+			if maker := makerOf(ref, state, desired, opts); desiredKeys[maker.Key()] {
+				policy, _ := opts.template(maker, ref)
+				plan.Returned = append(plan.Returned, ReturnedVolume{Volume: ref, Service: maker, Retain: policy == types.ReclaimPolicyRetain})
 				continue
 			}
 			plan.Changes = append(plan.Changes, PlannedChange{Ref: ref, Action: ActionPrune, Conflict: inUse(ref, state, desired, opts)})
@@ -328,6 +329,20 @@ func BuildPlan(releaseName, namespace string, desired []DesiredResource, current
 	}
 
 	return plan, nil
+}
+
+// makerOf is the service that made the volume from its claimTemplate. If none
+// did, as the release declared it first, it is the one that would make it now.
+func makerOf(ref types.OwnerRef, state LiveState, desired []DesiredResource, opts Options) types.OwnerRef {
+	if !state.Exists || ref.ResourceType != types.ResourceTypeVolume || state.MadeBy != (types.OwnerRef{}) {
+		return state.MadeBy
+	}
+	for _, d := range desired {
+		if _, ok := opts.template(d.Ref, ref); ok {
+			return d.Ref
+		}
+	}
+	return types.OwnerRef{}
 }
 
 // inUse is the conflict of deleting a volume that a service of the same cast
