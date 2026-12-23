@@ -520,6 +520,7 @@ func (c *scalingController) startGradualScaling(ctx context.Context, op *types.S
 // wait for disk space.
 func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.ScalingOperation, scale int) {
 	expect := scale
+	var unrecordedSince time.Time // when its completion first couldn't be recorded
 	// step reports whether the operation goes on.
 	step := func() bool {
 		goOn := false
@@ -528,6 +529,9 @@ func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.S
 				return nil
 			}
 			if err := c.processScalingStep(ctx, op, &expect); err != nil {
+				if c.stopRecording(op, err, &unrecordedSince) {
+					return nil
+				}
 				if err := c.abandonOperation(ctx, op, err); err != nil {
 					return err
 				}
@@ -563,6 +567,24 @@ func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.S
 			}
 		}
 	}
+}
+
+// stopRecording says whether to stop trying to record a completion that has
+// failed for resumeWithin, leaving the operation to recovery at the next start
+// rather than retrying, under the service's lock, at every interval.
+func (c *scalingController) stopRecording(op *types.ScalingOperation, err error, since *time.Time) bool {
+	if !errors.As(err, new(scaleNotRecorded)) {
+		return false
+	}
+	if since.IsZero() {
+		*since = time.Now()
+	}
+	if time.Since(*since) <= resumeWithin {
+		return false
+	}
+	c.logger.Error("Leaving scaling operation to the next start: its completion could not be recorded for an hour",
+		log.Str("operation_id", op.ID), log.Err(err))
+	return true
 }
 
 // processScalingStep takes the next step. expect is the scale the last step
@@ -722,9 +744,10 @@ func (c *scalingController) completeOperation(ctx context.Context, op *types.Sca
 
 	op.Status = types.ScalingOperationStatusCompleted
 	op.EndTime = time.Now()
-	// The scale is applied by now, so a waiting CLI hears nothing until this
-	// is recorded: try again after a store error. A full disk is returned at
-	// once, for the caller to wait for room.
+	// The scale is applied by now, and a waiting CLI ends on the service's
+	// state, but an operation left in progress is resumed at the next start:
+	// try again after a store error. A full disk is returned at once, for the
+	// caller to wait for room.
 	var err error
 	for attempt := range completeAttempts {
 		if attempt > 0 {
@@ -741,6 +764,10 @@ func (c *scalingController) completeOperation(ctx context.Context, op *types.Sca
 	}
 	return scaleNotRecorded{err}
 }
+
+// resumeWithin is how long an operation may be taken up again after it
+// stopped: by recovery, or by retrying its completion.
+const resumeWithin = time.Hour
 
 const (
 	completeAttempts   = 3
@@ -893,10 +920,10 @@ func (c *scalingController) recoverLocked(ctx context.Context, op *types.Scaling
 		log.Str("start_time", op.StartTime.Format(time.RFC3339)))
 
 	switch {
-	case time.Since(op.StartTime) > time.Hour:
-		return fmt.Errorf("started more than an hour ago")
-	case service.Scale == op.TargetScale:
+	case service.Scale == op.TargetScale: // applied, however long ago
 		return c.completeOperation(ctx, op)
+	case time.Since(op.StartTime) > resumeWithin:
+		return fmt.Errorf("started more than an hour ago")
 	case op.Mode == types.ScalingModeGradual && !leftBy(op, service.Scale):
 		return c.cancelOperation(ctx, op, scaleChanged{service.Scale}.Error())
 	case op.Mode == types.ScalingModeGradual:

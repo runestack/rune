@@ -142,3 +142,28 @@ func TestScaling_RecoveryDoesNotFailAnAppliedScale(t *testing.T) {
 		assert.Equal(t, types.ScalingOperationStatusInProgress, onlyOp(t, st).Status)
 	})
 }
+
+// A completion that can't be recorded is retried for an hour, then left to
+// the next start, which completes it.
+func TestScaling_AnUnrecordedCompletionIsRetriedForAnHour(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, c := startFailing(t, 2)
+		st.completions.Store(1 << 20)
+		scaleTo(t, c, 2, 3, true)
+		time.Sleep(resumeWithin + time.Minute)
+		synctest.Wait()
+		tries := st.failedCompletes.Load()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		assert.Equal(t, tries, st.failedCompletes.Load(), "no retries after the hour")
+		assert.Equal(t, types.ScalingOperationStatusInProgress, onlyOp(t, st).Status)
+		c.Stop()
+
+		st.completions.Store(0)
+		next := NewController(st, log.NewTestLogger())
+		require.NoError(t, next.Start(context.Background()))
+		defer next.Stop()
+		synctest.Wait()
+		assert.Equal(t, types.ScalingOperationStatusCompleted, onlyOp(t, st).Status, "applied, though two hours ago")
+	})
+}
