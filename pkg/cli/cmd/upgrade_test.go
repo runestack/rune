@@ -114,8 +114,9 @@ type fakeServer struct {
 	noEvents       bool               // ListEvents fails
 	noAfterSeq     bool               // an older server: the newest events, no LastSeq
 	noNode         bool               // describing the node fails
-	noNodeEvents   bool               // listing the node's events fails
-	noLatest       bool               // listing the newest events fails
+	noNodeID       bool               // the node is described without its ID
+	noNodeEvents   codes.Code         // listing the node's events fails so
+	noLatest       codes.Code         // listing the newest events fails so
 }
 
 // fakeNode is the fake server's node. Events without a kind are its own.
@@ -125,15 +126,19 @@ func (f *fakeServer) Describe(_ context.Context, req *generated.DescribeRequest)
 	if f.noNode || req.GetKind() != "node" || req.GetName() != "local" {
 		return nil, status.Error(codes.NotFound, "no such node")
 	}
-	return &generated.DescribeResponse{Result: &generated.DescribeResult{Kind: "Node", Name: "box",
-		Identity: []*generated.DescribeKV{{Key: "ID", Value: fakeNode}, {Key: "Address", Value: "10.0.0.1"}}}}, nil
+	id := []*generated.DescribeKV{{Key: "ID", Value: fakeNode}, {Key: "Address", Value: "10.0.0.1"}}
+	if f.noNodeID {
+		id = id[1:]
+	}
+	return &generated.DescribeResponse{Result: &generated.DescribeResult{Kind: "Node", Name: "box", Identity: id}}, nil
 }
 
-// nodeEventsLike answers a read for node/<name>: its events, newest first.
+// nodeEventsLike answers a read for node/<name>: its newest events, at most
+// 50 as the server keeps.
 func nodeEventsLike(events []*generated.Event, req *generated.ListEventsRequest) *generated.ListEventsResponse {
 	var out []*generated.Event
 	for _, e := range events {
-		if len(out) < int(req.GetLimit()) && "node/"+fakeNode == req.GetFor() && (e.GetKind() == "" || e.GetKind() == "Node" && e.GetName() == fakeNode) {
+		if len(out) < min(int(req.GetLimit()), 50) && "node/"+fakeNode == req.GetFor() && (e.GetKind() == "" || e.GetKind() == "Node" && e.GetName() == fakeNode) {
 			out = append(out, e)
 		}
 	}
@@ -165,8 +170,14 @@ func (f *fakeServer) GetServerVersion(context.Context, *generated.GetServerVersi
 }
 
 func (f *fakeServer) ListEvents(_ context.Context, req *generated.ListEventsRequest) (*generated.ListEventsResponse, error) {
-	if f.noEvents || (f.noNodeEvents && req.GetFor() != "") || (f.noLatest && req.GetFor() == "" && req.AfterSeq == nil) {
+	if f.noEvents {
 		return nil, status.Error(codes.Unavailable, "no events")
+	}
+	if f.noNodeEvents != codes.OK && req.GetFor() != "" {
+		return nil, status.Error(f.noNodeEvents, "no node events")
+	}
+	if f.noLatest != codes.OK && req.GetFor() == "" && req.AfterSeq == nil {
+		return nil, status.Error(f.noLatest, "no events")
 	}
 	if req.GetFor() != "" {
 		return nodeEventsLike(f.events, req), nil
@@ -293,7 +304,7 @@ func TestLaterOf(t *testing.T) {
 
 // A server that answers as the target may still go back to the old version.
 func TestCheckDecided(t *testing.T) {
-	const target = "v0.0.1-dev.151"
+	const target = "v0.0.1-dev.161"
 	yes, no := true, false
 	event := func(seq int64, reason, version string, ago time.Duration) *generated.Event {
 		return &generated.Event{Seq: seq, Reason: reason, LastSeen: time.Now().Add(-ago).UTC().Format(time.RFC3339),
@@ -313,7 +324,7 @@ func TestCheckDecided(t *testing.T) {
 		{"kept", &yes, []*generated.Event{event(3, "UpgradeApplied", target, time.Minute), event(2, "UpgradeStaged", target, 2*time.Minute)}, false, ""},
 		{"staged again after a failure", &yes, []*generated.Event{event(4, "UpgradeStaged", target, time.Minute), event(3, "UpgradeFailed", target, time.Hour)}, true, ""},
 		{"the outcome was lost", &yes, []*generated.Event{event(2, "UpgradeStaged", target, 48*time.Hour)}, false, ""},
-		{"on its way to another version", &yes, []*generated.Event{event(2, "UpgradeStaged", "v0.0.1-dev.152", time.Minute)}, false, "in progress"},
+		{"on its way to another version", &yes, []*generated.Event{event(2, "UpgradeStaged", "v0.0.1-dev.162", time.Minute)}, false, "in progress"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			api, _ := (&fakeServer{events: c.events}).start(t)
@@ -418,20 +429,19 @@ func TestUpgrade_JoinedSeesTheHostsOutcome(t *testing.T) {
 }
 
 // The staging is found among the node's own events, however many others a
-// restart wrote, and where it can't be, the CLI says it can't tell rather than
-// done.
+// restart wrote, and where they can't be read, the CLI says it can't tell, and
+// whether trying again helps.
 func TestUpgrade_JoinFindsTheStaging(t *testing.T) {
 	older := joinOutcome(50, "UpgradeRolledBack", 2*time.Hour)
 	instances := func(first, last int64) []*generated.Event { return joinNoise("Instance", first, last, 30*time.Second) }
-	node := func(first, last int64, ago time.Duration) []*generated.Event { return joinNoise("", first, last, ago) }
-	cantTell := func(t *testing.T, what string, events []*generated.Event, f fakeServer) {
+	cantTell := func(t *testing.T, what string, events []*generated.Event, f fakeServer, why string) {
 		t.Helper()
 		f.events = events
 		yes := true
 		api, _ := f.start(t)
 		p := upgradePlan{target: joinTarget, server: &generated.GetServerVersionResponse{Version: joinTarget, Ready: &yes}}
 		var unknown cantTellError
-		if err := p.checkDecided(api); !errors.As(err, &unknown) || !strings.Contains(err.Error(), "rune upgrade --client") {
+		if err := p.checkDecided(api); !errors.As(err, &unknown) || !strings.Contains(err.Error(), why) {
 			t.Errorf("%s: %v", what, err)
 		}
 	}
@@ -456,27 +466,85 @@ func TestUpgrade_JoinFindsTheStaging(t *testing.T) {
 	if p, err := joinCheck(t, []*generated.Event{stale}, false); err != nil || p.undecided {
 		t.Fatalf("a staging 2h old: %v %v", p.undecided, err)
 	}
-	// Beyond 1000 node events only what is older than any watch.
-	if p, err := joinCheck(t, append(node(2, 1001, 2*time.Hour), joinStaging(1)), false); err != nil || p.undecided {
-		t.Fatalf("all of it old: %v %v", p.undecided, err)
-	}
 
-	cantTell(t, "1000 recent node events", append(node(2, 1001, 30*time.Second), joinStaging(1)), fakeServer{})
-	seqless := append(node(1, 1000, 30*time.Second), joinStaging(0))
-	for _, e := range seqless {
-		e.Seq = 0
-	}
-	cantTell(t, "1000 node events without numbers", seqless, fakeServer{noAfterSeq: true})
-	unreadable := append(node(2, 1001, 30*time.Second), joinStaging(1))
-	unreadable[999].LastSeen = "soon" // the oldest read, which might be recent
-	cantTell(t, "an event whose time can't be read", unreadable, fakeServer{})
-	cantTell(t, "the node can't be named", []*generated.Event{joinStaging(7)}, fakeServer{noNode: true})
-	cantTell(t, "the node's events can't be read", []*generated.Event{joinStaging(7)}, fakeServer{noNodeEvents: true})
-	cantTell(t, "the newest event can't be read", nil, fakeServer{noLatest: true})
+	again := "try again in a few minutes"
+	cantTell(t, "the node can't be named", []*generated.Event{joinStaging(7)}, fakeServer{noNode: true}, again)
+	cantTell(t, "the node has no ID", []*generated.Event{joinStaging(7)}, fakeServer{noNodeID: true}, "can't list its node's events")
+	cantTell(t, "the node's events can't be read", []*generated.Event{joinStaging(7)}, fakeServer{noNodeEvents: codes.Unavailable}, again)
+	cantTell(t, "the token may not read events", []*generated.Event{joinStaging(7)}, fakeServer{noNodeEvents: codes.PermissionDenied}, "an admin token can")
+	cantTell(t, "the newest event can't be read", nil, fakeServer{noLatest: codes.Unavailable}, again)
 
 	// A staging whose time can't be read gives no baseline to join from.
 	if _, ok := justBefore(&generated.Event{Reason: "UpgradeStaged", LastSeen: "soon"}); ok {
 		t.Fatal("joined from an unreadable time")
+	}
+}
+
+// A release up to the last that records no upgrades is judged by whether it is
+// ready, without its events; the next one by them.
+func TestCheckDecided_SilentReleases(t *testing.T) {
+	yes, no := true, false
+	api, _ := (&fakeServer{noNode: true, noEvents: true}).start(t)
+	for _, c := range []struct {
+		target    string
+		ready     *bool
+		undecided bool
+		cantTell  bool
+	}{
+		{lastSilentRelease, &yes, false, false},
+		{lastSilentRelease, &no, true, false},
+		{"v0.0.1-dev.146", nil, false, false},
+		{"v0.0.1-dev.154", &yes, false, true},
+	} {
+		p := upgradePlan{target: c.target, server: &generated.GetServerVersionResponse{Version: c.target, Ready: c.ready}}
+		err := p.checkDecided(api)
+		var unknown cantTellError
+		if p.undecided != c.undecided || errors.As(err, &unknown) != c.cantTell || (err != nil && !c.cantTell) {
+			t.Errorf("%s: undecided %v, %v", c.target, p.undecided, err)
+		}
+	}
+}
+
+// When it can't tell about the server, the CLI is upgraded, the run says why
+// once without suggesting --client, and ends non-zero.
+func TestUpgradePlan_LastWord(t *testing.T) {
+	p := upgradePlan{target: joinTarget, server: &generated.GetServerVersionResponse{Version: joinFrom},
+		serverUnknown: cantTellError{target: joinTarget, why: "its events can't be read now; try again in a few minutes"}}
+	err := p.lastWord("")
+	if err == nil || !strings.Contains(err.Error(), "the CLI is on "+joinTarget) || !strings.Contains(err.Error(), "try again") || strings.Contains(err.Error(), "--client") {
+		t.Fatalf("can't tell: %v", err)
+	}
+	if strings.Contains(p.serverUnknown.Error(), "--client") {
+		t.Fatalf("suggests --client while doing it: %v", p.serverUnknown)
+	}
+	p.serverUnknown = nil
+	if err := p.lastWord("you need an admin token"); err != nil {
+		t.Fatalf("skipped: %v", err)
+	}
+	if err := p.lastWord(""); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+}
+
+// A plain upgrade reads the newest event before it stages anything, and says
+// whether trying again helps when it can't.
+func TestUpgradeServer_EventsUnreadable(t *testing.T) {
+	server := &generated.GetServerVersionResponse{Version: joinFrom, Os: "linux", Arch: "amd64"}
+	sums := upgrade.Checksums{upgrade.ServerAsset("amd64"): strings.Repeat("a", 64)}
+	for _, c := range []struct {
+		code          codes.Code
+		skipped, hard string
+	}{
+		{codes.Unavailable, "", "nothing was staged. Try again"},
+		{codes.PermissionDenied, "can't read the server's events", ""},
+		{codes.Unimplemented, "", "too old to upgrade itself"},
+	} {
+		api, _ := (&fakeServer{noLatest: c.code}).start(t)
+		skipped, err := upgradeServer(t.Context(), api, server, sums, joinTarget)
+		if !strings.Contains(skipped, c.skipped) || (skipped == "") != (c.skipped == "") ||
+			(err == nil) != (c.hard == "") || (err != nil && !strings.Contains(err.Error(), c.hard)) {
+			t.Errorf("%v: %q %v", c.code, skipped, err)
+		}
 	}
 }
 
