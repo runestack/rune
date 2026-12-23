@@ -10,6 +10,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/cobra"
 )
@@ -216,6 +218,7 @@ named snapshot's handle. The snapshot must be in phase Ready.`,
 			}
 			fmt.Printf("Volume %s/%s created from snapshot %s/%s (status=%s)\n",
 				vol.Namespace, vol.Name, ns, args[0], vol.Status)
+			printSnapshotNote(os.Stdout, client.NewSnapshotClient(api).GetSnapshot, ns, args[0])
 			return nil
 		},
 	}
@@ -224,6 +227,14 @@ named snapshot's handle. The snapshot must be in phase Ready.`,
 	cmd.Flags().StringVar(&targetNS, "target-namespace", "", "Namespace for the new volume (default: source snapshot namespace)")
 	cmd.Flags().StringVar(&scName, "storage-class", "", "Override storage class for the new volume (default: source volume's class)")
 	return cmd
+}
+
+// printSnapshotNote prints what someone who restores the snapshot should know.
+// It is only a hint, so it says nothing if the snapshot can't be read.
+func printSnapshotNote(w io.Writer, get func(namespace, name string) (*types.Snapshot, error), ns, name string) {
+	if s, err := get(ns, name); err == nil && s.Message != "" {
+		fmt.Fprintf(w, "%s %s\n", format.Warning("⚠"), s.Message)
+	}
 }
 
 // --- rendering helpers ---

@@ -306,9 +306,11 @@ const drainPoll = 50 * time.Millisecond
 // of ctx, at most maxDrain. The dataplane stops next and carries these
 // requests' connections to their instances, so it keeps the other half, or
 // all that is left once no request is running. Requests still running at the
-// limit are left running: the dataplane ends those whose connections it
-// carries when its own time is up, and the rest end with runed. Connections
-// without a request, and upgraded ones, aren't waited for.
+// limit are left running, and the dataplane's stop rules apply to those whose
+// connections it carries: one whose answer began and then paused is cut as
+// soon as the dataplane stops, the rest when its time is up. The others end
+// with runed. Connections without a request, and upgraded ones, aren't waited
+// for.
 func (s *Subsystem) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started || s.stopped {
