@@ -285,10 +285,15 @@ type Config struct {
 	Server  Server `yaml:"server"`
 	UI      UI     `yaml:"ui"`
 	DataDir string `yaml:"data_dir"`
-	Docker  Docker `yaml:"docker"`
-	Auth    Auth   `yaml:"auth"`
-	Log     Log    `yaml:"log"`
-	Secret  struct {
+	// MinFreeDiskMB is the free space on DataDir's disk below which runed
+	// refuses to create or change things. Below half of it, it writes
+	// nothing at all. 0 turns the check off; unset means
+	// store.DefaultMinFreeDiskMB.
+	MinFreeDiskMB *int   `yaml:"min_free_disk_mb"`
+	Docker        Docker `yaml:"docker"`
+	Auth          Auth   `yaml:"auth"`
+	Log           Log    `yaml:"log"`
+	Secret        struct {
 		Encryption SecretEncryption `yaml:"encryption"`
 		Limits     store.Limits     `yaml:"limits"`
 	} `yaml:"secret"`

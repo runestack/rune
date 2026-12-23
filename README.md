@@ -24,7 +24,7 @@ On a fresh Linux server (for example Ubuntu 24.04), as a user with `sudo`:
 
 ```bash
 # 1. Install: Docker, runed (the server) and rune (the CLI)
-VER=v0.0.1-dev.152
+VER=v0.0.1-dev.153
 curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-server.sh" \
   | sudo bash -s -- --version "$VER"
 
@@ -56,7 +56,7 @@ The token in `~/.rune/token` has full admin rights. Next:
 
 The quick start installs a server. Find the latest tag on the
 [releases page](https://github.com/runestack/rune/releases); the examples use
-`v0.0.1-dev.152`.
+`v0.0.1-dev.153`.
 
 For an edge node, also pass `--edge` to the server installer, and
 `--acme-email you@example.com` for your Let's Encrypt contact. Other server
@@ -66,7 +66,7 @@ To install only the CLI, on your own machine (`/usr/local/bin` with sudo,
 `~/.local/bin` without):
 
 ```bash
-VER=v0.0.1-dev.152
+VER=v0.0.1-dev.153
 curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-cli.sh" \
   | sudo bash -s -- --version "$VER"
 ```
@@ -95,14 +95,14 @@ bin/rune version
 ```bash
 # Swaps the binaries, restarts runed, and rolls back if it doesn't stay up.
 # Keeps config and data.
-VER=v0.0.1-dev.152
+VER=v0.0.1-dev.153
 curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/upgrade-server.sh" \
 | sudo bash -s -- --version "$VER"
 ```
 
 #### Manual binary swap
 ```bash
-VER=v0.0.1-dev.152
+VER=v0.0.1-dev.153
 ARCH=$(uname -m); case "$ARCH" in x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) echo "Unsupported arch"; exit 1 ;; esac
 
 sudo systemctl stop runed
@@ -243,8 +243,7 @@ rune stop api
 ```
 
 To go back to an older version, cast it again. From v0.0.1-dev.153 you can also use
-`rune release rollback <name>`; see what it would do first with `--dry-run`. Don't use it on
-older versions: it can delete services ([#468](https://github.com/runestack/rune/issues/468)).
+`rune release rollback <name>`; see what it would do first with `--dry-run`.
 
 ### Validation and Quality
 

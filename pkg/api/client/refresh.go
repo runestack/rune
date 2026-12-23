@@ -109,6 +109,15 @@ func (a *authState) shouldRefresh(method string, err error) bool {
 	return a.refreshToken != ""
 }
 
+// refreshError is the original Unauthenticated, unless the server's disk is
+// full: logging in again wouldn't help then.
+func refreshError(original, refresh error) error {
+	if status.Code(refresh) == codes.ResourceExhausted {
+		return refresh
+	}
+	return original
+}
+
 // unaryInterceptor retries a unary call once after refreshing on Unauthenticated.
 func (a *authState) unaryInterceptor(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 	stale := a.currentToken()
@@ -117,7 +126,7 @@ func (a *authState) unaryInterceptor(ctx context.Context, method string, req, re
 		return err
 	}
 	if rerr := a.refresh(ctx, cc, stale); rerr != nil {
-		return err // surface the original Unauthenticated, not the refresh failure
+		return refreshError(err, rerr)
 	}
 	return invoker(ctx, method, req, reply, cc, opts...)
 }
@@ -132,7 +141,7 @@ func (a *authState) streamInterceptor(ctx context.Context, desc *grpc.StreamDesc
 		return s, err
 	}
 	if rerr := a.refresh(ctx, cc, stale); rerr != nil {
-		return s, err
+		return s, refreshError(err, rerr)
 	}
 	return streamer(ctx, desc, cc, method, opts...)
 }

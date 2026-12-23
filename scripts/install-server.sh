@@ -47,7 +47,7 @@ The ports, --edge, --acme-email and --cluster-cidr only shape a new runefile;
 an existing one is left untouched.
 
 This installs the whole server, Docker included. For the CLI only:
-  curl -fsSL https://get.runestack.io | sh
+  curl -fsSL https://install-cli.runestack.io | sh
 
 Example (edge node with ACME):
   curl -fsSL https://install.runestack.io | sudo sh -s -- --edge --acme-email you@example.com
