@@ -19,6 +19,7 @@ func TestStatusPriorityOrders(t *testing.T) {
 	}{
 		{types.ServiceStatusFailed, 0},
 		{types.ServiceStatusStopping, 1},
+		{types.ServiceStatusDeleting, 1},
 		{types.ServiceStatusDeploying, 2},
 		{types.ServiceStatusPending, 3},
 		{types.ServiceStatusRunning, 4},
@@ -96,7 +97,7 @@ func TestStatusJSONShape(t *testing.T) {
 		}
 	}
 	summary := ns["summary"].(map[string]interface{})
-	for _, key := range []string{"total", "running", "deploying", "stopping", "pending", "failed", "instances"} {
+	for _, key := range []string{"total", "running", "deploying", "stopping", "deleting", "pending", "failed", "instances"} {
 		if _, ok := summary[key]; !ok {
 			t.Errorf("summary missing key %q", key)
 		}
@@ -128,6 +129,7 @@ func TestStatusGlyphFallbackToASCII(t *testing.T) {
 		types.ServiceStatusRunning:   "OK",
 		types.ServiceStatusDeploying: "DEPL",
 		types.ServiceStatusStopping:  "STOP",
+		types.ServiceStatusDeleting:  "DEL",
 		types.ServiceStatusFailed:    "FAIL",
 		types.ServiceStatusPending:   "PEND",
 	}

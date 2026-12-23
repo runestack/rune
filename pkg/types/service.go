@@ -150,6 +150,10 @@ type Service struct {
 	// field independently of cast; cast does not block on issuance.
 	IngressCert *IngressCertStatus `json:"ingressCert,omitempty" yaml:"ingressCert,omitempty"`
 
+	// ExposeUnserved is set by the client if the server says that nothing
+	// serves Expose. It is about the server, so it is never stored.
+	ExposeUnserved bool `json:"-" yaml:"-"`
+
 	// Instances of this service currently running
 	Instances []Instance `json:"instances,omitempty" yaml:"instances,omitempty"`
 
@@ -511,9 +515,22 @@ const (
 	// ServiceStatusFailed indicates the service failed to deploy or run.
 	ServiceStatusFailed ServiceStatus = "Failed"
 
-	// ServiceStatusDeleted indicates the service has been deleted.
+	// ServiceStatusDeleted indicates the service has been deleted. Its record
+	// stays until the cleanup is done, and until then users see Deleting.
 	ServiceStatusDeleted ServiceStatus = "Deleted"
+
+	// ServiceStatusDeleting is how the API shows ServiceStatusDeleted. It is
+	// never stored.
+	ServiceStatusDeleting ServiceStatus = "Deleting"
 )
+
+// Shown is the status as users see it.
+func (s ServiceStatus) Shown() ServiceStatus {
+	if s == ServiceStatusDeleted {
+		return ServiceStatusDeleting
+	}
+	return s
+}
 
 // Well-known StatusReason values for Service.StatusReason. The reconciler
 // derives one of these from the worst-instance state. Keep this set small

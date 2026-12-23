@@ -307,6 +307,18 @@ func TestDescribe_Service_DiscoveryExternalEndpoint(t *testing.T) {
 	assert.Contains(t, joined, "https://web.example.com/")
 	assert.Contains(t, joined, "TLS: acme")
 	assert.Contains(t, joined, "cert: Issued")
+	assert.NotContains(t, joined, "not served")
+
+	svc.SetNoIngress(true)
+	resp, err = svc.Describe(context.Background(), &generated.DescribeRequest{
+		Kind: "service", Name: "web", Namespace: "prod",
+	})
+	require.NoError(t, err)
+	joined = ""
+	for _, sec := range resp.Result.Sections {
+		joined += strings.Join(sec.Lines, "\n")
+	}
+	assert.Contains(t, joined, "not served: no node has the edge role")
 }
 
 func TestDescribe_Service_DiscoveryOmittedWhenEmpty(t *testing.T) {
@@ -398,4 +410,25 @@ func TestDescribe_BadKind(t *testing.T) {
 	_, err := svc.Describe(context.Background(), &generated.DescribeRequest{Kind: "banana", Name: "x"})
 	require.Error(t, err)
 	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+func TestServiceBeingDeleted_IsShownAsDeleting(t *testing.T) {
+	ctx := context.Background()
+	svc, st := newDescribeTestService(t)
+	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web",
+		&types.Service{ID: "s1", Name: "web", Namespace: "default", Status: types.ServiceStatusDeleted}))
+	putInstance(t, st, &types.Instance{ID: "i-1", Name: "web-0", Namespace: "default", ServiceName: "web"})
+
+	resp, err := svc.Describe(ctx, &generated.DescribeRequest{Kind: "service", Name: "web", Namespace: "default"})
+	require.NoError(t, err)
+	assert.Equal(t, "Deleting", resp.Result.Status)
+	resp, err = svc.Describe(ctx, &generated.DescribeRequest{Kind: "instance", Name: "web-0", Namespace: "default"})
+	require.NoError(t, err)
+	require.NotEmpty(t, resp.Result.References)
+	assert.Equal(t, "Deleting", resp.Result.References[0].Status)
+
+	web := &types.Service{Name: "web", Status: types.ServiceStatusDeleted}
+	for selector, want := range map[string]bool{"Deleting": true, "Deleted": true, "Pending": false} {
+		assert.Equal(t, want, matchSelectors(web, nil, map[string]string{"status": selector}), selector)
+	}
 }

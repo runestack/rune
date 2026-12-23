@@ -100,6 +100,9 @@ type Options struct {
 	// so container-derived instances agree.
 	NodeID string
 
+	// NoIngress is set if no node has the edge role.
+	NoIngress bool
+
 	// EventLog is the persisted resource event log (RUNE-126 Phase 2).
 	// When set, the orchestrator wires it into the instance and volume
 	// controllers so status transitions surface in `rune describe`.
@@ -312,6 +315,14 @@ func WithStoragePreserveOnDelete(preserve bool) Option {
 func WithStorageSecretLookup(lookup driverparams.SecretLookup) Option {
 	return func(opts *Options) {
 		opts.StorageSecretLookup = lookup
+	}
+}
+
+// WithNoIngress says that no node has the edge role, so clients can tell that
+// nothing serves the addresses in expose.
+func WithNoIngress() Option {
+	return func(opts *Options) {
+		opts.NoIngress = true
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -59,6 +60,16 @@ var subsystems = []func(*boot, *controlPlane, *agent.Agent, *node) error{
 	registerIngress,
 }
 
+// nodeLabels are the labels of this node, with the role that runed was given.
+func nodeLabels(identity agent.Identity, role string) map[string]string {
+	labels := map[string]string{}
+	maps.Copy(labels, identity.Labels)
+	if role != "" {
+		labels[types.LabelNodeRole] = role
+	}
+	return labels
+}
+
 // mustBuildNode builds the per-node agent and its subsystems. None of them is
 // started yet, but what containers need from the node is already known (see
 // nodeWiring).
@@ -66,12 +77,8 @@ var subsystems = []func(*boot, *controlPlane, *agent.Agent, *node) error{
 // On single-node, the agent runs in-process and shares the control plane's
 // Badger DB via the in-process OrderedLog backend.
 func mustBuildNode(b *boot, cp *controlPlane) *node {
-	extraLabels := map[string]string{}
-	if b.flags.NodeRole != "" {
-		extraLabels[types.LabelNodeRole] = b.flags.NodeRole
-	}
 	n := &node{}
-	agentInst, err := newAgent(b.logger, cp.olog, b.identity, b.flags.DevMode, extraLabels, func(a *agent.Agent) error {
+	agentInst, err := newAgent(b.logger, cp.olog, b.identity, b.flags.DevMode, nodeLabels(b.identity, b.flags.NodeRole), func(a *agent.Agent) error {
 		for _, register := range subsystems {
 			if err := register(b, cp, a, n); err != nil {
 				return err
@@ -297,18 +304,16 @@ func registerIngress(b *boot, cp *controlPlane, a *agent.Agent, n *node) error {
 	// the listener's UpstreamResolver lookups out of the
 	// dataplane endpoint cache. Without this, the route
 	// table stays empty and inbound requests 404.
-	ictl := ingressctl.New(ingressctl.Config{
-		Router:            router,
-		Store:             cp.store,
-		Cache:             n.dataplane.Cache(),
-		NodeID:            a.Identity().NodeID,
-		ACME:              orch,
-		Secrets:           repos.NewSecretRepo(cp.store),
-		Certs:             acmeCertStoreWithReload{store: certStore, loader: loader},
-		ClientCAs:         clientCAs,
-		Logger:            b.logger.WithComponent("ingressctl"),
-		ReservedHostPorts: ingressReservedPorts(httpAddr, httpsAddr, b.flags.DevMode),
-	})
+	ictlCfg := ingressUpstreams(a, n)
+	ictlCfg.Router = router
+	ictlCfg.Store = cp.store
+	ictlCfg.ACME = orch
+	ictlCfg.Secrets = repos.NewSecretRepo(cp.store)
+	ictlCfg.Certs = acmeCertStoreWithReload{store: certStore, loader: loader}
+	ictlCfg.ClientCAs = clientCAs
+	ictlCfg.Logger = b.logger.WithComponent("ingressctl")
+	ictlCfg.ReservedHostPorts = ingressReservedPorts(httpAddr, httpsAddr, b.flags.DevMode)
+	ictl := ingressctl.New(ictlCfg)
 
 	isub, ierr := ingress.New(ingress.Config{
 		Router:           router,
@@ -575,4 +580,15 @@ func addrPortOr(addr string, def int) int {
 		return def
 	}
 	return n
+}
+
+// ingressUpstreams is how the ingress controller chooses an instance on this
+// node. Without Targets, requests in a row reach one instance; without NodeID,
+// a local-only service without an address yet answers 503.
+func ingressUpstreams(a *agent.Agent, n *node) ingressctl.Config {
+	return ingressctl.Config{
+		Cache:   n.dataplane.Cache(),
+		NodeID:  a.Identity().NodeID,
+		Targets: n.dataplane,
+	}
 }

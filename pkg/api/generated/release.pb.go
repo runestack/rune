@@ -1211,9 +1211,11 @@ func (x *CancelReleaseResponse) GetUnrecorded() bool {
 }
 
 type PlanResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Plan          *Plan                  `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
-	Status        *Status                `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Plan   *Plan                  `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
+	Status *Status                `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// No node has the edge role, so nothing serves the addresses in expose.
+	NoIngress     bool `protobuf:"varint,3,opt,name=no_ingress,json=noIngress,proto3" json:"no_ingress,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1260,6 +1262,13 @@ func (x *PlanResponse) GetStatus() *Status {
 		return x.Status
 	}
 	return nil
+}
+
+func (x *PlanResponse) GetNoIngress() bool {
+	if x != nil {
+		return x.NoIngress
+	}
+	return false
 }
 
 type ListReleasesRequest struct {
@@ -2119,10 +2128,12 @@ const file_pkg_api_proto_release_proto_rawDesc = "" +
 	"rolledBack\x12\x1e\n" +
 	"\n" +
 	"unrecorded\x18\x03 \x01(\bR\n" +
-	"unrecorded\"\\\n" +
+	"unrecorded\"{\n" +
 	"\fPlanResponse\x12\"\n" +
 	"\x04plan\x18\x01 \x01(\v2\x0e.rune.api.PlanR\x04plan\x12(\n" +
-	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"d\n" +
+	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x12\x1d\n" +
+	"\n" +
+	"no_ingress\x18\x03 \x01(\bR\tnoIngress\"d\n" +
 	"\x13ListReleasesRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12/\n" +
 	"\x13include_uninstalled\x18\x02 \x01(\bR\x12includeUninstalled\"o\n" +

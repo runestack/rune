@@ -14,6 +14,8 @@ enum ServiceStatus {
   SERVICE_STATUS_RUNNING = 2;     // Service is running
   SERVICE_STATUS_UPDATING = 3;    // Service is being updated
   SERVICE_STATUS_FAILED = 4;      // Service failed to deploy or run
+  SERVICE_STATUS_STOPPING = 5;    // Service has more instances than its scale
+  SERVICE_STATUS_DELETING = 6;    // Service is being deleted
 }
 
 // Service represents a deployable application or workload.
@@ -151,6 +153,10 @@ message Service {
   // NetworkPolicy is the service-to-service ingress/egress allow policy
   // declared in the service spec.
   ServiceNetworkPolicy network_policy = 32;
+
+  // The service has an expose block, but no node has the edge role to serve
+  // it. Read-only on the wire.
+  bool expose_unserved = 37;
 }
 
 // ServiceDiscovery is persisted cluster discovery state for a service.

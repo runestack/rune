@@ -33,7 +33,12 @@ type ReleaseService struct {
 	ctl    *releasectl.Controller
 	repo   *repos.ReleaseRepo
 	logger log.Logger
+
+	noIngress bool
 }
+
+// SetNoIngress says that no node has the edge role.
+func (s *ReleaseService) SetNoIngress(v bool) { s.noIngress = v }
 
 // NewReleaseService builds the service from a constructed controller and store.
 func NewReleaseService(ctl *releasectl.Controller, coreStore store.Store, logger log.Logger) *ReleaseService {
@@ -103,7 +108,7 @@ func (s *ReleaseService) Plan(ctx context.Context, req *generated.PlanRequest) (
 		}
 		return nil, status.Errorf(codes.Internal, "plan: %v", err)
 	}
-	return &generated.PlanResponse{Plan: toProtoPlan(plan), Status: &generated.Status{Code: int32(codes.OK)}}, nil
+	return &generated.PlanResponse{Plan: toProtoPlan(plan), Status: &generated.Status{Code: int32(codes.OK)}, NoIngress: s.noIngress}, nil
 }
 
 // ListReleases returns releases, optionally across all namespaces.
