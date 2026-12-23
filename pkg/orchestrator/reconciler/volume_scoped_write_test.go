@@ -54,7 +54,7 @@ func TestCleanupServiceVolumesKeepsConcurrentOwnedBy(t *testing.T) {
 		require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "shared", &v))
 	}
 	r := &Reconciler{store: &interleavingStore{Store: ts, before: stamp}, logger: log.NewLogger()}
-	require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}))
+	require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}, false))
 
 	var v types.Volume
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "shared", &v))
@@ -80,7 +80,7 @@ func TestCleanupServiceVolumesLeavesARebindAlone(t *testing.T) {
 		require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "shared", &v))
 	}
 	r := &Reconciler{store: &interleavingStore{Store: ts, before: rebind}, logger: log.NewLogger()}
-	require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}))
+	require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}, false))
 
 	var v types.Volume
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "shared", &v))
@@ -107,7 +107,7 @@ func TestCleanupServiceVolumesRetriesAfterASharingBind(t *testing.T) {
 		require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "shared", &v))
 	}
 	r := &Reconciler{store: &interleavingStore{Store: ts, before: share}, logger: log.NewLogger()}
-	assert.Error(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}))
+	assert.Error(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}, false))
 
 	var v types.Volume
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "shared", &v))
@@ -130,7 +130,7 @@ func TestCleanupServiceVolumesLeavesAnotherServicesUserBound(t *testing.T) {
 	require.NoError(t, ts.Create(ctx, types.ResourceTypeInstance, "default", api.ID, api))
 
 	r := &Reconciler{store: ts, logger: log.NewLogger()}
-	require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}))
+	require.NoError(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "api", Namespace: "default"}, false))
 
 	var v types.Volume
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "shared", &v))
@@ -158,7 +158,7 @@ func TestCleanupServiceVolumesKeepsAnOwnedVolumeInUse(t *testing.T) {
 	require.NoError(t, ts.Create(ctx, types.ResourceTypeInstance, "default", web.ID, web))
 
 	r := &Reconciler{store: ts, logger: log.NewLogger()}
-	err := r.cleanupServiceVolumes(ctx, svc)
+	err := r.cleanupServiceVolumes(ctx, svc, false)
 	require.Error(t, err, "the finalizer must stay while the volume is in use")
 	assert.Contains(t, err.Error(), "volume default/data-db-0 still in use by instance default/web-0 of service web")
 	assert.Contains(t, err.Error(), "--abandon-finalizers")
@@ -175,7 +175,7 @@ func TestCleanupServiceVolumesKeepsAnOwnedVolumeInUse(t *testing.T) {
 	// Once the user stops, the next pass deletes the row and clears the reason.
 	web.Status = types.InstanceStatusStopped
 	require.NoError(t, ts.Update(ctx, types.ResourceTypeInstance, "default", web.ID, web))
-	require.NoError(t, r.cleanupServiceVolumes(ctx, svc))
+	require.NoError(t, r.cleanupServiceVolumes(ctx, svc, false))
 	assert.Error(t, ts.Get(ctx, types.ResourceTypeVolume, "default", vol.Name, &v), "owned row should be deleted")
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeService, "default", svc.Name, &s))
 	assert.Empty(t, s.StatusReason)
@@ -198,7 +198,7 @@ func TestCleanupServiceVolumesKeepsAnOwnedVolumeBoundMidPass(t *testing.T) {
 		require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", vol.Name, &v))
 	}
 	r := &Reconciler{store: &interleavingStore{Store: ts, before: bind}, logger: log.NewLogger()}
-	require.Error(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "db", Namespace: "default"}))
+	require.Error(t, r.cleanupServiceVolumes(ctx, &types.Service{Name: "db", Namespace: "default"}, false))
 
 	var v types.Volume
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", vol.Name, &v), "row deleted under a new binding")
@@ -224,7 +224,7 @@ func TestCleanupServiceVolumesDeletesTheFreeOwnedVolumes(t *testing.T) {
 	require.NoError(t, ts.Create(ctx, types.ResourceTypeInstance, "default", web.ID, web))
 
 	r := &Reconciler{store: ts, logger: log.NewLogger()}
-	require.Error(t, r.cleanupServiceVolumes(ctx, svc))
+	require.Error(t, r.cleanupServiceVolumes(ctx, svc, false))
 	var v types.Volume
 	assert.Error(t, ts.Get(ctx, types.ResourceTypeVolume, "default", free.Name, &v), "the free volume should be deleted")
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", busy.Name, &v))
@@ -232,7 +232,7 @@ func TestCleanupServiceVolumesDeletesTheFreeOwnedVolumes(t *testing.T) {
 	web.Status = types.InstanceStatusStopped
 	require.NoError(t, ts.Update(ctx, types.ResourceTypeInstance, "default", web.ID, web))
 	require.NoError(t, ts.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
-	require.NoError(t, r.cleanupServiceVolumes(ctx, svc))
+	require.NoError(t, r.cleanupServiceVolumes(ctx, svc, false))
 	var s types.Service
 	require.NoError(t, ts.Get(ctx, types.ResourceTypeService, "default", svc.Name, &s))
 	assert.Equal(t, types.ServiceReasonUpdateStalled, s.StatusReason)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/runestack/rune/pkg/log"
@@ -15,9 +17,12 @@ import (
 
 // UninstallOptions tune an uninstall (Decision D4).
 type UninstallOptions struct {
-	// KeepVolumes keeps the volumes the release owns. Uninstall refuses if its
-	// services made others that would be destroyed.
+	// KeepVolumes marks all volumes of the release as kept on purpose, before
+	// anything is deleted.
 	KeepVolumes bool
+	// OnKept, if set, gets the release's volumes that stay: those marked now, or
+	// without KeepVolumes those marked before.
+	OnKept func([]*types.Volume)
 	// Purge removes the release record entirely instead of soft-marking it
 	// uninstalled (the default is a soft tombstone, Decision D4).
 	Purge bool
@@ -41,9 +46,25 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	}
 	// A plan says which resources exist and which release owns them, so
 	// previewing one needs read access to everything it names.
-	if err := c.admission.AdmitReleaseReads(ctx, plan.Changes); err != nil {
+	if err := c.admission.AdmitReleaseReads(ctx, plan.Touched()); err != nil {
 		return nil, err
 	}
+	// The cast names the volumes left out here when it refuses to end their marks.
+	if err := c.findEndsKeep(ctx, plan, spec.Mounts, func(ref types.OwnerRef) bool { return c.mayRead(ctx, ref) }); err != nil {
+		return nil, err
+	}
+	if err := c.findOtherUsers(ctx, plan); err != nil {
+		return nil, err
+	}
+	var declared []types.OwnerRef
+	for _, d := range spec.Resources {
+		if d.Ref.ResourceType == types.ResourceTypeVolume {
+			declared = append(declared, d.Ref)
+		}
+	}
+	annotatePlan(plan, c.keptNotes(ctx, declared, spec.Mounts))
+	c.noteKeptPrunes(ctx, plan)
+	noteReturned(plan)
 	return plan, nil
 }
 
@@ -56,9 +77,8 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 // record instead. Shared/referenced cluster kinds (StorageClass, Namespace)
 // are never deleted (Decision D2) — only the Owns set is pruned.
 //
-// TODO: honor reclaim policy and opts.KeepVolumes in the prune path
-// (currently the applier's volume Prune deletes the record; retain → release
-// is a deeper change tracked alongside the DeletionOperation reclaim work).
+// Volumes that are kept on purpose stay, whether opts asks for it or an earlier
+// command did.
 func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts UninstallOptions) error {
 	hold, unlock, err := c.locks.acquire(namespace, name, opUninstall, c.castTimeout+c.castGrace)
 	if err != nil {
@@ -80,8 +100,8 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	c.locks.setRevision(hold, rel.Revision)
 
 	// Admit every prune before touching anything: uninstall deletes what the
-	// release owns, so it needs the same delete verbs a direct delete would.
-	order := reverseDependencyOrder(rel.Owns)
+	// release has to clean up, so it needs the same delete verbs a direct delete would.
+	order := reverseDependencyOrder(rel.Cleanup())
 	prunes := make([]release.PlannedChange, 0, len(order))
 	for _, ref := range order {
 		if opts.KeepVolumes && ref.ResourceType == types.ResourceTypeVolume {
@@ -92,10 +112,9 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	if err := c.admission.AdmitReleaseChanges(ctx, prunes); err != nil {
 		return err
 	}
-	if opts.KeepVolumes {
-		if err := c.checkVolumesKept(ctx, rel, opts.Purge); err != nil {
-			return err
-		}
+	kept, err := c.keepForUninstall(ctx, rel, opts)
+	if err != nil {
+		return err
 	}
 
 	// Take the record for this uninstall, and mark it so a crash mid-prune is
@@ -120,7 +139,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 
 	// Prune in reverse dependency order: services first, volumes last. We reuse
 	// the same applier prune path the reconcile loop uses.
-	a := &applier{c: c, op: op, stamp: types.OwnedBy{Release: name, Namespace: namespace, Revision: rel.Revision}}
+	a := &applier{c: c, op: op, keepVolumes: opts.KeepVolumes, stamp: types.OwnedBy{Release: name, Namespace: namespace, Revision: rel.Revision}}
 	for _, ref := range order {
 		if opts.KeepVolumes && ref.ResourceType == types.ResourceTypeVolume {
 			c.log.Info("keeping volume on uninstall", log.Str("volume", ref.Key()))
@@ -131,6 +150,9 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 			// the first failure.
 			return fmt.Errorf("prune %s during uninstall: %w", ref.Key(), err)
 		}
+	}
+	if opts.OnKept != nil {
+		opts.OnKept(append(kept, a.spared...))
 	}
 
 	if opts.Purge {
@@ -157,7 +179,7 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		if cur.Operation != op {
 			return fmt.Errorf("%w: %s/%s was taken over during uninstall", release.ErrReleaseConflict, namespace, name)
 		}
-		cur.Owns = nil
+		cur.Owns, cur.PendingPrune = nil, nil
 		cur.Status = types.ReleaseStatusUninstalled
 		return nil
 	})
@@ -167,22 +189,46 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	return err
 }
 
-// checkVolumesKept refuses if uninstalling rel can't keep all its volumes.
-func (c *Controller) checkVolumesKept(ctx context.Context, rel *types.Release, purge bool) error {
-	var all []*types.Volume
-	seen := map[string]bool{}
-	for _, ref := range rel.Owns {
-		if ref.ResourceType != types.ResourceTypeService || seen[ref.Namespace] {
-			continue
-		}
-		seen[ref.Namespace] = true
-		vols, err := c.volumes.List(ctx, ref.Namespace)
+// keepForUninstall returns the volumes of rel that uninstalling it leaves. With
+// opts.KeepVolumes it marks them all first, or returns ErrVolumesNotKept. Without,
+// it returns ErrVolumesNeeded if a service that stays needs one.
+func (c *Controller) keepForUninstall(ctx context.Context, rel *types.Release, opts UninstallOptions) ([]*types.Volume, error) {
+	vols, going, err := c.volumesOf(ctx, rel)
+	if !opts.KeepVolumes {
 		if err != nil {
-			return fmt.Errorf("this command deleted nothing: list the volumes in %s: %w", ref.Namespace, err)
+			c.log.Warn("Cannot tell which volumes of the release are kept on purpose", log.Str("release", rel.Name), log.Err(err))
+		} else if err := c.refuseIfNeeded(ctx, rel, vols); err != nil {
+			return nil, err
 		}
-		all = append(all, vols...)
+		return slices.DeleteFunc(vols, func(v *types.Volume) bool { return v.Kept == nil }), nil
 	}
-	return types.CheckVolumesKept(rel, purge, all)
+	if err == nil {
+		// Uninstall has admitted only the services that rel owns.
+		prunes := make([]release.PlannedChange, len(going))
+		for i, ref := range going {
+			prunes[i] = release.PlannedChange{Ref: ref, Action: release.ActionPrune}
+		}
+		if err := c.admission.AdmitReleaseChanges(ctx, prunes); err != nil {
+			return nil, err
+		}
+		vols, err = c.keep(ctx, vols, false)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", types.ErrVolumesNotKept, err)
+	}
+	if rel.Status != types.ReleaseStatusUninstalled || opts.Purge {
+		return vols, nil
+	}
+	found := "nothing of it is"
+	if len(vols) > 0 {
+		names := make([]string, len(vols))
+		for i, v := range vols {
+			names[i] = v.String()
+		}
+		found = "these volumes are, or were kept before: " + strings.Join(names, ", ")
+	}
+	return nil, fmt.Errorf("%w: release %s/%s is deleted already, so --keep-volumes can only keep what is still being deleted, and %s. "+
+		"'rune volume list -A' shows which volumes are left", types.ErrVolumesNotKept, rel.Namespace, rel.Name, found)
 }
 
 // reverseDependencyOrder returns the owned refs ordered for deletion: the

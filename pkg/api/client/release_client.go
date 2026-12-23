@@ -58,7 +58,10 @@ type PlannedChange struct {
 	Conflict     string
 	// Owner is the release an adopted resource belongs to now, if any.
 	Owner string
-	Notes []string
+	// EndsKeep lists volumes that someone chose to keep and that the change takes
+	// into use. Their reclaim policy applies once the cast is deployed.
+	EndsKeep []types.OwnerRef
+	Notes    []string
 }
 
 // Plan is the render-friendly projection of a reconcile plan (diff).
@@ -100,21 +103,32 @@ func (c *ReleaseClient) ListReleases(namespace string, includeUninstalled bool) 
 
 // GetRelease retrieves a single release by name.
 func (c *ReleaseClient) GetRelease(namespace, name string) (*types.Release, error) {
-	req := &generated.GetReleaseRequest{Name: name, Namespace: namespace}
+	rel, _, err := c.getRelease(&generated.GetReleaseRequest{Name: name, Namespace: namespace})
+	return rel, err
+}
+
+// GetReleaseWithStrays also returns the resources that are marked as the
+// release's own, but that no cast or delete of it will touch.
+func (c *ReleaseClient) GetReleaseWithStrays(namespace, name string) (*types.Release, []types.OwnerRef, error) {
+	return c.getRelease(&generated.GetReleaseRequest{Name: name, Namespace: namespace, Strays: true})
+}
+
+func (c *ReleaseClient) getRelease(req *generated.GetReleaseRequest) (*types.Release, []types.OwnerRef, error) {
 	ctx, cancel := c.client.Context()
 	defer cancel()
 	resp, err := c.svc.GetRelease(ctx, req)
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("release %w: %s/%s", ErrNotFound, namespace, name)
+			return nil, nil, fmt.Errorf("release %w: %s/%s", ErrNotFound, req.Namespace, req.Name)
 		}
-		return nil, convertGRPCError("get release", err)
+		return nil, nil, convertGRPCError("get release", err)
 	}
 	if resp.Status != nil && resp.Status.Code != int32(codes.OK) {
-		return nil, fmt.Errorf("API error: %s", resp.Status.Message)
+		return nil, nil, fmt.Errorf("API error: %s", resp.Status.Message)
 	}
-	return protoToRelease(resp.Release)
+	rel, err := protoToRelease(resp.Release)
+	return rel, protoToOwnerRefs(resp.Strays), err
 }
 
 // History returns the revision log of a release, newest first.
@@ -246,6 +260,8 @@ func (p *Plan) Expected() *release.Plan {
 			Ref:    types.OwnerRef{ResourceType: types.ResourceType(ch.ResourceType), Namespace: ch.Namespace, Name: ch.Name},
 			Action: release.Action(ch.Action),
 			Owner:  ch.Owner,
+
+			EndsKeep: ch.EndsKeep,
 		})
 	}
 	return out
@@ -331,6 +347,7 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 		Adopt:          spec.Options.Adopt,
 		Detach:         spec.Detach,
 		Atomic:         spec.Atomic,
+		EndKeep:        spec.EndKeep,
 	}
 	if len(spec.Values) > 0 {
 		if b, err := json.Marshal(spec.Values); err == nil {
@@ -343,6 +360,18 @@ func specToProto(spec release.ReleaseSpec) *generated.ReleaseSpec {
 			Namespace:    d.Ref.Namespace,
 			Name:         d.Ref.Name,
 		})
+	}
+	for _, d := range spec.Resources {
+		mounted, templates := spec.Mounts[d.Ref.Key()], spec.Options.Uses[d.Ref.Key()].Templates
+		if len(mounted.Claimed)+len(mounted.Made)+len(templates) == 0 {
+			continue
+		}
+		m := &generated.ServiceMounts{Service: ownerRefToProto(d.Ref), Volumes: ownerRefsToProto(mounted.Claimed),
+			Made: ownerRefsToProto(mounted.Made), Templates: map[string]string{}}
+		for mount, policy := range templates {
+			m.Templates[mount] = string(policy)
+		}
+		out.Mounts = append(out.Mounts, m)
 	}
 	out.ExpectedPlan = expectedPlanToProto(spec.Expected)
 	return out
@@ -367,6 +396,8 @@ func expectedPlanToProto(p *release.Plan) *generated.Plan {
 			},
 			Action: actionToProto(string(ch.Action)),
 			Owner:  ch.Owner,
+
+			EndsKeep: ownerRefsToProto(ch.EndsKeep),
 		})
 	}
 	return out
@@ -430,11 +461,14 @@ func payloadsToProto(p CastPayloads) *generated.RenderedPayloads {
 	return out
 }
 
-// DeleteRelease uninstalls a release (soft by default; purge to forget — D4).
-func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge bool) error {
+// DeleteRelease uninstalls a release (soft by default; purge to forget — D4). It
+// returns the volumes of the release that stay because they are kept on purpose.
+// With keepVolumes, marked is false if the server is too old to mark them: then
+// it left them all, but doesn't name them.
+func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge bool) (kept []*types.Volume, marked bool, err error) {
 	if keepVolumes {
-		if err := c.checkVolumesKept(namespace, name, purge); err != nil {
-			return err
+		if marked, err = c.checkVolumesKept(namespace, name, purge); err != nil {
+			return nil, false, err
 		}
 	}
 	req := &generated.DeleteReleaseRequest{
@@ -448,44 +482,14 @@ func (c *ReleaseClient) DeleteRelease(namespace, name string, keepVolumes, purge
 	resp, err := c.svc.DeleteRelease(ctx, req)
 	if err != nil {
 		if st, ok := status.FromError(err); ok && st.Code() == codes.FailedPrecondition {
-			return errors.New(st.Message())
+			return nil, false, errors.New(st.Message())
 		}
-		return convertGRPCError("delete release", err)
+		return nil, false, convertGRPCError("delete release", err)
 	}
 	if resp.Code != int32(codes.OK) {
-		return fmt.Errorf("API error: %s", resp.Message)
+		return nil, false, fmt.Errorf("API error: %s", resp.Message)
 	}
-	return nil
-}
-
-// checkVolumesKept refuses what the server does too, as an older one doesn't.
-func (c *ReleaseClient) checkVolumesKept(namespace, name string, purge bool) error {
-	ctx, cancel := c.client.Context()
-	defer cancel()
-	resp, err := c.svc.GetRelease(ctx, &generated.GetReleaseRequest{Name: name, Namespace: namespace})
-	if err != nil {
-		return fmt.Errorf("%w: %w", types.ErrVolumesNotKept, convertGRPCError("look up the release", err))
-	}
-	rel, err := protoToRelease(resp.GetRelease())
-	if err != nil {
-		return fmt.Errorf("%w: read the release: %w", types.ErrVolumesNotKept, err)
-	}
-	var all []*types.Volume
-	seen := map[string]bool{}
-	for _, ref := range rel.Owns {
-		if ref.ResourceType != types.ResourceTypeService || seen[ref.Namespace] {
-			continue
-		}
-		seen[ref.Namespace] = true
-		vols, err := c.volumes.ListVolumes(ctx, &generated.ListVolumesRequest{Namespace: ref.Namespace})
-		if err != nil {
-			return fmt.Errorf("%w: %w", types.ErrVolumesNotKept, convertGRPCError("list the volumes", err))
-		}
-		for _, v := range vols.GetVolumes() {
-			all = append(all, &types.Volume{Namespace: v.GetNamespace(), Name: v.GetName(), OwnerService: v.GetOwnerService(), ReclaimPolicy: types.ReclaimPolicy(v.GetReclaimPolicy())})
-		}
-	}
-	return types.CheckVolumesKept(rel, purge, all)
+	return protoToKeptVolumes(resp.GetKeptVolumes()), marked, nil
 }
 
 // Rollback rolls a release forward to a prior revision. The server currently
@@ -542,6 +546,9 @@ func protoToRelease(p *generated.Release) (*types.Release, error) {
 	for _, ref := range p.GetOwns() {
 		rel.Owns = append(rel.Owns, protoToOwnerRef(ref))
 	}
+	for _, ref := range p.GetPendingPrune() {
+		rel.PendingPrune = append(rel.PendingPrune, protoToOwnerRef(ref))
+	}
 	for _, ref := range p.GetReferences() {
 		rel.References = append(rel.References, protoToOwnerRef(ref))
 	}
@@ -556,6 +563,26 @@ func protoToRelease(p *generated.Release) (*types.Release, error) {
 		}
 	}
 	return rel, nil
+}
+
+func ownerRefToProto(r types.OwnerRef) *generated.OwnerRef {
+	return &generated.OwnerRef{ResourceType: string(r.ResourceType), Namespace: r.Namespace, Name: r.Name}
+}
+
+func ownerRefsToProto(refs []types.OwnerRef) []*generated.OwnerRef {
+	var out []*generated.OwnerRef
+	for _, r := range refs {
+		out = append(out, ownerRefToProto(r))
+	}
+	return out
+}
+
+func protoToOwnerRefs(refs []*generated.OwnerRef) []types.OwnerRef {
+	var out []types.OwnerRef
+	for _, r := range refs {
+		out = append(out, protoToOwnerRef(r))
+	}
+	return out
 }
 
 func protoToOwnerRef(p *generated.OwnerRef) types.OwnerRef {
@@ -590,6 +617,7 @@ func protoToPlan(p *generated.Plan) *Plan {
 			pc.Namespace = ref.GetNamespace()
 			pc.Name = ref.GetName()
 		}
+		pc.EndsKeep = protoToOwnerRefs(ch.GetEndsKeep())
 		out.Changes = append(out.Changes, pc)
 	}
 	return out

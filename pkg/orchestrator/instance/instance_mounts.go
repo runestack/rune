@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/store"
@@ -354,13 +353,9 @@ func (b *mountBinder) volumesMounted(ctx context.Context, service *types.Service
 func mountedVolumeRef(service *types.Service, instance *types.Instance, m types.VolumeMount) (ns, name string) {
 	ns = service.Namespace
 	if m.ClaimTemplate != nil {
-		return ns, fmt.Sprintf("%s-%s-%d", m.Name, service.Name, instance.Ordinal)
+		return ns, types.ClaimTemplateVolumeName(m.Name, service.Name, instance.Ordinal)
 	}
-	name = m.Claim.Name
-	if idx := strings.Index(name, "/"); idx > 0 {
-		ns, name = name[:idx], name[idx+1:]
-	}
-	return ns, name
+	return m.Claim.Volume(ns)
 }
 
 // recordIntendedMounts stores, before any of them is bound, the volumes

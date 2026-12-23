@@ -134,8 +134,8 @@ type Config struct {
 	// the proxy starts refusing new connections. Defaults to 30s.
 	StaleBudget time.Duration
 
-	// DrainTimeout is the connection-drain deadline applied when an
-	// endpoint is removed or a listener is being closed. Defaults to 30s.
+	// DrainTimeout is how long connections may go on when their listener is
+	// closed. Defaults to 30s.
 	DrainTimeout time.Duration
 }
 
@@ -250,6 +250,19 @@ func (s *Subsystem) Ready() <-chan struct{} { return s.readyCh }
 // Cache returns the live endpoint cache. Exposed for diagnostics +
 // tests; callers should not mutate the returned snapshot.
 func (s *Subsystem) Cache() *Cache { return s.cache }
+
+// IngressTarget chooses an instance of serviceID for one request the ingress
+// received on the service's port, and returns its address. checkPolicy applies
+// the service's network policy.
+func (s *Subsystem) IngressTarget(serviceID string, port int, checkPolicy bool) (string, bool) {
+	return s.proxy.ingressTarget(serviceID, port, checkPolicy)
+}
+
+// DialIngress connects the ingress to an address IngressTarget returned, or to
+// any other address as it is.
+func (s *Subsystem) DialIngress(ctx context.Context, addr string) (net.Conn, error) {
+	return s.proxy.dialIngress(ctx, addr)
+}
 
 // Metrics returns the dataplane's Prometheus collector set so the
 // agent's HTTP server can register them.
@@ -659,7 +672,7 @@ func (s *Subsystem) hydrate(ctx context.Context) (uint64, error) {
 			return nil
 		}
 		s.cache.Set(se.ServiceID, se.Endpoints)
-		s.gauges.endpointsChanged(se.ServiceID)
+		s.endpointsChanged(se.ServiceID)
 		return nil
 	}); err != nil {
 		return 0, err
@@ -668,7 +681,7 @@ func (s *Subsystem) hydrate(ctx context.Context) (uint64, error) {
 	for _, cached := range s.cache.Snapshot() {
 		if !recorded[cached.ServiceID] {
 			s.cache.Delete(cached.ServiceID)
-			s.gauges.endpointsChanged(cached.ServiceID)
+			s.endpointsChanged(cached.ServiceID)
 		}
 	}
 	if err := snap.Range([]byte("local_instances/"), func(_, value []byte) error {
@@ -783,7 +796,7 @@ func (s *Subsystem) applyEndpointsMutation(m orderedlog.Mutation) {
 	switch m.Kind {
 	case orderedlog.MutationDelete:
 		s.cache.Delete(m.Name)
-		s.gauges.endpointsChanged(m.Name)
+		s.endpointsChanged(m.Name)
 		s.log.Debug("endpoints deleted", log.Str("service_id", m.Name))
 	case orderedlog.MutationPut:
 		se, err := endpoints.DecodePayload(m)
@@ -792,12 +805,18 @@ func (s *Subsystem) applyEndpointsMutation(m orderedlog.Mutation) {
 			return
 		}
 		s.cache.Set(se.ServiceID, se.Endpoints)
-		s.gauges.endpointsChanged(se.ServiceID)
+		s.endpointsChanged(se.ServiceID)
 		s.log.Debug("endpoints updated",
 			log.Str("service_id", se.ServiceID),
 			log.Int("count", len(se.Endpoints)),
 		)
 	}
+}
+
+// endpointsChanged has to be called after each change to the cache.
+func (s *Subsystem) endpointsChanged(serviceID string) {
+	s.gauges.endpointsChanged(serviceID)
+	s.proxy.withdrawals.endpointsChanged(serviceID)
 }
 
 func (s *Subsystem) applyLocalInstancesMutation(m orderedlog.Mutation) {
