@@ -37,6 +37,7 @@ type castOptions struct {
 
 	// Runeset / release flags
 	valuesFiles []string
+	valuesRead  map[string][]byte
 	setValues   []string
 	renderOnly  bool
 	releaseName string
