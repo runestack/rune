@@ -629,6 +629,10 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 // provisioned; it is recorded under the class whose driver made its storage.
 const VolumeReasonStorageClassChanged = "StorageClassChanged"
 
+// VolumeReasonTargetHasData marks a volume that wasn't restored from its
+// snapshot because its storage already has data.
+const VolumeReasonTargetHasData = "TargetHasData"
+
 // VolumeReasonProvisionFailedWillRetry marks a volume whose provision failed
 // with a retry scheduled: its class is about to be provisioned again.
 const VolumeReasonProvisionFailedWillRetry = "ProvisionFailedWillRetry"

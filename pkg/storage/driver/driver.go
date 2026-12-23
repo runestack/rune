@@ -81,7 +81,8 @@ type Driver interface {
 	// RestoreFromSnapshot provisions a NEW volume from a snapshot. The
 	// returned handle replaces the volume's existing handle. OpContext
 	// here describes the TARGET volume + its class — the source snapshot
-	// is carried on RestoreRequest.
+	// is carried on RestoreRequest. Data that is already in the target's
+	// storage MUST survive: return ErrHasData, or restore to new storage.
 	// Drivers without snapshot support MUST return ErrUnsupported.
 	RestoreFromSnapshot(ctx context.Context, opctx OpContext, req RestoreRequest) (VolumeHandle, error)
 
@@ -254,6 +255,10 @@ var (
 	// implementations SHOULD swallow this internally and return nil to
 	// preserve idempotency.
 	ErrNotFound = errors.New("storage driver: handle not found")
+
+	// ErrHasData is returned by RestoreFromSnapshot when the target's storage
+	// has data that the restore would replace.
+	ErrHasData = errors.New("storage driver: target already has data")
 
 	// ErrInvalidConfig is returned for misconfigured StorageClass /
 	// Volume parameters (bad fsType, missing required field, ...).

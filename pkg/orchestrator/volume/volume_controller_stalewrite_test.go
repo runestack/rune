@@ -2,7 +2,9 @@ package volume
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,4 +289,41 @@ func TestReconcile_ClassChangedBeforeProvisioningUsesTheNewClass(t *testing.T) {
 	assert.Equal(t, "/made/by/B", got.Handle)
 	assert.Equal(t, 0, dA.callCount(), "the old class's driver is never called")
 	assert.Equal(t, 1, dB.callCount())
+}
+
+type fullTargetDriver struct {
+	*retryTestDriver
+	restores atomic.Int32
+}
+
+func (d *fullTargetDriver) RestoreFromSnapshot(context.Context, driver.OpContext, driver.RestoreRequest) (driver.VolumeHandle, error) {
+	d.restores.Add(1)
+	return "", fmt.Errorf("restore to /vols/x: %w", driver.ErrHasData)
+}
+
+func TestVolumeController_RestoreOverDataIsNotRetried(t *testing.T) {
+	name := uniqueRetryDriverName("full")
+	d := &fullTargetDriver{retryTestDriver: &retryTestDriver{name: name}}
+	driver.Register(name, func(map[string]any) (driver.Driver, error) { return d, nil })
+	ctx, _, ts, _ := setupVolumeControllerWithOptions(t, Options{})
+	putStorageClass(t, ts, "sc-full", name)
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeSnapshot, "default", "snap1", &types.Snapshot{
+		Name: "snap1", Namespace: "default", Phase: types.SnapshotPhaseReady, Driver: name, Handle: "s1",
+	}))
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "restored", &types.Volume{
+		ID: "v-restore", Name: "restored", Namespace: "default", StorageClassName: "sc-full",
+		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
+		Parameters: map[string]string{types.RestoreFromSnapshotParam: "default/snap1"},
+	}))
+	require.Eventually(t, func() bool {
+		return loadVolume(t, ts, "default", "restored").Status == types.VolumeStatusFailed
+	}, 3*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	got := loadVolume(t, ts, "default", "restored")
+	assert.Equal(t, types.VolumeStatusFailed, got.Status)
+	assert.Equal(t, types.VolumeReasonTargetHasData, got.StatusReason)
+	assert.Contains(t, got.Message, "/vols/x")
+	assert.Contains(t, got.Message, "rune volume retry-provision restored -n default")
+	assert.Empty(t, got.Handle)
+	assert.EqualValues(t, 1, d.restores.Load())
 }

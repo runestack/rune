@@ -398,6 +398,14 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	// when handling RestoreVolume.
 	if ref, ok := merged[types.RestoreFromSnapshotParam]; ok && ref != "" {
 		handle, err := c.restoreFromSnapshot(ctx, vol, class, merged, ref, d)
+		if errors.Is(err, driver.ErrHasData) {
+			// Trying again doesn't help until someone has decided about the data.
+			return c.markFailed(ctx, vol, types.VolumeReasonTargetHasData, fmt.Sprintf(
+				"%v. To restore the snapshot, move that data away and run `rune volume retry-provision %s -n %s`. "+
+					"To keep the data, cast without the parameter %s, delete this volume, which leaves the data in place, "+
+					"and cast again, or for a volume from a claim template, run `rune restart` for its service",
+				err, vol.Name, vol.Namespace, types.RestoreFromSnapshotParam))
+		}
 		if err != nil {
 			return c.handleProvisionFail(ctx, vol, err)
 		}

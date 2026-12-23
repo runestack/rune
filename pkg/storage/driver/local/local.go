@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/runestack/rune/pkg/storage/driver"
 	"github.com/runestack/rune/pkg/types"
@@ -224,6 +225,9 @@ func (d *managedDriver) Delete(ctx context.Context, opctx driver.OpContext, hand
 	if err := os.RemoveAll(abs); err != nil {
 		return fmt.Errorf("local: rm -rf %q: %w", abs, err)
 	}
+	if opctx.Volume != nil {
+		_ = os.RemoveAll(filepath.Join(filepath.Dir(abs), restoresDir, filepath.Base(abs)))
+	}
 	return nil
 }
 
@@ -303,15 +307,54 @@ func (d *managedDriver) RestoreFromSnapshot(ctx context.Context, opctx driver.Op
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return "", fmt.Errorf("local: mkdir target parent %q: %w", filepath.Dir(dst), err)
-	}
-	// Remove any partial directory from a prior failed restore.
-	_ = os.RemoveAll(dst)
-	if err := copyTree(src, dst); err != nil {
-		return "", fmt.Errorf("local: restore copy %q -> %q: %w", req.SourceHandle, dst, err)
+	// A volume created again under the same name has the same ID if it comes from a
+	// claim template, but not the same creation time.
+	restore := fmt.Sprintf("%s %s %s", opctx.Volume.ID, opctx.Volume.CreatedAt.UTC().Format(time.RFC3339Nano), req.SourceHandle)
+	if err := restoreTree(src, dst, restore); err != nil {
+		return "", fmt.Errorf("local: restore %q -> %q: %w", req.SourceHandle, dst, err)
 	}
 	return driver.VolumeHandle(dst), nil
+}
+
+// restoresDir is next to the volumes of a namespace, as a rename can't cross
+// file systems. For each volume that was restored it has a directory with the
+// unfinished copy ("data") and the restore that it is for ("restore").
+const restoresDir = ".restores"
+
+// restoreTree copies src to dst, so that dst has all of it or nothing. It leaves
+// data in dst alone, and accepts it only if this same restore put it there: runed
+// may have stopped before it saved that the restore was done.
+func restoreTree(src, dst, restore string) error {
+	work := filepath.Join(filepath.Dir(dst), restoresDir, filepath.Base(dst))
+	data, record := filepath.Join(work, "data"), filepath.Join(work, "restore")
+	entries, err := os.ReadDir(dst)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if len(entries) > 0 {
+		if done, err := os.ReadFile(record); err == nil && string(done) == restore {
+			return nil
+		}
+		return driver.ErrHasData
+	}
+	if err := os.RemoveAll(work); err != nil { // from a restore that was interrupted
+		return err
+	}
+	if err := os.MkdirAll(work, 0o750); err != nil {
+		return err
+	}
+	if err := copyTree(src, data); err != nil {
+		_ = os.RemoveAll(work)
+		return err
+	}
+	if err := os.WriteFile(record, []byte(restore), 0o600); err != nil {
+		return err
+	}
+	// Unlike RemoveAll, this fails if something was written there meanwhile.
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(data, dst)
 }
 
 func (d *managedDriver) Expand(ctx context.Context, opctx driver.OpContext, handle driver.VolumeHandle, newSize string) error {
@@ -424,6 +467,9 @@ func (d *managedDriver) volumeDir(v *types.Volume) (string, error) {
 	ns := types.NS(v.Namespace)
 	if err := pathSegments(ns, v.Name); err != nil {
 		return "", fmt.Errorf("local: volume %s: %w", v.String(), err)
+	}
+	if v.Name == restoresDir {
+		return "", fmt.Errorf("local: volume %s: the name is reserved: %w", v.String(), driver.ErrInvalidConfig)
 	}
 	return filepath.Join(d.cfg.LocalVolumeRoot, ns, v.Name), nil
 }
