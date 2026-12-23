@@ -1,6 +1,7 @@
 package releasectl
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -29,7 +30,11 @@ func (e *BusyError) Error() string {
 	if e.Revision > 0 {
 		detail = fmt.Sprintf("revision %d, %s", e.Revision, detail)
 	}
-	return fmt.Sprintf("%s of %s/%s is in progress (%s); retry when it finishes", what, e.Namespace, e.Name, detail)
+	msg := fmt.Sprintf("%s of %s/%s is in progress (%s); retry when it finishes", what, e.Namespace, e.Name, detail)
+	if e.Op == opCast && e.Revision > 0 {
+		msg += fmt.Sprintf(", or stop it with `rune release cancel %s -n %s --revision %d`", e.Name, e.Namespace, e.Revision)
+	}
+	return msg
 }
 
 func (e *BusyError) Is(target error) bool { return target == ErrReleaseBusy }
@@ -53,6 +58,50 @@ type releaseLocks struct {
 type releaseHold struct {
 	BusyError
 	expires time.Time
+
+	// ctx ends when a cast is cancelled. bind passes that on to its work.
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+
+	// cancellable is closed once admit and atomic are set, which is when the
+	// cast itself has been admitted.
+	cancellable chan struct{}
+	admit       func(context.Context) error
+	atomic      bool
+
+	// done is closed when the hold ends, after err is set.
+	done chan struct{}
+	err  error
+}
+
+// allowCancel lets whom admit lets cancel the cast from now on.
+func (h *releaseHold) allowCancel(atomic bool, admit func(context.Context) error) {
+	h.admit, h.atomic = admit, atomic
+	close(h.cancellable)
+}
+
+// bind returns a context that also ends when the hold's cast is cancelled.
+func (h *releaseHold) bind(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parent)
+	unhook := context.AfterFunc(h.ctx, func() { cancel(context.Cause(h.ctx)) })
+	return ctx, func() { unhook(); cancel(nil) }
+}
+
+// current returns the hold on a release, or nil if nothing holds it.
+func (l *releaseLocks) current(namespace, name string) *releaseHold {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	h, ok := l.held[namespace+"/"+name]
+	if !ok || !time.Now().Before(h.expires) {
+		return nil
+	}
+	return h
+}
+
+func (l *releaseLocks) revision(h *releaseHold) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return h.Revision
 }
 
 // acquire takes the release's lock until expires, or fails with a
@@ -74,15 +123,21 @@ func (l *releaseLocks) acquire(namespace, name, op string, ttl time.Duration) (*
 	h := &releaseHold{
 		BusyError: BusyError{Namespace: namespace, Name: name, Op: op, Started: now},
 		expires:   now.Add(ttl),
+
+		cancellable: make(chan struct{}),
+		done:        make(chan struct{}),
 	}
+	h.ctx, h.cancel = context.WithCancelCause(context.Background())
 	l.held[key] = h
-	return h, func() {
+	return h, sync.OnceFunc(func() {
+		h.cancel(nil)
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if l.held[key] == h {
 			delete(l.held, key)
 		}
-	}, nil
+		close(h.done)
+	}), nil
 }
 
 // setRevision records which revision the holder is working on, once known.

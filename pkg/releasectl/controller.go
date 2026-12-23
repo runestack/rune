@@ -260,7 +260,7 @@ func (c *Controller) checkReservedLabels(ctx context.Context, svc *types.Service
 	return types.CheckReservedLabels(stored, svc.Labels)
 }
 
-func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
+func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (_ *types.Release, _ *release.Plan, err error) {
 	// Admit before planning: nothing in this release reaches the store
 	// unless every payload passes.
 	if err := c.admit(ctx, p); err != nil {
@@ -274,6 +274,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	unlockOnReturn := true
 	defer func() {
 		if unlockOnReturn {
+			hold.err = err
 			unlock()
 		}
 	}()
@@ -309,11 +310,17 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	spec.Options.Uses = release.UsesOf(p.Services)
 	recs := &records{repo: c.releases}
 	live := &liveLookup{c: c}
+	admit := c.cancellableOnce(hold, spec.Atomic, p)
+	ctx, unbind := hold.bind(ctx)
+	defer unbind()
 
 	if !spec.Detach {
 		ctx, cancel := context.WithDeadline(store.WaitForDisk(ctx, nil), hold.Started.Add(c.castTimeout))
 		defer cancel()
-		rel, plan, err := release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
+		rel, plan, err := release.Reconcile(ctx, spec, recs, live, a, admit)
+		if rel == nil {
+			err = orCancelled(ctx, err)
+		}
 		if err == nil {
 			a.endKeep(ctx, plan)
 			annotatePlan(plan, a.found)
@@ -326,8 +333,9 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// context (the request ctx is cancelled once Cast returns), and return the
 	// pending release immediately. Prepare already rejects a detach plan that
 	// prunes (ErrDetachWouldPrune), so the background half is never destructive.
-	prep, err := release.Prepare(ctx, spec, recs, live, c.admitter(p))
+	prep, err := release.Prepare(ctx, spec, recs, live, admit)
 	if err != nil {
+		err = orCancelled(ctx, err)
 		if prep != nil {
 			return nil, prep.Plan, err
 		}
@@ -338,7 +346,8 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// payload set, so mark the detached apply as an already-admitted system
 	// write rather than letting the orchestrator gate deny it for having no
 	// subject. The deadline counts from the cast's start, as the lock's does.
-	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(context.Background(), nil)), hold.Started.Add(c.castTimeout))
+	background, unbindExec := hold.bind(context.Background())
+	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(background, nil)), hold.Started.Add(c.castTimeout))
 	unlockOnReturn = false
 	// The caller gets copies: Execute keeps writing the record it holds, and
 	// reads the plan, to which the caller adds notes.
@@ -347,8 +356,10 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	plan.Changes = slices.Clone(plan.Changes)
 	go func() {
 		defer unlock()
+		defer unbindExec()
 		defer cancel()
 		if _, e := prep.Execute(execCtx, a); e != nil {
+			hold.err = e
 			c.log.Warn("detached release reconcile failed",
 				log.Str("release", spec.Name),
 				log.Str("namespace", spec.Namespace),
