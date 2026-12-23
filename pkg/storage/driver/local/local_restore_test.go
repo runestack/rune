@@ -136,6 +136,42 @@ func TestRestore_FailedCopyLeavesNothing(t *testing.T) {
 	assertContent(t, filepath.Join(dir, "row"), "old")
 }
 
+// Something was written to the target after the copy and before the rename.
+func TestRestore_DoesNotTakeOtherDataForItsOwn(t *testing.T) {
+	f := newRestoreFixture(t)
+	dir, err := f.restore()
+	require.NoError(t, err)
+	require.NoError(t, os.Rename(dir, f.path(".restores", "data-db-0", "data")))
+	f.write(t, filepath.Join(dir, "foreign"), "x")
+	for range 2 {
+		_, err = f.restore()
+		require.ErrorIs(t, err, driver.ErrHasData)
+	}
+	assertContent(t, filepath.Join(dir, "foreign"), "x")
+}
+
+func TestRestore_SnapshotTakenAgainUnderTheSameName(t *testing.T) {
+	f := newRestoreFixture(t)
+	_, err := f.restore()
+	require.NoError(t, err)
+	f.req.Source.CreatedAt = f.req.Source.CreatedAt.Add(time.Second)
+	_, err = f.restore()
+	require.ErrorIs(t, err, driver.ErrHasData)
+}
+
+func TestRestore_RefusesATargetThatItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	f := newRestoreFixture(t)
+	f.write(t, f.path("data-db-0", "row"), "new")
+	require.NoError(t, os.Chmod(f.path("data-db-0"), 0))
+	_, err := f.restore()
+	require.NoError(t, os.Chmod(f.path("data-db-0"), 0o750))
+	require.ErrorIs(t, err, driver.ErrHasData)
+	assertContent(t, f.path("data-db-0", "row"), "new")
+}
+
 func TestDelete_ForgetsTheRestore(t *testing.T) {
 	f := newRestoreFixture(t)
 	dir, err := f.restore()

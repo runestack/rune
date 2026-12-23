@@ -399,12 +399,9 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	if ref, ok := merged[types.RestoreFromSnapshotParam]; ok && ref != "" {
 		handle, err := c.restoreFromSnapshot(ctx, vol, class, merged, ref, d)
 		if errors.Is(err, driver.ErrHasData) {
-			// Trying again doesn't help until someone has decided about the data.
-			return c.markFailed(ctx, vol, types.VolumeReasonTargetHasData, fmt.Sprintf(
-				"%v. To restore the snapshot, move that data away and run `rune volume retry-provision %s -n %s`. "+
-					"To keep the data, cast without the parameter %s, delete this volume, which leaves the data in place, "+
-					"and cast again, or for a volume from a claim template, run `rune restart` for its service",
-				err, vol.Name, vol.Namespace, types.RestoreFromSnapshotParam))
+			// Trying again doesn't help until the data is gone, or someone has
+			// decided about it.
+			return c.markFailed(ctx, vol, types.VolumeReasonTargetHasData, c.hasDataMessage(vol, err))
 		}
 		if err != nil {
 			return c.handleProvisionFail(ctx, vol, err)
@@ -415,7 +412,13 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 			return c.handleProvisionFail(ctx, vol, err)
 		}
 		c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-		return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle)
+		err = c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle)
+		if store.IsNotFoundError(err) {
+			// The volume was deleted meanwhile. Nothing has used the copy, and it
+			// would stand in the way of a new volume with that name.
+			return c.reclaim(ctx, vol)
+		}
+		return err
 	}
 
 	sizeBytes, err := volumeSizeBytes(vol)
@@ -799,7 +802,46 @@ func (c *volumeController) retryPendingReclaims(ctx context.Context) {
 			continue
 		}
 		c.dropPending(key)
+		if err := c.restoreAfterReclaim(ctx, vol.Namespace, vol.Name); err != nil {
+			c.logger.Warn("Couldn't restore a volume from its snapshot", log.Str("volume", key), log.Err(err))
+		}
 	}
+}
+
+// restoreAfterReclaim restores a volume that was refused because its directory
+// still had the data of a deleted volume, which is gone now.
+func (c *volumeController) restoreAfterReclaim(ctx context.Context, ns, name string) error {
+	var vol types.Volume
+	if err := c.store.Get(ctx, types.ResourceTypeVolume, ns, name, &vol); err != nil {
+		if store.IsNotFoundError(err) {
+			return nil
+		}
+		return err
+	}
+	if vol.Status != types.VolumeStatusFailed || vol.StatusReason != types.VolumeReasonTargetHasData {
+		return nil
+	}
+	vol.Status = types.VolumeStatusPending
+	return c.reconcile(ctx, &vol)
+}
+
+// hasDataMessage says how to go on with a volume that wasn't restored from its
+// snapshot because of err, driver.ErrHasData.
+func (c *volumeController) hasDataMessage(vol *types.Volume, err error) string {
+	c.pendingMu.Lock()
+	pending := c.pendingReclaims[volumeKey(vol.Namespace, vol.Name)] != nil
+	c.pendingMu.Unlock()
+	if pending {
+		return fmt.Sprintf("%v. It is from a deleted volume with this name, and is deleted once no instance uses it. The snapshot is restored after that", err)
+	}
+	restore := fmt.Sprintf("%v. To restore the snapshot, move that data away and run `rune volume retry-provision %s -n %s`", err, vol.Name, vol.Namespace)
+	if ns, svc, ok := strings.Cut(vol.OwnerService, "/"); ok {
+		again := fmt.Sprintf("`rune restart %s -n %s`", svc, ns)
+		return restore + ", then " + again + " if the service doesn't start. To keep the data, cast without the parameter " +
+			types.RestoreFromSnapshotParam + ", delete this volume, which leaves the data in place, and run " + again
+	}
+	return restore + ". To keep the data, delete this volume, which leaves the data in place, and create it again without the parameter " + types.RestoreFromSnapshotParam +
+		". You can also restore the snapshot under another name"
 }
 
 func (c *volumeController) warnStillWaiting(p *pendingReclaim, users []string) {

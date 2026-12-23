@@ -309,7 +309,8 @@ func (d *managedDriver) RestoreFromSnapshot(ctx context.Context, opctx driver.Op
 	}
 	// A volume created again under the same name has the same ID if it comes from a
 	// claim template, but not the same creation time.
-	restore := fmt.Sprintf("%s %s %s", opctx.Volume.ID, opctx.Volume.CreatedAt.UTC().Format(time.RFC3339Nano), req.SourceHandle)
+	restore := fmt.Sprintf("%s %s %s %s", opctx.Volume.ID, opctx.Volume.CreatedAt.UTC().Format(time.RFC3339Nano),
+		req.SourceHandle, req.Source.CreatedAt.UTC().Format(time.RFC3339Nano))
 	if err := restoreTree(src, dst, restore); err != nil {
 		return "", fmt.Errorf("local: restore %q -> %q: %w", req.SourceHandle, dst, err)
 	}
@@ -324,15 +325,20 @@ const restoresDir = ".restores"
 // restoreTree copies src to dst, so that dst has all of it or nothing. It leaves
 // data in dst alone, and accepts it only if this same restore put it there: runed
 // may have stopped before it saved that the restore was done.
-func restoreTree(src, dst, restore string) error {
+func restoreTree(src, dst, restore string) (err error) {
 	work := filepath.Join(filepath.Dir(dst), restoresDir, filepath.Base(dst))
 	data, record := filepath.Join(work, "data"), filepath.Join(work, "restore")
 	entries, err := os.ReadDir(dst)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		// A container has made the directory its own.
+		return fmt.Errorf("%w (%v)", driver.ErrHasData, err)
+	case err != nil && !errors.Is(err, os.ErrNotExist):
 		return err
-	}
-	if len(entries) > 0 {
-		if done, err := os.ReadFile(record); err == nil && string(done) == restore {
+	case len(entries) > 0:
+		done, err := os.ReadFile(record)
+		_, unfinished := os.Lstat(data) // only the rename below takes it away
+		if err == nil && string(done) == restore && errors.Is(unfinished, os.ErrNotExist) {
 			return nil
 		}
 		return driver.ErrHasData
@@ -340,11 +346,15 @@ func restoreTree(src, dst, restore string) error {
 	if err := os.RemoveAll(work); err != nil { // from a restore that was interrupted
 		return err
 	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(work)
+		}
+	}()
 	if err := os.MkdirAll(work, 0o750); err != nil {
 		return err
 	}
 	if err := copyTree(src, data); err != nil {
-		_ = os.RemoveAll(work)
 		return err
 	}
 	if err := os.WriteFile(record, []byte(restore), 0o600); err != nil {
