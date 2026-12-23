@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -122,7 +123,91 @@ func TestLinux_CheckUnused(t *testing.T) {
 	err := CheckUnused(dev)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "partitions mounted at "+mnt)
-	require.NoError(t, EnsureFormatted(context.Background(), "test", part, "ext4"), "a mounted filesystem is left alone")
+	err = EnsureFormatted(context.Background(), "test", part, "ext4")
+	require.Error(t, err, "drivers pass whole disks, so a partition is a wrong path")
+	assert.Contains(t, err.Error(), "is a partition")
+}
+
+// A btrfs mount shows an anonymous device number, yet a mounted btrfs disk is
+// known to be mounted, and so is never formatted.
+func TestLinux_MountedBtrfs(t *testing.T) {
+	requireLoop(t)
+	if _, err := exec.LookPath("mkfs.btrfs"); err != nil {
+		if os.Getenv("RUNE_REQUIRE_PRIVILEGED_MOUNT") != "" {
+			t.Fatal("needs mkfs.btrfs")
+		}
+		t.Skip("needs mkfs.btrfs")
+	}
+	dev, _ := loopSized(t, 128<<20) // btrfs's smallest
+	run(t, "mkfs.btrfs", "-q", "-f", dev)
+	mnt := t.TempDir()
+	run(t, "mount", dev, mnt)
+	t.Cleanup(func() { _ = exec.Command("umount", mnt).Run() })
+	mounted, err := mountedOrHeld(dev)
+	require.NoError(t, err)
+	assert.True(t, mounted)
+	require.NoError(t, EnsureFormatted(context.Background(), "test", dev, "ext4"))
+	assert.Equal(t, "btrfs", run(t, "blkid", "-p", "-s", "TYPE", "-o", "value", dev))
+}
+
+// A refusal is passed on as it is when runed didn't take the device over:
+// nothing set its owner back.
+func TestLinux_RefusalWithoutTakeover(t *testing.T) {
+	requireLoop(t)
+	dev, _ := loopImage(t)
+	calls := 0
+	err := withDevice(dev, func() error { calls++; return fmt.Errorf("open %s: %w", dev, os.ErrPermission) })
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+	assert.NotContains(t, err.Error(), "changed back")
+}
+
+// As runed runs, not root and not in the device's group, with CAP_CHOWN: the
+// disk is formatted and then given back as it was.
+func TestLinux_FormatsAsRunedAndGivesTheDiskBack(t *testing.T) {
+	requireLoop(t)
+	dev, _ := loopImage(t)
+	require.NoError(t, os.Chown(dev, 0, 0))
+	require.NoError(t, os.Chmod(dev, 0o660))
+	var before unix.Stat_t
+	require.NoError(t, unix.Stat(dev, &before))
+
+	// The test binary sits in a directory only root can enter.
+	self, err := os.Executable()
+	require.NoError(t, err)
+	dir, err := os.MkdirTemp("", "blockfs-as-runed")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	require.NoError(t, os.Chmod(dir, 0o755))
+	bin := filepath.Join(dir, "blockfs.test")
+	run(t, "cp", self, bin)
+
+	cmd := exec.Command(bin, "-test.run=^TestLinux_AsRunedHelper$", "-test.count=1")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "BLOCKFS_AS_RUNED_DEV="+dev)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential:  &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}},
+		AmbientCaps: []uintptr{unix.CAP_CHOWN},
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	assert.Contains(t, string(out), "PASS")
+
+	assert.Equal(t, "ext4", run(t, "blkid", "-p", "-s", "TYPE", "-o", "value", dev))
+	var after unix.Stat_t
+	require.NoError(t, unix.Stat(dev, &after))
+	assert.Equal(t, [3]uint32{before.Uid, before.Gid, before.Mode}, [3]uint32{after.Uid, after.Gid, after.Mode}, "owner, group and mode as before")
+}
+
+// Runs in the process TestLinux_FormatsAsRunedAndGivesTheDiskBack starts.
+func TestLinux_AsRunedHelper(t *testing.T) {
+	dev := os.Getenv("BLOCKFS_AS_RUNED_DEV")
+	if dev == "" {
+		t.Skip("started by TestLinux_FormatsAsRunedAndGivesTheDiskBack")
+	}
+	require.NotEqual(t, 0, os.Geteuid())
+	require.Error(t, unix.Access(dev, unix.R_OK|unix.W_OK), "the disk isn't open to this user to begin with")
+	require.NoError(t, EnsureFormatted(context.Background(), "test", dev, "ext4"))
 }
 
 // partitionedLoop attaches an image with one partition. Without udev, as in a
@@ -156,10 +241,15 @@ func partitionedLoop(t *testing.T) (dev, part string) {
 
 func loopImage(t *testing.T) (dev, img string) {
 	t.Helper()
+	return loopSized(t, 32<<20)
+}
+
+func loopSized(t *testing.T, size int64) (dev, img string) {
+	t.Helper()
 	img = filepath.Join(t.TempDir(), "disk.img")
 	f, err := os.Create(img)
 	require.NoError(t, err)
-	require.NoError(t, f.Truncate(32<<20))
+	require.NoError(t, f.Truncate(size))
 	require.NoError(t, f.Close())
 	dev = run(t, "losetup", "--find", "--show", img)
 	t.Cleanup(func() { _ = exec.Command("losetup", "-d", dev).Run() })

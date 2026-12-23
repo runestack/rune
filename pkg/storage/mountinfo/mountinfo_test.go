@@ -49,13 +49,33 @@ func TestParseStack_Malformed(t *testing.T) {
 }
 
 func TestParseMountPoints(t *testing.T) {
-	got, err := parseMountPoints(strings.NewReader(table+"70 22 8:16 / /var/lib/rune/mounts/prod/data2 rw - ext4 /dev/sdb rw\n"), Dev{8, 16})
+	none := func(string) []Dev { return nil }
+	got, err := parseMountPoints(strings.NewReader(table+"70 22 8:16 / /var/lib/rune/mounts/prod/data2 rw - ext4 /dev/sdb rw\n"), Dev{8, 16}, none)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"/var/lib/rune/mounts/data", "/var/lib/rune/mounts/prod/data2"}, got)
 
-	got, err = parseMountPoints(strings.NewReader(table), Dev{9, 9})
+	got, err = parseMountPoints(strings.NewReader(table), Dev{9, 9}, none)
 	require.NoError(t, err)
 	assert.Empty(t, got)
+}
+
+// A btrfs mount shows an anonymous device number; its devices come from the
+// source it was mounted from.
+func TestParseMountPoints_Btrfs(t *testing.T) {
+	btrfs := "80 1 0:45 / /srv rw,relatime shared:9 - btrfs /dev/vdc rw,space_cache=v2\n" +
+		"81 1 0:46 / /other rw - btrfs /dev/vdd rw\n"
+	members := func(source string) []Dev {
+		if source == "/dev/vdc" {
+			return []Dev{{252, 32}, {252, 48}}
+		}
+		return []Dev{{252, 64}}
+	}
+	got, err := parseMountPoints(strings.NewReader(table+btrfs), Dev{252, 48}, members)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/srv"}, got, "a second device of the file system")
+	got, err = parseMountPoints(strings.NewReader(table+btrfs), Dev{8, 16}, members)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/var/lib/rune/mounts/data"}, got)
 }
 
 func TestTopIs(t *testing.T) {

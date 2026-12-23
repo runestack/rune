@@ -5,6 +5,9 @@ package mountinfo
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -28,7 +31,35 @@ func MountPoints(dev Dev) ([]string, error) {
 		return nil, fmt.Errorf("mountinfo: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	return parseMountPoints(f, dev)
+	return parseMountPoints(f, dev, btrfsMembers)
+}
+
+// btrfsMembers returns the devices of the btrfs file system that source
+// belongs to. The kernel lists a mounted one's devices in sysfs.
+func btrfsMembers(source string) []Dev {
+	src, err := DeviceOf(source)
+	if err != nil {
+		return nil
+	}
+	fss, _ := filepath.Glob("/sys/fs/btrfs/*/devices")
+	for _, fs := range fss {
+		var devs []Dev
+		names, _ := os.ReadDir(fs)
+		for _, n := range names {
+			b, err := os.ReadFile(filepath.Join(fs, n.Name(), "dev"))
+			if err != nil {
+				continue
+			}
+			var d Dev
+			if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d:%d", &d.Major, &d.Minor); err == nil {
+				devs = append(devs, d)
+			}
+		}
+		if slices.Contains(devs, src) {
+			return devs
+		}
+	}
+	return []Dev{src}
 }
 
 // MountedAt reports whether dev is the visible mount at target. It errs
