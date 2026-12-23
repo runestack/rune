@@ -534,6 +534,9 @@ func protoToRelease(p *generated.Release) (*types.Release, error) {
 	for _, ref := range p.GetOwns() {
 		rel.Owns = append(rel.Owns, protoToOwnerRef(ref))
 	}
+	for _, ref := range p.GetPendingPrune() {
+		rel.PendingPrune = append(rel.PendingPrune, protoToOwnerRef(ref))
+	}
 	for _, ref := range p.GetReferences() {
 		rel.References = append(rel.References, protoToOwnerRef(ref))
 	}

@@ -470,6 +470,9 @@ func toProtoRelease(r *types.Release) *generated.Release {
 	for _, ref := range r.Owns {
 		out.Owns = append(out.Owns, toProtoOwnerRef(ref))
 	}
+	for _, ref := range r.PendingPrune {
+		out.PendingPrune = append(out.PendingPrune, toProtoOwnerRef(ref))
+	}
 	for _, ref := range r.References {
 		out.References = append(out.References, toProtoOwnerRef(ref))
 	}
