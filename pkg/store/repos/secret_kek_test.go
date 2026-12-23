@@ -119,8 +119,11 @@ func TestList_PartialDecrypt(t *testing.T) {
 	if !errors.As(err, &partial) {
 		t.Fatalf("List err = %v, want PartialDecryptError", err)
 	}
-	if len(partial.Names) != 1 || partial.Names[0] != "default/stranded" {
-		t.Fatalf("partial names = %v, want [default/stranded]", partial.Names)
+	if len(partial.Undecryptable) != 1 || partial.Undecryptable[0] != "default/stranded" {
+		t.Fatalf("partial undecryptable = %v, want [default/stranded]", partial.Undecryptable)
+	}
+	if len(partial.Damaged) != 0 {
+		t.Fatalf("no record is damaged here, got %v", partial.Damaged)
 	}
 	if len(out) != 2 {
 		t.Fatalf("List returned %d entries, want 2 (readable + metadata)", len(out))
@@ -356,7 +359,7 @@ func TestList_MalformedRecordSkippedAndNamed(t *testing.T) {
 		t.Fatalf("the good secret must still be listed, got %v", names)
 	}
 	var partial *PartialDecryptError
-	if !errors.As(err, &partial) || len(partial.Names) == 0 {
+	if !errors.As(err, &partial) || len(partial.Undecryptable)+len(partial.Damaged) == 0 {
 		t.Fatalf("the bad record must be named, got %v", err)
 	}
 }
@@ -387,8 +390,11 @@ func TestList_DamagedRecordSkippedAndNamed(t *testing.T) {
 	if !contains(names, "good") {
 		t.Fatalf("the good secret must still be listed, got %v", names)
 	}
-	if !contains(partial.Names, "default/damaged") {
-		t.Fatalf("the damaged record must be named, got %v", partial.Names)
+	if !contains(partial.Damaged, "default/damaged") {
+		t.Fatalf("the damaged record must be named, got %v", partial.Damaged)
+	}
+	if len(partial.Undecryptable) != 0 {
+		t.Fatalf("a damaged record is not undecryptable, got %v", partial.Undecryptable)
 	}
 }
 

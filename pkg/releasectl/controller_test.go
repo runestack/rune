@@ -43,7 +43,7 @@ func newTestController(t *testing.T) (*Controller, *store.TestStore) {
 // newGatedController is newTestController with a shared SecretKeyGate the test
 // can flip, so an uninstall can be driven with the master key blocked after a
 // release already exists.
-func newGatedController(t *testing.T) (*Controller, *store.SecretKeyGate) {
+func newGatedController(t *testing.T) (*Controller, store.Store, *store.SecretKeyGate) {
 	t.Helper()
 	kek, err := crypto.RandomBytes(32)
 	if err != nil {
@@ -61,7 +61,7 @@ func newGatedController(t *testing.T) (*Controller, *store.SecretKeyGate) {
 	c.verifyTimeout = 2 * time.Second
 	c.teardownWait = 1500 * time.Millisecond
 	c.teardownPoll = 50 * time.Millisecond
-	return c, gate
+	return c, st, gate
 }
 
 func svcRef(ns, name string) types.OwnerRef {
@@ -281,48 +281,67 @@ func TestUninstall_RefusesSecretPruneWhileKeyBlocked(t *testing.T) {
 		{"missing key", "the secret master key is missing"},
 		{"wrong key", "the secret master key doesn't fit the stored secrets"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, gate := newGatedController(t)
-			ctx := context.Background()
-			sref := svcRef("default", "web")
-			scrref := secretRef("default", "creds")
-			spec := release.ReleaseSpec{Name: "app", Namespace: "default",
-				Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}}}
-			payloads := Payloads{
-				Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
-				Secrets:  map[string]*types.Secret{scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}},
-			}
-			if _, _, err := c.Cast(ctx, spec, payloads); err != nil {
-				t.Fatalf("cast: %v", err)
-			}
+		t.Run(tc.name, func(t *testing.T) { assertUninstallRefusedThenRepeat(t, tc.reason) })
+	}
+}
 
-			gate.Set(false, tc.reason) // the key goes unusable after the release exists
+// assertUninstallRefusedThenRepeat casts a release with a secret, blocks the key
+// with reason, and checks that Uninstall refuses (leaving the service and the
+// release), then that deleting the secret by name lets a repeat uninstall prune
+// the service — the refusal keys off what's in the store, not the stale refs.
+func assertUninstallRefusedThenRepeat(t *testing.T, reason string) {
+	t.Helper()
+	c, st, gate := newGatedController(t)
+	ctx := context.Background()
+	sref := svcRef("default", "web")
+	scrref := secretRef("default", "creds")
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}}}
+	payloads := Payloads{
+		Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
+		Secrets:  map[string]*types.Secret{scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}},
+	}
+	if _, _, err := c.Cast(ctx, spec, payloads); err != nil {
+		t.Fatalf("cast: %v", err)
+	}
 
-			err := c.Uninstall(ctx, "default", "app", UninstallOptions{})
-			if err == nil {
-				t.Fatal("Uninstall should refuse while the key is blocked and the release has secrets")
-			}
-			if !strings.Contains(err.Error(), tc.reason) {
-				t.Fatalf("error %q should carry the gate reason %q", err.Error(), tc.reason)
-			}
-			if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr != nil {
-				t.Fatalf("service should remain after a refusal: %v", gerr)
-			}
-			rel, gerr := c.releases.GetByName(ctx, "default", "app")
-			if gerr != nil {
-				t.Fatalf("release should remain after a refusal: %v", gerr)
-			}
-			if rel.Status == types.ReleaseStatusUninstalled || rel.Status == types.ReleaseStatusUninstalling {
-				t.Fatalf("release status changed to %q despite the refusal", rel.Status)
-			}
-		})
+	gate.Set(false, reason) // the key goes unusable after the release exists
+
+	err := c.Uninstall(ctx, "default", "app", UninstallOptions{})
+	if err == nil {
+		t.Fatal("Uninstall should refuse while the key is blocked and the release has secrets")
+	}
+	if !strings.Contains(err.Error(), reason) {
+		t.Fatalf("error %q should carry the gate reason %q", err.Error(), reason)
+	}
+	if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr != nil {
+		t.Fatalf("service should remain after a refusal: %v", gerr)
+	}
+	rel, gerr := c.releases.GetByName(ctx, "default", "app")
+	if gerr != nil {
+		t.Fatalf("release should remain after a refusal: %v", gerr)
+	}
+	if rel.Status == types.ReleaseStatusUninstalled || rel.Status == types.ReleaseStatusUninstalling {
+		t.Fatalf("release status changed to %q despite the refusal", rel.Status)
+	}
+
+	// The way out the message gives: delete the secret by name (which the gate
+	// allows), then repeat; the second uninstall must now prune the service.
+	if derr := st.Delete(ctx, types.ResourceTypeSecret, "default", "creds"); derr != nil {
+		t.Fatalf("delete secret by name: %v", derr)
+	}
+	if err := c.Uninstall(ctx, "default", "app", UninstallOptions{}); err != nil {
+		t.Fatalf("repeat uninstall after deleting the secret by name should succeed: %v", err)
+	}
+	if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr == nil {
+		t.Fatal("service should have been pruned on the repeat")
 	}
 }
 
 // A release with no secrets uninstalls normally even while the key is blocked:
 // deletes need no key, and the refusal is only for secrets.
 func TestUninstall_SecretlessReleaseProceedsWhileKeyBlocked(t *testing.T) {
-	c, gate := newGatedController(t)
+	c, _, gate := newGatedController(t)
 	ctx := context.Background()
 	sref := svcRef("default", "web")
 	spec := release.ReleaseSpec{Name: "app", Namespace: "default",
@@ -337,6 +356,60 @@ func TestUninstall_SecretlessReleaseProceedsWhileKeyBlocked(t *testing.T) {
 	}
 	if _, gerr := c.orch.GetService(ctx, "default", "web"); gerr == nil {
 		t.Fatal("service should have been pruned")
+	}
+}
+
+// A cast or rollback that would drop a secret is refused up front while the key
+// is blocked (so a wrong key can't delete a secret the right key could open, and
+// a missing key can't leave the release changed with the secret stranded), and
+// the dry run shows the refusal as a note rather than applying it.
+func TestCast_RefusesSecretPruneWhileKeyBlocked(t *testing.T) {
+	c, _, gate := newGatedController(t)
+	ctx := context.Background()
+	sref := svcRef("default", "web")
+	scrref := secretRef("default", "creds")
+	withSecret := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}, {Ref: scrref}}}
+	payloads := Payloads{
+		Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}},
+		Secrets:  map[string]*types.Secret{scrref.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}},
+	}
+	if _, _, err := c.Cast(ctx, withSecret, payloads); err != nil {
+		t.Fatalf("initial cast: %v", err)
+	}
+
+	gate.Set(false, "the secret master key is missing")
+
+	// The next revision drops the secret (service only), which would prune it.
+	dropSecret := release.ReleaseSpec{Name: "app", Namespace: "default",
+		Resources: []release.DesiredResource{{Ref: sref}}}
+	svcOnly := Payloads{Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}}}
+
+	// Dry run: a note on the secret prune, nothing applied.
+	plan, err := c.Plan(ctx, dropSecret)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	noted := false
+	for _, ch := range plan.Changes {
+		if ch.Action == release.ActionPrune && ch.Ref.ResourceType == types.ResourceTypeSecret {
+			for _, n := range ch.Notes {
+				if strings.Contains(n, "master key is unusable") {
+					noted = true
+				}
+			}
+		}
+	}
+	if !noted {
+		t.Fatal("dry run should note that the secret prune would be refused while the key is blocked")
+	}
+
+	// The real cast is refused, and the secret is still there.
+	if _, _, err := c.Cast(ctx, dropSecret, svcOnly); err == nil {
+		t.Fatal("cast dropping a secret should be refused while the key is blocked")
+	}
+	if _, found, gerr := c.secrets.GetOwner(ctx, "default", "creds"); gerr != nil || !found {
+		t.Fatalf("secret should still exist after a refused cast (found=%v err=%v)", found, gerr)
 	}
 }
 

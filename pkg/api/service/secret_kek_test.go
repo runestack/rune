@@ -111,6 +111,76 @@ func TestService_ListPartial_Succeeds(t *testing.T) {
 	}
 }
 
+// A damaged record (one that won't deserialize) is named in the list status as
+// damaged — a store problem, not reported as a key/decrypt failure — and the
+// sound secrets are still listed.
+func TestService_ListDamagedRecord_NamedSeparately(t *testing.T) {
+	ctx := context.Background()
+	usable := &store.SecretKeyGate{}
+	usable.Set(true, "")
+	st := store.NewTestStoreWithOptions(store.StoreOptions{
+		KEKBytes: kb(0xA), KEKGate: usable, SecretEncryptionEnabled: true, SecretLimits: secretLimits(),
+	})
+	svc := NewSecretService(st, log.GetDefaultLogger())
+	if _, err := svc.CreateSecret(ctx, &generated.CreateSecretRequest{Secret: &generated.Secret{Name: "readable", Namespace: "default", Data: map[string]string{"k": "v"}}, EnsureNamespace: true}); err != nil {
+		t.Fatalf("create readable: %v", err)
+	}
+	// Plant a record that won't deserialize (version is a string, not an int).
+	if err := st.Create(ctx, types.ResourceTypeSecret, "default", "damaged", map[string]any{
+		"namespace": "default", "name": "damaged", "version": "not-an-int",
+	}); err != nil {
+		t.Fatalf("plant damaged: %v", err)
+	}
+
+	resp, err := svc.ListSecrets(ctx, &generated.ListSecretsRequest{Namespace: "default"})
+	if err != nil {
+		t.Fatalf("ListSecrets with a damaged record = %v, want success", err)
+	}
+	msg := resp.Status.GetMessage()
+	if !strings.Contains(msg, "damaged") {
+		t.Fatalf("status should name the damaged record, got %q", msg)
+	}
+	if strings.Contains(msg, "decrypt") || strings.Contains(msg, "key") {
+		t.Fatalf("a damaged record must not be reported as a key problem, got %q", msg)
+	}
+	if len(resp.Secrets) != 1 || resp.Secrets[0].Name != "readable" {
+		t.Fatalf("the sound secret must still be listed, got %+v", resp.Secrets)
+	}
+}
+
+// A damaged record is surfaced even while the store is locked (it needs no
+// decrypt to detect), alongside the lock reason — not silently dropped.
+func TestService_ListBlockedWithDamaged_SurfacesBoth(t *testing.T) {
+	ctx := context.Background()
+	blocked := &store.SecretKeyGate{}
+	blocked.Set(false, "the master key in file /x is missing")
+	st := store.NewTestStoreWithOptions(store.StoreOptions{
+		KEKBytes: kb(0xA), KEKGate: blocked, SecretEncryptionEnabled: true, SecretLimits: secretLimits(),
+	})
+	seedUnder(t, st, kb(0xA), "default", "s", nil)
+	if err := st.Create(ctx, types.ResourceTypeSecret, "default", "damaged", map[string]any{
+		"namespace": "default", "name": "damaged", "version": "not-an-int",
+	}); err != nil {
+		t.Fatalf("plant damaged: %v", err)
+	}
+	svc := NewSecretService(st, log.GetDefaultLogger())
+
+	resp, err := svc.ListSecrets(ctx, &generated.ListSecretsRequest{Namespace: "default"})
+	if err != nil {
+		t.Fatalf("blocked List with a damaged record should still succeed, got %v", err)
+	}
+	msg := resp.Status.GetMessage()
+	if !strings.Contains(msg, "missing") {
+		t.Fatalf("status should carry the lock reason, got %q", msg)
+	}
+	if !strings.Contains(msg, "damaged") {
+		t.Fatalf("status should also name the damaged record while blocked, got %q", msg)
+	}
+	if len(resp.Secrets) != 1 || resp.Secrets[0].Name != "s" {
+		t.Fatalf("the sound secret must still be listed by name while blocked, got %+v", resp.Secrets)
+	}
+}
+
 // A record written under a different key reports FailedPrecondition "cannot be
 // decrypted", not NotFound — the secret exists.
 func TestService_GetUndecryptable_FailedPrecondition(t *testing.T) {

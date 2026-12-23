@@ -354,26 +354,37 @@ func (s *SecretService) ListSecrets(ctx context.Context, req *generated.ListSecr
 		return nil, status.Error(codes.ResourceExhausted, "rate limit exceeded")
 	}
 	list, err := s.repo.List(ctx, types.NS(req.Namespace))
-	keyReason := ""
+	// Neither a partial result nor a blocked key is a hard failure here: both
+	// still return every secret by its plaintext metadata so one bad record — or
+	// a locked store — doesn't hide the namespace and the operator can see and
+	// delete what is there. A record can be unreadable for two reasons that need
+	// opposite remedies, so name them apart and tell the CLI.
+	var notes []string
 	if err != nil {
-		// Neither a partial decrypt nor a blocked key is a hard failure here:
-		// both still return every secret by its plaintext metadata so one
-		// unreadable secret — or a locked store — doesn't hide the namespace and
-		// the operator can see and delete what is there. Name the trouble.
 		var partial *repos.PartialDecryptError
-		switch {
-		case errors.As(err, &partial):
-			s.logger.Warn("Some secrets cannot be decrypted with the current master key and are listed by name only",
-				log.Any("secrets", partial.Names))
-		case errors.Is(err, repos.ErrKeyUnusable):
-			keyReason = err.Error()
-			if _, after, ok := strings.Cut(keyReason, ": "); ok {
-				keyReason = after
-			}
+		blocked := errors.Is(err, repos.ErrKeyUnusable)
+		errors.As(err, &partial)
+		if !blocked && partial == nil {
+			return nil, status.Errorf(codes.Internal, "list: %v", err)
+		}
+		if blocked {
+			// Read the reason straight from the gate rather than parsing err: the
+			// error may be a join of the lock and a partial-decrypt result, and we
+			// want only the operator-facing lock reason here.
+			keyReason := s.repo.KeyBlockedReason()
 			s.logger.Warn("Secret store is locked; secrets are listed by name only, data is unavailable",
 				log.Str("reason", keyReason))
-		default:
-			return nil, status.Errorf(codes.Internal, "list: %v", err)
+			notes = append(notes, "secret data unavailable: "+keyReason)
+		}
+		if partial != nil && len(partial.Undecryptable) > 0 {
+			s.logger.Warn("Some secrets can't be decrypted with the current master key and are listed by name only",
+				log.Any("secrets", partial.Undecryptable))
+			notes = append(notes, fmt.Sprintf("%d secret(s) can't be decrypted with the current master key", len(partial.Undecryptable)))
+		}
+		if partial != nil && len(partial.Damaged) > 0 {
+			s.logger.Warn("Some secret records are damaged and can't be read (not a key problem)",
+				log.Any("records", partial.Damaged))
+			notes = append(notes, fmt.Sprintf("%d secret record(s) are damaged and can't be read", len(partial.Damaged)))
 		}
 	}
 	out := make([]*generated.Secret, 0, len(list))
@@ -381,10 +392,10 @@ func (s *SecretService) ListSecrets(ctx context.Context, req *generated.ListSecr
 		out = append(out, toProtoSecret(sec, false))
 	}
 	resp := &generated.ListSecretsResponse{Secrets: out, Status: &generated.Status{Code: int32(codes.OK)}}
-	// Carry the lock reason so the CLI can note why data is missing while still
-	// rendering the names.
-	if keyReason != "" {
-		resp.Status.Message = keyReason
+	// Carry a short note so the CLI can say why data (or a record) is missing
+	// while still rendering the names.
+	if len(notes) > 0 {
+		resp.Status.Message = strings.Join(notes, "; ")
 	}
 	return resp, nil
 }

@@ -15,6 +15,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -177,6 +178,17 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 	return func(ctx context.Context, plan *release.Plan) error {
 		if err := c.admitPlan(ctx, plan); err != nil {
 			return err
+		}
+		// Refuse up front if this cast would delete a secret this release owns
+		// while the master key is unusable — with a wrong key it would delete one
+		// the right key could still open, with a missing key it would leave the
+		// release changed but the secret stranded. The gate blocks writes, not
+		// deletes, so this is checked here, before anything is applied.
+		if blocked, err := c.secretPrunesBlocked(ctx, plan); err != nil {
+			return err
+		} else if len(blocked) > 0 {
+			return fmt.Errorf("refusing to cast: it would delete secret(s) %s while the secret master key is unusable (%s); restore the key, or delete those secrets by name first",
+				strings.Join(blocked, ", "), c.secrets.KeyBlockedReason())
 		}
 		// Only the plan's own changes, each already admitted: a payload the
 		// plan does not name must not make this read another namespace.

@@ -454,18 +454,25 @@ func historyToStored(raw interface{}) (types.StoredSecret, error) {
 	return stored, nil
 }
 
-// PartialDecryptError reports that some stored secrets in a List could not be
-// decrypted — typically because they were written under a different master key.
-// List returns the readable secrets, plus a metadata-only entry (no Data) for
-// each unreadable one, alongside this error, so one unreadable secret does not
-// hide the rest. Callers surface the names and continue.
+// PartialDecryptError reports that some stored records in a List could not be
+// returned with their data. It keeps two causes apart because they need
+// opposite remedies: Undecryptable records parsed but this key couldn't open
+// them (typically written under a different key — restore that key), while
+// Damaged records wouldn't deserialize at all (corrupt — restore from backup or
+// remove them; not a key problem). List returns the readable secrets, plus a
+// metadata-only entry for each undecryptable one, alongside this error, so one
+// bad record doesn't hide the rest. Callers surface the names and continue.
 type PartialDecryptError struct {
-	// Names holds the "namespace/name" of each secret that could not be decrypted.
-	Names []string
+	// Undecryptable holds the "namespace/name" of each record this key couldn't
+	// decrypt.
+	Undecryptable []string
+	// Damaged holds a best-effort label for each record that wouldn't parse.
+	Damaged []string
 }
 
 func (e *PartialDecryptError) Error() string {
-	return fmt.Sprintf("%d secret(s) could not be decrypted: %v", len(e.Names), e.Names)
+	return fmt.Sprintf("%d undecryptable and %d damaged secret record(s): undecryptable=%v damaged=%v",
+		len(e.Undecryptable), len(e.Damaged), e.Undecryptable, e.Damaged)
 }
 
 func (r *SecretRepo) List(ctx context.Context, namespace string) ([]*types.Secret, error) {
@@ -484,17 +491,19 @@ func (r *SecretRepo) List(ctx context.Context, namespace string) ([]*types.Secre
 		return nil, err
 	}
 	out := make([]*types.Secret, 0, len(rawList))
-	var failed []string
+	var undecryptable, damaged []string
 	for _, raw := range rawList {
 		var rec types.StoredSecret
 		if derr := json.Unmarshal(raw, &rec); derr != nil {
-			failed = append(failed, rawSecretLabel(raw))
+			// Won't parse at all: corrupt, not a key problem. Detectable even
+			// while blocked, since it needs no decrypt.
+			damaged = append(damaged, rawSecretLabel(raw))
 			continue
 		}
 		// A record with no name can't be addressed by a later get or delete, so
-		// skip it rather than emit a nameless entry; name it among the failures.
+		// skip it rather than emit a nameless entry; name it among the damaged.
 		if rec.Name == "" {
-			failed = append(failed, rec.Namespace+"/<malformed record>")
+			damaged = append(damaged, rec.Namespace+"/<malformed record>")
 			continue
 		}
 		if blocked != nil {
@@ -505,17 +514,23 @@ func (r *SecretRepo) List(ctx context.Context, namespace string) ([]*types.Secre
 		if err != nil {
 			// Keep the secret visible by name (metadata is plaintext) rather
 			// than failing the whole list; the caller names the failures.
-			failed = append(failed, rec.Namespace+"/"+rec.Name)
+			undecryptable = append(undecryptable, rec.Namespace+"/"+rec.Name)
 			out = append(out, storedSecretMetadata(rec))
 			continue
 		}
 		out = append(out, s)
 	}
+	// Damaged records are found whether or not the key is usable, so surface them
+	// even while blocked (joined so the caller still sees ErrKeyUnusable too)
+	// rather than dropping them.
 	if blocked != nil {
+		if len(damaged) > 0 {
+			return out, errors.Join(blocked, &PartialDecryptError{Damaged: damaged})
+		}
 		return out, blocked
 	}
-	if len(failed) > 0 {
-		return out, &PartialDecryptError{Names: failed}
+	if len(undecryptable) > 0 || len(damaged) > 0 {
+		return out, &PartialDecryptError{Undecryptable: undecryptable, Damaged: damaged}
 	}
 	return out, nil
 }
