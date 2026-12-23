@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -405,4 +406,23 @@ func TestSnapshotController_KeepsTheDriversNote(t *testing.T) {
 	require.Equal(t, types.SnapshotPhaseReady, got.Phase)
 	require.Equal(t, "OwnersNotKept", got.Reason)
 	require.Equal(t, "owners aren't kept", got.Message)
+}
+
+func TestSnapshotController_LeavesOutAPipe(t *testing.T) {
+	ts := store.NewTestStore()
+	root := t.TempDir()
+	ctrl, err := NewSnapshotController(SnapshotOptions{Store: ts, Logger: log.NewLogger(),
+		DriverConfigs: map[string]map[string]any{local.DriverNameLocal: {"localVolumeRoot": root}}})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Start(context.Background()))
+	defer func() { _ = ctrl.Stop() }()
+	putStorageClass(t, ts, "sc-snap", local.DriverNameLocal)
+	vol := seedProvisionedVolume(t, ts, "default", "data", "sc-snap", root)
+	require.NoError(t, syscall.Mkfifo(filepath.Join(vol.Handle, "pipe"), 0o600))
+	snap := pendingSnapshot("nightly")
+	require.NoError(t, ts.Create(context.Background(), types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap))
+	ready := waitForPhase(t, ts, "nightly", types.SnapshotPhaseReady)
+	files, err := os.ReadDir(ready.Handle)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
 }

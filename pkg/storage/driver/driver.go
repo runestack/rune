@@ -261,6 +261,10 @@ type SnapshotRequest struct {
 	Snapshot *types.Snapshot
 	// Note is for what people should know about a snapshot that worked. It can be nil.
 	Note func(reason, message string)
+
+	// LeftOut, if set, is for a driver to call when the snapshot is done and
+	// lacks some of the volume's files, because they have no data to copy.
+	LeftOut func(files int)
 }
 
 // RestoreRequest is the input to Driver.RestoreFromSnapshot. The TARGET

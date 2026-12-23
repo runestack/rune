@@ -22,7 +22,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -286,11 +285,14 @@ func (d *managedDriver) Snapshot(ctx context.Context, opctx driver.OpContext, re
 	if err != nil {
 		return "", fmt.Errorf("local: snapshot: %w", err)
 	}
-	owners, err := snapshotTree(src, dst, flush)
+	did, err := snapshotTree(src, dst, flush)
 	if err != nil {
-		return "", fmt.Errorf("local: snapshot copy %q -> %q: %w", src, dst, diskFull(snapshotError(volumeName(opctx, src), err)))
+		return "", fmt.Errorf("local: snapshot copy %q -> %q: %w", src, dst, diskFull(snapshotError(volumeName(opctx, src), src, err)))
 	}
-	if note := owners.notKept(); note != "" && req.Note != nil {
+	if did.leftOut > 0 && req.LeftOut != nil {
+		req.LeftOut(did.leftOut)
+	}
+	if note := did.owners.notKept(); note != "" && req.Note != nil {
 		req.Note(types.SnapshotReasonOwnersNotKept, note)
 	}
 	return driver.SnapshotHandle(dst), nil
@@ -312,9 +314,9 @@ func unfinished(snapshot string, elem ...string) string {
 // snapshotTree copies src to dst, so that dst is a complete copy or unchanged.
 // What is already in dst may be a good snapshot whose record got lost, so it
 // only goes once there is a new one.
-func snapshotTree(src, dst string, flush func(dir string) error) (from owners, err error) {
+func snapshotTree(src, dst string, flush func(dir string) error) (did copied, err error) {
 	if err := cleanUpSnapshot(dst); err != nil {
-		return nil, err
+		return did, err
 	}
 	defer func() {
 		if err != nil {
@@ -322,26 +324,26 @@ func snapshotTree(src, dst string, flush func(dir string) error) (from owners, e
 		}
 	}()
 	if err := os.MkdirAll(unfinished(dst), 0o750); err != nil {
-		return nil, err
+		return did, err
 	}
-	from, err = copyTree(src, unfinished(dst, "new"))
+	did, err = copyTree(src, unfinished(dst, "new"))
 	if err != nil {
-		return nil, err
+		return did, err
 	}
 	if err := flush(unfinished(dst)); err != nil {
-		return nil, err
+		return did, err
 	}
 	if err := os.Rename(dst, unfinished(dst, "old")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return did, err
 	}
 	if err := os.Rename(unfinished(dst, "new"), dst); err != nil {
-		return nil, err
+		return did, err
 	}
 	if err := flush(filepath.Dir(dst)); err != nil {
-		return nil, errors.Join(err, os.Rename(dst, unfinished(dst, "new"))) // for the old one to come back
+		return did, errors.Join(err, os.Rename(dst, unfinished(dst, "new"))) // for the old one to come back
 	}
 	_ = cleanUpSnapshot(dst) // the snapshot is good, whatever is left of the old one
-	return from, nil
+	return did, nil
 }
 
 // cleanUpSnapshot removes what an interrupted snapshotTree or deleteSnapshotTree
@@ -500,7 +502,10 @@ func restoreTree(src, dst, restore string) (err error) {
 	if err := os.MkdirAll(work, 0o750); err != nil {
 		return err
 	}
-	if err := ifKept(src, func() error { _, err := copyTree(src, data); return err }); err != nil {
+	if err := ifKept(src, func() error {
+		_, err := copyTree(src, data) // a snapshot has only what it can copy
+		return err
+	}); err != nil {
 		return err
 	}
 	if err := os.WriteFile(record, []byte(restore), 0o600); err != nil {
@@ -925,64 +930,10 @@ func pathHasPrefix(path, prefix string) bool {
 	return path[len(prefix)] == os.PathSeparator
 }
 
-// copyTree recursively copies a directory tree. Used by the managed
-// driver's filesystem-level snapshot path. Intentionally simple — btrfs
-// subvolume snapshot is a future optimization. The copy belongs to runed's user;
-// from is who the originals belong to.
-func copyTree(src, dst string) (from owners, err error) {
-	from = owners{}
-	err = filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		from.add(info)
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		switch {
-		case info.IsDir():
-			return os.MkdirAll(target, info.Mode().Perm())
-		case info.Mode()&os.ModeSymlink != 0:
-			link, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(link, target)
-		default:
-			return copyFile(path, target, info.Mode().Perm())
-		}
-	})
-	return from, err
-}
-
 // volumeName is for messages.
 func volumeName(opctx driver.OpContext, dir string) string {
 	if opctx.Volume == nil {
 		return filepath.Base(dir)
 	}
 	return opctx.Volume.Namespace + "/" + opctx.Volume.Name
-}
-
-func copyFile(src, dst string, perm os.FileMode) error {
-	// O_NOFOLLOW: the walk saw a regular file, but a running container
-	// could have swapped in a symlink since.
-	in, err := openNoFollow(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
 }
