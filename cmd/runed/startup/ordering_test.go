@@ -97,6 +97,18 @@ func TestNodeWiring_IsCompleteBeforeTheAgentStarts(t *testing.T) {
 	}
 }
 
+// Each setting the ingress controller takes from the node.
+func TestIngressUpstreams_IsComplete(t *testing.T) {
+	b, cp := testBoot(t, "edge", "")
+	n := mustBuildNode(b, cp)
+	cfg := ingressUpstreams(n.agent, n)
+	for name, set := range map[string]bool{"Cache": cfg.Cache != nil, "NodeID": cfg.NodeID != "", "Targets": cfg.Targets != nil} {
+		if !set {
+			t.Errorf("ingressUpstreams leaves %s unset", name)
+		}
+	}
+}
+
 // Start order. Containers are already being created when the agent starts, so
 // DNS must not wait behind the volumes, which are mounted one after another.
 // Ingress reads the dataplane's cache. It also stops first, so its requests

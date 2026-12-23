@@ -66,6 +66,8 @@ type ProxyManager struct {
 	beginStop context.CancelFunc
 
 	handoffs handoffs
+
+	listenersOpened atomic.Uint64
 }
 
 func newProxyManager(cfg Config, cache *Cache, m *Metrics, gauges *serviceGauges, fresh freshFn, eval policyEvalFn) *ProxyManager {
@@ -298,6 +300,7 @@ func (pm *ProxyManager) openListener(svc *types.Service, p types.ServicePort, pr
 	}
 
 	l := &listener{
+		gen:         pm.listenersOpened.Add(1),
 		key:         listenerKey{serviceID: svc.ID, port: p.Port, protocol: proto},
 		serviceID:   svc.ID,
 		service:     metaOf(svc).ident,
@@ -412,6 +415,9 @@ type listener struct {
 
 	stopOnce sync.Once
 	stop     chan struct{}
+	holdMu   sync.Mutex // orders close against connections the ingress opens
+
+	gen uint64 // tells it from an earlier listener for the same port
 
 	// cut is cancelled when the drain runs out, which ends every connection
 	// still open.
@@ -431,7 +437,9 @@ func (l *listener) activeConns() int64 { return atomic.LoadInt64(&l.active) }
 // close stops accepting connections. Those already open carry on.
 func (l *listener) close() {
 	l.stopOnce.Do(func() {
+		l.holdMu.Lock()
 		close(l.stop)
+		l.holdMu.Unlock()
 		if l.tcp != nil {
 			_ = l.tcp.Close()
 		}
@@ -518,41 +526,14 @@ func (l *listener) serveTCP() {
 func (l *listener) handleTCP(client net.Conn) {
 	defer client.Close()
 
-	if !l.fresh() {
-		l.metrics.incTotal(l.service, "tcp", "stale_watch")
-		l.log.Warn("rejecting connection: watch stream stale",
-			log.Str("service_id", l.serviceID),
-		)
+	if !l.admit(remoteIP(client.RemoteAddr()), remoteIP(client.LocalAddr())) {
 		return
 	}
-	if l.eval != nil {
-		src := remoteIP(client.RemoteAddr())
-		res := l.eval(l.serviceID, src, remoteIP(client.LocalAddr()), l.servicePort, "tcp")
-		if l.closed() {
-			return // the policy may already have been dropped
-		}
-		if res.Decision == policy.DecisionDeny {
-			l.recordDenied(res, src, "tcp")
-			return
-		}
-		if res.Decision == policy.DecisionAllow {
-			l.metrics.incPolicyAllow(l.service, l.deniedBy(res))
-		}
-	}
-	healthy, ok := l.cache.Healthy(l.serviceID)
-	if !ok || len(healthy) == 0 {
-		l.metrics.incTotal(l.service, "tcp", "no_endpoints")
+	ep, target, ok := l.choose()
+	if !ok {
 		return
 	}
-	dial := l.dial.Load()
-	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode)
-	if !picked {
-		l.metrics.incTotal(l.service, "tcp", "no_local_endpoint")
-		return
-	}
-
-	target := net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port)))
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	upstream, err := dialer.DialContext(l.cut, "tcp", target)
 	if err != nil {
 		l.metrics.incTotal(l.service, "tcp", "dial_failed")
@@ -564,7 +545,7 @@ func (l *listener) handleTCP(client net.Conn) {
 		return
 	}
 	defer upstream.Close()
-	defer l.withdrawals.track(l.serviceID, client, upstream, ep)()
+	defer l.withdrawals.track(l.serviceID, ep, client, upstream)()
 	stopCut := context.AfterFunc(l.cut, func() { reset(client, upstream) })
 	defer stopCut()
 	ended := make(chan struct{})
@@ -599,6 +580,94 @@ func closeWhenIdle(ended <-chan struct{}, client, upstream net.Conn, clientSpoke
 			return
 		}
 	}
+}
+
+// admit reports whether a connection from src to dst may go on, recording
+// why not.
+func (l *listener) admit(src, dst net.IP) bool {
+	if !l.fresh() {
+		l.metrics.incTotal(l.service, "tcp", "stale_watch")
+		// The ingress asks once per request, so this can come in bursts.
+		write := l.log.Debug
+		if ok, _ := l.denied.allow("stale watch", time.Now()); ok {
+			write = l.log.Warn
+		}
+		write("rejecting connection: watch stream stale",
+			log.Str("service_id", l.serviceID),
+		)
+		return false
+	}
+	if l.eval == nil {
+		return true
+	}
+	res := l.eval(l.serviceID, src, dst, l.servicePort, "tcp")
+	if l.closed() {
+		return false // the policy may already have been dropped
+	}
+	if res.Decision == policy.DecisionDeny {
+		l.recordDenied(res, src, "tcp")
+		return false
+	}
+	if res.Decision == policy.DecisionAllow {
+		l.metrics.incPolicyAllow(l.service, l.deniedBy(res))
+	}
+	return true
+}
+
+// choose picks a healthy instance and returns it with its address.
+func (l *listener) choose() (types.Endpoint, string, bool) {
+	healthy, ok := l.cache.Healthy(l.serviceID)
+	if !ok || len(healthy) == 0 {
+		l.metrics.incTotal(l.service, "tcp", "no_endpoints")
+		return types.Endpoint{}, "", false
+	}
+	dial := l.dial.Load()
+	ep, picked := selectEndpoint(healthy, dial.pref, l.localNode)
+	if !picked {
+		l.metrics.incTotal(l.service, "tcp", "no_local_endpoint")
+		return types.Endpoint{}, "", false
+	}
+	return ep, net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(dial.port))), true
+}
+
+// ingressTarget chooses an instance for one request the ingress received, and
+// returns the address the ingress dials it by through dialIngress. A pooled
+// connection then serves whichever requests were given that instance, rather
+// than tying them all to one. With checkPolicy, the policy sees the request as
+// coming from the listener's own address, as it did when the ingress dialled
+// that address.
+func (l *listener) ingressTarget(checkPolicy bool) (string, bool) {
+	if checkPolicy {
+		self := net.ParseIP(hostOf(l.addr))
+		if !l.admit(self, self) {
+			return "", false
+		}
+	}
+	ep, target, ok := l.choose()
+	if !ok {
+		return "", false
+	}
+	l.metrics.incTotal(l.service, "tcp", "ok")
+	_, port, _ := net.SplitHostPort(target)
+	return ingressAddr(l.serviceID, l.servicePort, l.gen, ep.IP, port), true
+}
+
+func hostOf(addr string) string {
+	host, _, _ := net.SplitHostPort(addr)
+	return host
+}
+
+// ingressTarget chooses an instance of serviceID for one request the ingress
+// received on the service's port. It reports false if the service has no
+// listener on that port yet, or nothing it may reach.
+func (pm *ProxyManager) ingressTarget(serviceID string, port int, checkPolicy bool) (string, bool) {
+	pm.mu.Lock()
+	l := pm.listeners[listenerKey{serviceID: serviceID, port: port, protocol: "tcp"}]
+	pm.mu.Unlock()
+	if l == nil || l.closed() {
+		return "", false
+	}
+	return l.ingressTarget(checkPolicy)
 }
 
 // deniedBy names the service whose policy produced res — the source

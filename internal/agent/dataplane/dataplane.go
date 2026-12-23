@@ -251,6 +251,19 @@ func (s *Subsystem) Ready() <-chan struct{} { return s.readyCh }
 // tests; callers should not mutate the returned snapshot.
 func (s *Subsystem) Cache() *Cache { return s.cache }
 
+// IngressTarget chooses an instance of serviceID for one request the ingress
+// received on the service's port, and returns its address. checkPolicy applies
+// the service's network policy.
+func (s *Subsystem) IngressTarget(serviceID string, port int, checkPolicy bool) (string, bool) {
+	return s.proxy.ingressTarget(serviceID, port, checkPolicy)
+}
+
+// DialIngress connects the ingress to an address IngressTarget returned, or to
+// any other address as it is.
+func (s *Subsystem) DialIngress(ctx context.Context, addr string) (net.Conn, error) {
+	return s.proxy.dialIngress(ctx, addr)
+}
+
 // Metrics returns the dataplane's Prometheus collector set so the
 // agent's HTTP server can register them.
 func (s *Subsystem) Metrics() *Metrics { return s.metrics }
