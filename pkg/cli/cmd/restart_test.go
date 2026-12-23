@@ -2,11 +2,18 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"net"
 	"testing"
+	"time"
 
+	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/api/generated"
+	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 // The wait follows the service's scale: a stop ends it, naming the command
@@ -38,4 +45,54 @@ func TestPhaseRenderer_SetTarget(t *testing.T) {
 	r.update(2, 3)
 	r.finish(false, "")
 	assert.Contains(t, out.String(), "2/5 ready")
+}
+
+// noInstances answers every instance list with none.
+type noInstances struct {
+	generated.UnimplementedInstanceServiceServer
+}
+
+func (noInstances) ListInstances(context.Context, *generated.ListInstancesRequest) (*generated.ListInstancesResponse, error) {
+	return &generated.ListInstancesResponse{}, nil
+}
+
+// A restart that times out while runed is unreachable gives the last error,
+// rather than only that it timed out; once runed answers again, it doesn't.
+func TestWaitForRestartComplete_NamesTheLastError(t *testing.T) {
+	for _, comesBack := range []bool{false, true} {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := lis.Addr().String()
+		srv := grpc.NewServer()
+		go func() { _ = srv.Serve(lis) }()
+		api, err := client.NewClient(&client.ClientOptions{Address: addr, DialTimeout: 5 * time.Second, CallTimeout: time.Second, Logger: log.NewTestLogger()})
+		require.NoError(t, err)
+		srv.Stop()
+		back := make(chan *grpc.Server, 1)
+		if comesBack {
+			time.AfterFunc(300*time.Millisecond, func() {
+				again := grpc.NewServer()
+				generated.RegisterInstanceServiceServer(again, noInstances{})
+				back <- again
+				if lis, err := net.Listen("tcp", addr); err == nil {
+					_ = again.Serve(lis)
+				}
+			})
+		}
+
+		var out bytes.Buffer
+		err = waitForRestartComplete(api, "web", "prod", 2, 1, 4*time.Second, newPhaseRendererFor("Restarting", 1, &out, false))
+		_ = api.Close()
+		if comesBack {
+			(<-back).Stop()
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "timed out after 4s waiting for restart to complete")
+		if comesBack {
+			assert.NotContains(t, err.Error(), "the last check failed", "runed answered again")
+		} else {
+			assert.Contains(t, err.Error(), "; the last check failed: ")
+		}
+		assert.Contains(t, out.String(), "restarting: failed in timeout")
+	}
 }
