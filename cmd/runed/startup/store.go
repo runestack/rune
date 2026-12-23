@@ -171,6 +171,7 @@ func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string
 		KEKGate:                 keyGate,
 		SecretLimits:            appCfg.Secret.Limits,
 		ConfigLimits:            appCfg.ConfigResource.Limits,
+		MinFreeDiskMB:           appCfg.MinFreeDiskMB,
 	})
 	if err := st.Open(storeDir); err != nil {
 		return nil, storeDir, err

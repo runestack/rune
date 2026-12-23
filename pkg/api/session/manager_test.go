@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,5 +110,28 @@ func TestRotate_AccessIsBearerRefreshIsNot(t *testing.T) {
 	}
 	if _, err := repo.FindRequestBearer(ctx, out.Refresh); err == nil {
 		t.Fatal("SECURITY: rotated refresh token accepted as a bearer")
+	}
+}
+
+// Without a renewed login, nobody could open the dashboard to see that the
+// disk is full.
+func TestRotate_GoesOnForAWhileOnAFullDisk(t *testing.T) {
+	ctx := context.Background()
+	var free atomic.Uint64
+	free.Store(2000)
+	st := store.OpenTestBadgerStore(t, &free)
+	m := New(st, log.NewTestLogger())
+	_, secret, err := repos.NewTokenRepo(st).IssueRefreshGrant(ctx, "laptop", "alice", "user", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	free.Store(60)
+	if _, res := m.Rotate(ctx, secret); res != ResultNoSpace {
+		t.Fatalf("at 60 MB: %v", res)
+	}
+	free.Store(200)
+	if _, res := m.Rotate(ctx, secret); res != ResultOK {
+		t.Fatalf("at 200 MB, where other writes are refused: %v", res)
 	}
 }

@@ -25,6 +25,10 @@ type StoreOptions struct {
 	// refusal is enforced the same way whichever subsystem holds the repo.
 	KEKGate *SecretKeyGate
 
+	// MinFreeDiskMB is the free space below which the store's DiskGuard
+	// refuses new things. 0 turns it off, nil means the default.
+	MinFreeDiskMB *int
+
 	// Limits for secrets and configs
 	SecretLimits Limits
 	ConfigLimits Limits

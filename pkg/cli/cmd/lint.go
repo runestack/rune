@@ -193,13 +193,17 @@ func newLintFormatter(filePath string, data []byte) *format.ErrorFormatter {
 // are things that are likely to disappoint, not things that are wrong, and a
 // warning that breaks CI is a warning nobody keeps.
 func printLintWarnings(cf *types.CastFile) {
+	for _, w := range cf.LintWarnings() {
+		printLintWarning(w)
+	}
+}
+
+func printLintWarning(w string) {
 	out := os.Stdout
 	if lintOutputFormat == "json" {
 		out = os.Stderr
 	}
-	for _, w := range cf.LintWarnings() {
-		fmt.Fprintf(out, "  %s %s\n", format.Dim("⚠"), w)
-	}
+	fmt.Fprintf(out, "  %s %s\n", format.Dim("⚠"), w)
 }
 
 // lintFile detects file type, runs linting, prints detailed errors using the formatter,

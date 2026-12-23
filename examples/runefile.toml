@@ -5,6 +5,13 @@
 
 data_dir = "/var/lib/rune"
 
+# Below this much free space on data_dir's disk, runed refuses to create or
+# change things; deleting still works. Below half of it, runed writes nothing
+# until there is space again. Default: 512, or on a disk smaller than 5 GB a
+# tenth of it, but at least 160. 0 turns the check off, and runed then crashes
+# when the disk is full. Keep this line above the first [section].
+# min_free_disk_mb = 512
+
 [server]
 grpc_address = ":7863"
 http_address = ":7861"

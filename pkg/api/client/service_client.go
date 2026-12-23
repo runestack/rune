@@ -592,7 +592,9 @@ func (s *ServiceClient) ListInstances(req *generated.ListInstancesRequest) (*gen
 
 // WatchScaling observes the scaling progress of a service and returns a channel of status updates.
 // The caller should close the cancel function when done watching to prevent resource leaks.
-func (s *ServiceClient) WatchScaling(namespace, name string, targetScale int) (<-chan *generated.ScalingStatusResponse, context.CancelFunc, error) {
+// operationID, from the scale request's response, lets the server say when the
+// request will not complete; empty, the watch only follows the scale.
+func (s *ServiceClient) WatchScaling(namespace, name string, targetScale int, operationID string) (<-chan *generated.ScalingStatusResponse, context.CancelFunc, error) {
 	s.logger.Debug("Watching scaling for service",
 		log.Str("name", name),
 		log.Str("namespace", namespace),
@@ -603,6 +605,7 @@ func (s *ServiceClient) WatchScaling(namespace, name string, targetScale int) (<
 		ServiceName: name,
 		Namespace:   namespace,
 		TargetScale: utils.ToInt32NonNegative(targetScale),
+		OperationId: operationID,
 	}
 
 	// Create a context with cancel

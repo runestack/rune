@@ -237,6 +237,22 @@ func readEnvValues() map[string]interface{} {
 	return out
 }
 
+// readValuesFile reads each file once, as it can be a pipe.
+func (o *castOptions) readValuesFile(path string) ([]byte, error) {
+	if b, ok := o.valuesRead[path]; ok {
+		return b, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if o.valuesRead == nil {
+		o.valuesRead = map[string][]byte{}
+	}
+	o.valuesRead[path] = b
+	return b, nil
+}
+
 // mergeRunesetValues merges values from runeset manifest, values dir, env, values files,
 // and --set flags (in order).
 func mergeRunesetValues(mf types.RunesetManifest, root string, opts *castOptions) (map[string]interface{}, error) {
@@ -249,7 +265,7 @@ func mergeRunesetValues(mf types.RunesetManifest, root string, opts *castOptions
 	}
 	mergeInto(merged, readEnvValues())
 	for _, vf := range opts.valuesFiles {
-		b, err := os.ReadFile(vf)
+		b, err := opts.readValuesFile(vf)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read values file %s: %w", vf, err)
 		}
@@ -287,7 +303,7 @@ func mergeCastFileValues(opts *castOptions) (map[string]interface{}, error) {
 	}
 	merged := readEnvValues()
 	for _, vf := range opts.valuesFiles {
-		b, err := os.ReadFile(vf)
+		b, err := opts.readValuesFile(vf)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read values file %s: %w", vf, err)
 		}

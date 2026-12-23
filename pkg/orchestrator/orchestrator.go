@@ -93,6 +93,7 @@ type Orchestrator interface {
 	// Scaling operations
 	CreateScalingOperation(ctx context.Context, service *types.Service, params types.ScalingOperationParams) error
 	GetActiveScalingOperation(ctx context.Context, namespace, serviceName string) (*types.ScalingOperation, error)
+	GetScalingOperation(ctx context.Context, namespace, id string) (*types.ScalingOperation, error)
 
 	// BindsVolumes reports whether instance creates bind the volumes they
 	// mount to this node, which they do when Start was given a node ID.
@@ -690,6 +691,11 @@ func (o *orchestrator) GetInstanceByID(ctx context.Context, namespace, instanceI
 }
 
 func (o *orchestrator) RestartService(ctx context.Context, namespace, serviceName string) (int64, int, error) {
+	// A stop not yet applied would land after the restart and leave the
+	// service stopped; the restart is the later request.
+	if err := o.scalingController.CancelPendingStops(ctx, namespace, serviceName); err != nil {
+		return 0, 0, fmt.Errorf("failed to cancel a pending stop: %w", err)
+	}
 	return o.serviceController.RestartService(ctx, namespace, serviceName)
 }
 
@@ -757,6 +763,14 @@ func (o *orchestrator) ListRunningInstances(ctx context.Context, namespace strin
 
 func (o *orchestrator) CreateScalingOperation(ctx context.Context, service *types.Service, params types.ScalingOperationParams) error {
 	return o.scalingController.CreateScalingOperation(ctx, service, params)
+}
+
+func (o *orchestrator) GetScalingOperation(ctx context.Context, namespace, id string) (*types.ScalingOperation, error) {
+	var op types.ScalingOperation
+	if err := o.store.Get(ctx, types.ResourceTypeScalingOperation, namespace, id, &op); err != nil {
+		return nil, err
+	}
+	return &op, nil
 }
 
 func (o *orchestrator) GetActiveScalingOperation(ctx context.Context, namespace, serviceName string) (*types.ScalingOperation, error) {
