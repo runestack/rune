@@ -110,6 +110,14 @@ func TestKeptVolumesAreShown(t *testing.T) {
 	var buf bytes.Buffer
 	printKeptVolumes(&buf, []*types.Volume{kept}, false)
 	require.Contains(t, buf.String(), "\n  - default/data (kept since 2026-01-02 03:04 UTC)\n")
+	require.NotContains(t, buf.String(), "No cast ends that")
+	buf.Reset()
+	found := testKeptVolume(types.ReclaimPolicyDelete, "f")
+	found.Name, found.Kept.Leftover, found.Kept.Found = "found", true, true
+	printKeptVolumes(&buf, []*types.Volume{found}, false)
+	require.Contains(t, buf.String(), "No cast ends that")
+	require.Contains(t, buf.String(), "\n  - default/found (kept since")
+	require.NotContains(t, buf.String(), "until a cast")
 	buf.Reset()
 	printKeptVolumes(&buf, nil, true)
 	require.Equal(t, "It had no volumes to keep.\n", buf.String())

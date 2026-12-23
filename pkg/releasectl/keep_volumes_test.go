@@ -1113,9 +1113,6 @@ func TestPlan_NamesTheVolumesItStopsKeeping(t *testing.T) {
 
 	onlyDB := spec
 	onlyDB.Resources = spec.Resources[:1]
-	f.c.SetAdmission(authz.NewGate(volumeRights{}))
-	_, err = f.c.Plan(ci, onlyDB)
-	require.True(t, authz.IsDenied(err), "%v", err)
 	f.c.SetAdmission(authz.NewGate(volumeRights{verbs: []string{"get"}}))
 	for _, detach := range []bool{false, true} {
 		onlyDB.Detach = detach
@@ -1286,6 +1283,34 @@ func TestPlan_IgnoresMadeVolumesElsewhere(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, plan.Changes[0].EndsKeep)
 	require.Empty(t, plan.Changes[0].Notes)
+}
+
+// Who may not read volumes gets the same plan, whether one is kept or not. The
+// cast asks for the right to end the mark.
+func TestPlan_SaysNothingAboutVolumesThatMayNotBeRead(t *testing.T) {
+	plan := func(kept bool) (*release.Plan, *keptFixture) {
+		f := newKeptFixture(t)
+		f.made("data-db-0", "default/db")
+		if kept {
+			_, err := f.c.volumes.Keep(f.ctx, "default", "data-db-0", false)
+			require.NoError(t, err)
+		}
+		f.c.SetAdmission(authz.NewGate(volumeRights{}))
+		f.ctx = authctx.WithSubject(f.ctx, "ci")
+		db := svcRef("default", "db")
+		p, err := f.c.Plan(f.ctx, release.ReleaseSpec{Name: "app", Namespace: "default", Resources: []release.DesiredResource{{Ref: db}},
+			Mounts: map[string]release.Mounted{db.Key(): {Made: []types.OwnerRef{volRef("data-db-0"), volRef("data-db-9")}}}})
+		require.NoError(t, err)
+		return p, f
+	}
+	without, _ := plan(false)
+	with, f := plan(true)
+	require.Equal(t, without, with)
+
+	_, err := f.cast("app", nil, f.service("db", 1))
+	require.True(t, authz.IsDenied(err), "%v", err)
+	require.ErrorContains(t, err, "this cast uses volumes that are kept")
+	require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0"))
 }
 
 // Without knowing whether the service is being deleted, the volumes stay kept.

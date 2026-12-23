@@ -373,7 +373,7 @@ func volumeToProto(v *types.Volume) *generated.Volume {
 		CapacityBytes:    v.CapacityBytes,
 	}
 	if v.Kept != nil {
-		out.Kept = &generated.VolumeKept{Since: v.Kept.Since.Format(time.RFC3339), ReclaimPolicy: string(v.Kept.ReclaimPolicy), Leftover: v.Kept.Leftover}
+		out.Kept = &generated.VolumeKept{Since: v.Kept.Since.Format(time.RFC3339), ReclaimPolicy: string(v.Kept.ReclaimPolicy), Leftover: v.Kept.Leftover, Found: v.Kept.Found}
 	}
 	if v.SnapshotSchedule != nil {
 		ret := v.SnapshotSchedule.Retention
@@ -413,7 +413,7 @@ func protoToVolume(p *generated.Volume) (*types.Volume, error) {
 		Message:          p.Message,
 	}
 	if p.Kept != nil {
-		v.Kept = &types.VolumeKept{ReclaimPolicy: types.ReclaimPolicy(p.Kept.ReclaimPolicy), Leftover: p.Kept.Leftover}
+		v.Kept = &types.VolumeKept{ReclaimPolicy: types.ReclaimPolicy(p.Kept.ReclaimPolicy), Leftover: p.Kept.Leftover, Found: p.Kept.Found}
 	}
 	if p.SnapshotSchedule != nil {
 		v.SnapshotSchedule = &types.SnapshotSchedule{
