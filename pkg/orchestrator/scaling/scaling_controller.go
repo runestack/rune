@@ -528,7 +528,9 @@ func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.S
 				return nil
 			}
 			if err := c.processScalingStep(ctx, op, &expect); err != nil {
-				return c.abandonOperation(ctx, op, err)
+				if err := c.abandonOperation(ctx, op, err); err != nil {
+					return err
+				}
 			}
 			var current types.ScalingOperation
 			if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &current); err != nil {
@@ -611,7 +613,7 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 			log.Str("operation_id", op.ID),
 			log.Str("service", op.ServiceName),
 			log.Int("scale", service.Scale))
-		return c.completeStepped(ctx, &currentOp)
+		return c.completeOperation(ctx, &currentOp)
 	}
 	if service.Scale != *expect {
 		return c.cancelOperation(ctx, &currentOp, scaleChanged{service.Scale}.Error())
@@ -643,22 +645,9 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 			log.Str("operation_id", op.ID),
 			log.Str("service", op.ServiceName),
 			log.Int("scale", nextScale))
-		return c.completeStepped(ctx, &currentOp)
+		return c.completeOperation(ctx, &currentOp)
 	}
 
-	return nil
-}
-
-// completeStepped completes a gradual operation at its target. If that can't
-// be recorded, the operation stays in progress and the next step tries again:
-// failing it would report a scale that was applied as failed.
-func (c *scalingController) completeStepped(ctx context.Context, op *types.ScalingOperation) error {
-	err := c.completeOperation(ctx, op)
-	if err == nil || errors.Is(err, store.ErrDiskSpace) || ctx.Err() != nil {
-		return err
-	}
-	c.logger.Error("Failed to complete scaling operation; the next step tries again",
-		log.Str("operation_id", op.ID), log.Err(err))
 	return nil
 }
 
@@ -750,12 +739,24 @@ func (c *scalingController) completeOperation(ctx context.Context, op *types.Sca
 			return err
 		}
 	}
-	return err
+	return scaleNotRecorded{err}
 }
 
-const completeAttempts = 3
+const (
+	completeAttempts   = 3
+	completeRetryPause = 200 * time.Millisecond
+)
 
-var completeRetryPause = 200 * time.Millisecond
+// scaleNotRecorded is a completion that couldn't be written. The scale is
+// applied, so the operation is left in progress rather than failed: a gradual
+// one's next step completes it, and recovery at the next start any other.
+type scaleNotRecorded struct{ err error }
+
+func (e scaleNotRecorded) Error() string {
+	return fmt.Sprintf("the scale is applied, but recording that failed: %v", e.err)
+}
+
+func (e scaleNotRecorded) Unwrap() error { return e.err }
 
 // failOperation marks a scaling operation as failed, unless it has ended
 // already: one a later request cancelled stays cancelled.
@@ -783,6 +784,11 @@ func (c *scalingController) abandonOperation(ctx context.Context, op *types.Scal
 	}
 	if errors.Is(cause, store.ErrDiskSpace) {
 		return cause
+	}
+	if errors.As(cause, new(scaleNotRecorded)) {
+		c.logger.Error("Leaving scaling operation in progress",
+			log.Str("operation_id", op.ID), log.Err(cause))
+		return nil
 	}
 	c.logger.Error("Scaling stopped",
 		log.Str("service", op.ServiceName),

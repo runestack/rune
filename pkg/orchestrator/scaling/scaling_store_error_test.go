@@ -121,3 +121,24 @@ func TestScaling_AFailedReadDoesNotStopTheSteps(t *testing.T) {
 		assert.Equal(t, types.ScalingOperationStatusCompleted, onlyOp(t, st).Status)
 	})
 }
+
+// Recovery that finds the scale applied but can't record the completion
+// leaves the operation in progress, not failed.
+func TestScaling_RecoveryDoesNotFailAnAppliedScale(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st := &failingStore{TestStore: store.NewTestStore()}
+		st.completions.Store(completeAttempts)
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(3)))
+		require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", "op", &types.ScalingOperation{
+			ID: "op", Namespace: "default", ServiceName: "web", ServiceID: "web-id", CurrentScale: 1, TargetScale: 3,
+			StartTime: time.Now(), Status: types.ScalingOperationStatusInProgress, Mode: types.ScalingModeImmediate}))
+		c := NewController(st, log.NewTestLogger())
+		require.NoError(t, c.Start(ctx))
+		defer c.Stop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.Equal(t, int32(completeAttempts), st.failedCompletes.Load())
+		assert.Equal(t, types.ScalingOperationStatusInProgress, onlyOp(t, st).Status)
+	})
+}
