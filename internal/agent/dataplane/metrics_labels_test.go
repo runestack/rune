@@ -458,6 +458,7 @@ type fakeVIPHost struct {
 	refs map[string]int
 }
 
+func (h *fakeVIPHost) holdRange() error    { return nil }
 func (h *fakeVIPHost) add(ip net.IP) error { h.count(ip, 1); return nil }
 func (h *fakeVIPHost) remove(ip net.IP)    { h.count(ip, -1) }
 func (h *fakeVIPHost) count(ip net.IP, delta int) {
