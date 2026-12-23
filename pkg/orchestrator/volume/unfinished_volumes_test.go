@@ -28,6 +28,10 @@ func (d *callsDriver) Capabilities() driver.Capabilities {
 	return driver.Capabilities{AccessModes: []types.AccessMode{types.AccessModeRWO}, Snapshots: true, RestoreRepeatable: d.repeatable}
 }
 
+func (d *callsDriver) DescribeDisk(opctx driver.OpContext) string {
+	return "a disk named disk-" + opctx.Volume.Name + " in " + opctx.Parameters["zone"]
+}
+
 func (d *callsDriver) record(what, name string) (driver.VolumeHandle, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -71,7 +75,7 @@ func (f *unfinishedFixture) left(name string, status types.VolumeStatus, reason 
 	vol := &types.Volume{ID: name, Name: name, Namespace: "default", StorageClassName: "sc", AccessMode: types.AccessModeRWO,
 		ReclaimPolicy: types.ReclaimPolicyRetain, Status: status, StatusReason: reason, CreatedAt: time.Now().UTC()}
 	if restore {
-		vol.Parameters = map[string]string{types.RestoreFromSnapshotParam: "default/s1"}
+		vol.Parameters = map[string]string{types.RestoreFromSnapshotParam: "default/s1", "zone": "z1"}
 	}
 	require.NoError(f.t, f.st.Create(context.Background(), types.ResourceTypeVolume, "default", name, vol))
 }
@@ -129,8 +133,11 @@ func TestStart_DoesNotRepeatARestoreBlindly(t *testing.T) {
 		}, 5*time.Second, 5*time.Millisecond, name)
 		v := loadVolume(t, f.st, "default", name)
 		require.Equal(t, types.VolumeStatusFailed, v.Status)
-		require.Contains(t, v.Message, "default/s1")
-		require.Contains(t, v.Message, fmt.Sprintf("rune volume retry-provision %s -n default", name))
+		require.Equal(t, fmt.Sprintf("the restore of snapshot default/s1 was interrupted. "+
+			"The cloud provider may already have a disk from that attempt: a disk named disk-%s in z1. "+
+			"The restore can't use it, so delete it there first, but only if it was created after %s: "+
+			"an older one isn't from this restore and may have data that you need. "+
+			"Then run `rune volume retry-provision %s -n default`", name, v.CreatedAt.Format("2006-01-02 15:04:05 UTC"), name), v.Message)
 	}
 	require.Equal(t, []string{"restore asked"}, f.d.calls())
 
@@ -139,6 +146,40 @@ func TestStart_DoesNotRepeatARestoreBlindly(t *testing.T) {
 	v.Status = types.VolumeStatusPending
 	require.NoError(t, f.st.Update(context.Background(), types.ResourceTypeVolume, "default", "cut-off", v))
 	f.waitFor("cut-off", types.VolumeStatusAvailable)
+}
+
+// Someone changes the volume before runed gets to it, so the watch reports it.
+func TestStart_DoesNotRepeatARestoreOfAChangedVolume(t *testing.T) {
+	for range 50 {
+		f := newUnfinishedFixture(t, false)
+		f.left("cut-off", types.VolumeStatusProvisioning, "", true)
+		c := f.start()
+		var v types.Volume
+		require.NoError(t, f.st.UpdateFunc(context.Background(), types.ResourceTypeVolume, "default", "cut-off", &v, func() error {
+			v.Labels = map[string]string{"team": "db"}
+			return nil
+		}))
+		require.Eventually(t, func() bool {
+			return loadVolume(t, f.st, "default", "cut-off").StatusReason == types.VolumeReasonRestoreInterrupted
+		}, 5*time.Second, time.Millisecond)
+		require.NoError(t, c.Stop())
+		require.Empty(t, f.d.calls())
+		require.Equal(t, "db", loadVolume(t, f.st, "default", "cut-off").Labels["team"])
+	}
+}
+
+// The same without the race: only the watch sees the volume.
+func TestHandle_DoesNotRepeatARestore(t *testing.T) {
+	f := newUnfinishedFixture(t, false)
+	c := f.start()
+	f.left("cut-off", types.VolumeStatusProvisioning, "", true)
+	require.Eventually(t, func() bool {
+		return loadVolume(t, f.st, "default", "cut-off").StatusReason == types.VolumeReasonRestoreInterrupted
+	}, 5*time.Second, time.Millisecond)
+	f.left("new", types.VolumeStatusProvisioning, "", false)
+	f.waitFor("new", types.VolumeStatusAvailable)
+	require.NoError(t, c.Stop())
+	require.Equal(t, []string{"provision new"}, f.d.calls())
 }
 
 func TestStart_RepeatsARestoreIfTheDriverCan(t *testing.T) {

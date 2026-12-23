@@ -326,6 +326,11 @@ func (c *volumeController) handle(ctx context.Context, ev store.WatchEvent) erro
 			}
 			return fmt.Errorf("re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)
 		}
+		if live.Status == types.VolumeStatusProvisioning {
+			// No attempt is under way, as they all run on this goroutine. So
+			// this is one that was cut off, or whose result couldn't be stored.
+			return c.resume(ctx, &live)
+		}
 		return c.reconcile(ctx, &live)
 	case store.WatchEventDeleted:
 		vol, err := deletedVolume(ev.Resource)

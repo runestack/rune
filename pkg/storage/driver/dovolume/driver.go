@@ -393,6 +393,11 @@ func (d *doVolumeDriver) doVolumeName(v *types.Volume) string {
 	return sanitizeDOName(raw, 64)
 }
 
+// DescribeDisk implements driver.DiskDescriber.
+func (d *doVolumeDriver) DescribeDisk(opctx driver.OpContext) string {
+	return fmt.Sprintf("a DigitalOcean volume named %s in region %s", d.doVolumeName(opctx.Volume), mergedParam(opctx.Parameters, "region"))
+}
+
 // doSnapshotName: <volumeDOName>-snap-<snap.Name>, sanitized.
 func (d *doVolumeDriver) doSnapshotName(v *types.Volume, s *types.Snapshot) string {
 	raw := d.cfg.VolumeNamePrefix + v.Namespace + "-" + v.Name + "-snap-" + s.Name

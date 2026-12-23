@@ -497,6 +497,10 @@ func TestSnapshotAndRestore(t *testing.T) {
 	if restored == handle {
 		t.Fatal("restored handle should differ from source")
 	}
+	want := "a Google Cloud disk named " + fake.disks[string(restored)].Name + " in zone europe-west2-a of project test"
+	if got := d.DescribeDisk(restoreOpCtx); got != want {
+		t.Fatalf("DescribeDisk: %q, want %q", got, want)
+	}
 }
 
 func TestDeleteSnapshot_Idempotent(t *testing.T) {

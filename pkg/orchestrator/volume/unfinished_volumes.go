@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/storage/driver"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
@@ -85,20 +86,17 @@ func (c *volumeController) resume(ctx context.Context, vol *types.Volume) error 
 	if vol.Status == "" || vol.Status == types.VolumeStatusPending {
 		return c.reconcile(ctx, vol)
 	}
-	if snapshot := c.unrepeatableRestore(ctx, vol); snapshot != "" {
-		return c.markFailed(ctx, vol, types.VolumeReasonRestoreInterrupted, fmt.Sprintf(
-			"runed stopped before snapshot %s was restored. The cloud provider may already have a disk for this volume from that attempt. "+
-				"If so, delete it there first, as the restore makes a new one. Then run `rune volume retry-provision %s -n %s`",
-			snapshot, vol.Name, vol.Namespace))
+	if message := c.unrepeatableRestore(ctx, vol); message != "" {
+		return c.markFailed(ctx, vol, types.VolumeReasonRestoreInterrupted, message)
 	}
 	// Also for Failed, as in retryProvision.
 	vol.Status = types.VolumeStatusProvisioning
 	return c.reconcile(ctx, vol)
 }
 
-// unrepeatableRestore returns the snapshot that vol is restored from if its
-// driver can't repeat that. If the class or the driver is missing it returns
-// nothing, and the reconcile reports that.
+// unrepeatableRestore says how to go on with vol if it is restored from a
+// snapshot and its driver can't repeat that. If the class or the driver is
+// missing it returns nothing, and the reconcile reports that.
 func (c *volumeController) unrepeatableRestore(ctx context.Context, vol *types.Volume) string {
 	class, err := c.resolveStorageClass(ctx, vol)
 	if err != nil {
@@ -108,8 +106,18 @@ func (c *volumeController) unrepeatableRestore(ctx context.Context, vol *types.V
 	if err != nil {
 		return ""
 	}
-	if caps := d.Capabilities(); !caps.Snapshots || caps.RestoreRepeatable {
+	params := mergeParameters(class.Parameters, vol.Parameters)
+	snapshot := params[types.RestoreFromSnapshotParam]
+	if caps := d.Capabilities(); snapshot == "" || !caps.Snapshots || caps.RestoreRepeatable {
 		return ""
 	}
-	return mergeParameters(class.Parameters, vol.Parameters)[types.RestoreFromSnapshotParam]
+	disk := ""
+	if dd, ok := d.(driver.DiskDescriber); ok {
+		disk = ": " + dd.DescribeDisk(driver.OpContext{StorageClass: class, Volume: vol, Parameters: params})
+	}
+	return fmt.Sprintf("the restore of snapshot %s was interrupted. The cloud provider may already have a disk from that attempt%s. "+
+		"The restore can't use it, so delete it there first, but only if it was created after %s: "+
+		"an older one isn't from this restore and may have data that you need. "+
+		"Then run `rune volume retry-provision %s -n %s`",
+		snapshot, disk, vol.CreatedAt.UTC().Format("2006-01-02 15:04:05 MST"), vol.Name, vol.Namespace)
 }

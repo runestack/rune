@@ -691,6 +691,11 @@ func TestSnapshotAndRestore(t *testing.T) {
 	if restored == handle {
 		t.Fatal("restored handle should differ from source")
 	}
+	tags := fake.tags[string(restored)]
+	want := "an EBS volume with the tags rune.io/volume-id=" + tags["rune.io/volume-id"] + " and rune.io/namespace=" + tags["rune.io/namespace"] + " in eu-west-2a"
+	if got := d.DescribeDisk(restoreOpCtx); got != want || tags["rune.io/volume-id"] == "" {
+		t.Fatalf("DescribeDisk: %q, want %q", got, want)
+	}
 }
 
 func TestDeleteSnapshot_Idempotent(t *testing.T) {

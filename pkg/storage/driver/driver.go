@@ -297,6 +297,14 @@ var (
 	ErrAuth = errors.New("storage driver: provider rejected credentials")
 )
 
+// DiskDescriber is optional, for drivers whose disks are at a cloud provider.
+type DiskDescriber interface {
+	// DescribeDisk says how a person finds the disk of opctx.Volume at the
+	// provider. The text is shown to users, so opctx.Parameters has references
+	// to secrets as they are, not their values.
+	DescribeDisk(opctx OpContext) string
+}
+
 // UsageReporter is an OPTIONAL capability: drivers that can measure a
 // volume's live on-disk usage implement it (the local directory drivers
 // do, via a bounded directory walk). The API read path type-asserts for

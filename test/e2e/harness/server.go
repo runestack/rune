@@ -189,6 +189,9 @@ func (s *Server) run(cmd *exec.Cmd) error {
 	return nil
 }
 
+// beforeRestart ends the name of the log from before KillAndRestart.
+const beforeRestart = ".before"
+
 // KillAndRestart kills runed without a warning, runs meanwhile, and starts
 // runed again on the same data and addresses.
 func (s *Server) KillAndRestart(t *testing.T, meanwhile func()) {
@@ -198,7 +201,7 @@ func (s *Server) KillAndRestart(t *testing.T, meanwhile func()) {
 	_ = s.logFile.Close()
 	meanwhile()
 	// A log of its own, as waitReady looks in it.
-	if err := os.Rename(s.LogPath, s.LogPath+".before"); err != nil {
+	if err := os.Rename(s.LogPath, s.LogPath+beforeRestart); err != nil {
 		t.Fatalf("harness: %v", err)
 	}
 	logFile, err := os.Create(s.LogPath)
@@ -314,18 +317,26 @@ func (s *Server) LogsContain(needle string) bool {
 // not lines — the JSON formatter emits entries without newlines, so the
 // whole log can be one enormous physical line.
 func (s *Server) dumpLogTail(t *testing.T) {
+	if _, err := os.Stat(s.LogPath + beforeRestart); err == nil {
+		dumpLog(t, s.LogPath+beforeRestart)
+	}
+	dumpLog(t, s.LogPath)
+}
+
+func dumpLog(t *testing.T, path string) {
 	const maxBytes = 16 * 1024
-	logs, err := s.Logs()
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Logf("harness: could not read server log: %v", err)
 		return
 	}
+	logs := string(b)
 	if problems := problemsIn(logs); problems != "" {
-		t.Logf("harness: warnings and errors in runed log:\n%s", problems)
+		t.Logf("harness: warnings and errors in runed log (%s):\n%s", path, problems)
 	}
 	tail := logs
 	if len(tail) > maxBytes {
 		tail = "…" + tail[len(tail)-maxBytes:]
 	}
-	t.Logf("harness: tail of runed log (%s):\n%s", s.LogPath, tail)
+	t.Logf("harness: tail of runed log (%s):\n%s", path, tail)
 }

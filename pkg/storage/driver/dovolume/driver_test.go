@@ -752,6 +752,11 @@ func TestSnapshotAndRestore(t *testing.T) {
 	if restoredHandle == handle {
 		t.Fatalf("restored handle should differ from source handle")
 	}
+	made := fake.volumes[string(restoredHandle)]
+	want := "a DigitalOcean volume named " + made.Name + " in region " + made.Region.Slug
+	if got := d.DescribeDisk(restoreOpCtx); got != want {
+		t.Fatalf("DescribeDisk: %q, want %q", got, want)
+	}
 }
 
 func TestExpand(t *testing.T) {
