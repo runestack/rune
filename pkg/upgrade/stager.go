@@ -107,12 +107,11 @@ type Stager struct {
 func (s *Stager) Stage(ctx context.Context, version, sha256, requester string) error {
 	err := s.stage(ctx, version, sha256, requester)
 	if err != nil {
-		shown := version
-		if len(shown) > 64 {
-			shown = shown[:64] + "..."
+		msg := fmt.Sprintf("Server upgrade requested by %s wasn't staged: %v", requester, err)
+		if len(msg) > 512 { // the error may quote whatever version was sent
+			msg = msg[:512] + "..."
 		}
-		s.emitLevel(types.EventLevelWarn, "UpgradeNotStaged",
-			SanitizeServerDetail(fmt.Sprintf("Server upgrade to %q requested by %s wasn't staged: %v", shown, requester, err)))
+		s.emitLevel(types.EventLevelWarn, "UpgradeNotStaged", SanitizeServerDetail(msg))
 	}
 	return err
 }
@@ -216,14 +215,14 @@ func (s *Stager) stage(ctx context.Context, version, sha256, requester string) e
 
 // checkRequest refuses what can never work on this host.
 func (s *Stager) checkRequest(version, sha256 string) error {
+	if err := CheckTarget(version); err != nil {
+		return fmt.Errorf("invalid target version: %w", err)
+	}
 	if runtime.GOOS != "linux" {
 		return &PreconditionError{Reason: ReasonNoSystemd, Detail: "server self-upgrade requires a linux systemd deployment"}
 	}
 	if _, err := os.Stat("/run/systemd/system"); err != nil {
 		return &PreconditionError{Reason: ReasonNoSystemd, Detail: "this server isn't running under systemd"}
-	}
-	if err := CheckTarget(version); err != nil {
-		return fmt.Errorf("invalid target version: %w", err)
 	}
 	if len(sha256) != 64 {
 		return fmt.Errorf("sha256 must be a 64-char hex digest")

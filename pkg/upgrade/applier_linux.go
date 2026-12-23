@@ -173,7 +173,7 @@ func (a *Applier) finishInterrupted(ctx context.Context, p *pending) error {
 	switch p.Step {
 	case stepPrepared:
 		if p.Downgrade {
-			if v, err := readPermit(permitPath); err == nil && v == p.To {
+			if v, _, err := readPermitFile(permitPath); err == nil && v == p.To {
 				_ = os.Remove(permitPath)
 			}
 		}

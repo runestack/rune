@@ -99,19 +99,31 @@ func PermitCommand(target string) string {
 const PermitLifetime = time.Hour
 
 // readPermit returns the version root allows to go back to, "" if none or if
-// it is older than PermitLifetime. A permit that anyone else could have
-// written is an error.
+// it wasn't written within PermitLifetime. A permit that anyone else could
+// have written is an error.
 func readPermit(path string) (string, error) {
-	fi, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return "", nil
-	}
-	if err := checkRootOwned(path); err != nil {
+	v, written, err := readPermitFile(path)
+	// A time ahead of the clock may be one that a host without a hardware
+	// clock hasn't reached yet after a reboot, so it doesn't count either.
+	if age := time.Since(written); err != nil || age > PermitLifetime || age < -time.Minute {
 		return "", err
 	}
-	if time.Since(fi.ModTime()) > PermitLifetime {
-		return "", nil
+	return v, nil
+}
+
+// readPermitFile returns a permit's version and when it was written, whatever
+// its age.
+func readPermitFile(path string) (string, time.Time, error) {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", time.Time{}, nil
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if err := checkRootOwned(path); err != nil {
+		return "", time.Time{}, err
 	}
 	b, err := os.ReadFile(path)
-	return strings.TrimSpace(string(b)), err
+	return strings.TrimSpace(string(b)), fi.ModTime(), err
 }

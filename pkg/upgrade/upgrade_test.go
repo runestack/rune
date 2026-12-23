@@ -277,11 +277,12 @@ func (e *emitted) Emit(_ context.Context, ev types.Event) error {
 func TestStage_RecordsARefusal(t *testing.T) {
 	log := &emitted{}
 	s := &Stager{DataDir: t.TempDir(), NodeID: "n1", EventLog: log}
-	if err := s.Stage(t.Context(), "v0.0.1-test.1", strings.Repeat("a", 64), "alice"); err == nil {
-		t.Fatal("staged a tag that isn't a release")
+	err := s.Stage(t.Context(), "v0.0.1-test.1"+strings.Repeat("x", 4096), strings.Repeat("a", 64), "alice")
+	if err == nil || !strings.Contains(err.Error(), "isn't a Rune release") {
+		t.Fatalf("got %v; want the release-tag refusal", err)
 	}
 	if len(log.got) != 1 || log.got[0].Reason != "UpgradeNotStaged" || log.got[0].Level != types.EventLevelWarn ||
-		!strings.Contains(log.got[0].Message, "alice") {
+		!strings.Contains(log.got[0].Message, "alice") || len(log.got[0].Message) > 600 {
 		t.Fatalf("events: %+v", log.got)
 	}
 }
