@@ -116,8 +116,8 @@ cleanup() {
 
   if [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -f "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
-    [ -f "$BACKUP_RUNE" ] && install -p -o 0 -g 0 -m 0755 "$BACKUP_RUNE" "$BIN_DIR/rune" || true
-    install -p -o 0 -g 0 -m 0755 "$BACKUP_RUNED" "$BIN_DIR/runed" || true
+    [ -f "$BACKUP_RUNE" ] || BACKUP_RUNE=""
+    replace_binaries ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED" || true
     # Restore the previous unit if --refresh-unit had already swapped
     # it. Skip if we never got that far. daemon-reload is cheap to call
     # again even when the unit didn't actually change.
@@ -127,6 +127,7 @@ cleanup() {
       log "Restored previous systemd unit from $BACKUP_UNIT"
     fi
     if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
+    to_disk || true
     if [ "$SKIP_RESTART" != true ]; then
       systemctl restart "$SERVICE_NAME" || true
     fi
@@ -171,6 +172,31 @@ fetch_release() {
   have=$(sha256sum "$1/rune.tgz" | awk '{ print $1 }')
   [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
   [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
+}
+
+# to_disk makes what this script changed survive a power cut. Only on the file
+# systems it writes to: a plain sync, for a coreutils from before -f, also waits
+# for a network mount that no longer answers.
+to_disk() {
+  sync -f "$BIN_DIR" /etc/systemd/system "$RUNEFILE" /var/lib/rune 2>/dev/null || sync
+}
+
+# replace_binaries puts files named rune and runed, or their .rune.bak and
+# .runed.bak, in place in BIN_DIR. The new files are on the disk before they take
+# over the names, so a power cut leaves each binary complete, old or new.
+replace_binaries() {
+  local file name names=""
+  for file in "$@"; do
+    name=${file##*/}; name=${name#.}; name=${name%.bak}; names="$names $name"
+    if ! install -o 0 -g 0 -m 0755 "$file" "$BIN_DIR/.$name.new"; then
+      rm -f "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
+      return 1
+    fi
+  done
+  to_disk
+  for name in $names; do
+    mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name" || return 1
+  done
 }
 
 # runed_pid prints the PID of the runed the unit is running, which is not the
@@ -291,6 +317,7 @@ wait_for_runed() {
 # start_runed starts runed, and remembers where its log begins: lines from
 # earlier starts say nothing about this one.
 start_runed() {
+  to_disk
   journalctl --sync || true
   LOG_CURSOR=$(journalctl -q -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p' || true)
   # Not stop and start: interrupted in between, that leaves the server down.
@@ -388,19 +415,20 @@ download_release() {
 }
 
 backup_binaries() {
-  BACKUP_RUNE="$BIN_DIR/.rune.bak"
-  BACKUP_RUNED="$BIN_DIR/.runed.bak"
+  local rune="$BIN_DIR/.rune.bak" runed="$BIN_DIR/.runed.bak"
   # root owns the backups.
   if [ -f "$BIN_DIR/rune" ]; then
-    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/rune" "$BACKUP_RUNE"
-  elif [ -f "$BACKUP_RUNE" ]; then
-    chown 0:0 "$BACKUP_RUNE"; chmod 0755 "$BACKUP_RUNE"
+    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/rune" "$rune"
+  elif [ -f "$rune" ]; then
+    chown 0:0 "$rune"; chmod 0755 "$rune"
   fi
   if [ -f "$BIN_DIR/runed" ]; then
-    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/runed" "$BACKUP_RUNED"
+    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/runed" "$runed"
   else
     die "$BIN_DIR/runed not found — is rune installed on this host?"
   fi
+  # Only now: cleanup would restore a half-written backup.
+  BACKUP_RUNE=$rune BACKUP_RUNED=$runed
   log "Backed up current binaries to $BACKUP_RUNE / $BACKUP_RUNED"
 }
 
@@ -417,12 +445,9 @@ stop_service() {
 }
 
 swap_binaries() {
-  # `install` is atomic per-file: it writes to a temp inode and renames.
-  # Doing it twice (rune + runed) isn't transactionally atomic across both,
-  # but neither binary is referenced by the other at startup, so a transient
-  # mismatch during the ~ms window between the two `install` calls is fine.
-  install -m 0755 "$TMP_DIR/rune"  "$BIN_DIR/rune"
-  install -m 0755 "$TMP_DIR/runed" "$BIN_DIR/runed"
+  # One after the other, so for a moment the two versions differ. That's fine:
+  # neither binary needs the other to start.
+  replace_binaries "$TMP_DIR/rune" "$TMP_DIR/runed"
   log "Installed new binaries to $BIN_DIR"
 }
 
@@ -577,6 +602,7 @@ main() {
   start_service
   verify
   install_upgrader "$BIN_DIR/runed"
+  to_disk # before the backups go
   cleanup_backups
 
   log "✅ Upgrade to $RUNE_VERSION complete"

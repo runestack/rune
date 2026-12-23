@@ -555,6 +555,71 @@ check "exits non-zero" test "$rc" -ne 0
 check "says nothing was changed" said "Nothing was changed"
 check "left runed running" test "$(pid)" = "$before"
 
+echo "--- a power cut at any moment leaves complete binaries"
+# It can undo or empty whatever was written since the last sync, so look at what
+# is there at each one. The builds are told apart by a byte added to the old ones.
+mkdir "$work/sync"
+cat > "$work/sync/sync" <<EOF
+#!/bin/sh
+[ "\$1" != -f ] || [ ! -e "$work/sync/old-coreutils" ] || exit 1
+is() {
+  if [ ! -e "$dest/\$1" ]; then echo none
+  elif cmp -s "$dest/\$1" "$work/new/\$2"; then echo new
+  elif cmp -s "$dest/\$1" "$work/old/\$2"; then echo old
+  else echo broken; fi
+}
+echo "\$(is rune rune) \$(is runed runed), backups \$(is .rune.bak rune) \$(is .runed.bak runed)," \
+  "beside \$(is .rune.new rune) \$(is .runed.new runed), \$(pgrep -x runed > /dev/null && echo up || echo down)" >> "$work/sync/log"
+EOF
+chmod +x "$work/sync/sync"
+synced() { # synced <name> <state at each sync...>
+  local name=$1; shift
+  printf '%s\n' "$@" > "$work/sync/want"
+  check "$name" quiet diff "$work/sync/want" "$work/sync/log"
+  cmp -s "$work/sync/want" "$work/sync/log" || diff "$work/sync/want" "$work/sync/log" | sed 's/^/       | /'
+  rm -f "$work/sync/log"
+}
+old_build() { # as a host with an older build, running
+  wipe; run install-server.sh; systemctl stop runed
+  printf x >> "$dest/rune"; printf x >> "$dest/runed"; rm -rf "$work/old"; mkdir "$work/old"; cp "$dest"/rune{,d} "$work/old/"
+  systemctl start runed; sleep 2
+}
+mkdir "$work/new"; cp "$bins"/rune{,d} "$work/new/"
+wipe; PATH=$work/sync:$PATH run install-server.sh
+synced "install-server.sh on a new host" \
+  "none none, backups none none, beside new new, down" \
+  "new new, backups none none, beside none none, down" \
+  "new new, backups none none, beside none none, up"
+old_build; touch "$work/sync/old-coreutils"; PATH=$work/sync:$PATH run install-server.sh; rm "$work/sync/old-coreutils"
+synced "install-server.sh again, with a sync that has no -f" \
+  "old old, backups none none, beside new new, up" \
+  "new new, backups none none, beside none none, up" \
+  "new new, backups none none, beside none none, up"
+old_build; PATH=$work/sync:$PATH run upgrade-server.sh --no-keep-backup
+synced "upgrade-server.sh" \
+  "old old, backups old old, beside new new, down" \
+  "new new, backups old old, beside none none, down" \
+  "new new, backups old old, beside none none, up"
+old_build; tar -C "$work/new" -xzf "$work/rel/$silent/rune_linux_$arch.tar.gz"; use=$silent PATH=$work/sync:$PATH run upgrade-server.sh
+systemctl stop runed; sed -i 's/, up$/, down/' "$work/sync/log" # it may be between two crashes
+synced "upgrade-server.sh, rolling back" \
+  "old old, backups old old, beside new new, down" \
+  "new new, backups old old, beside none none, down" \
+  "new new, backups old old, beside old old, down" \
+  "old old, backups old old, beside none none, down"
+
+echo "--- upgrade-server.sh leaves runed alone if there is no room for its backup"
+old_build; mkdir "$work/full"
+cat > "$work/full/install" <<EOF
+#!/bin/sh
+case "\$*" in *"$dest/.runed.bak") echo half > "$dest/.runed.bak"; exit 1 ;; esac
+exec /usr/bin/install "\$@"
+EOF
+chmod +x "$work/full/install"; before=$(pid); PATH=$work/full:$PATH run upgrade-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "runed is still the old one" cmp -s "$dest/runed" "$work/old/runed"
+check "and still running" test "$(pid)" = "$before"
+
 echo "--- upgrade-server.sh rolls back a build that crash-loops"
 wipe; run install-server.sh; change_owners
 # Change the backups too, once the broken build is in, to see what a rollback sets.
