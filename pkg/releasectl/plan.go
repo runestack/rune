@@ -65,6 +65,7 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	annotatePlan(plan, c.keptNotes(ctx, declared, spec.Mounts))
 	c.noteKeptPrunes(ctx, plan)
 	noteReturned(plan)
+	spec.NoteMoves(plan)
 	return plan, nil
 }
 

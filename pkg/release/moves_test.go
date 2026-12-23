@@ -42,3 +42,24 @@ func TestMoves(t *testing.T) {
 		})
 	}
 }
+
+func TestMoves_FromTwoNamespaces(t *testing.T) {
+	change := func(action Action, ns string) PlannedChange {
+		return PlannedChange{Ref: types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: ns, Name: "data"}, Action: action}
+	}
+	plan := &Plan{Changes: []PlannedChange{change(ActionCreate, "default"), change(ActionPrune, "prod"), change(ActionPrune, "staging")}}
+	require.Equal(t, []string{"volume data: prod → default", "volume data: staging → default"}, plan.Moves(true))
+
+	for _, spec := range []ReleaseSpec{{Move: true}, {FileNamespaces: true}} {
+		spec.NoteMoves(plan)
+		require.Empty(t, plan.Changes[0].Notes)
+	}
+	(&ReleaseSpec{}).NoteMoves(plan)
+	require.Equal(t, []string{"this would move it here from prod and staging, which is refused without --move " +
+		"(rune has that since v0.0.1-dev.154)"}, plan.Changes[0].Notes)
+	require.Empty(t, plan.Changes[1].Notes)
+
+	inBoth := &Plan{Changes: []PlannedChange{change(ActionUpdate, "default"), change(ActionPrune, "prod")}}
+	(&ReleaseSpec{}).NoteMoves(inBoth)
+	require.Len(t, inBoth.Changes[0].Notes, 1)
+}

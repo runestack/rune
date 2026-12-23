@@ -159,22 +159,32 @@ func (p *Plan) HasPrune() bool {
 // namespace. With fileNamespaces, one that the release already has there isn't a
 // move: the file names both, or did. Otherwise the client may have put it there.
 func (p *Plan) Moves(fileNamespaces bool) []string {
-	from := map[string]string{}
-	for _, ch := range p.Changes {
-		if ch.Action == ActionPrune {
-			from[string(ch.Ref.ResourceType)+" "+ch.Ref.Name] = ch.Ref.Namespace
-		}
-	}
 	var moves []string
-	for _, ch := range p.Changes {
-		if ch.Action != ActionCreate && ch.Action != ActionAdopt && (ch.Action != ActionUpdate || fileNamespaces) {
-			continue
-		}
-		if old, ok := from[string(ch.Ref.ResourceType)+" "+ch.Ref.Name]; ok {
-			moves = append(moves, fmt.Sprintf("%s %s: %s → %s", ch.Ref.ResourceType, ch.Ref.Name, old, ch.Ref.Namespace))
+	for i, from := range p.movedFrom(fileNamespaces) {
+		ref := p.Changes[i].Ref
+		for _, old := range from {
+			moves = append(moves, fmt.Sprintf("%s %s: %s → %s", ref.ResourceType, ref.Name, old, ref.Namespace))
 		}
 	}
 	return moves
+}
+
+// movedFrom has the namespaces that each of the plan's changes moves from.
+func (p *Plan) movedFrom(fileNamespaces bool) [][]string {
+	pruned := map[string][]string{}
+	for _, ch := range p.Changes {
+		if ch.Action == ActionPrune {
+			name := string(ch.Ref.ResourceType) + " " + ch.Ref.Name
+			pruned[name] = append(pruned[name], ch.Ref.Namespace)
+		}
+	}
+	from := make([][]string, len(p.Changes))
+	for i, ch := range p.Changes {
+		if ch.Action == ActionCreate || ch.Action == ActionAdopt || ch.Action == ActionUpdate && !fileNamespaces {
+			from[i] = pruned[string(ch.Ref.ResourceType)+" "+ch.Ref.Name]
+		}
+	}
+	return from
 }
 
 // LiveState is the observed live state of a single resource.
