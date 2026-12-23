@@ -12,25 +12,30 @@ import (
 )
 
 func TestContainerConfig_RefusesNamesDockerRefuses(t *testing.T) {
-	r := makeInitTestRunner()
-	step := runetypes.InitStep{Name: "prepare", Image: "i", Command: "true"}
 	for _, name := range []string{"", "=A", "A\x00B"} {
-		bad := map[string]string{name: "hunter2value"}
-
-		inst := makeInstanceWithMounts()
-		inst.Environment = bad
-		_, _, mainErr := r.instanceToContainerConfig(inst)
-		_, _, parentErr := r.initStepToContainerConfig(inst, step)
-
-		own := step
-		own.Env = bad
-		_, _, stepErr := r.initStepToContainerConfig(makeInstanceWithMounts(), own)
-
-		for where, err := range map[string]error{"main": mainErr, "inherited by a step": parentErr, "step": stepErr} {
-			require.Error(t, err, "%s: %q", where, name)
-			assert.NotContains(t, err.Error(), "hunter2value")
+		// Docker's own error repeats a value of any length.
+		for _, value := range []string{"hunter2value", "4829"} {
+			for where, err := range configErrors(map[string]string{name: value}) {
+				require.Error(t, err, "%s: %q", where, name)
+				assert.Contains(t, err.Error(), "env: a variable", where)
+				assert.NotContains(t, err.Error(), value, where)
+			}
 		}
 	}
+}
+
+func configErrors(env map[string]string) map[string]error {
+	r := makeInitTestRunner()
+	step := runetypes.InitStep{Name: "prepare", Image: "i", Command: "true"}
+
+	inst := makeInstanceWithMounts()
+	inst.Environment = env
+	_, _, mainErr := r.instanceToContainerConfig(inst)
+	_, _, inheritedErr := r.initStepToContainerConfig(inst, step)
+
+	step.Env = env
+	_, _, stepErr := r.initStepToContainerConfig(makeInstanceWithMounts(), step)
+	return map[string]error{"main": mainErr, "inherited by a step": inheritedErr, "step": stepErr}
 }
 
 // Docker accepts this, so a service stored with it may be running.

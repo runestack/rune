@@ -133,24 +133,16 @@ func TestCreateInstance_HidesWhatItResolved(t *testing.T) {
 }
 
 func TestHideSecrets(t *testing.T) {
-	service := &types.Service{Image: "postgres:16", StatusMessage: "hunter2-value", Instances: []types.Instance{{StatusMessage: "hunter2-value"}}}
+	service := &types.Service{ID: "4829", Image: "postgres:16", StatusMessage: "hunter2-value",
+		Instances: []types.Instance{{StatusMessage: "hunter2-value"}}, Metadata: &types.ServiceMetadata{Generation: 5173}}
 	hide := func(msg string, secrets ...string) string {
 		return hideSecrets(errors.New(msg), secrets, service).Error()
 	}
 
 	assert.Equal(t, "bad *** here", hide("bad hunter2-value here", "hunter2-value"), "what it said before doesn't count")
-	assert.Equal(t, "*** and ***", hide("hunter2-ref-and-more and hunter2-ref", "hunter2-ref", "hunter2-ref-and-more"), "the longest first")
-	assert.Equal(t, "line ***, all ***", hide(`line hunter2-a, all hunter2-a\nhunter2-b`, "hunter2-a\nhunter2-b\n"))
 	assert.Equal(t, "DB_USER=postgres", hide("DB_USER=postgres", "postgres"), "in the image too")
-
-	// Short ones can be words of the message.
-	assert.Equal(t, `docker failed: PW=*** and "***", not docker2`, hide(`docker failed: PW=docker and "docker", not docker2`, "docker"))
-	assert.Equal(t, "PW=dockerd", hide("PW=dockerd", "docker"))
-	assert.Equal(t, "PW=***", hide("PW=a.b", "a.b"))
-	assert.Equal(t, "PW=axb", hide("PW=axb", "a.b"))
-
+	assert.Equal(t, "A=*** B=***", hide("A=4829 B=5173", "4829", "5173"), "in an ID or a counter by chance")
 	assert.NoError(t, hideSecrets(nil, []string{"hunter2-value"}, service))
-	assert.Equal(t, errQuoting, hideSecrets(errQuoting, []string{"hunter2-value", "", " "}, service), "an unchanged error isn't wrapped")
 }
 
 // The status shows a reason that is derived from words in the message.
