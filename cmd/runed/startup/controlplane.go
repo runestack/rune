@@ -235,6 +235,12 @@ func buildObserveStore(appCfg *config.Config, dataDir string, logger log.Logger)
 	var embeddedDir string
 	if dataDir != "" {
 		embeddedDir = filepath.Join(dataDir, "observe")
+		if b := observebackend.Backend(o.Backend); b == "" || b == observebackend.BackendEmbedded {
+			// The store keeps logs in memory if it can't use the directory.
+			if err := privateDir(logger, embeddedDir); err != nil {
+				logger.Warn("Could not prepare the log directory", log.Str("path", embeddedDir), log.Err(err))
+			}
+		}
 	}
 	return observebackend.Open(observebackend.Backend(o.Backend), observebackend.Options{
 		Embedded: observebackend.EmbeddedConfig{
