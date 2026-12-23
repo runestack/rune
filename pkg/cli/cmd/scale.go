@@ -158,11 +158,12 @@ func runScale(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// printKeptMounts names the volumes of svc that are kept on purpose. Scaling
+// printKeptMounts names the volumes of svc that are kept. Scaling
 // doesn't change that.
 func printKeptMounts(w io.Writer, svc *types.Service, list func(namespace string) ([]*types.Volume, error)) {
 	kept := map[string]map[string]*types.Volume{} // by namespace, then name
-	for _, m := range svc.MountedVolumes() {
+	claimed, made := svc.MountedVolumes()
+	for _, m := range append(claimed, made...) {
 		if kept[m.Namespace] == nil {
 			kept[m.Namespace] = map[string]*types.Volume{}
 			vols, err := list(m.Namespace)
@@ -176,7 +177,7 @@ func printKeptMounts(w io.Writer, svc *types.Service, list func(namespace string
 			}
 		}
 		if v := kept[m.Namespace][m.Name]; v != nil {
-			fmt.Fprintf(w, "  %s uses volume %s, which stays kept on purpose (since %s)\n", format.Dim("→"), v, v.Kept.SinceText())
+			fmt.Fprintf(w, "  %s uses volume %s, which stays as it is: %s\n", format.Dim("→"), v, v.KeptText())
 		}
 	}
 }

@@ -121,10 +121,10 @@ func TestClaimTemplateNotes(t *testing.T) {
 			want: []string{"volume data: the claim template change applies only to replicas without a volume yet"},
 		},
 		{
-			name: "a kept volume takes the template's policy",
+			name: "a kept volume never goes from retain to delete",
 			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.ReclaimPolicy = types.ReclaimPolicyDelete },
 			vols: []*types.Volume{func() *types.Volume { v := claimVolume("data-web-0", "10Gi"); v.Keep(time.Now()); return v }()},
-			want: []string{"volume data: volumes that were kept get its reclaimPolicy, delete, unless a release declares them"},
+			want: []string{"volume data: volumes that were kept with reclaimPolicy retain stay that way, though the claimTemplate says delete"},
 		},
 		{
 			name: "also from an earlier cast, that may have failed",
@@ -135,10 +135,10 @@ func TestClaimTemplateNotes(t *testing.T) {
 				s.Volumes[0].ClaimTemplate.ReclaimPolicy, s.Volumes[0].ClaimTemplate.Size = types.ReclaimPolicyDelete, "20Gi"
 			},
 			vols: []*types.Volume{func() *types.Volume { v := claimVolume("data-web-0", "10Gi"); v.Keep(time.Now()); return v }()},
-			want: []string{"volume data: volumes that were kept get its reclaimPolicy, delete, unless a release declares them"},
+			want: []string{"volume data: volumes that were kept with reclaimPolicy retain stay that way, though the claimTemplate says delete"},
 		},
 		{
-			name: "a leftover doesn't take the template's policy",
+			name: "nor does a leftover",
 			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.ReclaimPolicy = types.ReclaimPolicyDelete },
 			vols: []*types.Volume{func() *types.Volume {
 				v := claimVolume("data-web-0", "10Gi")
@@ -146,7 +146,18 @@ func TestClaimTemplateNotes(t *testing.T) {
 				v.Kept.Leftover = true
 				return v
 			}()},
-			want: []string{"volume data: the claim template change applies only to replicas without a volume yet"},
+			want: []string{"volume data: volumes that were kept with reclaimPolicy retain stay that way, though the claimTemplate says delete"},
+		},
+		{
+			name: "a kept volume takes retain from an old template",
+			mut:  func(*types.Service) {},
+			vols: []*types.Volume{func() *types.Volume {
+				v := claimVolume("data-web-0", "10Gi")
+				v.ReclaimPolicy = types.ReclaimPolicyDelete
+				v.Keep(time.Now())
+				return v
+			}(), claimVolume("data-web-1", "10Gi")},
+			want: []string{"volume data: volumes that were kept get its reclaimPolicy, retain, unless a release declares them"},
 		},
 		{
 			name: "another service's or another mount's volumes",

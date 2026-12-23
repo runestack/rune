@@ -263,6 +263,7 @@ export function mapVolume(v: PbVolume): Volume {
     mode,
     age: ageFrom(v.createdAt),
     keptSince: v.kept?.since ?? "",
+    keptLeftover: v.kept?.leftover ?? false,
   };
 }
 

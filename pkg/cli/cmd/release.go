@@ -245,7 +245,11 @@ func printKeptVolumes(w io.Writer, kept []*types.Volume, marked bool) {
 	}
 	fmt.Fprintln(w, "These volumes are kept, with their data, until a cast with them, or with the service that made them, is deployed or you delete them with 'rune volume delete':")
 	for _, v := range kept {
-		fmt.Fprintf(w, "  - %s (kept since %s)\n", v, v.Kept.SinceText())
+		size := ""
+		if v.Size != "" {
+			size = v.Size + ", "
+		}
+		fmt.Fprintf(w, "  - %s (%skept since %s)\n", v, size, v.Kept.SinceText())
 	}
 }
 

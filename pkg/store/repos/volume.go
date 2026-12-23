@@ -204,9 +204,6 @@ func (r *VolumeRepo) UpdateIf(ctx context.Context, v *types.Volume, check func(c
 		owner := next.OwnedBy
 		types.CarryServerOwnedVolumeFields(&stored, &next)
 		next.OwnedBy = owner
-		if next.Kept != nil && owner != nil {
-			next.Kept.Leftover = false // the release decides on it now
-		}
 		next.CreatedAt = stored.CreatedAt
 		next.UpdatedAt = time.Now()
 		stored = next
@@ -232,22 +229,23 @@ func (r *VolumeRepo) Keep(ctx context.Context, namespace, name string, leftover 
 	})
 }
 
-// EndKeep removes the mark of a kept volume. policy replaces the volume's own,
-// unless it is nil or the volume was only a leftover.
-func (r *VolumeRepo) EndKeep(ctx context.Context, namespace, name string, policy *types.ReclaimPolicy) error {
-	_, err := r.change(ctx, namespace, name, func(stored *types.Volume) error {
-		if stored.Kept == nil {
+// EndKeep removes the mark of a kept volume if may, which can change the volume
+// too, accepts it as stored. It returns the mark that it removed, or nil.
+func (r *VolumeRepo) EndKeep(ctx context.Context, namespace, name string, may func(*types.Volume) bool) (ended *types.VolumeKept, err error) {
+	_, err = r.change(ctx, namespace, name, func(stored *types.Volume) error {
+		ended = nil
+		if stored.Kept == nil || !may(stored) {
 			return store.ErrSkipUpdate
 		}
-		leftover := stored.Kept.Leftover
+		ended = stored.Kept
 		stored.EndKeep()
-		if policy != nil && !leftover {
-			stored.ReclaimPolicy = *policy
-		}
 		stored.UpdatedAt = time.Now()
 		return nil
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return ended, nil
 }
 
 func (r *VolumeRepo) change(ctx context.Context, namespace, name string, mutate func(*types.Volume) error) (*types.Volume, error) {

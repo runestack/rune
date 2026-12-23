@@ -24,12 +24,11 @@ type volumeDeleteOptions struct {
 
 func (o *volumeDeleteOptions) addFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&o.force, "force", false, "Delete even while an instance uses the volume (data-loss risk)")
-	cmd.Flags().BoolVar(&o.yes, "yes", false, "Confirm deleting a volume that is kept on purpose")
+	cmd.Flags().BoolVar(&o.yes, "yes", false, "Confirm deleting a volume that is kept")
 	cmd.Flags().BoolVar(&o.abandonStorage, "abandon-storage", false, "Delete only Rune's record of the volume, and leave its storage")
 }
 
-// deleteVolume deletes a volume by name. It asks first if the volume is kept on
-// purpose.
+// deleteVolume deletes a volume by name. It asks first if the volume is kept.
 func deleteVolume(vc volumeDeleter, ns, name string, o volumeDeleteOptions, in io.Reader, terminal bool) error {
 	opts := client.DeleteVolumeOptions{Force: o.force, AbandonStorage: o.abandonStorage}
 	v, err := vc.GetVolume(ns, name)
@@ -62,10 +61,14 @@ func storageLeft(v *types.Volume) string {
 	return fmt.Sprintf("Its storage is still there: %s (storage class %s)", v.Handle, emptyDash(v.StorageClassName))
 }
 
-// confirmDeleteKept says what deleting v, which is kept on purpose, does, and
+// confirmDeleteKept says what deleting v, which is kept, does, and
 // asks for it unless yes is set.
 func confirmDeleteKept(v *types.Volume, yes bool, in io.Reader, terminal bool) (bool, error) {
-	fmt.Printf("Volume %s is kept on purpose since %s.\n", v, v.Kept.SinceText())
+	size := ""
+	if v.Size != "" {
+		size = " (" + v.Size + ")"
+	}
+	fmt.Printf("Volume %s%s is kept %s.\n", v, size, v.Kept.Why())
 	switch {
 	case v.Handle == "":
 		fmt.Println("Rune has no storage on record for it.")
@@ -109,7 +112,7 @@ reclaimPolicy.
 Deleting unmounts the volume, so it is refused while an instance that may
 be running uses it. Pass --force to delete it anyway (data-loss risk).
 
-For a volume that is kept on purpose, e.g. by 'rune release delete
+For a volume that is kept, e.g. by 'rune release delete
 --keep-volumes', the command says what is lost and asks first. Without a
 terminal, it needs --yes.`,
 		Args: cobra.ExactArgs(1),

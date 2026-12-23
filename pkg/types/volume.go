@@ -4,6 +4,7 @@
 package types
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path"
@@ -179,7 +180,7 @@ type Volume struct {
 	UpdatedAt time.Time `json:"updatedAt" yaml:"updatedAt"`
 }
 
-// VolumeKept is the mark on a volume that is kept on purpose.
+// VolumeKept is the mark on a volume that is kept.
 type VolumeKept struct {
 	Since time.Time `json:"since" yaml:"since"`
 
@@ -188,14 +189,31 @@ type VolumeKept struct {
 	// mark.
 	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
 
-	// Leftover says that a cast set the mark, to protect what an earlier service
-	// of the same name left behind. The volume's own policy then stays, whatever
-	// the claimTemplate says.
+	// Leftover says that nobody asked for the mark: Rune set it, because the
+	// volume has data from before the cast that uses it. The next cast that is
+	// deployed ends it, without asking.
 	Leftover bool `json:"leftover,omitempty" yaml:"leftover,omitempty"`
 }
 
 // SinceText is Since as messages give it.
 func (k *VolumeKept) SinceText() string { return k.Since.UTC().Format("2006-01-02 15:04 UTC") }
+
+// Why completes "volume x is kept".
+func (k *VolumeKept) Why() string {
+	if k.Leftover {
+		return "since " + k.SinceText() + ", as it has data from before"
+	}
+	return "on purpose since " + k.SinceText()
+}
+
+// KeptText describes v, which is kept, in a list: its size, as that is what
+// keeping costs, and why it is kept.
+func (v *Volume) KeptText() string {
+	if v.Size == "" {
+		return "kept " + v.Kept.Why()
+	}
+	return v.Size + ", kept " + v.Kept.Why()
+}
 
 // Keep marks v as kept on purpose, and reports whether it wasn't already.
 func (v *Volume) Keep(at time.Time) bool {
@@ -222,6 +240,18 @@ func (v *Volume) EndKeep() {
 	}
 }
 
+// TakeRetain makes retain v's own reclaim policy if t says so. Never the other
+// way: a template's delete isn't about data that was there before.
+func (v *Volume) TakeRetain(t *VolumeClaimTemplate) {
+	if t == nil || cmp.Or(t.ReclaimPolicy, ReclaimPolicyRetain) != ReclaimPolicyRetain {
+		return
+	}
+	v.ReclaimPolicy = ReclaimPolicyRetain
+	if v.Kept != nil {
+		v.Kept.ReclaimPolicy = ReclaimPolicyRetain
+	}
+}
+
 // OwnReclaimPolicy is the reclaim policy that v has without the mark.
 func (v *Volume) OwnReclaimPolicy() ReclaimPolicy {
 	if v.Kept != nil {
@@ -240,14 +270,34 @@ func (v *Volume) MadeBy(service string) bool {
 // TemplateFor returns the claimTemplate that a replica of s has the volume of
 // that name from, or nil.
 func (s *Service) TemplateFor(volume string) *VolumeClaimTemplate {
+	tmpl, ordinal := s.templateOf(volume)
+	if ordinal >= s.Scale {
+		return nil
+	}
+	return tmpl
+}
+
+// TemplateAtAnyScale is TemplateFor, also for replicas that s doesn't have now.
+func (s *Service) TemplateAtAnyScale(volume string) *VolumeClaimTemplate {
+	tmpl, _ := s.templateOf(volume)
+	return tmpl
+}
+
+func (s *Service) templateOf(volume string) (*VolumeClaimTemplate, int) {
 	for _, m := range s.Volumes {
-		ordinal, ok := strings.CutPrefix(volume, m.Name+"-"+s.Name+"-")
-		if i, err := strconv.Atoi(ordinal); ok && m.ClaimTemplate != nil && err == nil &&
-			i >= 0 && i < s.Scale && ClaimTemplateVolumeName(m.Name, s.Name, i) == volume {
-			return m.ClaimTemplate
+		if i, ok := ClaimTemplateOrdinal(volume, m.Name, s.Name); ok && m.ClaimTemplate != nil {
+			return m.ClaimTemplate, i
 		}
 	}
-	return nil
+	return nil, 0
+}
+
+// ClaimTemplateOrdinal returns which replica of service the volume is for, if it
+// has the name that ClaimTemplateVolumeName gives for mount.
+func ClaimTemplateOrdinal(volume, mount, service string) (int, bool) {
+	ordinal, ok := strings.CutPrefix(volume, mount+"-"+service+"-")
+	i, err := strconv.Atoi(ordinal)
+	return i, ok && err == nil && i >= 0 && ClaimTemplateVolumeName(mount, service, i) == volume
 }
 
 // ClaimTemplateVolumeName names the volume that a replica of service makes from
@@ -256,26 +306,26 @@ func ClaimTemplateVolumeName(mount, service string, ordinal int) string {
 	return fmt.Sprintf("%s-%s-%d", mount, service, ordinal)
 }
 
-// MountedVolumes lists the volumes that s mounts at its scale.
-func (s *Service) MountedVolumes() []OwnerRef {
+// MountedVolumes lists the volumes that s mounts at its scale: those it claims by
+// name, and those that its replicas have from a claimTemplate.
+func (s *Service) MountedVolumes() (claimed, made []OwnerRef) {
 	if s.Scale < 1 {
-		return nil
+		return nil, nil
 	}
-	var out []OwnerRef
-	add := func(namespace, name string) {
-		out = append(out, OwnerRef{ResourceType: ResourceTypeVolume, Namespace: NS(namespace), Name: name})
+	ref := func(namespace, name string) OwnerRef {
+		return OwnerRef{ResourceType: ResourceTypeVolume, Namespace: NS(namespace), Name: name}
 	}
 	for _, m := range s.Volumes {
 		switch {
 		case m.ClaimTemplate != nil:
 			for i := range s.Scale {
-				add(s.Namespace, ClaimTemplateVolumeName(m.Name, s.Name, i))
+				made = append(made, ref(s.Namespace, ClaimTemplateVolumeName(m.Name, s.Name, i)))
 			}
 		case m.Claim != nil:
-			add(m.Claim.Volume(s.Namespace))
+			claimed = append(claimed, ref(m.Claim.Volume(s.Namespace)))
 		}
 	}
-	return out
+	return claimed, made
 }
 
 // GetID implements NamespacedResource.

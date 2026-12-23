@@ -280,7 +280,7 @@ func renderVolume(v *types.Volume, format string) error {
 		fmt.Fprintf(w, "AccessMode:\t%s\n", emptyDash(string(v.AccessMode)))
 		fmt.Fprintf(w, "ReclaimPolicy:\t%s\n", emptyDash(string(v.ReclaimPolicy)))
 		if v.Kept != nil {
-			fmt.Fprintf(w, "Kept:\ton purpose since %s; reclaimPolicy without that: %s\n", v.Kept.SinceText(), emptyDash(string(v.Kept.ReclaimPolicy)))
+			fmt.Fprintf(w, "Kept:\t%s; reclaimPolicy without that: %s\n", v.Kept.Why(), emptyDash(string(v.Kept.ReclaimPolicy)))
 		}
 		fmt.Fprintf(w, "Status:\t%s\n", v.Status)
 		if v.StatusReason != "" {
