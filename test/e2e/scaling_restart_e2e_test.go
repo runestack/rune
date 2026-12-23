@@ -78,8 +78,8 @@ func TestRestartDetach_ReturnsToScale(t *testing.T) {
 		ctx.CLI.MustRun(t, "restart", "web", "--detach")
 
 		// The restart must genuinely replace the instance. The old one goes
-		// once the new one counts as available, which the reconciler can
-		// notice only in its next periodic pass, every 30 s.
+		// once the new one counts as available, which on a loaded machine can
+		// take longer than the default wait.
 		ctx.Eventually(90*time.Second, "instance to be replaced after detached restart", func() bool {
 			now := liveInstanceIDs(ctx, inst, "web")
 			if len(now) != 1 {
