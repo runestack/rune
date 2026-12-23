@@ -527,6 +527,7 @@ func (c *scalingController) startGradualScaling(ctx context.Context, op *types.S
 // wait for disk space.
 func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.ScalingOperation, scale int) {
 	expect := scale
+	var unrecordedSince time.Time // when its completion first couldn't be recorded
 	// step reports whether the operation goes on.
 	step := func() bool {
 		goOn := false
@@ -535,13 +536,21 @@ func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.S
 				return nil
 			}
 			if err := c.processScalingStep(ctx, op, &expect); err != nil {
-				return c.abandonOperation(ctx, op, err)
+				if c.stopRecording(op, err, &unrecordedSince) {
+					return nil
+				}
+				if err := c.abandonOperation(ctx, op, err); err != nil {
+					return err
+				}
 			}
 			var current types.ScalingOperation
 			if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &current); err != nil {
+				// Nothing else takes the operation up while runed runs; the
+				// next step reads it again and ends it if it has ended.
 				c.logger.Error("Failed to get scaling operation status",
 					log.Str("service", op.ServiceName),
 					log.Err(err))
+				goOn = true
 				return nil
 			}
 			goOn = current.Status == types.ScalingOperationStatusInProgress
@@ -565,6 +574,24 @@ func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.S
 			}
 		}
 	}
+}
+
+// stopRecording says whether to stop trying to record a completion that has
+// failed for resumeWithin, leaving the operation to recovery at the next start
+// rather than retrying, under the service's lock, at every interval.
+func (c *scalingController) stopRecording(op *types.ScalingOperation, err error, since *time.Time) bool {
+	if !errors.As(err, new(scaleNotRecorded)) {
+		return false
+	}
+	if since.IsZero() {
+		*since = time.Now()
+	}
+	if time.Since(*since) <= resumeWithin {
+		return false
+	}
+	c.logger.Error("Leaving scaling operation to the next start: its completion could not be recorded for an hour",
+		log.Str("operation_id", op.ID), log.Err(err))
+	return true
 }
 
 // processScalingStep takes the next step. expect is the scale the last step
@@ -692,13 +719,15 @@ func (c *scalingController) writeStep(ctx context.Context, op *types.ScalingOper
 
 // recordStartScale stores the scale a gradual operation's first step will
 // find. The request read the service before older requests were applied, so
-// what it saw may be out of date.
+// what it saw may be out of date. It is the current scale too: recovery after
+// a crash before that step judges the operation by it.
 func (c *scalingController) recordStartScale(ctx context.Context, op *types.ScalingOperation, scale int) error {
-	if op.StartScale == scale {
+	if op.StartScale == scale && op.CurrentScale == scale {
 		return nil
 	}
 	return c.store.UpdateFunc(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op, func() error {
 		op.StartScale = scale
+		op.CurrentScale = scale
 		return nil
 	})
 }
@@ -722,8 +751,46 @@ func (c *scalingController) completeOperation(ctx context.Context, op *types.Sca
 
 	op.Status = types.ScalingOperationStatusCompleted
 	op.EndTime = time.Now()
-	return c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
+	// The scale is applied by now, and a waiting CLI ends on the service's
+	// state, but an operation left in progress is resumed at the next start:
+	// try again after a store error. A full disk is returned at once, for the
+	// caller to wait for room.
+	var err error
+	for attempt := range completeAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return errors.Join(err, ctx.Err())
+			case <-time.After(completeRetryPause):
+			}
+		}
+		err = c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
+		if err == nil || errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
+	}
+	return scaleNotRecorded{err}
 }
+
+// resumeWithin is how long an operation may be taken up again after it
+// stopped: by recovery, or by retrying its completion.
+const resumeWithin = time.Hour
+
+const (
+	completeAttempts   = 3
+	completeRetryPause = 200 * time.Millisecond
+)
+
+// scaleNotRecorded is a completion that couldn't be written. The scale is
+// applied, so the operation is left in progress rather than failed: a gradual
+// one's next step completes it, and recovery at the next start any other.
+type scaleNotRecorded struct{ err error }
+
+func (e scaleNotRecorded) Error() string {
+	return fmt.Sprintf("the scale is applied, but recording that failed: %v", e.err)
+}
+
+func (e scaleNotRecorded) Unwrap() error { return e.err }
 
 // failOperation marks a scaling operation as failed, unless it has ended
 // already: one a later request cancelled stays cancelled.
@@ -751,6 +818,11 @@ func (c *scalingController) abandonOperation(ctx context.Context, op *types.Scal
 	}
 	if errors.Is(cause, store.ErrDiskSpace) {
 		return cause
+	}
+	if errors.As(cause, new(scaleNotRecorded)) {
+		c.logger.Error("Leaving scaling operation in progress",
+			log.Str("operation_id", op.ID), log.Err(cause))
+		return nil
 	}
 	c.logger.Error("Scaling stopped",
 		log.Str("service", op.ServiceName),
@@ -855,10 +927,10 @@ func (c *scalingController) recoverLocked(ctx context.Context, op *types.Scaling
 		log.Str("start_time", op.StartTime.Format(time.RFC3339)))
 
 	switch {
-	case time.Since(op.StartTime) > time.Hour:
-		return fmt.Errorf("started more than an hour ago")
-	case service.Scale == op.TargetScale:
+	case service.Scale == op.TargetScale: // applied, however long ago
 		return c.completeOperation(ctx, op)
+	case time.Since(op.StartTime) > resumeWithin:
+		return fmt.Errorf("started more than an hour ago")
 	case op.Mode == types.ScalingModeGradual && !leftBy(op, service.Scale):
 		return c.cancelOperation(ctx, op, scaleChanged{service.Scale}.Error())
 	case op.Mode == types.ScalingModeGradual:

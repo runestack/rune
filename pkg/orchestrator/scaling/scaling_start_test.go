@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -64,6 +65,31 @@ func TestScaling_AStopRemembersTheScaleItFound(t *testing.T) {
 		c.Stop()
 		var svc types.Service
 		require.NoError(t, st.Get(context.Background(), types.ResourceTypeService, "default", "web", &svc))
+		require.Equal(t, 0, svc.Scale)
+		require.Equal(t, 2, svc.Metadata.LastNonZeroScale)
+	})
+}
+
+// A crash after the start scale was recorded, before the first step, resumes
+// the stop rather than taking the service's scale for another request's.
+func TestScaling_AStopRecordedBeforeItsFirstStepResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st := store.NewTestStore()
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(2)))
+		crashed := NewController(st, log.NewTestLogger()).(*scalingController)
+		scaleTo(t, crashed, 5, 0, true) // the request read 5; an earlier 5 → 2 has landed
+		var ops []types.ScalingOperation
+		require.NoError(t, st.List(ctx, types.ResourceTypeScalingOperation, "default", &ops))
+		require.Len(t, ops, 1)
+		require.NoError(t, crashed.recordStartScale(ctx, &ops[0], 2))
+
+		c := NewController(st, log.NewTestLogger())
+		require.NoError(t, c.Start(ctx))
+		time.Sleep(time.Minute)
+		c.Stop()
+		var svc types.Service
+		require.NoError(t, st.Get(ctx, types.ResourceTypeService, "default", "web", &svc))
 		require.Equal(t, 0, svc.Scale)
 		require.Equal(t, 2, svc.Metadata.LastNonZeroScale)
 	})
