@@ -1,14 +1,18 @@
 package releasectl
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/authctx"
 	"github.com/runestack/rune/pkg/authz"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/orchestrator"
 	"github.com/runestack/rune/pkg/orchestrator/reconciler"
 	"github.com/runestack/rune/pkg/release"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -183,6 +187,33 @@ func TestCast_DeletesADroppedVolumeWithItsService(t *testing.T) {
 		require.True(t, f.volume("data-old-0").MadeBy("default/old"), "the service's teardown takes it along")
 		require.Equal(t, policy, f.volume("data-old-0").ReclaimPolicy)
 	}
+}
+
+// Without the service, nothing would delete its volume.
+func TestPrune_LeavesTheServiceIfTheDiskIsFull(t *testing.T) {
+	var free atomic.Uint64
+	free.Store(2000)
+	st, orch, ctx := store.OpenTestBadgerStore(t, &free), orchestrator.NewFakeOrchestrator(), context.Background()
+	a := &applier{c: NewController(orch, st, log.NewTestLogger()), stamp: types.OwnedBy{Release: "app", Namespace: "default"}}
+	old := validPayload()
+	old.Name, old.Metadata = "old", &types.ServiceMetadata{OwnedBy: &a.stamp}
+	require.NoError(t, orch.CreateService(ctx, old))
+	vol := declaredVolume("data-old-0")
+	vol.OwnerService, vol.OwnedBy = "default/old", &a.stamp
+	require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", vol.Name, vol))
+
+	free.Store(100)
+	require.ErrorIs(t, a.Prune(ctx, svcRef("default", "old")), store.ErrDiskSpace)
+	_, err := orch.GetService(ctx, "default", "old")
+	require.NoError(t, err)
+
+	free.Store(2000)
+	require.NoError(t, a.Prune(ctx, svcRef("default", "old")))
+	_, err = orch.GetService(ctx, "default", "old")
+	require.Error(t, err)
+	got, err := a.c.volumes.Get(ctx, "default", vol.Name)
+	require.NoError(t, err)
+	require.True(t, got.MadeBy("default/old"), "the service's teardown takes it along")
 }
 
 func TestUninstall_KeepsAPendingVolumeInAnotherNamespace(t *testing.T) {
