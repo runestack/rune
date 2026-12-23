@@ -729,10 +729,14 @@ main() {
 # that only its user can read.
 print_login() {
   local port server=""
-  port=$(grpc_port "$(systemctl show -p MainPID --value runed)")
+  port=$(grpc_port "$(systemctl show -p MainPID --value runed)" 2>/dev/null)
   port=${port:-$GRPC_PORT}
-  # A release's CLI from before bootstrap took --api-server reaches 7863 anyway.
-  [ "$port" = 7863 ] || server=" --api-server localhost:$port"
+  # grpc:// keeps it plaintext even for a user whose CLI context asks for TLS
+  # elsewhere. A release's CLI from before bootstrap took --api-server reaches
+  # the current context, or 7863 without one.
+  if /usr/local/bin/rune admin bootstrap --help 2>/dev/null | grep -q -- --api-server; then
+    server=" --api-server grpc://localhost:$port"
+  fi
   log "To log in, run this as the user who will use rune:"
   echo "  mkdir -p -m 700 ~/.rune"
   echo "  rune admin bootstrap$server --out-file ~/.rune/token"
