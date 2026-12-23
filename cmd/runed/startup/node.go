@@ -301,6 +301,7 @@ func registerIngress(b *boot, cp *controlPlane, a *agent.Agent, n *node) error {
 		Router:            router,
 		Store:             cp.store,
 		Cache:             n.dataplane.Cache(),
+		NodeID:            a.Identity().NodeID,
 		ACME:              orch,
 		Secrets:           repos.NewSecretRepo(cp.store),
 		Certs:             acmeCertStoreWithReload{store: certStore, loader: loader},

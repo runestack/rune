@@ -63,13 +63,18 @@ func rollbackPackage(t *testing.T, path, ver string, extra ...string) string {
 			t.Fatal(err)
 		}
 	}
+	packRuneset(t, root, path)
+	return path
+}
+
+func packRuneset(t *testing.T, root, path string) {
+	t.Helper()
 	cmd := exec.Command("tar", "-czf", path, "-C", root, "runeset.yaml", "casts")
 	// macOS tar adds ._ files otherwise.
 	cmd.Env = append(os.Environ(), "COPYFILE_DISABLE=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("tar: %v: %s", err, out)
 	}
-	return path
 }
 
 type rollbackCase struct {

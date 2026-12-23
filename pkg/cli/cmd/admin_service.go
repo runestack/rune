@@ -71,6 +71,15 @@ Examples:
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
+			// An explicitly empty --namespace would silently grant cluster-wide,
+			// the opposite of what someone reaching for the flag wants. Omitting it
+			// is the deliberate cluster-wide path; a given-but-empty value is a
+			// mistake (often an unset shell variable), so refuse it. Trim first, so
+			// `-n " "` is caught too and a surrounding space never reaches the grant.
+			namespace = strings.TrimSpace(namespace)
+			if cmd.Flags().Changed("namespace") && namespace == "" {
+				return fmt.Errorf("--namespace was given empty; omit it for a cluster-wide grant, or name a namespace to pin to")
+			}
 			if len(permissions) == 0 {
 				permissions = []string{"cast"}
 			}

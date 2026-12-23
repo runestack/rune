@@ -15,7 +15,8 @@ import (
 
 // UninstallOptions tune an uninstall (Decision D4).
 type UninstallOptions struct {
-	// KeepVolumes overrides reclaim policy to retain volume data on uninstall.
+	// KeepVolumes keeps the volumes the release owns. Uninstall refuses if its
+	// services made others that would be destroyed.
 	KeepVolumes bool
 	// Purge removes the release record entirely instead of soft-marking it
 	// uninstalled (the default is a soft tombstone, Decision D4).
@@ -91,6 +92,11 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 	if err := c.admission.AdmitReleaseChanges(ctx, prunes); err != nil {
 		return err
 	}
+	if opts.KeepVolumes {
+		if err := c.checkVolumesKept(ctx, rel, opts.Purge); err != nil {
+			return err
+		}
+	}
 
 	// Take the record for this uninstall, and mark it so a crash mid-prune is
 	// diagnosable. A cast that lost its lock to this uninstall then fails its
@@ -159,6 +165,24 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
 	}
 	return err
+}
+
+// checkVolumesKept refuses if uninstalling rel can't keep all its volumes.
+func (c *Controller) checkVolumesKept(ctx context.Context, rel *types.Release, purge bool) error {
+	var all []*types.Volume
+	seen := map[string]bool{}
+	for _, ref := range rel.Owns {
+		if ref.ResourceType != types.ResourceTypeService || seen[ref.Namespace] {
+			continue
+		}
+		seen[ref.Namespace] = true
+		vols, err := c.volumes.List(ctx, ref.Namespace)
+		if err != nil {
+			return fmt.Errorf("this command deleted nothing: list the volumes in %s: %w", ref.Namespace, err)
+		}
+		all = append(all, vols...)
+	}
+	return types.CheckVolumesKept(rel, purge, all)
 }
 
 // reverseDependencyOrder returns the owned refs ordered for deletion: the

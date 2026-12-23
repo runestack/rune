@@ -166,7 +166,17 @@ func (r *Reconciler) Start(ctx context.Context) error {
 		r.logger.Error("Initial reconcile enqueue failed", log.Err(err))
 		// Continue despite error as this will be retried by the ticker
 	}
-	r.runHousekeeping(r.ctx)
+
+	// Stopping many leftover containers takes minutes. The API, ingress and
+	// dataplane open only after Start returns, and services that failed to
+	// start are tried again by the resync, so neither waits for it.
+	swept := make(chan struct{})
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer close(swept)
+		r.runHousekeeping(r.ctx)
+	}()
 
 	// Start the periodic resync: re-enqueue every service (safety net for
 	// anything event-driven flow missed) and run the cross-service sweeps.
@@ -198,6 +208,12 @@ func (r *Reconciler) Start(ctx context.Context) error {
 				// Re-enqueue all services for reconciliation
 				if err := r.enqueueAllServices(r.ctx); err != nil {
 					r.logger.Error("Resync enqueue failed", log.Err(err))
+				}
+
+				select {
+				case <-swept:
+				default:
+					continue // the first sweep is still running
 				}
 
 				// Runner-orphan sweep (runtime drift). Deleted-service cleanup
@@ -259,6 +275,8 @@ func (r *Reconciler) Stop() {
 type ServiceInstanceData struct {
 	Instances         []types.Instance
 	OrphanedInstances []*types.Instance // Actual orphaned instance objects
+	Unclear           bool              // whether one that the service needs is running
+	Ended             map[string]bool   // by ID, those whose container the runner lists as ended
 	Unknown           bool              // the runner couldn't list its containers, so there may be orphans
 }
 

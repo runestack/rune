@@ -201,7 +201,7 @@ func TestReservedPort_DrainsAndCountsLikeItsOwn(t *testing.T) {
 	wantSeries(t, got, apiActive, "1")
 
 	removed := make(chan struct{})
-	go func() { dp.UnregisterService("id-a"); close(removed) }()
+	go func() { dp.UnregisterService("id-a"); dp.proxy.draining.Wait(); close(removed) }()
 	eventually(t, "new connections are refused", func() bool { return askPort(t, "tcp", port) == "" })
 	ping()
 	select {

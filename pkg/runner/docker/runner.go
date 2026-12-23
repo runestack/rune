@@ -233,7 +233,9 @@ func NewDockerRunnerWithConfig(logger log.Logger, config *DockerConfig) (*Docker
 // createClientWithVersionHandling creates a Docker client with appropriate API version handling
 func createClientWithVersionHandling(logger log.Logger, config *DockerConfig) (*client.Client, error) {
 	// Create Docker client with default configuration
-	dockerClient, err := client.NewClientWithOpts(client.FromEnv)
+	dockerClient, err := client.NewClientWithOpts(client.FromEnv,
+		// If Docker is away now, the first call it answers negotiates.
+		client.WithAPIVersionNegotiation())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Docker client: %w", err)
 	}

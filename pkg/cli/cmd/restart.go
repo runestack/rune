@@ -137,7 +137,9 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 			}
 			// note() dedups, so a steady hold prints its reason once rather
 			// than on every poll.
-			if svc.Update != nil && svc.Update.Message != "" {
+			if svc.StatusReason == types.ServiceReasonUnknown && svc.StatusMessage != "" {
+				renderer.note(svc.StatusMessage)
+			} else if svc.Update != nil && svc.Update.Message != "" {
 				renderer.note(svc.Update.Message)
 			}
 		}
