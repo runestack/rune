@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/runestack/rune/pkg/worker"
@@ -363,49 +364,53 @@ func TestWorkerPoolMetricsWithFailure(t *testing.T) {
 }
 
 func TestWorkerPoolMetricsWithDelayedTask(t *testing.T) {
-	config := WorkerPoolConfig{
-		NumWorkers:     2,
-		QueueType:      queue.QueueTypeDelayed,
-		QueueCapacity:  10,
-		DefaultTimeout: time.Second,
-		EnableMetrics:  true,
-	}
+	synctest.Test(t, func(t *testing.T) {
+		config := WorkerPoolConfig{
+			NumWorkers:     2,
+			QueueType:      queue.QueueTypeDelayed,
+			QueueCapacity:  10,
+			DefaultTimeout: time.Second,
+			EnableMetrics:  true,
+		}
 
-	pool, err := NewWorkerPool(config)
-	assert.NoError(t, err)
-	assert.NotNil(t, pool)
+		pool, err := NewWorkerPool(config)
+		assert.NoError(t, err)
+		assert.NotNil(t, pool)
 
-	// Start the pool
-	pool.Start()
+		// Start the pool
+		pool.Start()
 
-	// Submit a delayed task
-	task := worker.NewTask(func(ctx context.Context) error {
-		return nil
+		// Submit a delayed task
+		task := worker.NewTask(func(ctx context.Context) error {
+			return nil
+		})
+		err = pool.SubmitAfter(context.Background(), task, 100*time.Millisecond)
+		assert.NoError(t, err)
+
+		// Check initial metrics
+		metrics := pool.GetMetrics()
+		assert.Equal(t, int64(1), metrics.TasksSubmitted.Load())
+		assert.Equal(t, int64(0), metrics.TasksCompleted.Load())
+		assert.Equal(t, int64(0), metrics.TasksFailed.Load())
+		assert.Equal(t, int64(0), metrics.TasksInProgress.Load())
+		assert.Equal(t, int64(1), metrics.TasksQueued.Load())
+
+		// Idle workers look at the queue every 100ms, so a task due at 100ms
+		// may start only at 200ms.
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+
+		// Check final metrics
+		metrics = pool.GetMetrics()
+		assert.Equal(t, int64(1), metrics.TasksSubmitted.Load())
+		assert.Equal(t, int64(1), metrics.TasksCompleted.Load())
+		assert.Equal(t, int64(0), metrics.TasksFailed.Load())
+		assert.Equal(t, int64(0), metrics.TasksInProgress.Load())
+		assert.Equal(t, int64(0), metrics.TasksQueued.Load())
+
+		// Stop the pool
+		pool.Stop()
 	})
-	err = pool.SubmitAfter(context.Background(), task, 100*time.Millisecond)
-	assert.NoError(t, err)
-
-	// Check initial metrics
-	metrics := pool.GetMetrics()
-	assert.Equal(t, int64(1), metrics.TasksSubmitted.Load())
-	assert.Equal(t, int64(0), metrics.TasksCompleted.Load())
-	assert.Equal(t, int64(0), metrics.TasksFailed.Load())
-	assert.Equal(t, int64(0), metrics.TasksInProgress.Load())
-	assert.Equal(t, int64(1), metrics.TasksQueued.Load())
-
-	// Wait for task to be processed
-	time.Sleep(200 * time.Millisecond)
-
-	// Check final metrics
-	metrics = pool.GetMetrics()
-	assert.Equal(t, int64(1), metrics.TasksSubmitted.Load())
-	assert.Equal(t, int64(1), metrics.TasksCompleted.Load())
-	assert.Equal(t, int64(0), metrics.TasksFailed.Load())
-	assert.Equal(t, int64(0), metrics.TasksInProgress.Load())
-	assert.Equal(t, int64(0), metrics.TasksQueued.Load())
-
-	// Stop the pool
-	pool.Stop()
 }
 
 func TestWorkerPoolWithRetrySuccess(t *testing.T) {
