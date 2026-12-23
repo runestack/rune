@@ -532,9 +532,12 @@ func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.S
 			}
 			var current types.ScalingOperation
 			if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &current); err != nil {
+				// Nothing else takes the operation up while runed runs; the
+				// next step reads it again and ends it if it has ended.
 				c.logger.Error("Failed to get scaling operation status",
 					log.Str("service", op.ServiceName),
 					log.Err(err))
+				goOn = true
 				return nil
 			}
 			goOn = current.Status == types.ScalingOperationStatusInProgress
@@ -608,7 +611,7 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 			log.Str("operation_id", op.ID),
 			log.Str("service", op.ServiceName),
 			log.Int("scale", service.Scale))
-		return c.completeOperation(ctx, &currentOp)
+		return c.completeStepped(ctx, &currentOp)
 	}
 	if service.Scale != *expect {
 		return c.cancelOperation(ctx, &currentOp, scaleChanged{service.Scale}.Error())
@@ -640,9 +643,22 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 			log.Str("operation_id", op.ID),
 			log.Str("service", op.ServiceName),
 			log.Int("scale", nextScale))
-		return c.completeOperation(ctx, &currentOp)
+		return c.completeStepped(ctx, &currentOp)
 	}
 
+	return nil
+}
+
+// completeStepped completes a gradual operation at its target. If that can't
+// be recorded, the operation stays in progress and the next step tries again:
+// failing it would report a scale that was applied as failed.
+func (c *scalingController) completeStepped(ctx context.Context, op *types.ScalingOperation) error {
+	err := c.completeOperation(ctx, op)
+	if err == nil || errors.Is(err, store.ErrDiskSpace) || ctx.Err() != nil {
+		return err
+	}
+	c.logger.Error("Failed to complete scaling operation; the next step tries again",
+		log.Str("operation_id", op.ID), log.Err(err))
 	return nil
 }
 
@@ -715,8 +731,29 @@ func (c *scalingController) completeOperation(ctx context.Context, op *types.Sca
 
 	op.Status = types.ScalingOperationStatusCompleted
 	op.EndTime = time.Now()
-	return c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
+	// The scale is applied by now, so a waiting CLI hears nothing until this
+	// is recorded: try again after a store error. A full disk is returned at
+	// once, for the caller to wait for room.
+	var err error
+	for attempt := range completeAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return errors.Join(err, ctx.Err())
+			case <-time.After(completeRetryPause):
+			}
+		}
+		err = c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
+		if err == nil || errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
+	}
+	return err
 }
+
+const completeAttempts = 3
+
+var completeRetryPause = 200 * time.Millisecond
 
 // failOperation marks a scaling operation as failed, unless it has ended
 // already: one a later request cancelled stays cancelled.
