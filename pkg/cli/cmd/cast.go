@@ -37,6 +37,7 @@ type castOptions struct {
 
 	// Runeset / release flags
 	valuesFiles []string
+	valuesRead  map[string][]byte
 	setValues   []string
 	renderOnly  bool
 	releaseName string
@@ -223,16 +224,12 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).
 	if opts.dryRun {
 		if opts.outputJSON {
-			out := buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)
-			if moveErr != nil {
-				out.Applyable, out.Refused = false, moveErr.Error()
-			}
-			return writeCastJSON(out)
+			return writeDryRunJSON(buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil), moveErr)
 		}
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
-		printUpdateWarnings(os.Stdout, rendered.updateWarnings())
+		printUpdateWarnings(os.Stdout, rendered.updateWarnings(client.NewServiceClient(apiClient).GetService))
 		if moveErr != nil {
 			return moveErr
 		}
@@ -254,7 +251,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		fmt.Println()
 		// Under the plan and above the confirm prompt: the last place an
 		// operator is still deciding.
-		printUpdateWarnings(os.Stdout, rendered.updateWarnings())
+		printUpdateWarnings(os.Stdout, rendered.updateWarnings(client.NewServiceClient(apiClient).GetService))
 	}
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; pass --adopt to take ownership")

@@ -14,10 +14,10 @@ import (
 
 func printExplain(svc *types.Service, out policy.ExplainOutput) error {
 	if out.Open {
-		fmt.Printf("service %s/%s: no policy (open)\n", svc.Namespace, svc.ID)
+		fmt.Printf("service %s/%s: no policy (open)\n", svc.Namespace, serviceName(svc))
 		return nil
 	}
-	fmt.Printf("service: %s/%s\npolicy:  %s\n", out.Namespace, out.ServiceID, out.PolicyName)
+	fmt.Printf("service: %s/%s\npolicy:  %s\n", out.Namespace, out.Service, out.PolicyName)
 	egressState := fmt.Sprintf("%v", out.DefaultDenyEgress)
 	if out.EgressUnenforced != "" {
 		egressState += " (NOT ENFORCED)"
@@ -48,6 +48,25 @@ func printExplain(svc *types.Service, out policy.ExplainOutput) error {
 		}
 	}
 	return nil
+}
+
+// explainService is what rune get netpolicy shows for svc.
+func explainService(svc *types.Service) policy.ExplainOutput {
+	out := policy.Compile(svc).Explain()
+	if out.Open {
+		out.ServiceID, out.Service, out.Namespace = svc.ID, serviceName(svc), svc.Namespace
+	}
+	out.EgressUnenforced = egressUnenforcedReason(svc, out)
+	return out
+}
+
+// serviceName is the name to show for svc; a service stored without one shows
+// its ID.
+func serviceName(svc *types.Service) string {
+	if svc.Name != "" {
+		return svc.Name
+	}
+	return svc.ID
 }
 
 // egressUnenforcedReason reports why a service's egress rules will not

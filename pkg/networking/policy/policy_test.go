@@ -332,3 +332,12 @@ func TestEvaluateIngress_NamespaceMatchSameNode(t *testing.T) {
 		t.Fatalf("want Allow/namespace, got %v/%s", r.Decision, r.Reason)
 	}
 }
+
+func TestExplain_NamesTheServiceNotItsID(t *testing.T) {
+	svc := &types.Service{ID: "5ea62148-9e5c-43f2-ad37-e107a8bb3357", Name: "api", Namespace: "nq",
+		NetworkPolicy: &types.ServiceNetworkPolicy{Ingress: []types.IngressRule{{From: []types.NetworkPolicyPeer{{Service: "web"}}}}}}
+	out := Compile(svc).Explain()
+	if out.Service != "api" || out.PolicyName != "nq/api" || out.ServiceID != svc.ID {
+		t.Fatalf("service=%q policy=%q serviceId=%q", out.Service, out.PolicyName, out.ServiceID)
+	}
+}
