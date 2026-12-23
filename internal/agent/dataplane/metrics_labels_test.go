@@ -340,8 +340,9 @@ func TestMetrics_ConcurrentRecreateAndEndpointEvents(t *testing.T) {
 	wantNoAPIGauges(t, scrape(t, dp))
 }
 
-// A service still being torn down when runed starts gets no listeners,
-// policy or gauges: nothing would remove them once its record is deleted.
+// A deleted service with no instances left when runed starts gets no
+// listeners, policy or gauges: nothing would remove them once its record is
+// deleted.
 func TestServiceReconcile_SkipsTombstonesAtBoot(t *testing.T) {
 	st := store.NewTestStore()
 	live := metricsService("id-live", "web", "prod", mustFreePort(t), 1234, "127.0.0.0/8")
@@ -407,7 +408,7 @@ func TestServiceDeleteEvent_AfterTheRecreateIsIgnored(t *testing.T) {
 				t.Fatal("live service lost its policy")
 			}
 			// Egress rules are looked up by name.
-			if dp.policyByName[types.NamespacedName{Namespace: "prod", Name: "api"}] != policy {
+			if dp.serviceByName[types.NamespacedName{Namespace: "prod", Name: "api"}] != live.ID {
 				t.Error("live service's policy is no longer found by name")
 			}
 			got := scrape(t, dp)

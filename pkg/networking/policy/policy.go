@@ -83,6 +83,7 @@ const (
 	ReasonDeniedNoMatch        Reason = "no_matching_rule"
 	ReasonDeniedPort           Reason = "port_not_allowed"
 	ReasonDeniedCrossNodeIdent Reason = "cross_node_identity_unresolved"
+	ReasonDeniedSourceGone     Reason = "source_service_gone"
 )
 
 // Direction says which half of a policy produced a decision. It is a
