@@ -45,6 +45,9 @@ type DockerExecStream struct {
 	exitCodeMutex sync.Mutex
 	exitCode      int
 	exitKnown     bool // exitCode came from a finished exec
+	// midLine records that the last byte written didn't end a line. A
+	// terminal then needs two Ctrl-Ds for end-of-input.
+	midLine atomic.Bool
 }
 
 // errStreamClosed wraps io.ErrClosedPipe so callers can recognise a
@@ -159,7 +162,32 @@ func (s *DockerExecStream) Write(p []byte) (n int, err error) {
 	if s.closed.Load() {
 		return 0, errStreamClosed
 	}
+	if len(p) > 0 {
+		last := p[len(p)-1]
+		s.midLine.Store(last != '\n' && last != '\r' && last != 4)
+	}
 	return s.hijackedResp.Conn.Write(p)
+}
+
+// CloseStdin closes only the sending half of the connection, so the
+// process sees the end of its input while its output keeps coming. With a
+// terminal Docker would close the output instead, so it gets Ctrl-D, which
+// the terminal turns into end-of-input. A program in raw mode, such as a
+// shell with line editing, reads that as a plain byte and keeps running.
+func (s *DockerExecStream) CloseStdin() error {
+	if s.closed.Load() {
+		return errStreamClosed
+	}
+	if s.tty {
+		eof := []byte{4}
+		if s.midLine.Load() {
+			// The first only passes on the unfinished line.
+			eof = []byte{4, 4}
+		}
+		_, err := s.hijackedResp.Conn.Write(eof)
+		return err
+	}
+	return s.hijackedResp.CloseWrite()
 }
 
 // Read reads data from the standard output of the process.

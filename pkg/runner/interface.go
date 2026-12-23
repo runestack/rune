@@ -238,6 +238,10 @@ type ExecStream interface {
 	// Signal sends a signal to the process.
 	Signal(sigName string) error
 
+	// CloseStdin ends the process's standard input. Its output keeps
+	// coming until the process ends.
+	CloseStdin() error
+
 	// ExitCode returns the exit code after the process has completed.
 	// Returns an error if the process has not completed or if there was an error.
 	ExitCode() (int, error)

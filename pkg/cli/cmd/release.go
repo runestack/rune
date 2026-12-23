@@ -235,7 +235,7 @@ Referenced shared kinds (StorageClass, Namespace) are never deleted (D2).`,
 func newReleaseRollbackCmd() *cobra.Command {
 	var ns string
 	var revision int
-	var yes, dryRun bool
+	var yes, dryRun, move bool
 	cmd := &cobra.Command{
 		Use:   "rollback <name>",
 		Short: "Cast an earlier revision of a release again",
@@ -257,7 +257,7 @@ It shows the plan, and asks first if that would prune anything. With --dry-run i
 stops there.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := &castOptions{yes: yes, dryRun: dryRun}
+			opts := &castOptions{yes: yes, dryRun: dryRun, move: move}
 			opts.namespace = ns
 			// Matches the cast default; must outlast the update stall
 			// deadline or a rollback's own rolling update is cut short.
@@ -269,6 +269,7 @@ stops there.`,
 	cmd.Flags().IntVar(&revision, "to", 0, "Revision to roll back to (default: the last one deployed before the current one)")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Skip the confirmation prompt for plans that prune")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show what would be rolled back, without doing it")
+	cmd.Flags().BoolVar(&move, "move", false, "Let resources move to another namespace: the old ones are deleted, and their data isn't moved")
 	return cmd
 }
 
