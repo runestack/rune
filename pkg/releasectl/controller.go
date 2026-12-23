@@ -284,7 +284,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	live := &liveLookup{c: c}
 
 	if !spec.Detach {
-		ctx, cancel := context.WithDeadline(ctx, hold.Started.Add(c.castTimeout))
+		ctx, cancel := context.WithDeadline(store.WaitForDisk(ctx, nil), hold.Started.Add(c.castTimeout))
 		defer cancel()
 		return release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
 	}
@@ -306,7 +306,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// payload set, so mark the detached apply as an already-admitted system
 	// write rather than letting the orchestrator gate deny it for having no
 	// subject. The deadline counts from the cast's start, as the lock's does.
-	execCtx, cancel := context.WithDeadline(authz.WithSystem(context.Background()), hold.Started.Add(c.castTimeout))
+	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(context.Background(), nil)), hold.Started.Add(c.castTimeout))
 	unlockOnReturn = false
 	// The caller gets a copy: Execute keeps writing the record it holds.
 	pending := deepCopy(prep.Release)
@@ -341,7 +341,19 @@ func (r *records) Get(ctx context.Context, namespace, name string) (*types.Relea
 	}
 }
 
+// Save records rel. If a cast's time is up while the disk is full, its result
+// is recorded once there is space: without it, the release stays pending.
 func (r *records) Save(ctx context.Context, rel *types.Release, expect int) error {
+	err := r.save(ctx, rel, expect)
+	if errors.Is(err, store.ErrDiskSpace) && rel.Status != types.ReleaseStatusPending {
+		late := deepCopy(rel)
+		// Refused if another cast or uninstall has taken the release since.
+		go func() { _ = r.save(store.WaitForDisk(context.Background(), nil), late, expect) }()
+	}
+	return err
+}
+
+func (r *records) save(ctx context.Context, rel *types.Release, expect int) error {
 	if expect == 0 {
 		err := r.repo.Create(ctx, rel)
 		if err == nil {

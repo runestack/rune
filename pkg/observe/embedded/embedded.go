@@ -66,6 +66,10 @@ type Config struct {
 	// Zero uses the package default. Only applies when Dir is set.
 	MaxDiskBytes int64
 
+	// CheckWrite, if set, is asked before every write to Dir. Logs it refuses
+	// are kept in memory only.
+	CheckWrite func() error
+
 	// now lets tests inject a clock. nil uses time.Now.
 	now func() time.Time
 }
@@ -117,6 +121,7 @@ func New(cfg Config) *Store {
 		if err != nil {
 			s.log.Warn("observe: disk persistence disabled (WAL open failed); running in-memory", log.Err(err))
 		} else {
+			w.checkWrite = cfg.CheckWrite
 			s.wal = w
 			if restored := w.replay(s.retention, s.maxRecords, s.now()); len(restored) > 0 {
 				s.buf = restored
