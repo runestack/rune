@@ -261,6 +261,16 @@ func (b *BadgerBackend) Register(opType string, applier Applier, unmarshal OpUnm
 
 // Propose serializes op, applies it inside a Badger txn, persists the
 // resulting Event, and publishes it.
+// AwaitWrite returns once there is room to write, or the refusal. Callers
+// that serialize their proposals with a lock of their own call it before
+// taking that lock.
+func (b *BadgerBackend) AwaitWrite(ctx context.Context) error {
+	if b.opts.AwaitWrite == nil {
+		return nil
+	}
+	return b.opts.AwaitWrite(ctx)
+}
+
 func (b *BadgerBackend) Propose(ctx context.Context, op Op) (uint64, error) {
 	if b.closed.Load() {
 		return 0, ErrClosed
@@ -289,10 +299,8 @@ func (b *BadgerBackend) Propose(ctx context.Context, op Op) (uint64, error) {
 	}
 
 	// Before the lock: a proposal that waits must not hold up the others.
-	if b.opts.AwaitWrite != nil {
-		if err := b.opts.AwaitWrite(ctx); err != nil {
-			return 0, err
-		}
+	if err := b.AwaitWrite(ctx); err != nil {
+		return 0, err
 	}
 
 	b.proposeMu.Lock()

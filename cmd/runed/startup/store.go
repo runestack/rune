@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/log"
@@ -14,9 +15,9 @@ import (
 // mustOpenStore runs startup phases 3-4 (RUNE-313): the state store, the
 // dev-mode storage overlay, and the registry-secret bootstrap.
 //
-// Ordering constraint: the registry bootstrap writes docker.registries into
-// the GLOBAL viper, which runnerManager.Initialize() reads from
-// apiServer.Start(). It must therefore complete before the control-plane
+// Ordering constraint: the registry bootstrap resolves credentials into the
+// runner manager's in-memory holder, which runnerManager.Initialize() reads
+// from apiServer.Start(). It must therefore complete before the control-plane
 // phase, not merely "before runner construction".
 func mustOpenStore(b *boot) *controlPlane {
 	logger := b.logger
@@ -52,7 +53,8 @@ func mustOpenStore(b *boot) *controlPlane {
 		applyDevModeStorageOverlay(&appCfg.Storage, logger)
 	}
 
-	// Bootstrap and resolve registry secrets into viper before runner init
+	// Bootstrap and resolve registry secrets into the in-memory holder the runner
+	// reads, before runner init.
 	if err := bootstrapAndResolveRegistryAuth(appCfg, stateStore, logger); err != nil {
 		logger.Error("Failed to bootstrap/resolve registry auth", log.Err(err))
 		os.Exit(1)
@@ -75,9 +77,49 @@ func loadRunefile(logger log.Logger, path string) (*config.Config, error) {
 	return appCfg, nil
 }
 
+// privateDir creates path for runed's use only, and closes an existing one to
+// other users.
+//
+// The data dir around it stays open, because volumes live there too and may
+// belong to other users.
+func privateDir(logger log.Logger, path string) error {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return err
+	}
+	return closeToOthers(logger, path, os.Geteuid())
+}
+
+// closeToOthers narrows a directory that uid owns to its owner, and never
+// widens it. It only warns about one owned by somebody else: uid may be
+// getting in through the very permissions this would remove, and chmod can
+// still succeed, because the systemd unit gives runed CAP_FOWNER.
+func closeToOthers(logger log.Logger, path string, uid int) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	mode := info.Mode().Perm()
+	if mode&0o077 == 0 {
+		return nil
+	}
+	was := log.Str("mode", fmt.Sprintf("%04o", mode))
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != uid {
+		logger.Warn("Other users may be able to open this directory; runed doesn't own it, so it left it as it is. To close it, make the user runed runs as its owner, then restart runed",
+			log.Str("path", path), was)
+		return nil
+	}
+	if err := os.Chmod(path, mode&0o700); err != nil {
+		logger.Warn("Other users may be able to open this directory; runed could not close it",
+			log.Str("path", path), was, log.Err(err))
+		return nil
+	}
+	logger.Info("Closed directory to other users", log.Str("path", path), was)
+	return nil
+}
+
 func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string) (store.Store, string, error) {
 	storeDir := filepath.Join(dataDirPath, "store")
-	if err := os.MkdirAll(storeDir, 0755); err != nil {
+	if err := privateDir(logger, storeDir); err != nil {
 		return nil, storeDir, fmt.Errorf("create data dir: %w", err)
 	}
 	if appCfg.Secret.Encryption.KEK.Source == "file" && appCfg.Secret.Encryption.KEK.File == "" {

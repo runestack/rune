@@ -8,7 +8,7 @@
 # is dash on Debian and Ubuntu.
 set -eu
 
-URL="https://raw.githubusercontent.com/runestack/rune/dev/scripts/install-server.sh"
+URL="https://raw.githubusercontent.com/runestack/rune/released/scripts/install-server.sh"
 
 # In a function so that a download cut off halfway runs nothing.
 main() {

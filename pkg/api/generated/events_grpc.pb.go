@@ -30,9 +30,9 @@ const (
 // Phase 2). The same store is folded into `DescribeService.Describe`'s
 // Events field and read here by `rune get events`.
 type EventServiceClient interface {
-	// ListEvents returns the most-recent events for a resource (when
-	// For is set) or every recent event in the namespace (when For is
-	// empty). Newest first.
+	// ListEvents returns the most recent events of a resource (when for is
+	// set) or of the namespace, newest first. With after_seq, it returns the
+	// events after that number instead, oldest first.
 	ListEvents(ctx context.Context, in *ListEventsRequest, opts ...grpc.CallOption) (*ListEventsResponse, error)
 }
 
@@ -62,9 +62,9 @@ func (c *eventServiceClient) ListEvents(ctx context.Context, in *ListEventsReque
 // Phase 2). The same store is folded into `DescribeService.Describe`'s
 // Events field and read here by `rune get events`.
 type EventServiceServer interface {
-	// ListEvents returns the most-recent events for a resource (when
-	// For is set) or every recent event in the namespace (when For is
-	// empty). Newest first.
+	// ListEvents returns the most recent events of a resource (when for is
+	// set) or of the namespace, newest first. With after_seq, it returns the
+	// events after that number instead, oldest first.
 	ListEvents(context.Context, *ListEventsRequest) (*ListEventsResponse, error)
 	mustEmbedUnimplementedEventServiceServer()
 }

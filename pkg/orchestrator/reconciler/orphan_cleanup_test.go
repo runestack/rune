@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/runestack/rune/pkg/log"
 	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
@@ -26,7 +27,12 @@ func TestOrphanCleanupGoesOnAfterAFailure(t *testing.T) {
 		return nil
 	}
 	r := New(store.NewTestStore(), fake, nil, log.NewTestLogger())
-	err := r.cleanUpOrphanedInstances(context.Background(), []*types.Instance{{ID: "stuck"}, nil, {ID: "other"}})
+	err := r.cleanUpOrphanedInstances(context.Background(), []*types.Instance{
+		{ID: "stuck", ServiceName: "stuck"}, nil, {ID: "other", ServiceName: "other"}})
 	assert.ErrorIs(t, err, stuck)
-	assert.Equal(t, []string{"stuck", "other"}, deleted)
+	assert.ElementsMatch(t, []string{"stuck", "other"}, deleted)
+
+	require.Equal(t, 1, r.queue.Len(), "a service whose container stays must not be tried over and over")
+	key, _ := r.queue.Get()
+	assert.Equal(t, "/other", key)
 }

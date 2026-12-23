@@ -700,6 +700,12 @@ func (s *ServiceSpec) validateStructureFromNode() error {
 			if fieldKey.Value == "resources" && fieldVal.Kind == yaml.MappingNode {
 				collectResourcesErrors(fieldVal, &errors)
 			}
+			if fieldKey.Value == "networkPolicy" {
+				collectNetworkPolicyKeyErrors(fieldVal, &errors)
+			}
+			if fieldKey.Value == "expose" {
+				collectExposeKeyErrors(fieldVal, &errors)
+			}
 			if fieldKey.Value == "discovery" && fieldVal.Kind == yaml.MappingNode {
 				validDiscoveryFields := map[string]bool{
 					"mode":               true,
