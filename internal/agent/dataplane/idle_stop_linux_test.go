@@ -6,6 +6,9 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func shortIdleAtStop(t *testing.T, d time.Duration) {
@@ -104,6 +107,46 @@ func TestStop_KeepsDownloads(t *testing.T) {
 					t.Fatalf("the download was cut: %v", err)
 				}
 			}
+			_ = client.Close()
+			_ = up.Close()
+			<-stopped
+		})
+	}
+}
+
+// A client that sent a request and waits for its answer, such as a slow query,
+// looks idle too, but it spoke last.
+func TestStop_WaitsForSlowAnswers(t *testing.T) {
+	for name, earlier := range map[string]bool{"the first request": false, "after an earlier answer": true} {
+		t.Run(name, func(t *testing.T) {
+			shortIdleAtStop(t, 300*time.Millisecond)
+			target, upstreams := startUpstream(t)
+			dp, svc := startDraining(t, target, 10*time.Second)
+			client := dialPort(t, svc.Ports[0].Port)
+			up := <-upstreams
+			ask := func(answer bool) {
+				_, _ = client.Write([]byte("query"))
+				_ = up.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, err := up.Read(make([]byte, 5))
+				require.NoError(t, err)
+				if answer {
+					_, _ = up.Write([]byte("answer"))
+					_, err = client.Read(make([]byte, 6))
+					require.NoError(t, err)
+				}
+			}
+			if earlier {
+				ask(true)
+				time.Sleep(3 * idleAtStop)
+			}
+			ask(false)
+
+			stopped := stopWithin(dp, 10*time.Second)
+			time.Sleep(5 * idleAtStop)
+			_, _ = up.Write([]byte("answer"))
+			_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, err := client.Read(make([]byte, 6))
+			assert.NoError(t, err, "the answer came after the reset")
 			_ = client.Close()
 			_ = up.Close()
 			<-stopped

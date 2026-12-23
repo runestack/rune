@@ -568,12 +568,13 @@ func (l *listener) handleTCP(client net.Conn) {
 
 // idleAtStop is how long a connection may carry nothing once runed stops. An
 // idle connection, such as one kept in a pool, would otherwise hold up the
-// stop for the whole drain, and every service is unreachable meanwhile. A
-// request waiting this long for its answer is cut too.
+// stop for the whole drain, and every service is unreachable meanwhile.
 var idleAtStop = 2 * time.Second
 
-// closeWhenIdle resets a and b once neither has carried data for idleAtStop.
-func closeWhenIdle(ended <-chan struct{}, a, b net.Conn) {
+// closeWhenIdle resets client and upstream once neither has carried data for
+// idleAtStop, unless the client spoke last: then it is probably waiting for an
+// answer, such as a slow query's, and gets the whole drain.
+func closeWhenIdle(ended <-chan struct{}, client, upstream net.Conn) {
 	tick := time.NewTicker(idleAtStop / 8)
 	defer tick.Stop()
 	for {
@@ -582,8 +583,8 @@ func closeWhenIdle(ended <-chan struct{}, a, b net.Conn) {
 			return
 		case <-tick.C:
 		}
-		if idleFor(a) >= idleAtStop && idleFor(b) >= idleAtStop {
-			reset(a, b)
+		if idleFor(client) >= idleAtStop && idleFor(upstream) >= idleAtStop && !spokeLast(client) {
+			reset(client, upstream)
 			return
 		}
 	}

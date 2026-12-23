@@ -28,3 +28,16 @@ func idleFor(c net.Conn) time.Duration {
 	})
 	return idle
 }
+
+// spokeLast reports whether the last data on c came from its peer. Until
+// anything is sent on c, its last-sent time counts from the connection's start,
+// so the first request on a connection is judged by what was acknowledged.
+func spokeLast(c net.Conn) bool {
+	last := false
+	control(c, func(fd int) {
+		if info, err := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
+			last = info.Bytes_received > 0 && (info.Bytes_acked == 0 || info.Last_data_recv < info.Last_data_sent)
+		}
+	})
+	return last
+}

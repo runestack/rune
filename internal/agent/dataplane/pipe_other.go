@@ -13,3 +13,5 @@ func undelivered(net.Conn) int { return 0 }
 
 // idleFor reports no connection idle here, so the stop waits for all of them.
 func idleFor(net.Conn) time.Duration { return 0 }
+
+func spokeLast(net.Conn) bool { return false }
