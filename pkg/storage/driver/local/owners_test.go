@@ -55,7 +55,9 @@ func TestForeignFiles_CannotBeRead(t *testing.T) {
 	for _, want := range []string{"volume shop/pg", "another user", "pg_dump", snapshotDocs} {
 		require.ErrorContains(t, err, want)
 	}
-	used, _, err := d.(driver.UsageReporter).Usage(ctx, opctx, handle)
+	reporter, ok := driver.As[driver.UsageReporter](d)
+	require.True(t, ok)
+	used, _, err := reporter.Usage(ctx, opctx, handle)
 	require.ErrorContains(t, err, "volume shop/pg")
 	require.ErrorContains(t, err, "another user")
 	require.Zero(t, used)

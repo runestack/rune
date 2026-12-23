@@ -149,7 +149,7 @@ func TestUsage_Containment(t *testing.T) {
 	h := newHostDriver(t, allowed)
 	outside := t.TempDir()
 	for name, d := range map[string]driver.Driver{"local": m, "local-host": h} {
-		ur := d.(driver.UsageReporter)
+		ur := as[driver.UsageReporter](t, d)
 		if _, _, err := ur.Usage(context.Background(), driver.OpContext{}, driver.VolumeHandle(outside)); err == nil {
 			t.Errorf("%s: Usage outside its paths succeeded", name)
 		}

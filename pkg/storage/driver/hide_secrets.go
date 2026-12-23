@@ -20,8 +20,25 @@ import (
 // the log, where people read them who may not read secrets.
 type hiding struct{ Driver }
 
-// hidingReporter is hiding for a driver that is also a UsageReporter, which
-// callers find out with a type assertion.
+func (h hiding) unwrap() Driver { return h.Driver }
+
+// As returns d as an optional interface, such as SnapshotCleaner, if the driver
+// implements it. A type assertion on d itself would miss those that hiding
+// doesn't have. Their methods are called as they are, which is fine as long as
+// they get no resolved parameters; one that does needs a wrapper like
+// hidingReporter.
+func As[T any](d Driver) (T, bool) {
+	if t, ok := d.(T); ok {
+		return t, true
+	}
+	if w, ok := d.(interface{ unwrap() Driver }); ok {
+		return As[T](w.unwrap())
+	}
+	var none T
+	return none, false
+}
+
+// hidingReporter is hiding for a driver that is also a UsageReporter.
 type hidingReporter struct {
 	hiding
 	reporter UsageReporter

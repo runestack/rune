@@ -169,8 +169,7 @@ func (c *snapshotController) cleanerFor(name string) (driver.SnapshotCleaner, bo
 	if err != nil {
 		return nil, false
 	}
-	cleaner, ok := d.(driver.SnapshotCleaner)
-	return cleaner, ok
+	return driver.As[driver.SnapshotCleaner](d)
 }
 
 func (c *snapshotController) handle(ctx context.Context, ev store.WatchEvent) error {

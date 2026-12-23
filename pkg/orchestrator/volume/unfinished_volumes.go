@@ -112,7 +112,7 @@ func (c *volumeController) unrepeatableRestore(ctx context.Context, vol *types.V
 		return ""
 	}
 	disk := ""
-	if dd, ok := d.(driver.DiskDescriber); ok {
+	if dd, ok := driver.As[driver.DiskDescriber](d); ok {
 		disk = ": " + dd.DescribeDisk(driver.OpContext{StorageClass: class, Volume: vol, Parameters: params})
 	}
 	return fmt.Sprintf("the restore of snapshot %s was interrupted. The cloud provider may already have a disk from that attempt%s. "+

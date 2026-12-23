@@ -109,10 +109,23 @@ type named struct {
 
 func (n named) Name() string { return n.name }
 
-func TestHideSecrets_StaysAUsageReporter(t *testing.T) {
-	_, ok := hideSecrets(quotingReporter{}).(UsageReporter)
+type quotingCleaner struct {
+	quotingDriver
+	SnapshotCleaner
+}
+
+// The features behind an optional interface go missing without an error if a
+// wrapped driver no longer shows that it has them.
+func TestAs_FindsWhatAWrappedDriverHas(t *testing.T) {
+	reporter, ok := As[UsageReporter](hideSecrets(quotingReporter{quotingDriver{"token %s"}}))
+	require.True(t, ok)
+	_, _, err := reporter.Usage(context.Background(), OpContext{Parameters: map[string]string{"token": "hunter2-value"}}, "")
+	assert.NotContains(t, err.Error(), "hunter2", "the wrapper must stay in between")
+
+	_, ok = As[SnapshotCleaner](hideSecrets(quotingCleaner{}))
 	assert.True(t, ok)
-	_, ok = hideSecrets(quotingDriver{}).(UsageReporter)
+
+	_, ok = As[UsageReporter](hideSecrets(quotingDriver{}))
 	assert.False(t, ok, "a driver that isn't one must not look like one")
 }
 
