@@ -2,6 +2,7 @@ package scaling
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -24,6 +25,11 @@ type Controller interface {
 
 	// GetActiveOperation gets the active scaling operation for a service
 	GetActiveOperation(ctx context.Context, namespace, serviceName string) (*types.ScalingOperation, error)
+
+	// CancelPendingStops cancels the service's operations to scale to 0 that
+	// have not finished, for a restart that comes after them, and brings back
+	// what a gradual one had already taken away.
+	CancelPendingStops(ctx context.Context, namespace, serviceName string) error
 }
 
 // checkService refuses a service the operation must not write to. Call it
@@ -42,11 +48,41 @@ func checkService(op *types.ScalingOperation, service *types.Service) error {
 type scalingController struct {
 	store            store.Store
 	logger           log.Logger
-	ops              sync.Map // Track active scaling operations
+	ops              sync.Map // operation ID → context.CancelFunc, for each running gradual operation
+	locks            sync.Map // ns/name → chan struct{}, see lock
 	wg               sync.WaitGroup
 	ctx              context.Context
 	cancel           context.CancelFunc
 	operationWatchCh <-chan store.WatchEvent
+}
+
+// scaleChanged stops a gradual operation whose service was scaled by
+// something else since its last step: a cast, a release or a restart.
+type scaleChanged struct{ scale int }
+
+func (e scaleChanged) Error() string {
+	return fmt.Sprintf("the scale was changed to %d by another request", e.scale)
+}
+
+// lock serialises, per service, everything that decides which request wins:
+// applying an operation, a gradual step, and cancelling operations. Without it
+// a step already past its check could land after the request that cancelled it.
+//
+// A channel rather than a mutex: tests on a fake clock can only advance it
+// while every goroutine is blocked on a channel or a timer.
+func (c *scalingController) lock(namespace, name string) func() {
+	v, _ := c.locks.LoadOrStore(namespace+"/"+name, make(chan struct{}, 1))
+	ch := v.(chan struct{})
+	ch <- struct{}{}
+	return func() { <-ch }
+}
+
+// newer reports whether a was asked for after b.
+func newer(a, b *types.ScalingOperation) bool {
+	if !a.StartTime.Equal(b.StartTime) {
+		return a.StartTime.After(b.StartTime)
+	}
+	return a.ID > b.ID
 }
 
 // NewController creates a new scaling controller
@@ -90,9 +126,6 @@ func (c *scalingController) Start(ctx context.Context) error {
 	go func() {
 		defer c.wg.Done()
 		c.recoverInProgressOperations(c.ctx, interrupted)
-
-		// After recovering operations, check if any are at target scale and should be completed
-		c.checkOperationsAtTargetScale(c.ctx)
 	}()
 
 	return nil
@@ -169,29 +202,213 @@ func (c *scalingController) processScalingOperationEvent(ctx context.Context, ev
 			log.Int("current", scalingOp.CurrentScale),
 			log.Int("target", scalingOp.TargetScale))
 
-		// For gradual scaling, start a goroutine
-		if scalingOp.Mode == types.ScalingModeGradual {
-			if err := c.startGradualScaling(ctx, scalingOp); err != nil {
-				// Left in progress, it would run at the next start instead.
-				c.abandonOperation(ctx, scalingOp, err)
-			}
-		} else {
-			// For immediate scaling, update the service directly
-			if err := c.executeImmediateScaling(ctx, scalingOp); err != nil {
-				c.logger.Error("Failed to execute immediate scaling",
-					log.Str("service", scalingOp.ServiceName),
-					log.Str("operation_id", scalingOp.ID),
-					log.Err(err))
+		c.startOperation(ctx, scalingOp)
+	}
+}
+
+// startOperation applies a new operation, the newest request for its service
+// unless a later one is already waiting.
+func (c *scalingController) startOperation(ctx context.Context, created *types.ScalingOperation) {
+	_ = c.underLock(ctx, created.Namespace, created.ServiceName, func(ctx context.Context) error {
+		return c.startLocked(ctx, created)
+	})
+}
+
+func (c *scalingController) startLocked(ctx context.Context, created *types.ScalingOperation) error {
+	// The event's copy may predate a restart cancelling it. Whatever fails
+	// here fails the operation: left in progress, a waiting CLI never hears.
+	var op types.ScalingOperation
+	if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, created.Namespace, created.ID, &op); err != nil {
+		return c.abandonOperation(ctx, created, fmt.Errorf("failed to read new scaling operation: %w", err))
+	}
+	if op.Status != types.ScalingOperationStatusInProgress {
+		return nil
+	}
+	if err := c.supersedeOthers(ctx, &op); err != nil {
+		return c.abandonOperation(ctx, &op, fmt.Errorf("failed to supersede earlier requests: %w", err))
+	}
+	if op.Status != types.ScalingOperationStatusInProgress {
+		return nil
+	}
+
+	if op.Mode == types.ScalingModeGradual {
+		// Every older request has been applied or cancelled by now, so the
+		// scale read here is the one the first step must find.
+		var service types.Service
+		err := c.store.Get(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &service)
+		if err == nil {
+			err = c.startGradualScaling(ctx, &op, service.Scale)
+		}
+		if err != nil {
+			// Left in progress, it would run at the next start instead.
+			return c.abandonOperation(ctx, &op, err)
+		}
+		return nil
+	}
+	if err := c.executeImmediateScaling(ctx, &op); err != nil {
+		if errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
+		c.logger.Error("Failed to execute immediate scaling",
+			log.Str("service", op.ServiceName),
+			log.Str("operation_id", op.ID),
+			log.Err(err))
+	}
+	return nil
+}
+
+// underLock runs fn holding the service's lock. It waits for disk space
+// before taking the lock, and fn's writes are refused rather than wait: one
+// waiting under the lock would hold up a newer request or a restart. If space
+// ran out in between, fn runs again once there is room.
+func (c *scalingController) underLock(ctx context.Context, namespace, name string, fn func(context.Context) error) error {
+	for {
+		if err := store.DiskGuardOf(c.store).AwaitWrite(ctx); err != nil {
+			return err
+		}
+		unlock := c.lock(namespace, name)
+		err := fn(store.RefuseWhenFull(ctx))
+		unlock()
+		if !errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
+	}
+}
+
+// supersedeOthers cancels the service's unfinished operations older than op,
+// or op itself if a later one is waiting. Call it holding the service's lock.
+func (c *scalingController) supersedeOthers(ctx context.Context, op *types.ScalingOperation) error {
+	pending, err := c.pendingOperations(ctx, op.Namespace, op.ServiceName, op.ServiceID)
+	if err != nil {
+		return err
+	}
+	var older []*types.ScalingOperation
+	for _, other := range pending {
+		switch {
+		case other.ID == op.ID:
+		case newer(other, op):
+			op.SupersededBy = other.ID
+			return c.cancelOperation(ctx, op, supersededBy(other))
+		default:
+			older = append(older, other)
+		}
+	}
+	for _, other := range older {
+		other.SupersededBy = op.ID
+		if err := c.cancelOperation(ctx, other, supersededBy(op)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func supersededBy(op *types.ScalingOperation) string {
+	return fmt.Sprintf("superseded by a later request to scale to %d", op.TargetScale)
+}
+
+// pendingOperations lists the service's operations still in progress. Given a
+// service ID, it leaves out those of an earlier service with the name, which
+// fail by themselves at their next write.
+func (c *scalingController) pendingOperations(ctx context.Context, namespace, name, serviceID string) ([]*types.ScalingOperation, error) {
+	var all []types.ScalingOperation
+	if err := c.store.List(ctx, types.ResourceTypeScalingOperation, namespace, &all); err != nil {
+		return nil, fmt.Errorf("failed to list scaling operations: %w", err)
+	}
+	var pending []*types.ScalingOperation
+	for i := range all {
+		earlier := serviceID != "" && all[i].ServiceID != "" && all[i].ServiceID != serviceID
+		if all[i].ServiceName == name && all[i].Status == types.ScalingOperationStatusInProgress && !earlier {
+			pending = append(pending, &all[i])
+		}
+	}
+	return pending, nil
+}
+
+// cancelOperation ends an operation a later request replaced, and stops its
+// steps if it is gradual. Call it holding the service's lock.
+func (c *scalingController) cancelOperation(ctx context.Context, op *types.ScalingOperation, reason string) error {
+	c.logger.Info("Cancelling scaling operation",
+		log.Str("operation_id", op.ID),
+		log.Str("service", op.ServiceName),
+		log.Str("reason", reason))
+	op.Status = types.ScalingOperationStatusCancelled
+	op.EndTime = time.Now()
+	op.FailureReason = reason
+	if err := c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op); err != nil {
+		return err // still in progress, so its steps go on
+	}
+	if cancel, ok := c.ops.LoadAndDelete(op.ID); ok {
+		cancel.(context.CancelFunc)()
+	}
+	return nil
+}
+
+// CancelPendingStops cancels the service's unfinished operations to scale to 0.
+func (c *scalingController) CancelPendingStops(ctx context.Context, namespace, serviceName string) error {
+	unlock := c.lock(namespace, serviceName)
+	defer unlock()
+	ctx = store.RefuseWhenFull(ctx) // a restart reports a full disk, not wait under the lock
+	pending, err := c.pendingOperations(ctx, namespace, serviceName, "")
+	if err != nil {
+		return err
+	}
+	var stops []*types.ScalingOperation
+	var stepped *types.ScalingOperation
+	for _, op := range pending {
+		if op.TargetScale == 0 {
+			stops = append(stops, op)
+			if op.Mode == types.ScalingModeGradual {
+				stepped = op
 			}
 		}
 	}
+	// Steps are undone first: if that fails, the stop is still pending for the
+	// next restart to undo. Once undone, a stop left pending by a failed cancel
+	// finds the scale changed at its next step, and ends.
+	if stepped != nil {
+		if err := c.undoSteps(ctx, stepped); err != nil {
+			return err
+		}
+	}
+	for _, op := range stops {
+		if err := c.cancelOperation(ctx, op, "superseded by a restart"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// undoSteps puts a service back at its last non-zero scale after a cancelled
+// gradual stop has taken it part way down: a restart means running as before.
+// The stop's first step recorded that scale.
+func (c *scalingController) undoSteps(ctx context.Context, op *types.ScalingOperation) error {
+	var service types.Service
+	return c.store.UpdateFunc(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &service, func() error {
+		if checkService(op, &service) != nil || service.Metadata == nil {
+			return store.ErrSkipUpdate
+		}
+		// Only a scale the stop's own last step left: not one it has yet to
+		// step from, nor one a cast set since.
+		if service.Scale >= op.CurrentScale || !leftBy(op, service.Scale) ||
+			service.Metadata.LastNonZeroScale <= service.Scale {
+			return store.ErrSkipUpdate
+		}
+		service.Scale = service.Metadata.LastNonZeroScale
+		service.Metadata.Generation++
+		service.Metadata.UpdatedAt = time.Now()
+		return nil
+	}, store.WithOrchestrator())
 }
 
 // CreateScalingOperation creates a new scaling operation for a service
 func (c *scalingController) CreateScalingOperation(ctx context.Context, service *types.Service, params types.ScalingOperationParams) error {
 	// Create scaling operation
+	id := params.ID
+	if id == "" {
+		id = fmt.Sprintf("scale-%s-%d", service.Name, time.Now().UnixNano())
+	}
 	op := &types.ScalingOperation{
-		ID:           fmt.Sprintf("scale-%s-%d", service.Name, time.Now().UnixNano()),
+		ID:           id,
 		Namespace:    service.Namespace,
 		ServiceName:  service.Name,
 		ServiceID:    service.ID,
@@ -224,17 +441,9 @@ func (c *scalingController) CreateScalingOperation(ctx context.Context, service 
 
 // Execute immediate scaling by updating the service directly
 func (c *scalingController) executeImmediateScaling(ctx context.Context, op *types.ScalingOperation) error {
-	// Mark the operation completed BEFORE updating service.Scale so the
-	// operation row never claims InProgress for a scale that has already
-	// been applied. (Historically this ordering also dodged a
-	// handleServiceUpdated gate that skipped reconciliation while an op was
-	// InProgress; that gate is gone — the workqueue reconciles on every
-	// desired-state change — but completing first remains the correct
-	// bookkeeping order.)
-	if err := c.completeOperation(ctx, op); err != nil {
-		return err
-	}
-
+	// The scale is written before the operation is marked completed: the
+	// other way round, a crash in between loses the request, while this way
+	// round the next start finds the service at the target and completes it.
 	// Set ONLY Scale (+ UpdatedAt), atomically, on the freshly-read service.
 	// Using UpdateFunc means a concurrent status write from the reconciler can't
 	// clobber the new Scale (RFC #129) — which is exactly the lost update behind
@@ -268,101 +477,89 @@ func (c *scalingController) executeImmediateScaling(ctx context.Context, op *typ
 		service.Metadata.UpdatedAt = time.Now()
 		return nil
 	}, store.WithOrchestrator())
+	if err != nil && !errors.Is(err, store.ErrDiskSpace) {
+		if ferr := c.failOperation(ctx, op, fmt.Sprintf("failed to update service scale: %v", err)); ferr != nil {
+			c.logger.Error("Failed to mark scaling operation as failed", log.Str("operation_id", op.ID), log.Err(ferr))
+		}
+	}
 	if err != nil {
-		// completeOperation already wrote Completed; the op row no longer
-		// represents the live state. Mark Failed for visibility (idempotent on
-		// Status) and surface the error.
-		c.failOperation(ctx, op, fmt.Sprintf("failed to update service scale: %v", err))
 		return err
 	}
-
-	return nil
+	return c.completeOperation(ctx, op)
 }
 
-// startGradualScaling starts a goroutine to handle gradual scaling
-func (c *scalingController) startGradualScaling(ctx context.Context, op *types.ScalingOperation) error {
-	// The ID keeps an operation left from a deleted service, which only ends at
-	// its next step, from blocking one for the service that replaced it.
-	opKey := fmt.Sprintf("%s/%s/%s", op.Namespace, op.ServiceName, op.ServiceID)
-
-	// Check if operation already exists
-	if _, exists := c.ops.Load(opKey); exists {
-		return fmt.Errorf("scaling operation already in progress for service %s", op.ServiceName)
+// startGradualScaling starts a goroutine to handle gradual scaling. scale is
+// the service's scale when it starts; a step that finds another stops.
+func (c *scalingController) startGradualScaling(ctx context.Context, op *types.ScalingOperation, scale int) error {
+	// Any older operation for the service was cancelled before this one
+	// started, so only a second start of the same operation is refused.
+	// Its steps wait for space, though the caller's writes may not.
+	opCtx, opCancel := context.WithCancel(store.WaitForDisk(ctx, ctx.Done()))
+	if _, exists := c.ops.LoadOrStore(op.ID, opCancel); exists {
+		opCancel()
+		return fmt.Errorf("scaling operation %s is already running", op.ID)
 	}
-
-	// Create operation context
-	opCtx, opCancel := context.WithCancel(ctx)
-	c.ops.Store(opKey, opCancel)
 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.ops.Delete(opKey)
+		defer c.ops.Delete(op.ID)
 		defer opCancel()
-
-		// Immediately process the first step
-		c.logger.Info("Processing initial scaling step immediately after operation start/recovery",
-			log.Str("operation_id", op.ID),
-			log.Str("service", op.ServiceName))
-
-		if err := c.processScalingStep(ctx, op); err != nil {
-			c.abandonOperation(ctx, op, err)
-			return
-		}
-
-		// Check if operation completed in the first step
-		var currentOp types.ScalingOperation
-		if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &currentOp); err != nil {
-			c.logger.Error("Failed to get scaling operation status after initial step",
-				log.Str("service", op.ServiceName),
-				log.Err(err))
-			return
-		}
-
-		if currentOp.Status != types.ScalingOperationStatusInProgress {
-			c.logger.Info("Operation completed in initial step, exiting gradient scaling goroutine",
-				log.Str("operation_id", op.ID),
-				log.Str("service", op.ServiceName))
-			return
-		}
-
-		ticker := time.NewTicker(time.Duration(op.Interval) * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-opCtx.Done():
-				return
-			case <-ticker.C:
-				if err := c.processScalingStep(ctx, op); err != nil {
-					c.abandonOperation(ctx, op, err)
-					return
-				}
-
-				// Check if operation is completed
-				var currentOp types.ScalingOperation
-				if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &currentOp); err != nil {
-					c.logger.Error("Failed to get scaling operation status",
-						log.Str("service", op.ServiceName),
-						log.Err(err))
-					return
-				}
-
-				if currentOp.Status != types.ScalingOperationStatusInProgress {
-					c.logger.Info("Operation completed, exiting gradient scaling goroutine",
-						log.Str("operation_id", op.ID),
-						log.Str("service", op.ServiceName))
-					return
-				}
-			}
-		}
+		c.runGradualScaling(opCtx, op, scale)
 	}()
 
 	return nil
 }
 
-// processScalingStep processes a single step of gradual scaling
-func (c *scalingController) processScalingStep(ctx context.Context, op *types.ScalingOperation) error {
+// runGradualScaling takes one step at once and then one per interval, until
+// the operation ends or opCtx is cancelled. Cancelling it also ends a step's
+// wait for disk space.
+func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.ScalingOperation, scale int) {
+	expect := scale
+	// step reports whether the operation goes on.
+	step := func() bool {
+		goOn := false
+		err := c.underLock(opCtx, op.Namespace, op.ServiceName, func(ctx context.Context) error {
+			if opCtx.Err() != nil { // cancelled while waiting
+				return nil
+			}
+			if err := c.processScalingStep(ctx, op, &expect); err != nil {
+				return c.abandonOperation(ctx, op, err)
+			}
+			var current types.ScalingOperation
+			if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &current); err != nil {
+				c.logger.Error("Failed to get scaling operation status",
+					log.Str("service", op.ServiceName),
+					log.Err(err))
+				return nil
+			}
+			goOn = current.Status == types.ScalingOperationStatusInProgress
+			return nil
+		})
+		return err == nil && goOn
+	}
+
+	if !step() {
+		return
+	}
+	ticker := time.NewTicker(time.Duration(op.Interval) * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-opCtx.Done():
+			return
+		case <-ticker.C:
+			if !step() {
+				return
+			}
+		}
+	}
+}
+
+// processScalingStep takes the next step. expect is the scale the last step
+// left; any other means something else scaled the service, and ends the
+// operation. Call it holding the service's lock.
+func (c *scalingController) processScalingStep(ctx context.Context, op *types.ScalingOperation, expect *int) error {
 	// Get fresh copy of operation
 	var currentOp types.ScalingOperation
 	if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &currentOp); err != nil {
@@ -409,56 +606,28 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 			log.Int("scale", service.Scale))
 		return c.completeOperation(ctx, &currentOp)
 	}
-
-	next := func(scale int) int {
-		if op.TargetScale > scale {
-			return min(scale+op.StepSize, op.TargetScale)
-		}
-		return max(scale-op.StepSize, op.TargetScale)
+	if service.Scale != *expect {
+		return c.cancelOperation(ctx, &currentOp, scaleChanged{service.Scale}.Error())
 	}
-	nextScale := next(service.Scale)
 
-	// Update service if scale changed
+	// Calculate next scale
+	var nextScale int
+	if op.TargetScale > service.Scale {
+		nextScale = min(service.Scale+op.StepSize, op.TargetScale)
+	} else {
+		nextScale = max(service.Scale-op.StepSize, op.TargetScale)
+	}
+
 	if service.Scale != nextScale {
-		c.logger.Info("Updating service scale",
-			log.Str("operation_id", op.ID),
-			log.Str("service", op.ServiceName),
-			log.Int("from", service.Scale),
-			log.Int("to", nextScale))
-
-		// Set ONLY Scale (+ UpdatedAt) atomically so a concurrent status write
-		// can't clobber this step (RFC #129).
-		var fresh types.Service
-		if err := c.store.UpdateFunc(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &fresh, func() error {
-			if err := checkService(op, &fresh); err != nil {
-				return err
-			}
-			if fresh.Metadata == nil {
-				fresh.Metadata = &types.ServiceMetadata{}
-			}
-			// From the stored scale: on a full disk the write may have waited
-			// for hours, and someone has scaled the service in between.
-			nextScale = next(fresh.Scale)
-			if fresh.Scale != nextScale {
-				// Persist the restart-restore hint. Use the OPERATION's
-				// endpoints, not the intermediate step: a gradual 5→0 must
-				// remember 5 (what the user had), not the 1 of its final
-				// non-zero step; a gradual up/down to N>0 remembers N.
-				if op.TargetScale > 0 {
-					fresh.Metadata.LastNonZeroScale = op.TargetScale
-				} else if op.CurrentScale > 0 {
-					fresh.Metadata.LastNonZeroScale = op.CurrentScale
-				}
-				fresh.Scale = nextScale
-				// Each gradual step is a new desired scale; bump Generation so the
-				// reconciler treats it as a real change (RFC #129 Phase 2).
-				fresh.Metadata.Generation++
-			}
-			fresh.Metadata.UpdatedAt = time.Now()
-			return nil
-		}, store.WithOrchestrator()); err != nil {
+		err := c.writeStep(ctx, op, service.Scale, nextScale)
+		var changed scaleChanged
+		if errors.As(err, &changed) {
+			return c.cancelOperation(ctx, &currentOp, changed.Error())
+		}
+		if err != nil {
 			return fmt.Errorf("failed to update service scale: %w", err)
 		}
+		*expect = nextScale
 	}
 
 	// Check if we've reached the target
@@ -471,6 +640,43 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 	}
 
 	return nil
+}
+
+// writeStep moves the service from one step to the next. It sets only Scale
+// and what goes with it, so a concurrent status write can't clobber the step.
+func (c *scalingController) writeStep(ctx context.Context, op *types.ScalingOperation, from, next int) error {
+	c.logger.Info("Updating service scale",
+		log.Str("operation_id", op.ID),
+		log.Str("service", op.ServiceName),
+		log.Int("from", from),
+		log.Int("to", next))
+	var fresh types.Service
+	return c.store.UpdateFunc(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &fresh, func() error {
+		if err := checkService(op, &fresh); err != nil {
+			return err
+		}
+		if fresh.Scale != from { // a cast or release, which take no lock
+			return scaleChanged{fresh.Scale}
+		}
+		if fresh.Metadata == nil {
+			fresh.Metadata = &types.ServiceMetadata{}
+		}
+		// Persist the restart-restore hint. Use the OPERATION's endpoints, not
+		// the intermediate step: a gradual 5→0 must remember 5 (what the user
+		// had), not the 1 of its final non-zero step; a gradual up/down to N>0
+		// remembers N.
+		if op.TargetScale > 0 {
+			fresh.Metadata.LastNonZeroScale = op.TargetScale
+		} else if op.CurrentScale > 0 {
+			fresh.Metadata.LastNonZeroScale = op.CurrentScale
+		}
+		fresh.Scale = next
+		// Each step is a new desired scale; bump Generation so the reconciler
+		// treats it as a real change.
+		fresh.Metadata.Generation++
+		fresh.Metadata.UpdatedAt = time.Now()
+		return nil
+	}, store.WithOrchestrator())
 }
 
 // completeOperation marks a scaling operation as completed
@@ -486,20 +692,32 @@ func (c *scalingController) completeOperation(ctx context.Context, op *types.Sca
 	return c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
 }
 
-// failOperation marks a scaling operation as failed
+// failOperation marks a scaling operation as failed, unless it has ended
+// already: one a later request cancelled stays cancelled.
 func (c *scalingController) failOperation(ctx context.Context, op *types.ScalingOperation, reason string) error {
-	op.Status = types.ScalingOperationStatusFailed
-	op.EndTime = time.Now()
-	op.FailureReason = reason
-	return c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
+	return c.store.UpdateFunc(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op, func() error {
+		if op.Status != types.ScalingOperationStatusInProgress {
+			return store.ErrSkipUpdate
+		}
+		op.Status = types.ScalingOperationStatusFailed
+		op.EndTime = time.Now()
+		op.FailureReason = reason
+		return nil
+	})
 }
 
 // abandonOperation records that an operation stopped early, since
 // nothing takes it up again while the server runs. A shutdown is not a
 // failure: the operation resumes at the next start.
-func (c *scalingController) abandonOperation(ctx context.Context, op *types.ScalingOperation, cause error) {
+//
+// A full disk fails nothing: it is returned, for underLock to try again once
+// there is room. So is a refused write of the failure.
+func (c *scalingController) abandonOperation(ctx context.Context, op *types.ScalingOperation, cause error) error {
 	if ctx.Err() != nil {
-		return
+		return nil
+	}
+	if errors.Is(cause, store.ErrDiskSpace) {
+		return cause
 	}
 	c.logger.Error("Scaling stopped",
 		log.Str("service", op.ServiceName),
@@ -509,7 +727,11 @@ func (c *scalingController) abandonOperation(ctx context.Context, op *types.Scal
 		c.logger.Error("Failed to mark scaling operation as failed",
 			log.Str("operation_id", op.ID),
 			log.Err(err))
+		if errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
 	}
+	return nil
 }
 
 // GetActiveOperation gets the active scaling operation for a service
@@ -539,29 +761,53 @@ func (c *scalingController) recoverInProgressOperations(ctx context.Context, ope
 	c.logger.Info("Checking for in-progress scaling operations to recover")
 
 	var recoveredCount int
-	for _, op := range operations {
+	for i := range operations {
+		op := &operations[i]
 		if op.Status != types.ScalingOperationStatusInProgress {
 			continue
 		}
-		if err := c.recoverOperation(ctx, &op); err != nil {
-			c.abandonOperation(ctx, &op, fmt.Errorf("failed to recover: %w", err))
-			continue
+		if c.recoverOperation(ctx, op, operations) {
+			recoveredCount++
 		}
-		recoveredCount++
 	}
 
 	c.logger.Info("Scaling operation recovery complete", log.Int("recovered", recoveredCount))
 }
 
-// recoverOperation finishes or resumes one interrupted operation. An error
-// means it cannot go on.
-func (c *scalingController) recoverOperation(ctx context.Context, op *types.ScalingOperation) error {
+// recoverOperation finishes, resumes or cancels one interrupted operation, or
+// fails it if it cannot go on, and reports whether it went on.
+func (c *scalingController) recoverOperation(ctx context.Context, op *types.ScalingOperation, all []types.ScalingOperation) bool {
+	wentOn := false
+	_ = c.underLock(ctx, op.Namespace, op.ServiceName, func(ctx context.Context) error {
+		if err := c.recoverLocked(ctx, op, all); err != nil {
+			return c.abandonOperation(ctx, op, fmt.Errorf("failed to recover: %w", err))
+		}
+		wentOn = true
+		return nil
+	})
+	return wentOn
+}
+
+func (c *scalingController) recoverLocked(ctx context.Context, op *types.ScalingOperation, all []types.ScalingOperation) error {
+	// A request made since the start may have cancelled it already.
+	if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op); err != nil {
+		return fmt.Errorf("failed to read scaling operation: %w", err)
+	}
+	if op.Status != types.ScalingOperationStatusInProgress {
+		return nil
+	}
 	var service types.Service
 	if err := c.store.Get(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &service); err != nil {
 		return fmt.Errorf("failed to get service: %w", err)
 	}
 	if err := checkService(op, &service); err != nil {
 		return err
+	}
+	// Only the service's newest request may resume. Older versions left some
+	// operations in progress that a later request had replaced.
+	if n := newestFor(&service, all); n != nil && n.ID != op.ID {
+		op.SupersededBy = n.ID
+		return c.cancelOperation(ctx, op, supersededBy(n))
 	}
 	if op.ServiceID == "" { // stored before it was recorded
 		op.ServiceID = service.ID
@@ -580,83 +826,39 @@ func (c *scalingController) recoverOperation(ctx context.Context, op *types.Scal
 		return fmt.Errorf("started more than an hour ago")
 	case service.Scale == op.TargetScale:
 		return c.completeOperation(ctx, op)
+	case op.Mode == types.ScalingModeGradual && !leftBy(op, service.Scale):
+		return c.cancelOperation(ctx, op, scaleChanged{service.Scale}.Error())
 	case op.Mode == types.ScalingModeGradual:
-		return c.startGradualScaling(ctx, op)
+		return c.startGradualScaling(ctx, op, service.Scale)
 	default:
 		return c.executeImmediateScaling(ctx, op)
 	}
 }
 
-// checkOperationsAtTargetScale looks for any in-progress operations where the target scale has already been reached
-func (c *scalingController) checkOperationsAtTargetScale(ctx context.Context) {
-	c.logger.Info("Checking for operations where target scale is already reached")
-
-	// Get list of namespaces
-	var namespaces []types.Namespace
-	err := c.store.List(ctx, types.ResourceTypeNamespace, "", &namespaces)
-	if err != nil {
-		c.logger.Warn("Failed to list namespaces, will try default namespace", log.Err(err))
-		namespaces = []types.Namespace{{Name: "default"}}
-	}
-
-	var completedCount int
-
-	// Process each namespace
-	for _, ns := range namespaces {
-		// Get all in-progress operations for this namespace
-		var operations []types.ScalingOperation
-		err := c.store.List(ctx, types.ResourceTypeScalingOperation, ns.Name, &operations)
-		if err != nil {
-			c.logger.Error("Failed to list scaling operations",
-				log.Str("namespace", ns.Name),
-				log.Err(err))
+// newestFor is the latest request among all for service, counting those
+// stored before operations recorded the service's ID.
+func newestFor(service *types.Service, all []types.ScalingOperation) *types.ScalingOperation {
+	var n *types.ScalingOperation
+	for i := range all {
+		o := &all[i]
+		if o.Namespace != service.Namespace || o.ServiceName != service.Name ||
+			(o.ServiceID != "" && o.ServiceID != service.ID) {
 			continue
 		}
-
-		c.logger.Debug("Checking operations in namespace",
-			log.Str("namespace", ns.Name),
-			log.Int("count", len(operations)))
-
-		// Check each operation
-		for _, op := range operations {
-			// Skip operations that aren't in progress
-			if op.Status != types.ScalingOperationStatusInProgress {
-				continue
-			}
-
-			// Get the service
-			var service types.Service
-			if err := c.store.Get(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &service); err != nil {
-				c.logger.Error("Failed to get service for operation check",
-					log.Str("service", op.ServiceName),
-					log.Str("namespace", op.Namespace),
-					log.Err(err))
-				continue
-			}
-			if checkService(&op, &service) != nil {
-				continue // its own next step fails it
-			}
-
-			// If service is already at target scale, complete the operation
-			if service.Scale == op.TargetScale {
-				c.logger.Info("Service already at target scale, completing operation",
-					log.Str("operation_id", op.ID),
-					log.Str("service", op.ServiceName),
-					log.Int("scale", service.Scale))
-
-				opCopy := op // Create a copy to avoid issues with variable capture
-				if err := c.completeOperation(ctx, &opCopy); err != nil {
-					c.logger.Error("Failed to complete operation at target scale",
-						log.Str("operation_id", op.ID),
-						log.Err(err))
-				} else {
-					completedCount++
-				}
-			}
+		if n == nil || newer(o, n) {
+			n = o
 		}
 	}
+	return n
+}
 
-	if completedCount > 0 {
-		c.logger.Info("Completed operations that were already at target scale", log.Int("count", completedCount))
+// leftBy reports whether a gradual operation's own steps could have left the
+// service at scale. Each step records the scale it starts from, then moves
+// one step on.
+func leftBy(op *types.ScalingOperation, scale int) bool {
+	next := min(op.CurrentScale+op.StepSize, op.TargetScale)
+	if op.TargetScale < op.CurrentScale {
+		next = max(op.CurrentScale-op.StepSize, op.TargetScale)
 	}
+	return scale == op.CurrentScale || scale == next
 }

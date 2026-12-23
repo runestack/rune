@@ -13,6 +13,7 @@ import (
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/utils"
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc/codes"
 )
 
 var (
@@ -131,7 +132,8 @@ func runScale(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), scaleTimeout)
 	defer cancel()
 
-	if _, err := serviceClient.ScaleServiceWithRequest(req); err != nil {
+	resp, err := serviceClient.ScaleServiceWithRequest(req)
+	if err != nil {
 		return fmt.Errorf("failed to scale service: %w", err)
 	}
 
@@ -143,7 +145,7 @@ func runScale(cmd *cobra.Command, args []string) error {
 	}
 
 	renderer := newPhaseRenderer(label, replicas)
-	if err := waitForScalingComplete(apiClient, ctx, serviceName, scaleNamespace, replicas, renderer, waitOptions{
+	if err := waitForScalingComplete(apiClient, ctx, serviceName, scaleNamespace, replicas, resp.GetScalingOperationId(), renderer, waitOptions{
 		noProgressTimeout: scaleNoProgressTimeout,
 	}); err != nil {
 		return err
@@ -181,10 +183,10 @@ const stuckTerminatingTimeout = 90 * time.Second
 //     for stuckTerminatingTimeout
 //   - Scale-up: Failed count >0 AND signature stable for opts.noProgressTimeout
 //     (only when opt-in)
-func waitForScalingComplete(apiClient *client.Client, ctx context.Context, serviceName, namespace string, targetScale int, renderer *phaseRenderer, opts waitOptions) error {
+func waitForScalingComplete(apiClient *client.Client, ctx context.Context, serviceName, namespace string, targetScale int, operationID string, renderer *phaseRenderer, opts waitOptions) error {
 	serviceClient := client.NewServiceClient(apiClient)
 
-	statusCh, cancelWatch, err := serviceClient.WatchScaling(namespace, serviceName, targetScale)
+	statusCh, cancelWatch, err := serviceClient.WatchScaling(namespace, serviceName, targetScale, operationID)
 	if err != nil {
 		renderer.finish(false, "watch failed")
 		return fmt.Errorf("failed to watch scaling: %w", err)
@@ -210,9 +212,9 @@ func waitForScalingComplete(apiClient *client.Client, ctx context.Context, servi
 				renderer.finish(false, "stream ended")
 				return fmt.Errorf("scaling operation ended without completion notification")
 			}
-			if status.Status != nil && status.Status.Code != 0 {
+			if err := scalingStatusError(status.Status); err != nil {
 				renderer.finish(false, status.Status.Message)
-				return fmt.Errorf("scaling error: %s", status.Status.Message)
+				return err
 			}
 
 			lastSeenStatus = status
@@ -221,13 +223,6 @@ func waitForScalingComplete(apiClient *client.Client, ctx context.Context, servi
 			if status.Complete {
 				renderer.finish(true, "")
 				return nil
-			}
-
-			// Stalled is terminal — the reconciler has stopped retrying.
-			// Waiting longer cannot help; surface the reason now.
-			if status.StalledInstances > 0 {
-				renderer.finish(false, fmt.Sprintf("%d stalled", status.StalledInstances))
-				return scalingDetachError("stalled instance(s)", targetScale, status)
 			}
 
 			// Track signature for the time-based detach heuristics.
@@ -242,29 +237,50 @@ func waitForScalingComplete(apiClient *client.Client, ctx context.Context, servi
 				lastChangeAt = time.Now()
 			}
 
-			// Drain stuck on Terminating: all that's left is Terminating
-			// instances and the signature has been stable for a while.
-			// Without this, Ctrl+C is the only way out — the server's
-			// completion check waits for them to leave Terminating.
-			if targetScale == 0 &&
-				status.RunningInstances == 0 &&
-				status.PendingInstances == 0 &&
-				status.TerminatingInstances > 0 &&
-				time.Since(lastChangeAt) > stuckTerminatingTimeout {
-				renderer.finish(false, "stuck terminating")
-				return scalingDetachError("instances stuck in Terminating", targetScale, status)
-			}
-
-			// Opt-in: bail when there's a Failed instance and nothing
-			// has changed for a while. Safer than a hard time-based
-			// detach because it requires actual evidence of trouble.
-			if opts.noProgressTimeout > 0 &&
-				status.FailedInstances > 0 &&
-				time.Since(lastChangeAt) > opts.noProgressTimeout {
-				renderer.finish(false, "no progress")
-				return scalingDetachError("no progress while instances are failing", targetScale, status)
+			if short, reason := detachReason(status, targetScale, time.Since(lastChangeAt), opts); reason != "" {
+				renderer.finish(false, short)
+				return scalingDetachError(reason, targetScale, status)
 			}
 		}
+	}
+}
+
+// detachReason gives the reason to stop waiting, if there is one, and a short
+// form for the renderer. stableFor is how long the counts have not changed.
+func detachReason(status *generated.ScalingStatusResponse, targetScale int, stableFor time.Duration, opts waitOptions) (short, reason string) {
+	// Stalled is terminal — the reconciler has stopped retrying.
+	if status.StalledInstances > 0 {
+		return fmt.Sprintf("%d stalled", status.StalledInstances), "stalled instance(s)"
+	}
+	// Drain stuck on Terminating: all that's left is Terminating instances.
+	// Without this, Ctrl+C is the only way out — the server's completion
+	// check waits for them to leave Terminating.
+	if targetScale == 0 &&
+		status.RunningInstances == 0 &&
+		status.PendingInstances == 0 &&
+		status.TerminatingInstances > 0 &&
+		stableFor > stuckTerminatingTimeout {
+		return "stuck terminating", "instances stuck in Terminating"
+	}
+	// Opt-in: bail when there's a Failed instance. Safer than a hard
+	// time-based detach because it requires actual evidence of trouble.
+	if opts.noProgressTimeout > 0 && status.FailedInstances > 0 && stableFor > opts.noProgressTimeout {
+		return "no progress", "no progress while instances are failing"
+	}
+	return "", ""
+}
+
+// scalingStatusError turns an error status from the server into the error to
+// show, or nil.
+func scalingStatusError(st *generated.Status) error {
+	switch {
+	case st == nil || st.Code == 0:
+		return nil
+	case st.Code == int32(codes.Aborted):
+		// The request will not complete, and the message says why.
+		return errors.New(st.Message)
+	default:
+		return fmt.Errorf("scaling error: %s", st.Message)
 	}
 }
 
