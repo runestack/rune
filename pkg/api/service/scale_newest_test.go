@@ -89,3 +89,22 @@ func (s *scalingStream) Send(r *generated.ScalingStatusResponse) error {
 	s.sent = append(s.sent, r)
 	return nil
 }
+
+// Superseded by a request for the same scale, the request is carried on by it.
+func TestWatchScaling_FollowsASupersedingRequestForTheSameScale(t *testing.T) {
+	ctx := context.Background()
+	fake := orchestrator.NewFakeOrchestrator()
+	svc := NewServiceService(store.NewTestStore(), fake, nil, log.NewTestLogger())
+	set := func(id string, target int, status types.ScalingOperationStatus, by string) {
+		fake.SetScalingOperation(&types.ScalingOperation{ID: id, Namespace: "default", ServiceName: "web",
+			TargetScale: target, Status: status, SupersededBy: by, FailureReason: "superseded"})
+	}
+	set("a", 5, types.ScalingOperationStatusCancelled, "b")
+	set("b", 5, types.ScalingOperationStatusCancelled, "c")
+	set("c", 5, types.ScalingOperationStatusInProgress, "")
+	require.Equal(t, "c", svc.followScaleRequest(ctx, "default", "a").ID)
+
+	set("c", 2, types.ScalingOperationStatusInProgress, "")
+	require.Equal(t, "b", svc.followScaleRequest(ctx, "default", "a").ID, "stops at a request for another scale")
+	require.Nil(t, svc.followScaleRequest(ctx, "default", "missing"))
+}

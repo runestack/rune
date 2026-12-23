@@ -80,6 +80,9 @@ type ScalingOperation struct {
 
 	// Reason for failure/cancellation if applicable
 	FailureReason string `json:"failure_reason,omitempty"`
+
+	// SupersededBy is the ID of the later request that cancelled this one.
+	SupersededBy string `json:"superseded_by,omitempty"`
 }
 
 // GetMetadata returns the resource metadata.

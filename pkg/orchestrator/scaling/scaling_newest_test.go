@@ -66,8 +66,50 @@ func TestScaling_ARequestDuringAGradualOneWins(t *testing.T) {
 			require.Equal(t, target, scalingTestScale(t, st, "default", "web"))
 			requireCancelled(t, st, 0, "superseded by a later request to scale to")
 			require.True(t, noScalingOpsInProgress(t, st, "default"))
+			var ops []types.ScalingOperation
+			require.NoError(t, st.List(context.Background(), types.ResourceTypeScalingOperation, "default", &ops))
+			for _, op := range ops {
+				if op.TargetScale == target {
+					requireSupersededBy(t, st, 0, op.ID)
+				}
+			}
 		})
 	}
+}
+
+func requireSupersededBy(t *testing.T, st *store.TestStore, target int, id string) {
+	t.Helper()
+	var ops []types.ScalingOperation
+	require.NoError(t, st.List(context.Background(), types.ResourceTypeScalingOperation, "default", &ops))
+	for _, op := range ops {
+		if op.TargetScale == target {
+			require.Equal(t, id, op.SupersededBy)
+			return
+		}
+	}
+	t.Fatalf("no operation to scale to %d", target)
+}
+
+// An operation of an earlier service with the name, left pending, does not
+// stand in the way of a request for the service that replaced it.
+func TestScaling_AnEarlierServicesOperationDoesNotSupersede(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		st := &afterWatch{TestStore: store.NewTestStore()}
+		require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web", newestTestService(1)))
+		st.then = func() { // after recovery has listed the operations
+			require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", "old", &types.ScalingOperation{
+				ID: "old", Namespace: "default", ServiceName: "web", ServiceID: "old", TargetScale: 0,
+				StartTime: time.Now().Add(time.Hour), Status: types.ScalingOperationStatusInProgress, Mode: types.ScalingModeImmediate}))
+		}
+		c := NewController(st, log.NewTestLogger())
+		require.NoError(t, c.Start(ctx))
+		synctest.Wait()
+		scaleTo(t, c, 1, 3, false)
+		time.Sleep(time.Minute)
+		c.Stop()
+		require.Equal(t, 3, scalingTestScale(t, st.TestStore, "default", "web"))
+	})
 }
 
 // A cast or release that changes the scale stops a gradual operation.
@@ -142,6 +184,7 @@ func TestScaling_RecoveryResumesOnlyTheNewestRequest(t *testing.T) {
 		target, from int
 		mode         types.ScalingMode
 		status       types.ScalingOperationStatus
+		serviceID    string
 	}
 	inProgress, completed := types.ScalingOperationStatusInProgress, types.ScalingOperationStatusCompleted
 	gradual, immediate := types.ScalingModeGradual, types.ScalingModeImmediate
@@ -152,15 +195,17 @@ func TestScaling_RecoveryResumesOnlyTheNewestRequest(t *testing.T) {
 		cancelled int // target of the operation that must not resume, or -1
 		reason    string
 	}{
-		"a later request completed": {5, []stored{{0, 5, gradual, inProgress}, {5, 3, immediate, completed}}, 5, 0,
+		"a later request completed": {5, []stored{{0, 5, gradual, inProgress, ""}, {5, 3, immediate, completed, ""}}, 5, 0,
 			"superseded by a later request to scale to 5"},
-		"two pending, down then up": {1, []stored{{0, 1, immediate, inProgress}, {1, 1, immediate, inProgress}}, 1, 0,
+		"two pending, down then up": {1, []stored{{0, 1, immediate, inProgress, ""}, {1, 1, immediate, inProgress, ""}}, 1, 0,
 			"superseded by a later request to scale to 1"},
-		"two pending, up then down": {1, []stored{{2, 1, immediate, inProgress}, {0, 1, immediate, inProgress}}, 0, 2,
+		"two pending, up then down": {1, []stored{{2, 1, immediate, inProgress, ""}, {0, 1, immediate, inProgress, ""}}, 0, 2,
 			"superseded by a later request to scale to 0"},
-		"scaled since by something else": {9, []stored{{0, 5, gradual, inProgress}}, 9, 0,
+		"scaled since by something else": {9, []stored{{0, 5, gradual, inProgress, ""}}, 9, 0,
 			"the scale was changed to 9 by another request"},
-		"where its own step left it": {4, []stored{{0, 5, gradual, inProgress}}, 0, -1, ""},
+		"where its own step left it": {4, []stored{{0, 5, gradual, inProgress, ""}}, 0, -1, ""},
+		"a later one of an earlier service with the name": {1,
+			[]stored{{3, 1, immediate, inProgress, "web-id"}, {0, 1, immediate, inProgress, "old"}}, 3, -1, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -171,7 +216,7 @@ func TestScaling_RecoveryResumesOnlyTheNewestRequest(t *testing.T) {
 				for i, s := range tc.ops {
 					id := "op-" + string(rune('a'+i))
 					require.NoError(t, st.Create(ctx, types.ResourceTypeScalingOperation, "default", id, &types.ScalingOperation{
-						ID: id, Namespace: "default", ServiceName: "web", CurrentScale: s.from, TargetScale: s.target,
+						ID: id, Namespace: "default", ServiceName: "web", ServiceID: s.serviceID, CurrentScale: s.from, TargetScale: s.target,
 						StepSize: 1, Interval: 5, StartTime: start.Add(time.Duration(i) * time.Second), Status: s.status, Mode: s.mode}))
 				}
 				c := NewController(st, log.NewTestLogger())

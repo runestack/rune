@@ -1185,11 +1185,7 @@ func (s *ServiceService) WatchScaling(req *generated.WatchScalingRequest, stream
 			// one's scale is already written.
 			var op *types.ScalingOperation
 			if req.OperationId != "" {
-				got, err := s.orchestrator.GetScalingOperation(ctx, namespace, req.OperationId)
-				if err != nil {
-					s.logger.Debug("Scaling operation not readable", log.Str("operation_id", req.OperationId), log.Err(err))
-				}
-				op = got
+				op = s.followScaleRequest(ctx, namespace, req.OperationId)
 			}
 
 			// Get current service state
@@ -1259,6 +1255,25 @@ func (s *ServiceService) WatchScaling(req *generated.WatchScalingRequest, stream
 			}
 		}
 	}
+}
+
+// followScaleRequest reads a scale request's operation, or the one that
+// superseded it with the same target, since that one carries the request on.
+// Nil if it cannot be read.
+func (s *ServiceService) followScaleRequest(ctx context.Context, namespace, id string) *types.ScalingOperation {
+	op, err := s.orchestrator.GetScalingOperation(ctx, namespace, id)
+	for hops := 0; err == nil && hops < 10 && op.Status == types.ScalingOperationStatusCancelled && op.SupersededBy != ""; hops++ {
+		next, nerr := s.orchestrator.GetScalingOperation(ctx, namespace, op.SupersededBy)
+		if nerr != nil || next.TargetScale != op.TargetScale {
+			break
+		}
+		op = next
+	}
+	if err != nil {
+		s.logger.Debug("Scaling operation not readable", log.Str("operation_id", id), log.Err(err))
+		return nil
+	}
+	return op
 }
 
 // scaleRequestEnded says why the request behind op will not complete, if it
