@@ -110,6 +110,12 @@ message ReleaseSpec {
   // Agrees that the cast ends the mark of volumes that someone chose to keep.
   // An expected_plan agrees to those that it lists. With neither, Cast refuses.
   bool end_keep = 15;
+  // Agrees that resources move to another namespace, which deletes the old ones.
+  // Without it, Cast refuses a plan that does that.
+  bool move = 16;
+  // The resources are in the namespaces that the files name. Clients that don't
+  // set this put everything in the release's namespace.
+  bool file_namespaces = 17;
 }
 
 message ServiceMounts {

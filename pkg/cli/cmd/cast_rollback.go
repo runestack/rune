@@ -234,7 +234,7 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
 	}
-	if moves := movedResources(plan, false); len(moves) > 0 && !opts.move {
+	if moves := plan.Expected().Moves(true); len(moves) > 0 && !opts.move {
 		return fmt.Errorf("it would move resources to another namespace, which deletes the old ones and doesn't move their data:\n  - %s\n"+
 			"If you want that, roll back with --move", strings.Join(moves, "\n  - "))
 	}
