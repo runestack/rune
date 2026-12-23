@@ -285,13 +285,6 @@ func (r *phaseRenderer) line(frame string) string {
 		format.Dim("(%s)", elapsed))
 }
 
-// note emits a permanent line alongside the progress display — a warning the
-// operator should keep seeing after the phase moves on. It is deduped by
-// text, because callers poll: without that, a warning that stays true prints
-// once per poll and buries the progress line.
-//
-// In TTY mode the animated line is cleared first and repainted after, so the
-// note lands cleanly instead of on top of the spinner.
 // setTarget changes the instance count the phase waits for.
 func (r *phaseRenderer) setTarget(target int) {
 	r.mu.Lock()
@@ -299,6 +292,13 @@ func (r *phaseRenderer) setTarget(target int) {
 	r.target = utils.ToInt32NonNegative(target)
 }
 
+// note emits a permanent line alongside the progress display — a warning the
+// operator should keep seeing after the phase moves on. It is deduped by
+// text, because callers poll: without that, a warning that stays true prints
+// once per poll and buries the progress line.
+//
+// In TTY mode the animated line is cleared first and repainted after, so the
+// note lands cleanly instead of on top of the spinner.
 func (r *phaseRenderer) note(text string) {
 	r.mu.Lock()
 	if r.notes == nil {
