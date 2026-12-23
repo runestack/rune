@@ -262,7 +262,12 @@ func (s *Stager) checkUnits() error {
 // that nothing would apply. The applier checks it all again: nothing that this
 // process says counts there.
 func (s *Stager) checkHost(target string) error {
-	if state := unitState(UpgradePathUnit); state != "active" {
+	state, err := unitState(UpgradePathUnit)
+	if err != nil {
+		// Not "stopped": it may well be running, and the cause is what to fix.
+		return &PreconditionError{Reason: ReasonHost, Detail: fmt.Sprintf("can't ask systemd whether %s runs: %v", UpgradePathUnit, err)}
+	}
+	if state != "active" {
 		return &PreconditionError{Reason: ReasonUnitsStopped, Detail: fmt.Sprintf("%s is %s, so nothing would apply the upgrade", UpgradePathUnit, state)}
 	}
 	read := s.readUnit
@@ -293,16 +298,31 @@ func (s *Stager) checkHost(target string) error {
 	return &PreconditionError{Reason: ReasonNeedsPermit, Detail: whyPermit(target, installed)}
 }
 
-// unitState is the unit's ActiveState, "unknown" if systemd doesn't say. A
-// variable only for tests.
-var unitState = func(unit string) string {
+// unitState is the unit's ActiveState, or why systemd didn't say (no D-Bus,
+// for one). A variable only for tests.
+var unitState = func(unit string) (string, error) {
 	// An unprivileged read. Not is-active, which calls a running oneshot
 	// ("activating") not active.
-	out, err := exec.Command("systemctl", "show", "-p", "ActiveState", "--value", unit).Output() // #nosec G204 -- unit is a constant
-	if state := strings.TrimSpace(string(out)); err == nil && state != "" {
-		return state
+	var stderr strings.Builder
+	cmd := exec.Command("systemctl", "show", "-p", "ActiveState", "--value", unit) // #nosec G204 -- unit is a constant
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	state := strings.TrimSpace(string(out))
+	if err == nil && state != "" {
+		return state, nil
 	}
-	return "unknown"
+	if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		return "", fmt.Errorf("systemctl show %s: %s", unit, firstLine(msg))
+	}
+	if err == nil {
+		err = errors.New("no ActiveState")
+	}
+	return "", fmt.Errorf("systemctl show %s: %w", unit, err)
+}
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	return line
 }
 
 // inFlight reports an upgrade currently staged or applying.
@@ -323,7 +343,7 @@ func (s *Stager) inFlight(staging string) (string, bool) {
 	// This is what guards the apply window. The flock can't, because the
 	// applier restarts its holder.
 	for _, unit := range []string{UpgradeServiceUnit, UpgradeResumeUnit} {
-		if state := unitState(unit); state == "active" || state == "activating" {
+		if state, _ := unitState(unit); state == "active" || state == "activating" {
 			return "(applying)", true
 		}
 	}

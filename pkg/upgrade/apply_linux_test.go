@@ -603,7 +603,7 @@ func TestResume(t *testing.T) {
 	t.Run("nothing replaced", func(t *testing.T) {
 		h, _ := prepared(t)
 		h.write(t, "etc/allow-downgrade", older) // cut short before it was used up
-		mustFail(t, h.Resume(t.Context()))
+		must(t, h.Resume(t.Context()))           // nothing failed in this run
 		if r := h.done(t, "failed", before); !strings.Contains(r.Reason, "nothing changed") {
 			t.Error(r.Reason)
 		}
@@ -670,7 +670,7 @@ func TestResume(t *testing.T) {
 		_, _, err = h.consume()
 		must(t, err)
 		stateLock.Close()
-		mustFail(t, h.Resume(t.Context()))
+		must(t, h.Resume(t.Context()))
 		if r := h.done(t, "failed", before); !strings.Contains(r.Reason, "nothing changed") {
 			t.Error(r.Reason)
 		}
@@ -702,12 +702,20 @@ func TestStager_RefusesBeforeDownloading(t *testing.T) {
 		}
 		return ""
 	}
-	setVar(t, &unitState, func(string) string { return "inactive" })
+	setVar(t, &unitState, func(string) (string, error) { return "inactive", nil })
 	_, s := setup(t)
 	if err := s.checkHost(after); reason(err) != ReasonUnitsStopped {
 		t.Errorf("a stopped path unit: %v", err)
 	}
-	setVar(t, &unitState, func(string) string { return "active" })
+	// Without D-Bus systemctl can't answer; the unit may still be running.
+	setVar(t, &unitState, func(string) (string, error) {
+		return "", errors.New("systemctl show: Failed to connect to bus: No such file or directory")
+	})
+	_, s = setup(t)
+	if err := s.checkHost(after); reason(err) != ReasonHost || !strings.Contains(err.Error(), "Failed to connect to bus") {
+		t.Errorf("no D-Bus: %v", err)
+	}
+	setVar(t, &unitState, func(string) (string, error) { return "active", nil })
 	h, s := setup(t)
 	if err := s.checkHost(after); err != nil {
 		t.Errorf("a good host: %v", err)

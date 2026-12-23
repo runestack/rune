@@ -133,7 +133,10 @@ func (a *Applier) Resume(ctx context.Context) error {
 		if _, _, err := ReadResult(); err == nil {
 			return nil // it was killed when all was done
 		}
-		return record("failed", "", "", errors.New("the upgrade was cut short before anything was replaced; nothing changed"))
+		// The result says the upgrade failed; this run did its part, so its unit
+		// doesn't show as failed.
+		_ = record("failed", "", "", errors.New("the upgrade was cut short before anything was replaced; nothing changed"))
+		return nil
 	}
 	if p == nil {
 		return nil
@@ -180,7 +183,8 @@ func (a *Applier) finishInterrupted(ctx context.Context, p *pending) error {
 		if err := p.discard(); err != nil {
 			return record("failed", p.From, p.To, err)
 		}
-		return record("failed", p.From, p.To, errors.New("the upgrade was interrupted before anything was replaced; nothing changed"))
+		_ = record("failed", p.From, p.To, errors.New("the upgrade was interrupted before anything was replaced; nothing changed"))
+		return nil
 	case stepReplaced:
 		if err := startInstalled(p); err != nil {
 			return a.rollback(ctx, p, err)
