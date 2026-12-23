@@ -16,10 +16,6 @@ type TestRunnerManager struct {
 	DefaultRunner     runner.Runner // Used when neither is specified
 
 	// Track calls for testing assertions
-	GetDockerCalled       bool
-	GetProcessCalled      bool
-	GetInstanceCalled     bool
-	GetServiceCalled      bool
 	InitializeCalled      bool
 	CloseCalled           bool
 	SetDNSInjectionCalled bool
@@ -37,7 +33,6 @@ func (m *TestRunnerManager) Initialize() error {
 
 // GetDockerRunner implements the RunnerManager interface
 func (m *TestRunnerManager) GetDockerRunner() (runner.Runner, error) {
-	m.GetDockerCalled = true
 	if m.MockDockerRunner != nil {
 		return m.MockDockerRunner, nil
 	}
@@ -46,7 +41,6 @@ func (m *TestRunnerManager) GetDockerRunner() (runner.Runner, error) {
 
 // GetProcessRunner implements the RunnerManager interface
 func (m *TestRunnerManager) GetProcessRunner() (runner.Runner, error) {
-	m.GetProcessCalled = true
 	if m.MockProcessRunner != nil {
 		return m.MockProcessRunner, nil
 	}
@@ -55,7 +49,6 @@ func (m *TestRunnerManager) GetProcessRunner() (runner.Runner, error) {
 
 // GetInstanceRunner implements the RunnerManager interface
 func (m *TestRunnerManager) GetInstanceRunner(instance *types.Instance) (runner.Runner, error) {
-	m.GetInstanceCalled = true
 	if instance.ContainerID != "" {
 		return m.GetDockerRunner()
 	}
@@ -64,7 +57,6 @@ func (m *TestRunnerManager) GetInstanceRunner(instance *types.Instance) (runner.
 
 // GetServiceRunner implements the RunnerManager interface
 func (m *TestRunnerManager) GetServiceRunner(service *types.Service) (runner.Runner, error) {
-	m.GetServiceCalled = true
 	if service.Runtime == "container" {
 		return m.GetDockerRunner()
 	}

@@ -1,6 +1,7 @@
 package releasectl
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -407,6 +408,30 @@ func TestUninstall_KeepsAVolumeThatIsNeededMeanwhile(t *testing.T) {
 	kept, err := f.uninstall("app", false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"shared"}, kept)
+	require.Equal(t, []string{"shared"}, f.marked("shared"))
+}
+
+// The service comes while the uninstall waits for space.
+func TestUninstall_LooksWhoNeedsAVolumeAfterAFullDisk(t *testing.T) {
+	f := newKeptFixture(t)
+	var free atomic.Uint64
+	free.Store(2000)
+	f.st.SetDiskGuard(store.NewTestDiskGuard(&free))
+	_, err := f.cast("app", nil, declaredVolume("shared"), claiming("own", "shared"))
+	require.NoError(t, err)
+	full := make(chan struct{})
+	f.orch.before = func(*types.DeletionRequest) error {
+		free.Store(100)
+		close(full)
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.c.Uninstall(f.ctx, "default", "app", UninstallOptions{}) }()
+	<-full
+	time.Sleep(50 * time.Millisecond)
+	require.NoError(t, f.orch.CreateService(f.ctx, claiming("web", "shared")))
+	free.Store(2000)
+	require.NoError(t, <-done)
 	require.Equal(t, []string{"shared"}, f.marked("shared"))
 }
 

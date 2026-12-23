@@ -26,6 +26,7 @@ type BadgerStore struct {
 
 	// options
 	opts StoreOptions
+	disk *DiskGuard
 }
 
 // NewBadgerStore creates a new BadgerDB-backed store.
@@ -57,16 +58,25 @@ func (s *BadgerStore) Open(path string) error {
 	opts := badger.DefaultOptions(path)
 	opts.Logger = &badgerLogAdapter{logger: s.logger}
 
+	if err := checkDiskForOpen(path, s.opts.MinFreeDiskMB, s.logger); err != nil {
+		return err
+	}
+
 	// Open the BadgerDB database
 	db, err := badger.Open(opts)
 	if err != nil {
 		return fmt.Errorf("failed to open badger db: %w", err)
 	}
 	s.db = db
+	s.disk = newDiskGuard(path, s.opts.MinFreeDiskMB, s.logger)
 
 	s.logger.Info("Rune store opened", log.Str("path", path))
 	return nil
 }
+
+// Disk returns the guard that refuses writes while the disk is nearly full. It
+// is nil if turned off, and allows everything until started.
+func (s *BadgerStore) Disk() *DiskGuard { return s.disk }
 
 // GetOpts returns the configured store options
 func (s *BadgerStore) GetOpts() StoreOptions { return s.opts }
@@ -83,6 +93,7 @@ func (s *BadgerStore) GetLimits() (Limits, Limits) { return s.opts.SecretLimits,
 
 // Close closes the BadgerDB database.
 func (s *BadgerStore) Close() error {
+	s.disk.Stop()
 	if s.db != nil {
 		s.logger.Info("Closing Rune store", log.Str("path", s.path))
 
@@ -97,6 +108,13 @@ func (s *BadgerStore) Close() error {
 		s.watchConns = nil
 		s.watchMu.Unlock()
 
+		// Closing writes what is in memory to a new file, which on a full disk
+		// kills the process. It is all in Badger's log too, and the next start
+		// reads it from there.
+		if err := s.disk.CheckWrite(); err != nil {
+			s.logger.Warn("Not closing the store", log.Err(err))
+			return nil
+		}
 		return s.db.Close()
 	}
 	return nil
@@ -131,6 +149,9 @@ func (s *BadgerStore) CreateResource(ctx context.Context, resourceType types.Res
 
 // Create creates a new resource.
 func (s *BadgerStore) Create(ctx context.Context, resourceType types.ResourceType, namespace string, name string, resource interface{}) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	s.logger.Debug("Creating resource",
 		log.Any("resourceType", resourceType),
 		log.Str("namespace", namespace),
@@ -239,6 +260,9 @@ func (s *BadgerStore) GetInstanceByID(ctx context.Context, namespace string, ins
 
 // Update updates an existing resource.
 func (s *BadgerStore) Update(ctx context.Context, resourceType types.ResourceType, namespace string, name string, resource interface{}, opts ...UpdateOption) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	s.logger.Debug("Updating resource",
 		log.Any("resourceType", resourceType),
 		log.Str("namespace", namespace),
@@ -324,6 +348,9 @@ const updateFuncMaxRetries = 100
 // The plain Update() path can't do this: its read (the caller's store.Get) is a
 // separate transaction, so concurrent writers silently clobber each other.
 func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, mutate func() error, opts ...UpdateOption) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	options := ParseUpdateOptions(opts...)
 	key := MakeKey(resourceType, namespace, name)
 
@@ -398,6 +425,9 @@ func (s *BadgerStore) UpdateFunc(ctx context.Context, resourceType types.Resourc
 
 // DeleteFunc implements Store.DeleteFunc.
 func (s *BadgerStore) DeleteFunc(ctx context.Context, resourceType types.ResourceType, namespace string, name string, target interface{}, check func() error, opts ...UpdateOption) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	options := ParseUpdateOptions(opts...)
 	key := MakeKey(resourceType, namespace, name)
 	for attempt := 0; ; attempt++ {
@@ -453,6 +483,9 @@ func (s *BadgerStore) deleteFuncAttempt(key []byte, resourceType types.ResourceT
 
 // Delete deletes a resource.
 func (s *BadgerStore) Delete(ctx context.Context, resourceType types.ResourceType, namespace string, name string) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	s.logger.Debug("Deleting resource",
 		log.Any("resourceType", resourceType),
 		log.Str("namespace", namespace),
@@ -546,6 +579,9 @@ func (s *BadgerStore) ListAll(ctx context.Context, resourceType types.ResourceTy
 
 // Transaction executes multiple operations in a single transaction.
 func (s *BadgerStore) Transaction(ctx context.Context, fn func(tx Transaction) error) error {
+	if err := s.disk.AwaitWrite(ctx); err != nil {
+		return err
+	}
 	// Start a BadgerDB transaction
 	txn := s.db.NewTransaction(true)
 	defer txn.Discard()

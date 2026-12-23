@@ -358,6 +358,10 @@ func (r *Reconciler) keepIfNeeded(ctx context.Context, v *types.Volume, keep boo
 	if v.Kept != nil {
 		return nil
 	}
+	// A full disk can hold up the delete for a long time, so wait before looking.
+	if err := store.DiskGuardOf(r.store).AwaitWrite(ctx); err != nil {
+		return err
+	}
 	user, err := r.serviceNeeding(ctx, v)
 	if err != nil || user == nil {
 		return err
