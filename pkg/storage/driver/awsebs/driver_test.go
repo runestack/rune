@@ -412,14 +412,21 @@ func TestProvision_AdoptsExisting(t *testing.T) {
 	fake := newFakeEC2()
 	d, _ := newTestDriver(fake)
 	opctx := euw2OpCtx(mkVolume("data"))
-	req := driver.ProvisionRequest{SizeBytes: 5 << 30}
+	found := 0
+	req := driver.ProvisionRequest{SizeBytes: 5 << 30, FoundExisting: func() { found++ }}
 	first, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("first Provision: %v", err)
 	}
+	if found != 0 {
+		t.Fatal("the first one makes it")
+	}
 	second, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("second Provision (adopt): %v", err)
+	}
+	if found != 1 {
+		t.Fatalf("existing storage reported %d times, want once", found)
 	}
 	if second != first {
 		t.Fatalf("adopt returned %q, want existing %q", second, first)
@@ -684,6 +691,11 @@ func TestSnapshotAndRestore(t *testing.T) {
 	if restored == handle {
 		t.Fatal("restored handle should differ from source")
 	}
+	tags := fake.tags[string(restored)]
+	want := "an EBS volume with the tags rune.io/volume-id=" + tags["rune.io/volume-id"] + " and rune.io/namespace=" + tags["rune.io/namespace"] + " in eu-west-2a"
+	if got := d.DescribeDisk(restoreOpCtx); got != want || tags["rune.io/volume-id"] == "" {
+		t.Fatalf("DescribeDisk: %q, want %q", got, want)
+	}
 }
 
 func TestDeleteSnapshot_Idempotent(t *testing.T) {
@@ -780,5 +792,33 @@ func TestEBSDevicePath(t *testing.T) {
 	want := "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0a1b2c3d"
 	if got != want {
 		t.Fatalf("ebsDevicePath = %q, want %q", got, want)
+	}
+}
+
+type lostAnswer struct{ *fakeEC2 }
+
+func (f lostAnswer) createVolume(ctx context.Context, in createVolumeIn) (*ebsVolume, error) {
+	if _, err := f.fakeEC2.createVolume(ctx, in); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("connection lost")
+}
+
+// runed can stop after the provider has made the disk, but before it answered.
+func TestProvision_FindsTheDiskOfAnAttemptThatWasCutOff(t *testing.T) {
+	fake := newFakeEC2()
+	d, _ := newTestDriver(fake)
+	d.client = lostAnswer{fake}
+	opctx := euw2OpCtx(mkVolume("data"))
+	if _, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 5 << 30}); err == nil {
+		t.Fatal("the answer was lost, so the first attempt has to fail")
+	}
+	found := false
+	handle, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 5 << 30, FoundExisting: func() { found = true }})
+	if err != nil || handle == "" || !found {
+		t.Fatalf("second attempt: handle %q, found %v: %v", handle, found, err)
+	}
+	if n := len(fake.volumes); n != 1 {
+		t.Fatalf("%d disks, want 1", n)
 	}
 }

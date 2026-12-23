@@ -81,7 +81,8 @@ type Driver interface {
 	// RestoreFromSnapshot provisions a NEW volume from a snapshot. The
 	// returned handle replaces the volume's existing handle. OpContext
 	// here describes the TARGET volume + its class — the source snapshot
-	// is carried on RestoreRequest.
+	// is carried on RestoreRequest. Data that is already in the target's
+	// storage MUST survive: return ErrHasData, or restore to new storage.
 	// Drivers without snapshot support MUST return ErrUnsupported.
 	RestoreFromSnapshot(ctx context.Context, opctx OpContext, req RestoreRequest) (VolumeHandle, error)
 
@@ -98,6 +99,19 @@ type Driver interface {
 	// Drivers without expand support (Capabilities.Expand == false) MUST
 	// return ErrUnsupported.
 	Expand(ctx context.Context, opctx OpContext, handle VolumeHandle, newSize string) error
+}
+
+// SnapshotCleaner is implemented by a driver whose failed or interrupted
+// snapshots can leave something behind that no handle leads to.
+type SnapshotCleaner interface {
+	// DeleteFailedSnapshot removes unfinished work on snap, which has no handle.
+	// It leaves a finished snapshot of that name, which is another one, and
+	// returns where that is. MUST be idempotent.
+	DeleteFailedSnapshot(ctx context.Context, snap *types.Snapshot) (other string, err error)
+
+	// CleanUpSnapshots removes unfinished work from before runed started, and
+	// only that. It is called before the first snapshot is taken or deleted.
+	CleanUpSnapshots(ctx context.Context) error
 }
 
 // OpContext is the per-call context every Driver method receives as the
@@ -152,6 +166,10 @@ type Capabilities struct {
 
 	// Snapshots indicates Snapshot/RestoreFromSnapshot are implemented.
 	Snapshots bool
+	// RestoreRepeatable is true if RestoreFromSnapshot can be called again
+	// after an attempt was cut off, and then finishes the restore without
+	// leaving anything of that attempt behind.
+	RestoreRepeatable bool
 
 	// Expand indicates Expand is implemented (some drivers only support
 	// offline expand — see Driver.Expand docs).
@@ -199,6 +217,11 @@ type ProvisionRequest struct {
 	// Drivers that need the original string can read OpContext.Volume.Size.
 	SizeBytes int64
 
+	// FoundExisting, if set, is for a driver to call when it takes over storage
+	// that is there already instead of making it. An earlier attempt for the same
+	// volume may have made it, which a driver can't always tell.
+	FoundExisting func()
+
 	// Topology is the topology constraint the controller selected for this
 	// provision (the chosen TopologySelector after intersecting
 	// StorageClass.AllowedTopologies with node availability). Empty means
@@ -208,6 +231,13 @@ type ProvisionRequest struct {
 	// Deadline is a soft deadline for the operation. Drivers should respect
 	// ctx.Done() but may use this for finer-grained internal timeouts.
 	Deadline time.Time
+}
+
+// Found calls FoundExisting.
+func (r ProvisionRequest) Found() {
+	if r.FoundExisting != nil {
+		r.FoundExisting()
+	}
 }
 
 // MountOpts is the input to Driver.Mount. The Volume lives on the
@@ -229,6 +259,8 @@ type MountOpts struct {
 type SnapshotRequest struct {
 	Handle   VolumeHandle
 	Snapshot *types.Snapshot
+	// Note is for what people should know about a snapshot that worked. It can be nil.
+	Note func(reason, message string)
 }
 
 // RestoreRequest is the input to Driver.RestoreFromSnapshot. The TARGET
@@ -255,6 +287,10 @@ var (
 	// preserve idempotency.
 	ErrNotFound = errors.New("storage driver: handle not found")
 
+	// ErrHasData is returned by RestoreFromSnapshot when the target's storage
+	// has data that the restore would replace.
+	ErrHasData = errors.New("storage driver: target already has data")
+
 	// ErrInvalidConfig is returned for misconfigured StorageClass /
 	// Volume parameters (bad fsType, missing required field, ...).
 	ErrInvalidConfig = errors.New("storage driver: invalid configuration")
@@ -275,6 +311,14 @@ var (
 	// "not ready, will retry" that buries the real cause.
 	ErrAuth = errors.New("storage driver: provider rejected credentials")
 )
+
+// DiskDescriber is optional, for drivers whose disks are at a cloud provider.
+type DiskDescriber interface {
+	// DescribeDisk says how a person finds the disk of opctx.Volume at the
+	// provider. The text is shown to users, so opctx.Parameters has references
+	// to secrets as they are, not their values.
+	DescribeDisk(opctx OpContext) string
+}
 
 // UsageReporter is an OPTIONAL capability: drivers that can measure a
 // volume's live on-disk usage implement it (the local directory drivers

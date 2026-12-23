@@ -35,7 +35,8 @@ func TestCreateInstance(t *testing.T) {
 	assert.Equal(t, instance.ID, storedInstance.ID, "Stored instance ID should match")
 
 	// Verify runner calls were made
-	assert.Contains(t, testRunner.CreatedInstances, instance, "Runner should have created the instance")
+	require.Len(t, testRunner.CreatedInstances, 1, "Runner should have created the instance")
+	assert.Equal(t, instance.ID, testRunner.CreatedInstances[0].ID, "Runner should have created the instance")
 	assert.Contains(t, testRunner.StartedInstances, instance.ID, "Runner should have started the instance")
 
 	// Verify environment variables
@@ -196,7 +197,7 @@ func TestRestartInstance(t *testing.T) {
 		assert.NoError(t, err)
 
 		// Call the method
-		err = controller.RestartInstance(context.Background(), instance, RestartReasonManual)
+		err = controller.RestartInstance(context.Background(), instance, RestartReasonHealthCheckFailure)
 
 		assertStoppedForRestart(t, err, testStore, testRunner, instance.ID)
 	})
@@ -290,15 +291,6 @@ func TestRestartInstance(t *testing.T) {
 		assert.Empty(t, testRunner.StoppedInstances, "Instance should not have been stopped with update reason")
 		assert.Empty(t, testRunner.CreatedInstances, "Instance should not have been created with update reason")
 		assert.Empty(t, testRunner.StartedInstances, "Instance should not have been started with update reason")
-
-		// Reset runner for next test
-		testRunner = runner.NewTestRunner()
-		testRunnerMgr.SetDockerRunner(testRunner)
-		testRunnerMgr.SetProcessRunner(testRunner)
-
-		// Call with manual restart - should restart even with Never policy.
-		err = controller.RestartInstance(context.Background(), instance, RestartReasonManual)
-		assertStoppedForRestart(t, err, testStore, testRunner, instance.ID)
 	})
 }
 
@@ -531,39 +523,6 @@ func TestRetryCreateInstance_ResetsTransientStateAndPreservesAttempts(t *testing
 	assert.Equal(t, 3, got.CreateAttempts, "CreateAttempts must increment cumulatively across retries")
 	assert.NotNil(t, got.NextCreateAttemptAt, "next backoff scheduled")
 	assert.NotEqual(t, "old error", got.StatusMessage, "StatusMessage refreshed to the new failure")
-}
-
-// An operator's restart of an instance that never got a container gives the
-// same record a fresh retry budget, so that its ID stays valid.
-func TestRestartInstance_StuckInCreateReusesSameRecord(t *testing.T) {
-	ctx, testStore, _, controller := setupTestController(t)
-	service := instanceControllerCreateTestService(ctx, t, testStore, "test-service", types.RestartPolicyAlways)
-
-	// Seed a Stalled stuck-in-create record (the case operators most
-	// commonly encounter — retries exhausted, waiting for them to act).
-	rec := &types.Instance{
-		ID:             "stalled-id",
-		Name:           "stalled-0",
-		Namespace:      "default",
-		ServiceID:      service.ID,
-		ServiceName:    service.Name,
-		Status:         types.InstanceStatusStalled,
-		StatusMessage:  "old stalled reason",
-		FailureReason:  "VolumeNotReady",
-		CreateAttempts: maxCreateAttempts,
-	}
-	require.NoError(t, testStore.Create(ctx, types.ResourceTypeInstance, "default", rec.ID, rec))
-
-	require.NoError(t, controller.RestartInstance(ctx, rec, RestartReasonManual))
-
-	var stored []types.Instance
-	require.NoError(t, testStore.List(ctx, types.ResourceTypeInstance, "default", &stored))
-	require.Len(t, stored, 1, "manual restart on stuck-in-create must NOT spawn a new UUID")
-	got := stored[0]
-	assert.Equal(t, "stalled-id", got.ID, "same UUID preserved across operator restart")
-	assert.Zero(t, got.CreateAttempts)
-	assert.Nil(t, got.NextCreateAttemptAt, "due now")
-	assert.Equal(t, types.InstanceStatusFailed, got.Status, "the reconciler retries it")
 }
 
 // TestCreateInstance_WithReadinessProbe_StaysStartingUntilProbePasses

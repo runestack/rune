@@ -2,9 +2,11 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -81,18 +83,63 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 		}
 	}
 
-	// Surface conflicts explicitly: a non-applyable plan needs --adopt.
+	// Say why a plan can't be applied, which --adopt may solve.
 	if !plan.Applyable {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, format.Error("Plan has ownership conflicts:"))
+		fmt.Fprintln(w, format.Error("Plan has conflicts:"))
 		for _, ch := range plan.Changes {
 			if ch.Conflict != "" {
 				fmt.Fprintf(w, "  - %s/%s: %s\n", ch.ResourceType, ch.Name, ch.Conflict)
 			}
 		}
-		fmt.Fprintln(w, "  pass --adopt to take ownership.")
+		if adoptHelps(plan) {
+			fmt.Fprintln(w, "  pass --adopt to take ownership.")
+		}
 	}
+	printPlanNotes(w, plan)
 	return destructive
+}
+
+// usedVolumeError is the error for a plan that is refused because it drops
+// a volume that a service needs, or nil. It has the reason only if the plan
+// itself isn't shown.
+func usedVolumeError(plan *client.Plan, shown bool) error {
+	for _, ch := range plan.Changes {
+		if ch.Action != string(release.ActionPrune) || ch.Conflict == "" {
+			continue
+		}
+		if shown {
+			return fmt.Errorf("%w: %s/%s", release.ErrVolumeInUse, ch.Namespace, ch.Name)
+		}
+		return fmt.Errorf("%w: %s/%s: %s", release.ErrVolumeInUse, ch.Namespace, ch.Name, ch.Conflict)
+	}
+	return nil
+}
+
+// castRefusal says why a cast with this plan would be refused, or is nil. A plan
+// that has to be confirmed isn't refused.
+func castRefusal(plan *client.Plan, opts *castOptions, releaseName string) error {
+	if err := usedVolumeError(plan, !opts.outputJSON); err != nil {
+		return err
+	}
+	if opts.detach && planHasPrune(plan) {
+		return fmt.Errorf("--detach is not allowed: this plan prunes resources (detach is create/update-only)\n"+
+			"hint: drop --detach to apply the destructive plan, or run 'rune release diff %s' to inspect it", releaseName)
+	}
+	if !plan.Applyable {
+		return errors.New("plan has unresolved ownership conflicts; pass --adopt to take ownership")
+	}
+	if !opts.move {
+		return refuseMove(plan, opts.overrideNamespace)
+	}
+	return nil
+}
+
+// adoptHelps reports whether --adopt resolves any of the conflicts.
+func adoptHelps(plan *client.Plan) bool {
+	return slices.ContainsFunc(plan.Changes, func(ch client.PlannedChange) bool {
+		return ch.Conflict != "" && ch.Action != string(release.ActionPrune)
+	})
 }
 
 // printPlanNotes prints the server's caveats about applied changes: parts of
@@ -113,6 +160,28 @@ func printPlanNotes(w io.Writer, plan *client.Plan) {
 	}
 }
 
+// withoutNotes returns plan without the notes that shown, an earlier version of
+// it, already had.
+func withoutNotes(plan, shown *client.Plan) *client.Plan {
+	if plan == nil || shown == nil {
+		return plan
+	}
+	seen := map[string]bool{}
+	for _, ch := range shown.Changes {
+		for _, n := range ch.Notes {
+			seen[ch.ResourceType+"/"+ch.Namespace+"/"+ch.Name+"/"+n] = true
+		}
+	}
+	out := *plan
+	out.Changes = slices.Clone(plan.Changes)
+	for i, ch := range out.Changes {
+		out.Changes[i].Notes = slices.DeleteFunc(slices.Clone(ch.Notes), func(n string) bool {
+			return seen[ch.ResourceType+"/"+ch.Namespace+"/"+ch.Name+"/"+n]
+		})
+	}
+	return &out
+}
+
 // classSuffix preserves "storageclass" display for the storage_class type.
 func classSuffix(rt string) string {
 	if rt == "storage_class" {
@@ -122,14 +191,21 @@ func classSuffix(rt string) string {
 }
 
 // planHasConfirmable reports whether a plan contains changes that require an
-// explicit confirm (prune or adopt) before applying (C5).
+// explicit confirm before applying: a prune, an adopt, or the end of keeping a
+// volume (C5).
 func planHasConfirmable(plan *client.Plan) bool {
 	for _, ch := range plan.Changes {
 		if ch.Action == "prune" || ch.Action == "adopt" {
 			return true
 		}
 	}
-	return false
+	return planEndsKeep(plan)
+}
+
+// planEndsKeep reports whether the plan takes volumes into use that someone chose
+// to keep, so that deleting the release can destroy them again.
+func planEndsKeep(plan *client.Plan) bool {
+	return slices.ContainsFunc(plan.Changes, func(ch client.PlannedChange) bool { return len(ch.EndsKeep) > 0 })
 }
 
 // planHasPrune reports whether the plan prunes anything (destructive).
@@ -156,10 +232,10 @@ func showNewPlan(w io.Writer, rcl *client.ReleaseClient, spec release.ReleaseSpe
 }
 
 // confirmApply prompts the operator to confirm a plan before applying. It is
-// skipped (returns true) when --yes is set, when stdin is not a TTY (CI), or
-// when the plan needs no confirmation. Only plans containing prune/adopt prompt.
+// skipped (returns true) when --yes is set, or when the plan needs no
+// confirmation. A detached cast can't prune, so it asks only about kept volumes.
 func confirmApply(plan *client.Plan, opts *castOptions) (bool, error) {
-	if opts.yes || opts.detach {
+	if opts.yes || opts.detach && !planEndsKeep(plan) {
 		return true, nil
 	}
 	if !planHasConfirmable(plan) {
@@ -168,7 +244,7 @@ func confirmApply(plan *client.Plan, opts *castOptions) (bool, error) {
 	// Non-interactive (CI / piped): refuse rather than hang, since the plan is
 	// destructive and we have no way to ask.
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		return false, fmt.Errorf("plan requires confirmation (it prunes or adopts resources) but stdin is not a terminal; re-run with --yes to proceed")
+		return false, fmt.Errorf("plan requires confirmation (it prunes or adopts resources, or uses volumes that were kept) but stdin is not a terminal; re-run with --yes to proceed")
 	}
 	fmt.Fprint(os.Stderr, "\nApply this plan? Only 'yes' will be accepted: ")
 	line, err := readLine(os.Stdin)
@@ -187,20 +263,23 @@ type castJSONOutput struct {
 	Status    string             `json:"status,omitempty"`
 	DryRun    bool               `json:"dryRun"`
 	Applyable bool               `json:"applyable"`
-	Refused   string             `json:"refused,omitempty"` // why not, if it isn't a conflict in the plan
+	Refused   string             `json:"refused,omitempty"` // why it isn't applyable
 	Plan      []castJSONChange   `json:"plan"`
 	Counts    map[string]int     `json:"counts"`
 	Owns      []castJSONResource `json:"owns,omitempty"`
+	Warnings  []string           `json:"warnings,omitempty"`
 }
 
 type castJSONChange struct {
-	Action       string   `json:"action"`
-	ResourceType string   `json:"resourceType"`
-	Namespace    string   `json:"namespace"`
-	Name         string   `json:"name"`
-	Conflict     string   `json:"conflict,omitempty"`
-	Owner        string   `json:"owner,omitempty"`
-	Notes        []string `json:"notes,omitempty"`
+	Action       string `json:"action"`
+	ResourceType string `json:"resourceType"`
+	Namespace    string `json:"namespace"`
+	Name         string `json:"name"`
+	Conflict     string `json:"conflict,omitempty"`
+	Owner        string `json:"owner,omitempty"`
+	// EndsKeep names the volumes that are no longer kept after this.
+	EndsKeep []string `json:"endsKeep,omitempty"`
+	Notes    []string `json:"notes,omitempty"`
 }
 
 type castJSONResource struct {
@@ -221,6 +300,10 @@ func buildCastJSON(releaseName, namespace string, dryRun bool, plan *client.Plan
 	if plan != nil {
 		out.Applyable = plan.Applyable
 		for _, ch := range plan.Changes {
+			var ends []string
+			for _, v := range ch.EndsKeep {
+				ends = append(ends, v.Namespace+"/"+v.Name)
+			}
 			out.Plan = append(out.Plan, castJSONChange{
 				Action:       ch.Action,
 				ResourceType: ch.ResourceType,
@@ -228,6 +311,7 @@ func buildCastJSON(releaseName, namespace string, dryRun bool, plan *client.Plan
 				Name:         ch.Name,
 				Conflict:     ch.Conflict,
 				Owner:        ch.Owner,
+				EndsKeep:     ends,
 				Notes:        ch.Notes,
 			})
 			out.Counts[ch.Action]++
@@ -254,6 +338,17 @@ type castReleaseResult struct {
 	Revision int
 	Status   string
 	Owns     []castJSONResource
+}
+
+// writeDryRunJSON fails if the cast would be refused, as a dry run without JSON does.
+func writeDryRunJSON(out castJSONOutput, refused error) error {
+	if refused != nil {
+		out.Applyable, out.Refused = false, refused.Error()
+	}
+	if err := writeCastJSON(out); err != nil || refused == nil {
+		return err
+	}
+	return errors.New("") // printed after the JSON, which has the reason
 }
 
 // writeCastJSON emits the structured output to stdout.

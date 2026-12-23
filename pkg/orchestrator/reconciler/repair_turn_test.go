@@ -124,7 +124,14 @@ func TestRepairs_WaitingServicesAreLookedAtAgain(t *testing.T) {
 		require.Zero(t, r.queue.Len())
 		time.Sleep(repairPoll)
 		synctest.Wait()
-		assert.Equal(t, 2, r.queue.Len())
+		var queued []string
+		for r.queue.Len() > 0 {
+			key, _ := r.queue.Get()
+			queued = append(queued, key)
+			r.queue.Done(key)
+		}
+		// s0's replacement leaving its ready window wakes s0 as well.
+		assert.ElementsMatch(t, []string{"default/s0", "default/s1", "default/s2"}, queued)
 		assert.Empty(t, r.repairs.waiting)
 	})
 }

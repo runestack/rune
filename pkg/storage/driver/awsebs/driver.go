@@ -98,6 +98,7 @@ func (d *ebsDriver) Provision(ctx context.Context, opctx driver.OpContext, req d
 		tagRuneVolumeID: opctx.Volume.ID,
 		tagRuneNS:       opctx.Volume.Namespace,
 	}); err == nil {
+		req.Found()
 		return driver.VolumeHandle(existing.ID), nil
 	} else if errors.Is(err, errAmbiguousMatch) {
 		// Add the recovery command here, where the Rune volume's Name is in hand:
@@ -432,6 +433,15 @@ func (d *ebsDriver) volumeTags(v *runetypes.Volume) map[string]string {
 		tagRuneNS:       v.Namespace,
 		tagRuneName:     v.Name,
 	}
+}
+
+// DescribeDisk implements driver.DiskDescriber.
+func (d *ebsDriver) DescribeDisk(opctx driver.OpContext) string {
+	s := fmt.Sprintf("an EBS volume with the tags %s=%s and %s=%s", tagRuneVolumeID, opctx.Volume.ID, tagRuneNS, opctx.Volume.Namespace)
+	if az, err := resolveAZ(opctx, driver.ProvisionRequest{}); err == nil {
+		s += " in " + az
+	}
+	return s
 }
 
 func (d *ebsDriver) snapshotTags(v *runetypes.Volume, s *runetypes.Snapshot) map[string]string {

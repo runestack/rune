@@ -238,6 +238,7 @@ func (s *APIServer) Prepare() error {
 	}
 	s.portForwardService = service.NewPortForwardService(s.logger, s.orchestrator, controlPlaneAddr)
 	s.healthService = service.NewHealthService(s.store, s.runnerManager, s.logger)
+	s.healthService.AddWarnings(store.DiskGuardOf(s.store).Warnings)
 	for _, source := range s.options.Warnings {
 		s.healthService.AddWarnings(source)
 	}
@@ -292,6 +293,9 @@ func (s *APIServer) Prepare() error {
 	if s.options.NetworkStatusProvider != nil {
 		s.adminService.SetNetworkStatusProvider(s.options.NetworkStatusProvider)
 	}
+	s.serviceService.SetNoIngress(s.options.NoIngress)
+	s.releaseService.SetNoIngress(s.options.NoIngress)
+	s.describeService.SetNoIngress(s.options.NoIngress)
 	if s.options.VIPAllocator != nil {
 		s.serviceService.SetVIPAllocator(s.options.VIPAllocator)
 	}
@@ -386,6 +390,7 @@ func (s *APIServer) startGRPCServer() error {
 		s.authUnaryInterceptor(),
 		s.adminUnaryInterceptor(),
 		s.rbacUnaryInterceptor(),
+		s.diskUnaryInterceptor(),
 		grpc_recovery.UnaryServerInterceptor(),
 		grpc_validator.UnaryServerInterceptor(),
 	)))

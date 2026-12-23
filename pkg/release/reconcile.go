@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +17,10 @@ import (
 // unresolved ownership conflicts (resource owned elsewhere, no --adopt).
 var ErrConflicts = errors.New("release plan has unresolved conflicts; pass --adopt or resolve ownership")
 
+// ErrVolumeInUse is returned when a plan drops a volume that a service
+// still mounts.
+var ErrVolumeInUse = errors.New("the cast would drop a volume that is still needed")
+
 // ErrDetachWouldPrune is returned when --detach is requested for a plan that
 // would delete resources (Decision C3: detach is create/update-only).
 var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that prunes resources")
@@ -22,6 +28,14 @@ var ErrDetachWouldPrune = errors.New("--detach is not allowed for a plan that pr
 // ErrPlanChanged is returned when a cast would no longer do what the caller
 // was shown.
 var ErrPlanChanged = errors.New("the plan has changed since it was made")
+
+// ErrEndsKeep is returned for a cast that would stop keeping volumes that someone
+// chose to keep, if the caller hasn't agreed to that.
+var ErrEndsKeep = errors.New("this cast would use volumes that are kept on purpose, and end that")
+
+// ErrMoves is returned for a cast that would move resources to another namespace,
+// if the caller hasn't agreed to that.
+var ErrMoves = errors.New("this would move resources to another namespace, nothing was applied")
 
 // ErrReleaseConflict is returned when the stored release record is not at the
 // revision a write expected: another writer changed it since it was read.
@@ -46,11 +60,22 @@ type ReleaseSpec struct {
 	// RollbackOf is the revision this cast restores, or 0.
 	RollbackOf int
 	Resources  []DesiredResource
-	Options    Options
+	// Mounts says which volumes each service mounts, by the service's key. Only
+	// planning needs it: a cast has the services themselves.
+	Mounts  map[string]Mounted
+	Options Options
 
 	// Expected is the plan the caller was shown, or nil. Prepare returns
 	// ErrPlanChanged if its own plan is not the same.
 	Expected *Plan
+	// EndKeep agrees to all of the plan's EndsKeep. Expected agrees to those that
+	// it has.
+	EndKeep bool
+	// Move agrees that resources move to another namespace.
+	Move bool
+	// FileNamespaces says that each resource is in the namespace its file names.
+	// Clients that ignore those don't set it.
+	FileNamespaces bool
 
 	// Detach requests create/update-only async completion (Decision C3). A
 	// detach spec whose plan prunes is rejected with ErrDetachWouldPrune.
@@ -63,6 +88,22 @@ type ReleaseSpec struct {
 	// The release is still recorded `failed` (the rollback is noted in the
 	// cause); the default (false) keeps today's leave-as-failed behavior.
 	Atomic bool
+}
+
+// Mounted is the volumes that a service mounts: those it claims by name, and
+// those that its replicas have from a claimTemplate.
+type Mounted struct{ Claimed, Made []types.OwnerRef }
+
+// Mounts says which volumes each of services mounts, by the service's key.
+func Mounts(services map[string]*types.Service) map[string]Mounted {
+	out := map[string]Mounted{}
+	for key, svc := range services {
+		if svc != nil {
+			claimed, made := svc.MountedVolumes()
+			out[key] = Mounted{Claimed: claimed, Made: made}
+		}
+	}
+	return out
 }
 
 // Applier executes individual plan actions against the cluster. Implemented
@@ -115,8 +156,56 @@ type PreparedCast struct {
 // Pending release and no bumped revision behind.
 type Admit func(ctx context.Context, plan *Plan) error
 
+// agreedTo checks that plan does nothing that the caller of s would have to be
+// asked about once more.
+func (s *ReleaseSpec) agreedTo(plan *Plan) error {
+	if s.Expected != nil && !plan.sameChanges(s.Expected) {
+		return ErrPlanChanged
+	}
+	ends := plan.endsKeep()
+	switch {
+	case s.Expected != nil && slices.Equal(ends, s.Expected.endsKeep()):
+		return nil
+	case len(ends) > 0 && !s.EndKeep:
+		return fmt.Errorf("%w: %s. Nothing was applied. Cast again to see the plan and be asked. "+
+			"If rune doesn't ask, it is too old for that, so update it", ErrEndsKeep, strings.Join(ends, ", "))
+	case s.Expected != nil:
+		return ErrPlanChanged
+	}
+	return nil
+}
+
+// refuseMoves returns an error if plan moves resources and s doesn't allow that.
+// The client checks this too, but an older one doesn't, and would move them itself.
+func (s *ReleaseSpec) refuseMoves(plan *Plan) error {
+	if s.Move {
+		return nil
+	}
+	moves := plan.Moves(s.FileNamespaces)
+	if len(moves) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w:\n  - %s\nThe old ones would be deleted, and their data isn't moved.\n"+
+		"If you didn't change the namespace, your rune is probably too old to read the one in the file: "+
+		"update it to the server's version and cast again.\nTo move them, update rune and cast with --move", ErrMoves, strings.Join(moves, "\n  - "))
+}
+
+// NoteMoves notes on plan what refuseMoves would refuse. It's for the preview of
+// a client that ignores the namespaces in files, as that doesn't check it either.
+func (s *ReleaseSpec) NoteMoves(plan *Plan) {
+	if s.Move || s.FileNamespaces {
+		return
+	}
+	for i, from := range plan.movedFrom(false) {
+		if len(from) > 0 {
+			plan.Changes[i].Notes = append(plan.Changes[i].Notes, "this would move it here from "+strings.Join(from, " and ")+
+				", which is refused without --move (rune has that since v0.0.1-dev.154)")
+		}
+	}
+}
+
 // Prepare runs the 3-way plan, validates it (admit when non-nil, the expected
-// plan, conflicts, detach-prune), and writes the pending release intent. It does NOT mutate the cluster — that is
+// plan, conflicts, detach-prune, moves), and writes the pending release intent. It does NOT mutate the cluster — that is
 // the returned PreparedCast.Execute closure's job. On a validation error it
 // still returns a PreparedCast carrying the Plan (Release nil) so callers can
 // surface it.
@@ -141,14 +230,22 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 			return nil, err
 		}
 	}
-	if spec.Expected != nil && !plan.Same(spec.Expected) {
-		return &PreparedCast{Plan: plan}, ErrPlanChanged
+	if err := spec.agreedTo(plan); err != nil {
+		return &PreparedCast{Plan: plan}, err
+	}
+	for _, ch := range plan.Changes {
+		if ch.Action == ActionPrune && ch.Conflict != nil {
+			return &PreparedCast{Plan: plan}, fmt.Errorf("%w: %s: %s", ErrVolumeInUse, ch.Ref.Key(), ch.Conflict.Reason)
+		}
 	}
 	if !plan.Applyable() {
 		return &PreparedCast{Plan: plan}, ErrConflicts
 	}
 	if spec.Detach && plan.HasPrune() {
 		return &PreparedCast{Plan: plan}, ErrDetachWouldPrune
+	}
+	if err := spec.refuseMoves(plan); err != nil {
+		return &PreparedCast{Plan: plan}, err
 	}
 
 	revision, expect := 1, 0
@@ -159,6 +256,12 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 	operation := spec.Operation
 	if operation == "" {
 		operation = uuid.New().String()
+	}
+
+	applies, prunes := splitForExecution(plan)
+	var pending []types.OwnerRef
+	for _, c := range prunes {
+		pending = append(pending, c.Ref)
 	}
 
 	// Record intent up front so a crash — or the async detach handoff — is
@@ -175,6 +278,7 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		RenderedDigest: spec.RenderedDigest,
 		RollbackOf:     spec.RollbackOf,
 		Owns:           owns,
+		PendingPrune:   pending,
 		References:     refs,
 	}
 	if found && current.ID != "" {
@@ -184,8 +288,6 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 		return &PreparedCast{Plan: plan}, err
 	}
 
-	applies, prunes := splitForExecution(plan)
-
 	exec := &execution{
 		spec: spec, recs: recs, rel: rel, prev: prev, owns: owns,
 		applies: applies, prunes: prunes,
@@ -193,6 +295,15 @@ func Prepare(ctx context.Context, spec ReleaseSpec, recs ReleaseRecords, live Li
 
 	return &PreparedCast{Release: rel, Plan: plan, Execute: exec.run}, nil
 }
+
+// ErrCancelled is the cause to cancel a cast's context with when someone asked
+// for it. The cast then fails with it.
+var ErrCancelled = errors.New("cancelled by `rune release cancel`")
+
+func cancelled(ctx context.Context) bool { return errors.Is(context.Cause(ctx), ErrCancelled) }
+
+// ErrRollbackIncomplete is a failed atomic cast that left some of its changes.
+var ErrRollbackIncomplete = errors.New("atomic rollback incomplete")
 
 // execution is a prepared cast's apply → verify → prune-last run.
 type execution struct {
@@ -213,6 +324,9 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 
 	// Apply create/update/adopt/reference in dependency order.
 	for _, change := range e.applies {
+		if cancelled(ctx) {
+			return e.fail(ctx, applier, done, ErrCancelled)
+		}
 		done = append(done, change)
 		if err := applier.Apply(ctx, change); err != nil {
 			return e.fail(ctx, applier, done, err)
@@ -224,11 +338,15 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 	}
 	// Prune last (never reached on a failed apply/verify).
 	for _, change := range e.prunes {
+		if cancelled(ctx) {
+			return e.fail(ctx, applier, done, ErrCancelled)
+		}
 		done = append(done, change)
 		if err := applier.Prune(ctx, change.Ref); err != nil {
 			return e.fail(ctx, applier, done, err)
 		}
 	}
+	e.rel.PendingPrune = nil
 	e.rel.Status = types.ReleaseStatusDeployed
 	if err := e.recs.Save(ctx, e.rel, e.rel.Revision); err != nil {
 		return e.rel, err
@@ -243,6 +361,9 @@ func (e *execution) run(ctx context.Context, applier Applier) (*types.Release, e
 const CleanupTimeout = 2 * time.Minute
 
 func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedChange, cause error) (*types.Release, error) {
+	if cancelled(ctx) {
+		cause = ErrCancelled // cause only says which step noticed it
+	}
 	end := time.Now().Add(CleanupTimeout)
 	if d, ok := ctx.Deadline(); ok {
 		end = d.Add(CleanupTimeout)
@@ -252,14 +373,15 @@ func (e *execution) fail(ctx context.Context, applier Applier, done []PlannedCha
 	if e.spec.Atomic {
 		if rerr := revertChanges(ctx, applier, done); rerr != nil {
 			cause = errors.Join(cause,
-				fmt.Errorf("atomic rollback incomplete: %w", rerr))
+				fmt.Errorf("%w: %w", ErrRollbackIncomplete, rerr))
 		} else {
 			// Live state is back to the previous revision's; make the
 			// failed record's owned set reflect that reality.
 			if e.prev != nil {
 				e.rel.Owns, e.rel.References = e.prev.Owns, e.prev.References
+				e.rel.PendingPrune = e.prev.PendingPrune
 			} else {
-				e.rel.Owns, e.rel.References = nil, nil
+				e.rel.Owns, e.rel.References, e.rel.PendingPrune = nil, nil, nil
 			}
 			cause = fmt.Errorf("%w (atomic: this revision's changes were rolled back)", cause)
 		}

@@ -54,8 +54,13 @@ type ScalingOperation struct {
 	// this one is deleted. Empty on operations stored before it was recorded.
 	ServiceID string `json:"service_id,omitempty"`
 
-	// Current scale when operation started
+	// The scale the current step began from. Steps update it.
 	CurrentScale int `json:"current_scale"`
+
+	// The scale when the operation was asked for. A stop remembers it as the
+	// service's last non-zero scale. Zero on operations stored before it was
+	// recorded.
+	StartScale int `json:"start_scale,omitempty"`
 
 	// Target scale to reach
 	TargetScale int `json:"target_scale"`
@@ -80,6 +85,9 @@ type ScalingOperation struct {
 
 	// Reason for failure/cancellation if applicable
 	FailureReason string `json:"failure_reason,omitempty"`
+
+	// SupersededBy is the ID of the later request that cancelled this one.
+	SupersededBy string `json:"superseded_by,omitempty"`
 }
 
 // GetMetadata returns the resource metadata.
@@ -92,6 +100,9 @@ func (s *ScalingOperation) GetMetadata() *ScalingOperationMetadata {
 
 // ScalingOperationParams encapsulates parameters for creating a scaling operation
 type ScalingOperationParams struct {
+	// ID names the operation, so the caller can follow it. Generated if empty.
+	ID string
+
 	// Current scale of the service
 	CurrentScale int
 

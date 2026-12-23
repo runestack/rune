@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -57,6 +58,9 @@ type Config struct {
 	// NodeID is this node, for services that prefer or require a local
 	// instance.
 	NodeID string
+	// Targets chooses an instance for each request to a service that has an
+	// address. Without it, the ingress dials the address.
+	Targets ingressTargets
 	// ACME is the optional certificate orchestrator. When non-nil,
 	// the controller submits a Request for every service whose
 	// Expose.TLS asks for ACME on each reconcile.
@@ -177,16 +181,49 @@ func New(cfg Config) *Controller {
 	}
 }
 
-// Resolve implements ingress.UpstreamResolver. It prefers the service
-// cluster VIP (dataplane proxy) so ingress does not dial stale
-// container IPs after restarts. The dataplane cache is keyed by
-// service ID; when no VIP is assigned yet, it falls back to a healthy
-// cached endpoint for that ID, chosen anew for each request.
+// ingressTargets is the dataplane's choice of an instance for one request, and
+// the connection to it.
+type ingressTargets interface {
+	IngressTarget(serviceID string, port int, checkPolicy bool) (string, bool)
+	IngressTargetOther(failed string) (string, bool)
+	DialIngress(ctx context.Context, addr string) (net.Conn, error)
+}
+
+// DialUpstream implements ingress.UpstreamDialer, for the addresses Resolve
+// returns.
+func (c *Controller) DialUpstream(ctx context.Context, _, addr string) (net.Conn, error) {
+	var conn net.Conn
+	var err error
+	if c.cfg.Targets != nil {
+		conn, err = c.cfg.Targets.DialIngress(ctx, addr)
+	} else {
+		conn, err = (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
+	}
+	// A dial cut short by its time limit failed; one cancelled because the
+	// request ended, or the ingress stopped, did not.
+	if err != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		err = fmt.Errorf("%w: %w", ingress.ErrUpstreamUnreachable, err)
+	}
+	return conn, err
+}
+
+// ResolveOther implements ingress.UpstreamRetrier: it names another instance
+// than the one in failed, an address from Resolve.
+func (c *Controller) ResolveOther(failed string) (string, bool) {
+	if c.cfg.Targets == nil {
+		return "", false
+	}
+	return c.cfg.Targets.IngressTargetOther(failed)
+}
+
+// Resolve implements ingress.UpstreamResolver. For a service with an address,
+// the dataplane chooses an instance for each request, as the address would for
+// a connection. Until the service has an address, a healthy cached endpoint is
+// chosen.
 //
-// port is the service's port. The VIP listens on it; a container listens on
-// its targetPort. If the ingress owns either, the container is dialled: those
-// services always were, and a network policy can't name the ingress, so moving
-// them to the VIP could cut off one that works.
+// port is the service's port. If the ingress owns it or the targetPort, the
+// service's network policy is skipped: those services always bypassed it, and
+// a policy can't name the ingress, so applying it could cut off one that works.
 func (c *Controller) Resolve(namespace, service string, port int) (string, bool) {
 	if service == "" || port == 0 {
 		return "", false
@@ -195,21 +232,30 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	if !ok {
 		return "", false
 	}
-	// Prefer the cluster VIP: the dataplane proxy owns it and tracks
-	// healthy endpoints, so ingress never dials a stale container IP.
-	// We return vip:port without confirming the dataplane listener is
-	// already open — at worst there's a brief connection-refused
-	// window right after startup until the dataplane binds it, which
-	// is self-correcting on the client retry.
 	p := types.ServicePort{Port: port}
 	if declared := tcpPort(svc, port); declared != nil {
 		p = *declared
 	}
 	direct := dataplane.PortReserved(c.cfg.ReservedHostPorts, port) ||
 		dataplane.PortReserved(c.cfg.ReservedHostPorts, p.TargetPort)
-	if vip := serviceVIP(svc); vip != "" && !direct {
-		return net.JoinHostPort(vip, strconv.Itoa(port)), true
+	if vip := serviceVIP(svc); vip != "" {
+		if c.cfg.Targets == nil {
+			if direct {
+				return c.pick(svc, p)
+			}
+			return net.JoinHostPort(vip, strconv.Itoa(port)), true
+		}
+		if target, ok := c.cfg.Targets.IngressTarget(svc.ID, port, !direct); ok || !direct {
+			return target, ok
+		}
+		// The ingress's own ports skip the policy, so a listener that isn't
+		// open yet is no reason to refuse.
 	}
+	return c.pick(svc, p)
+}
+
+// pick chooses a healthy cached endpoint of svc for port p.
+func (c *Controller) pick(svc *types.Service, p types.ServicePort) (string, bool) {
 	if c.cfg.Cache == nil || svc.ID == "" {
 		return "", false
 	}

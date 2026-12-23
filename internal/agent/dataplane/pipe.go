@@ -2,7 +2,6 @@ package dataplane
 
 import (
 	"context"
-	"io"
 	"net"
 	"sync/atomic"
 	"time"
@@ -21,14 +20,15 @@ const maxPoll = time.Second
 // pipe copies both ways until both sides have ended. Each side sees the other
 // end the way it did: a normal close, possibly of one direction only, or a
 // reset. Closing both connections ends it; cut says that this has happened.
-func pipe(cut context.Context, a, b net.Conn) {
+// aSpokeLast says whether the last data passed on came from a.
+func pipe(cut context.Context, a, b net.Conn, aSpokeLast *atomic.Bool) {
 	sideA, sideB := &side{Conn: a}, &side{Conn: b}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		forward(cut, sideA, sideB)
+		forward(cut, sideA, sideB, func() { aSpokeLast.Store(false) })
 	}()
-	forward(cut, sideB, sideA)
+	forward(cut, sideB, sideA, func() { aSpokeLast.Store(true) })
 	<-done
 }
 
@@ -39,8 +39,8 @@ type side struct {
 }
 
 // forward copies from one side to the other, then passes on how it ended.
-func forward(cut context.Context, to, from *side) {
-	_, err := io.Copy(to.Conn, from.Conn)
+func forward(cut context.Context, to, from *side, spoke func()) {
+	_, err := copyNoting(to.Conn, from.Conn, spoke)
 	switch {
 	case err == nil && !from.broken():
 		to.ended.Store(true)

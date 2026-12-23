@@ -273,6 +273,11 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Update instance with pending status
 	instance.Status = types.InstanceStatusStarting
 	if err := c.store.Update(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
+		// The disk may have filled up since the attempt began. A container
+		// created now could not be recorded.
+		if errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
 		c.logger.Error("Failed to update instance status",
 			log.Str("instance", instance.ID),
 			log.Err(err))
@@ -997,14 +1002,11 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 	}
 
 	// Without a container there is nothing to stop. The reconciler retries
-	// these in place, so only give them a fresh retry budget.
+	// these in place, and an operator's `rune restart` re-arms them.
 	if currentInstance.ContainerEverCreatedAt == nil &&
 		(currentInstance.Status == types.InstanceStatusFailed ||
 			currentInstance.Status == types.InstanceStatusStalled) {
-		if reason != RestartReasonManual {
-			return nil
-		}
-		return c.rearm(ctx, currentInstance)
+		return nil
 	}
 
 	// Check if the instance is in a state that can be restarted
@@ -1032,35 +1034,29 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 		return nil
 	}
 
-	// Manual restarts always override any policy
-	if reason == RestartReasonManual {
-		c.logger.Info("Manual restart requested, overriding restart policy",
-			log.Str("instance", instance.ID))
-	} else {
-		// Check restart policy for non-manual restarts
-		restartPolicy := types.RestartPolicyAlways // Default to Always
-		if service.RestartPolicy != "" {
-			restartPolicy = service.RestartPolicy
-		}
+	// Check the restart policy
+	restartPolicy := types.RestartPolicyAlways // Default to Always
+	if service.RestartPolicy != "" {
+		restartPolicy = service.RestartPolicy
+	}
 
-		// Implement restart policy
-		switch restartPolicy {
-		case types.RestartPolicyNever:
-			// No automatic restarts allowed
-			c.logger.Info("Skipping restart due to 'Never' policy",
+	// Implement restart policy
+	switch restartPolicy {
+	case types.RestartPolicyNever:
+		// No automatic restarts allowed
+		c.logger.Info("Skipping restart due to 'Never' policy",
+			log.Str("instance", instance.ID),
+			log.Str("reason", string(reason)))
+		return nil
+
+	case types.RestartPolicyOnFailure:
+		// Only restart if the reason is a failure or health check issue
+		isFailureRelated := reason == RestartReasonFailure || reason == RestartReasonHealthCheckFailure
+		if !isFailureRelated {
+			c.logger.Info("Skipping restart due to 'OnFailure' policy with non-failure reason",
 				log.Str("instance", instance.ID),
 				log.Str("reason", string(reason)))
 			return nil
-
-		case types.RestartPolicyOnFailure:
-			// Only restart if the reason is a failure or health check issue
-			isFailureRelated := reason == RestartReasonFailure || reason == RestartReasonHealthCheckFailure
-			if !isFailureRelated {
-				c.logger.Info("Skipping restart due to 'OnFailure' policy with non-failure reason",
-					log.Str("instance", instance.ID),
-					log.Str("reason", string(reason)))
-				return nil
-			}
 		}
 	}
 
@@ -1120,26 +1116,6 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 	c.logger.Info("Instance stopped for a restart",
 		log.Str("instance", instance.ID),
 		log.Str("reason", string(reason)))
-	return nil
-}
-
-// rearm makes the reconciler retry an instance that never got a container, as
-// if it had just failed for the first time.
-func (c *Controller) rearm(ctx context.Context, instance *types.Instance) error {
-	var fresh types.Instance
-	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
-		if fresh.ContainerEverCreatedAt != nil ||
-			(fresh.Status != types.InstanceStatusFailed && fresh.Status != types.InstanceStatusStalled) {
-			return store.ErrSkipUpdate // it has moved on
-		}
-		fresh.Status = types.InstanceStatusFailed
-		fresh.CreateAttempts = 0
-		fresh.NextCreateAttemptAt = nil
-		fresh.UpdatedAt = time.Now()
-		return nil
-	}, store.WithOrchestrator()); err != nil {
-		return fmt.Errorf("re-arm instance: %w", err)
-	}
 	return nil
 }
 

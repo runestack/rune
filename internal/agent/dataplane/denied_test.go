@@ -137,3 +137,14 @@ func TestPolicyIngress_RefusedByProtocol(t *testing.T) {
 		})
 	}
 }
+
+// The ingress asks for each request, so a stale watch would otherwise log a
+// warning for every one.
+func TestStaleWatchLoggedOnceAMinute(t *testing.T) {
+	logger := log.NewTestLogger()
+	l := &listener{log: logger, metrics: newMetrics(), fresh: func() bool { return false }}
+	for range 50 {
+		assert.False(t, l.admit(net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1)))
+	}
+	assert.Len(t, logger.GetEntries(), 1)
+}

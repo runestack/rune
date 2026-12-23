@@ -137,7 +137,10 @@ type volumeController struct {
 	retryTimers          map[string]*retryTimer
 	// retryQueue carries due provision retries to the watch loop, so every
 	// Provision runs on that one goroutine and two can never overlap.
-	retryQueue  chan volumeRef
+	retryQueue chan volumeRef
+	// unfinished carries the volumes that an earlier run of runed didn't finish
+	// to the watch loop, for the same reason.
+	unfinished  chan volumeRef
 	maxAttempts int
 	baseBackoff time.Duration
 	maxBackoff  time.Duration
@@ -185,6 +188,7 @@ func NewController(opts Options) (Controller, error) {
 		retries:              make(map[string]int),
 		retryTimers:          make(map[string]*retryTimer),
 		retryQueue:           make(chan volumeRef, 64),
+		unfinished:           make(chan volumeRef),
 		maxAttempts:          maxAttempts,
 		baseBackoff:          base,
 		maxBackoff:           max,
@@ -198,21 +202,21 @@ func NewController(opts Options) (Controller, error) {
 // ---------------------------------------------------------------------------
 
 func (c *volumeController) Start(ctx context.Context) error {
-	c.ctx, c.cancel = context.WithCancel(ctx)
-	if err := c.seedBuiltInStorageClasses(c.ctx); err != nil {
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
+	if err := c.seedBuiltInStorageClasses(ctx); err != nil {
 		// Seeding failure must not prevent the controller from starting:
 		// the watch loop is the source of truth and the operator can recover
 		// by hand-creating the classes. Log loudly and continue.
 		c.logger.Error("Failed to seed built-in storage classes", log.Err(err))
 	}
-	if err := c.applyDefaultStorageClassConfig(c.ctx); err != nil {
+	if err := c.applyDefaultStorageClassConfig(ctx); err != nil {
 		c.logger.Error("Failed to apply [storage].defaultStorageClass", log.Err(err))
 	}
 	keep := ""
 	if c.defaultStorageClass != nil {
 		keep = *c.defaultStorageClass
 	}
-	if err := c.enforceDefaultStorageClassUniqueness(c.ctx, keep); err != nil {
+	if err := c.enforceDefaultStorageClassUniqueness(ctx, keep); err != nil {
 		c.logger.Error("Failed to enforce Default StorageClass uniqueness at boot", log.Err(err))
 	}
 	watchCh, err := c.store.Watch(c.ctx, types.ResourceTypeVolume, "")
@@ -223,7 +227,13 @@ func (c *volumeController) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("volume controller: storage-class watch: %w", err)
 	}
-	c.wg.Add(2)
+	// After the watch is set up, so that no volume is missed in between.
+	unfinished, err := c.listUnfinished(ctx)
+	if err != nil {
+		c.logger.Error("Failed to look for volumes that aren't finished; they stay as they are", log.Err(err))
+	}
+	c.wg.Add(3)
+	go c.queueUnfinished(unfinished)
 	go c.run(watchCh)
 	go c.runStorageClassWatch(scWatchCh)
 	c.logger.Info("Volume controller started")
@@ -265,6 +275,8 @@ func (c *volumeController) run(initial <-chan store.WatchEvent) {
 			c.retryPendingReclaims(c.ctx)
 		case ref := <-c.retryQueue:
 			c.retryProvision(ref)
+		case ref := <-c.unfinished:
+			c.takeUp(c.ctx, ref)
 		case ev, ok := <-watchCh:
 			if !ok {
 				// Re-establish watch on close — the badger store recreates
@@ -313,6 +325,11 @@ func (c *volumeController) handle(ctx context.Context, ev store.WatchEvent) erro
 				return nil // deleted since; its delete event follows
 			}
 			return fmt.Errorf("re-read volume %s/%s: %w", ev.Namespace, ev.Name, err)
+		}
+		if live.Status == types.VolumeStatusProvisioning {
+			// No attempt is under way, as they all run on this goroutine. So
+			// this is one that was cut off, or whose result couldn't be stored.
+			return c.resume(ctx, &live)
 		}
 		return c.reconcile(ctx, &live)
 	case store.WatchEventDeleted:
@@ -398,6 +415,11 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	// when handling RestoreVolume.
 	if ref, ok := merged[types.RestoreFromSnapshotParam]; ok && ref != "" {
 		handle, err := c.restoreFromSnapshot(ctx, vol, class, merged, ref, d)
+		if errors.Is(err, driver.ErrHasData) {
+			// Trying again doesn't help until the data is gone, or someone has
+			// decided about it.
+			return c.markFailed(ctx, vol, types.VolumeReasonTargetHasData, c.hasDataMessage(vol, err))
+		}
 		if err != nil {
 			return c.handleProvisionFail(ctx, vol, err)
 		}
@@ -407,7 +429,16 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 			return c.handleProvisionFail(ctx, vol, err)
 		}
 		c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-		return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle)
+		err = c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle)
+		if errors.Is(err, store.ErrNotFound) {
+			// The volume was deleted meanwhile. Nothing has used the copy, and it
+			// would stand in the way of a new volume with that name.
+			return c.reclaim(ctx, vol)
+		}
+		if err != nil {
+			c.logUnrecorded(vol, err)
+		}
+		return err
 	}
 
 	sizeBytes, err := volumeSizeBytes(vol)
@@ -428,8 +459,10 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 		Volume:       vol,
 		Parameters:   resolved,
 	}
+	found := false
 	handle, err := d.Provision(ctx, opctx, driver.ProvisionRequest{
-		SizeBytes: sizeBytes,
+		SizeBytes:     sizeBytes,
+		FoundExisting: func() { found = true },
 	})
 	if err != nil {
 		return c.handleProvisionFail(ctx, vol, err)
@@ -445,7 +478,30 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	// Stores a copy so subsequent mutations to `merged` don't leak.
 	vol.DriverParameters = copyStringMap(merged)
 	c.clearRetry(volumeKey(vol.Namespace, vol.Name))
-	return c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", withHandle, withDriverParameters, withInitializing)
+	also := []provisioned{withHandle, withDriverParameters, withInitializing}
+	if found {
+		also = append(also, keepFoundStorage)
+	}
+	if err := c.updateStatus(ctx, vol, types.VolumeStatusAvailable, "", "", also...); err != nil {
+		c.logUnrecorded(vol, err)
+		return err
+	}
+	if found && vol.Kept != nil {
+		c.emit(types.EventLevelWarn, vol, "ExistingStorageFound",
+			"the volume's storage was there before. It stays unless someone deletes the volume by name: "+vol.Handle)
+	}
+	return nil
+}
+
+// logUnrecorded says where the storage of vol is after err kept it from being
+// recorded, as only the log knows about it now.
+func (c *volumeController) logUnrecorded(vol *types.Volume, err error) {
+	fields := []log.Field{log.Str("volume", volumeKey(vol.Namespace, vol.Name)), log.Str("handle", vol.Handle), log.Err(err)}
+	if errors.Is(err, store.ErrNotFound) {
+		c.logger.Warn("Volume deleted during provisioning; its storage is left behind", fields...)
+		return
+	}
+	c.logger.Error("Created a volume but could not record it", fields...)
 }
 
 // handleProvisionFail records a Provision attempt failure, schedules a
@@ -695,6 +751,10 @@ func (c *volumeController) reclaim(ctx context.Context, vol *types.Volume) error
 		Parameters:   resolved,
 	}
 	if err := d.Delete(ctx, opctx, driver.VolumeHandle(vol.Handle)); err != nil {
+		// The volume has no record any more that could say so.
+		c.emit(types.EventLevelError, vol, "StorageLeftBehind",
+			"the volume is deleted, but its storage is still there: "+vol.Handle+". runed's log says why. "+
+				"Don't delete it by hand if there is a volume with this name again, which may use it")
 		return fmt.Errorf("reclaim: driver Delete: %w", err)
 	}
 	c.logger.Info("Reclaimed volume",
@@ -791,7 +851,46 @@ func (c *volumeController) retryPendingReclaims(ctx context.Context) {
 			continue
 		}
 		c.dropPending(key)
+		if err := c.restoreAfterReclaim(ctx, vol.Namespace, vol.Name); err != nil {
+			c.logger.Warn("Couldn't restore a volume from its snapshot", log.Str("volume", key), log.Err(err))
+		}
 	}
+}
+
+// restoreAfterReclaim restores a volume that was refused because its directory
+// still had the data of a deleted volume, which is gone now.
+func (c *volumeController) restoreAfterReclaim(ctx context.Context, ns, name string) error {
+	var vol types.Volume
+	if err := c.store.Get(ctx, types.ResourceTypeVolume, ns, name, &vol); err != nil {
+		if store.IsNotFoundError(err) {
+			return nil
+		}
+		return err
+	}
+	if vol.Status != types.VolumeStatusFailed || vol.StatusReason != types.VolumeReasonTargetHasData {
+		return nil
+	}
+	vol.Status = types.VolumeStatusPending
+	return c.reconcile(ctx, &vol)
+}
+
+// hasDataMessage says how to go on with a volume that wasn't restored from its
+// snapshot because of err, driver.ErrHasData.
+func (c *volumeController) hasDataMessage(vol *types.Volume, err error) string {
+	c.pendingMu.Lock()
+	pending := c.pendingReclaims[volumeKey(vol.Namespace, vol.Name)] != nil
+	c.pendingMu.Unlock()
+	if pending {
+		return fmt.Sprintf("%v. It is from a deleted volume with this name, and is deleted once no instance uses it. The snapshot is restored after that", err)
+	}
+	restore := fmt.Sprintf("%v. To restore the snapshot, move that data away and run `rune volume retry-provision %s -n %s`", err, vol.Name, vol.Namespace)
+	if ns, svc, ok := strings.Cut(vol.OwnerService, "/"); ok {
+		again := fmt.Sprintf("`rune restart %s -n %s`", svc, ns)
+		return restore + ", then " + again + " if the service doesn't start. To keep the data, cast without the parameter " +
+			types.RestoreFromSnapshotParam + ", delete this volume, which leaves the data in place, and run " + again
+	}
+	return restore + ". To keep the data, delete this volume, which leaves the data in place, and create it again without the parameter " + types.RestoreFromSnapshotParam +
+		". You can also restore the snapshot under another name"
 }
 
 func (c *volumeController) warnStillWaiting(p *pendingReclaim, users []string) {
@@ -1119,16 +1218,38 @@ func withDriverParameters(stored, vol *types.Volume) {
 	stored.DriverParameters = vol.DriverParameters
 }
 
+// keepFoundStorage marks a volume whose storage was there before it, which was
+// then left on purpose. Otherwise a cast that fails, or a later delete, would
+// destroy it along with the volume. A claimTemplate's delete never replaces
+// retain, so that is enough there once the mark ends. The file of a declared
+// volume sets its policy at every cast, so its mark stays.
+func keepFoundStorage(stored, _ *types.Volume) {
+	if stored.OwnReclaimPolicy() != types.ReclaimPolicyDelete {
+		return // the storage outlives the volume anyway
+	}
+	if stored.Kept == nil {
+		stored.Keep(time.Now().UTC())
+		stored.Kept.Leftover, stored.Kept.Found = true, true
+	}
+	if stored.OwnerService != "" && stored.OwnedBy == nil {
+		stored.Kept.ReclaimPolicy = types.ReclaimPolicyRetain
+	}
+}
+
 // updateStatus writes the controller's status onto the volume as stored now,
 // not onto vol: vol was read before a Provision that can take minutes, and
 // writing it whole would undo whatever was written meanwhile, such as a
 // release adopting the volume or a cast resizing it. Only the lifecycle
 // fields, a defaulted StorageClassName and the fields named in also come from
-// vol. On success vol is refreshed to what was stored.
+// vol. On success vol is refreshed to what was stored. If vol was deleted, it
+// fails as not found, also if there is a new volume with that name.
 func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, status types.VolumeStatus, reason, message string, also ...provisioned) error {
 	prev := vol.Status
 	var stored types.Volume
 	err := c.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
+		if !stored.CreatedAt.Equal(vol.CreatedAt) {
+			return fmt.Errorf("%w: it was deleted, and there is a new one with that name", store.ErrNotFound)
+		}
 		status, reason, message := status, reason, message
 		switch {
 		case stored.StorageClassName == "":
@@ -1153,13 +1274,6 @@ func (c *volumeController) updateStatus(ctx context.Context, vol *types.Volume, 
 		return nil
 	}, store.WithSource(store.EventSourceVolumeController))
 	if err != nil {
-		if store.IsNotFoundError(err) && vol.Handle != "" {
-			// Deleted while provisioning: the row stays gone, but the driver
-			// already made storage that nothing now tracks.
-			c.logger.Warn("Volume deleted during provisioning; its storage is left behind",
-				log.Str("namespace", vol.Namespace), log.Str("name", vol.Name),
-				log.Str("handle", vol.Handle))
-		}
 		return fmt.Errorf("update volume %s/%s: %w", vol.Namespace, vol.Name, err)
 	}
 	*vol = stored
@@ -1267,11 +1381,15 @@ func (c *volumeController) restoreFromSnapshot(
 		Volume:       target,
 		Parameters:   resolved,
 	}
-	return d.RestoreFromSnapshot(ctx, opctx, driver.RestoreRequest{
+	handle, err := d.RestoreFromSnapshot(ctx, opctx, driver.RestoreRequest{
 		Source:       &snap,
 		SourceHandle: driver.SnapshotHandle(snap.Handle),
 		SizeBytes:    sizeBytes,
 	})
+	if err == nil && snap.Message != "" {
+		c.emit(types.EventLevelWarn, target, snap.Reason, snap.Message)
+	}
+	return handle, err
 }
 
 // volumeSizeBytes parses Volume.Size into an int64 byte count for the

@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,6 +71,30 @@ func (t *ResourceTable) SetStripAnsiFunc(fn func(string) string) {
 	t.stripAnsiFunc = fn
 }
 
+// externalURL is the address that the ingress serves the service at, or "" if it
+// isn't exposed. It is https if TLS is configured.
+func externalURL(service *types.Service) string {
+	if service == nil || service.Expose == nil || service.Expose.Host == "" {
+		return ""
+	}
+	scheme := "http"
+	if service.Expose.TLS != nil {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s%s", scheme, service.Expose.Host, service.Expose.Path)
+}
+
+func externalColumn(service *types.Service) string {
+	url := externalURL(service)
+	switch {
+	case url == "":
+		return "-"
+	case service.ExposeUnserved:
+		return "not served"
+	}
+	return url
+}
+
 // RenderServices renders a table of services
 func (t *ResourceTable) RenderServices(services []*types.Service) error {
 	if len(services) == 0 {
@@ -120,19 +145,7 @@ func (t *ResourceTable) RenderServices(services []*types.Service) error {
 			reason = "-"
 		}
 
-		// External endpoint (best-effort).
-		// With the ingress controller, the canonical external URL is
-		// https://{Expose.Host}{Expose.Path}. We don't know the scheme
-		// for sure (could be http if no TLS), so default to https when
-		// TLS is configured and http otherwise.
-		external := "-"
-		if service.Expose != nil && service.Expose.Host != "" {
-			scheme := "http"
-			if service.Expose.TLS != nil {
-				scheme = "https"
-			}
-			external = fmt.Sprintf("%s://%s%s", scheme, service.Expose.Host, service.Expose.Path)
-		}
+		external := externalColumn(service)
 
 		// Calculate age
 		var age, generation string
@@ -443,12 +456,17 @@ func (t *ResourceTable) RenderVolumes(volumes []*types.Volume) error {
 		return nil
 	}
 
+	anyKept := slices.ContainsFunc(volumes, func(v *types.Volume) bool { return v.Kept != nil })
+
 	// Set default headers if not provided
 	if len(t.Headers) == 0 {
 		if t.AllNamespaces {
 			t.Headers = []string{"NAMESPACE", "NAME", "STATUS", "CLASS", "SIZE", "ACCESS", "BOUND", "AGE"}
 		} else {
 			t.Headers = []string{"NAME", "STATUS", "CLASS", "SIZE", "ACCESS", "BOUND", "AGE"}
+		}
+		if anyKept {
+			t.Headers = append(t.Headers, "KEPT SINCE")
 		}
 	}
 
@@ -494,6 +512,13 @@ func (t *ResourceTable) RenderVolumes(volumes []*types.Volume) error {
 				bound,
 				age,
 			}
+		}
+		if anyKept {
+			kept := "-"
+			if volume.Kept != nil {
+				kept = volume.Kept.SinceText()
+			}
+			row = append(row, kept)
 		}
 		rows = append(rows, row)
 	}

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -74,6 +75,12 @@ type UpstreamResolver interface {
 	Resolve(namespace, service string, port int) (target string, ok bool)
 }
 
+// UpstreamDialer is implemented by an UpstreamResolver whose targets need its
+// own dial.
+type UpstreamDialer interface {
+	DialUpstream(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
 // FuncResolver lets callers pass a closure where an UpstreamResolver
 // is required.
 type FuncResolver func(namespace, service string, port int) (string, bool)
@@ -98,8 +105,8 @@ func (c *Config) defaults() {
 //
 //   - Start binds both listeners and reports ready once both bind
 //     successfully (or, if HTTPSAddr is empty, only HTTP).
-//   - Stop closes the listeners and waits for in-flight handlers
-//     to drain (capped at 30s).
+//   - Stop closes the listeners and lets requests finish for half of
+//     the time it is given.
 type Subsystem struct {
 	cfg Config
 
@@ -114,7 +121,11 @@ type Subsystem struct {
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 
+	running  atomic.Int64 // requests being served, other than upgrades
+	stopping atomic.Bool
+
 	upstreams *http.Transport
+	endDials  context.CancelFunc // cancels dials to instances, and refuses new ones
 }
 
 // Name returns the subsystem identifier used in logs and metrics.
@@ -142,10 +153,31 @@ func New(cfg Config) (*Subsystem, error) {
 		return nil, errors.New("ingress: TakeConn is required")
 	}
 	cfg.defaults()
+	upstreams := http.DefaultTransport.(*http.Transport).Clone()
+	upstreams.Proxy = nil // services are reached directly, whatever HTTP_PROXY says
+	dials, endDials := context.WithCancel(context.Background())
+	if d, ok := cfg.UpstreamResolver.(UpstreamDialer); ok {
+		upstreams.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if err := dials.Err(); err != nil {
+				return nil, err
+			}
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(dials, cancel)()
+			// A dial is worth finishing only while its client waits.
+			if scope, ok := ctx.Value(dialScopeKey{}).(dialScope); ok {
+				ctx, cancel = context.WithDeadline(ctx, scope.by)
+				defer cancel()
+				defer context.AfterFunc(scope.req, cancel)()
+			}
+			return d.DialUpstream(ctx, network, addr)
+		}
+	}
 	return &Subsystem{
 		cfg:       cfg,
 		readyCh:   make(chan struct{}),
-		upstreams: http.DefaultTransport.(*http.Transport).Clone(),
+		upstreams: upstreams,
+		endDials:  endDials,
 	}, nil
 }
 
@@ -264,9 +296,21 @@ func (l *untakenListener) Accept() (net.Conn, error) {
 	}
 }
 
-// Stop closes the listeners and waits for handlers to drain. Always
-// honors a 30s drain cap regardless of the supplied ctx so a
-// panicked handler does not wedge runed shutdown forever.
+// maxDrain bounds how long Stop lets requests finish.
+const maxDrain = 30 * time.Second
+
+// drainPoll is how often Stop looks whether any request is still running.
+const drainPoll = 50 * time.Millisecond
+
+// Stop closes the listeners and lets requests finish for half of what is left
+// of ctx, at most maxDrain. The dataplane stops next and carries these
+// requests' connections to their instances, so it keeps the other half, or
+// all that is left once no request is running. Requests still running at the
+// limit are left running, and the dataplane's stop rules apply to those whose
+// connections it carries: one whose answer began and then paused is cut as
+// soon as the dataplane stops, the rest when its time is up. The others end
+// with runed. Connections without a request, and upgraded ones, aren't waited
+// for.
 func (s *Subsystem) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started || s.stopped {
@@ -277,16 +321,50 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	cancel := s.cancel
 	s.mu.Unlock()
 
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	limit := maxDrain
+	if d, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(d)/2)
+	}
+	start := time.Now()
+	drainCtx, drainCancel := context.WithTimeout(ctx, limit)
 	defer drainCancel()
-	if s.httpSrv != nil {
-		_ = s.httpSrv.Shutdown(drainCtx)
+	// Shutdown also waits for connections that carry no request: a new one
+	// for its first seconds, an HTTP/2 one until it closes. Those would only
+	// take time from the dataplane.
+	go func() {
+		tick := time.NewTicker(drainPoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-drainCtx.Done():
+				return
+			case <-tick.C:
+				if s.running.Load() == 0 {
+					drainCancel()
+					return
+				}
+			}
+		}
+	}()
+	// Both at once, so that neither keeps accepting while the other drains.
+	var drained sync.WaitGroup
+	for _, srv := range []*http.Server{s.httpSrv, s.httpsSrv} {
+		if srv != nil {
+			drained.Go(func() { _ = srv.Shutdown(drainCtx) })
+		}
 	}
-	if s.httpsSrv != nil {
-		_ = s.httpsSrv.Shutdown(drainCtx)
+	drained.Wait()
+	// Past its share of the stop the ingress connects to no instance, not even
+	// for a request's second try, so that nothing it starts outlasts it.
+	// Requests already connected are left running.
+	s.endDials()
+	s.stopping.Store(true)
+	if n := s.running.Load(); n > 0 {
+		s.cfg.Logger.Warn("ingress stopped with requests still running",
+			log.Int("requests", int(n)), log.Duration("waited", time.Since(start)))
 	}
-	// Connections kept for reuse go through service VIPs, and the dataplane
-	// would wait for them when it stops.
+	// The dataplane counts connections kept for reuse as open, and would wait
+	// for them when it stops.
 	s.upstreams.CloseIdleConnections()
 	if cancel != nil {
 		cancel()
@@ -295,10 +373,8 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	go func() { s.wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(30 * time.Second):
-		s.cfg.Logger.Warn("ingress shutdown drain timeout")
+	case <-ctx.Done():
 	}
-	_ = ctx
 	return nil
 }
 
@@ -306,6 +382,8 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 //   - /.well-known/acme-challenge/<token> — serve from challenge store.
 //   - everything else — proxy to the upstream resolved from Host.
 func (s *Subsystem) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	r, done := s.track(r)
+	defer done()
 	if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
 		token := strings.TrimPrefix(r.URL.Path, "/.well-known/acme-challenge/")
 		if v, ok := s.cfg.Challenges.Get(token); ok {
@@ -321,7 +399,28 @@ func (s *Subsystem) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 // serveHTTPS handles port-443 requests. Always proxy.
 func (s *Subsystem) serveHTTPS(w http.ResponseWriter, r *http.Request) {
+	r, done := s.track(r)
+	defer done()
 	s.proxy(w, r, "https")
+}
+
+// track counts a request while it is served, and gives the request a way to
+// stop being counted: an upgrade calls it once switched, since the server no
+// longer waits for it.
+func (s *Subsystem) track(r *http.Request) (*http.Request, func()) {
+	s.running.Add(1)
+	var once sync.Once
+	done := func() { once.Do(func() { s.running.Add(-1) }) }
+	return r.WithContext(context.WithValue(r.Context(), trackedKey{}, done)), done
+}
+
+type trackedKey struct{}
+
+// untrack stops counting the request ctx belongs to.
+func untrack(ctx context.Context) {
+	if done, ok := ctx.Value(trackedKey{}).(func()); ok {
+		done()
+	}
 }
 
 // peerIP extracts the IP from an http.Request.RemoteAddr ("ip:port", set
@@ -499,10 +598,28 @@ func (s *Subsystem) proxy(w http.ResponseWriter, r *http.Request, scheme string)
 		Host:   upstreamTarget,
 	}
 	rp := httputil.NewSingleHostReverseProxy(upstream)
-	rp.Transport = s.upstreams
+	retry := retryOnce{next: s.upstreams}
+	if o, ok := s.cfg.UpstreamResolver.(UpstreamRetrier); ok {
+		retry.other = o.ResolveOther
+		retry.rescued = func(failed, other string) {
+			s.cfg.Logger.Debug("instance unreachable, request sent to another",
+				log.Str("host", r.Host), log.Str("failed", failed), log.Str("other", other))
+		}
+	}
+	rp.Transport = retry
 	rp.ErrorLog = nil
+	rp.ModifyResponse = func(resp *http.Response) error {
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			untrack(resp.Request.Context())
+		}
+		return nil
+	}
 	rp.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
-		s.cfg.Logger.Warn("ingress proxy error",
+		logf := s.cfg.Logger.Warn
+		if s.stopping.Load() {
+			logf = s.cfg.Logger.Debug // Stop logs those it left running, once
+		}
+		logf("ingress proxy error",
 			log.Str("host", req.Host),
 			log.Str("path", req.URL.Path),
 			log.Err(err))

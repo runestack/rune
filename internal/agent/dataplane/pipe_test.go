@@ -137,7 +137,10 @@ func TestPipe_DeliversWhileItsServiceChanges(t *testing.T) {
 			dp.syncPolicy(&stricter)
 		}, false},
 		{"it is deleted", 10 * time.Second, func(dp *Subsystem, _ *types.Service) { go dp.UnregisterService("id-a") }, false},
-		{"it is deleted and the drain runs out", 200 * time.Millisecond, func(dp *Subsystem, _ *types.Service) { dp.UnregisterService("id-a") }, true},
+		{"it is deleted and the drain runs out", 200 * time.Millisecond, func(dp *Subsystem, _ *types.Service) {
+			dp.UnregisterService("id-a")
+			dp.proxy.draining.Wait() // the drain runs in the background
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target, upstreams := startUpstream(t)

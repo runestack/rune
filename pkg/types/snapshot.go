@@ -26,6 +26,10 @@ const (
 	SnapshotPhaseFailed   SnapshotPhase = "Failed"
 )
 
+// SnapshotReasonOwnersNotKept is on a Ready snapshot with files that didn't
+// belong to runed's user, and do after a restore.
+const SnapshotReasonOwnersNotKept = "OwnersNotKept"
+
 // Snapshot is a namespace-scoped point-in-time copy of a Volume. Stored
 // under snapshots/<ns>/<name> in the local store.
 type Snapshot struct {

@@ -43,6 +43,7 @@ type InstanceOps interface {
 	RepublishService(ctx context.Context, service *types.Service)
 	ClassifyInstance(ctx context.Context, instance *types.Instance, service *types.Service) instancectl.CompatVerdict
 	CollectRunningInstances(ctx context.Context) (map[string]*instancectl.RunningInstance, []types.RunnerType, error)
+	MarkStoppedWhileDown(ctx context.Context, since time.Time) ([]*types.Service, bool, error)
 }
 
 // Reconciler ensures the actual state of instances matches the desired state
@@ -118,6 +119,12 @@ func (r *Reconciler) enqueueAllServices(ctx context.Context) error {
 // A nil return means the key is settled (including "service deleted"); an
 // error requeues the key with backoff.
 func (r *Reconciler) syncService(ctx context.Context, key string) error {
+	if store.DiskGuardOf(r.store).CheckWrite() != nil {
+		// Nothing decided here could be recorded, and acting without a record
+		// starts containers again and again. The periodic resync brings the
+		// key back, so a full disk needs no retry of its own.
+		return nil
+	}
 	namespace, name, ok := strings.Cut(key, "/")
 	if !ok {
 		r.logger.Error("Dropping malformed reconcile key", log.Str("key", key))
@@ -150,7 +157,8 @@ func (r *Reconciler) Start(ctx context.Context) error {
 
 	r.logger.Info("Starting reconciler")
 
-	r.ctx, r.cancel = context.WithCancel(ctx)
+	r.ctx, r.cancel = store.WithCancelWaitingForDisk(ctx)
+	r.checkStoppedWhileDown(r.ctx, time.Now())
 
 	// Start the reconcile workers. queue.Work blocks until the context is
 	// cancelled (which shuts the queue down), so it runs under the WaitGroup

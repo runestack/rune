@@ -39,7 +39,7 @@ func (s *VolumeService) usageDriver(name string) (driver.Driver, error) {
 
 // enrichVolumesUsage attaches live usage (UsedBytes/CapacityBytes) to every
 // provisioned volume whose driver implements the UsageReporter capability.
-// Best-effort: failures leave the fields at 0 ("unknown"). Capacity falls
+// Best-effort: failures leave the usage at 0 ("unknown"). Capacity falls
 // back to the parsed spec size when the driver can't report a real device
 // capacity (directory-backed local volumes).
 func (s *VolumeService) enrichVolumesUsage(ctx context.Context, vols []*types.Volume) {
@@ -93,9 +93,9 @@ func (s *VolumeService) enrichVolumesUsage(ctx context.Context, vols []*types.Vo
 			if err != nil {
 				s.logger.Debug("volume usage unavailable",
 					log.Str("volume", v.Name), log.Err(err))
-				return
+			} else {
+				v.UsedBytes = used
 			}
-			v.UsedBytes = used
 			if capacity == 0 {
 				if n, perr := types.ParseMemory(v.Size); perr == nil && n > 0 {
 					capacity = uint64(n)

@@ -1292,3 +1292,33 @@ func TestGetServiceStatus_LiveInstances(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, status.LiveInstances)
 }
+
+// Restarting a service gives an instance that never got a container a fresh
+// retry budget on the same record, so that its ID stays valid.
+func TestRestartService_RearmsAnInstanceWithoutAContainer(t *testing.T) {
+	ctx, testStore, _, _, controller := setupTestServiceController(t)
+	service := createTestService(ctx, t, testStore, "test-service")
+	next := time.Now().Add(time.Hour)
+	stalled := &types.Instance{ID: "stalled-id", Name: "stalled-0", Namespace: service.Namespace,
+		ServiceID: service.ID, ServiceName: service.Name, Status: types.InstanceStatusStalled,
+		FailureReason: "VolumeNotReady", CreateAttempts: 5, NextCreateAttemptAt: &next, ContainerID: "left-behind"}
+	started := time.Now()
+	running := &types.Instance{ID: "running-id", Name: "running-0", Namespace: service.Namespace,
+		ServiceID: service.ID, ServiceName: service.Name, Status: types.InstanceStatusRunning,
+		ContainerEverCreatedAt: &started}
+	for _, inst := range []*types.Instance{stalled, running} {
+		require.NoError(t, testStore.Create(ctx, types.ResourceTypeInstance, service.Namespace, inst.ID, inst))
+	}
+
+	_, _, err := controller.RestartService(ctx, service.Namespace, service.Name)
+	require.NoError(t, err)
+
+	var got types.Instance
+	require.NoError(t, testStore.Get(ctx, types.ResourceTypeInstance, service.Namespace, "stalled-id", &got))
+	assert.Equal(t, types.InstanceStatusFailed, got.Status, "the reconciler retries it")
+	assert.Zero(t, got.CreateAttempts)
+	assert.Nil(t, got.NextCreateAttemptAt, "due now")
+	assert.Equal(t, "left-behind", got.ContainerID, "the retry has to remove it")
+	require.NoError(t, testStore.Get(ctx, types.ResourceTypeInstance, service.Namespace, "running-id", &got))
+	assert.Equal(t, types.InstanceStatusRunning, got.Status, "one with a container is replaced as usual")
+}
