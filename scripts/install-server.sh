@@ -22,7 +22,7 @@ ACME_EMAIL=""
 CLUSTER_CIDR="10.96.0.0/16"
 RUNEFILE=""
 RUNEFILE_FLAGS=""
-NEW_RUNEFILE=false # this run wrote the runefile: a first install
+NEW_CLUSTER=false # runed had no store before this run, so nobody can log in yet
 
 log() { echo "[install-server] $*"; }
 die() { echo "[install-server] ERROR: $*" >&2; exit 1; }
@@ -537,7 +537,6 @@ write_runefile() {
   [ "$EDGE" = true ] && role="edge"
 
   RUNEFILE=/etc/rune/runefile.toml
-  NEW_RUNEFILE=true
   install -d -m 0755 /etc/rune # runed reads it as the rune user
   cat > "$RUNEFILE" <<EOF
 data_dir = "$DATA_DIR"
@@ -696,6 +695,7 @@ main() {
 
   log "Starting Rune Complete Server Installation..."
   ensure_root
+  [ -e "$DATA_DIR/store" ] || NEW_CLUSTER=true
   # First: these two can refuse, and must leave the host alone.
   find_runefile
   require_free_ports
@@ -720,13 +720,23 @@ main() {
   log "Check service status with: systemctl status runed --no-pager"
   log "View logs with: journalctl -u runed -f"
   log "Configure it in: $RUNEFILE"
-  if [ "$NEW_RUNEFILE" = true ]; then
-    # Commands only: the token goes into a file that only its user can read.
-    log "To log in, run this as the user who will use rune:"
-    echo "  mkdir -p -m 700 ~/.rune"
-    echo "  rune admin bootstrap --out-file ~/.rune/token"
-    echo "  rune login local --server localhost:$GRPC_PORT --token-file ~/.rune/token"
+  if [ "$NEW_CLUSTER" = true ]; then
+    print_login
   fi
+}
+
+# print_login prints how to log in. Commands only: the token goes into a file
+# that only its user can read.
+print_login() {
+  local port server=""
+  port=$(grpc_port "$(systemctl show -p MainPID --value runed)")
+  port=${port:-$GRPC_PORT}
+  # A release's CLI from before bootstrap took --api-server reaches 7863 anyway.
+  [ "$port" = 7863 ] || server=" --api-server localhost:$port"
+  log "To log in, run this as the user who will use rune:"
+  echo "  mkdir -p -m 700 ~/.rune"
+  echo "  rune admin bootstrap$server --out-file ~/.rune/token"
+  echo "  rune login local --server localhost:$port --token-file ~/.rune/token"
 }
 
 main "$@"

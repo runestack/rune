@@ -147,10 +147,10 @@ check "root owns the binaries" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 check "runed can create service VIPs" has_net_admin
 check "says how to log in" grep -qF "rune admin bootstrap --out-file ~/.rune/token" "$work/first-install.out"
-check "doesn't warn about the CLI config" not grep -qF "CLI config not found" "$work/first-install.out"
+check "doesn't warn about the CLI config" not grep -qE "CLI config not found|No primary user" "$work/first-install.out"
 # The lines as printed, run by a user who isn't root, then a call that needs the token.
 id -u op >/dev/null 2>&1 || useradd -m op
-grep '^  [mr]' "$work/first-install.out" | sed 's/^  //' > ~op/login.sh; chown op ~op/login.sh
+sed -n '/To log in, run this/{n;p;n;p;n;p;}' "$work/first-install.out" | sed 's/^  //' > ~op/login.sh; chown op ~op/login.sh
 check "prints three login lines" test "$(wc -l < ~op/login.sh)" -eq 3
 check "its login lines work" "${ns[@]}" su - op -c "sh -e login.sh && rune admin token list" > /dev/null
 check "the token is the user's alone" test "$(stat -c '%U %a' ~op/.rune/token)" = "op 600"
@@ -184,6 +184,21 @@ check "runefile untouched" grep -q '^# operator edit' "$runefile"
 check "runed restarted" test "$(pid)" != "$before"
 run install-server.sh --edge
 check "says which flags it ignored" said "only shape a new runefile: --edge."
+
+echo "--- install-server.sh says how to log in after a first try that failed"
+wipe; use=$silent run install-server.sh
+check "the first try fails" test "$rc" -ne 0
+run install-server.sh
+check "the retry exits zero" test "$rc" -eq 0
+check "the retry says how to log in" said "rune admin bootstrap --out-file ~/.rune/token"
+
+echo "--- install-server.sh names another gRPC port in the login lines"
+wipe; run install-server.sh --grpc-port 7870
+check "exits zero" test "$rc" -eq 0
+check "bootstrap goes to that port" said "rune admin bootstrap --api-server localhost:7870 --out-file ~/.rune/token"
+check "and the login" said "rune login local --server localhost:7870 --token-file ~/.rune/token"
+rm -rf ~op/.rune; sed -n '/To log in, run this/{n;p;n;p;n;p;}' "$out" | sed 's/^  //' > ~op/login.sh
+check "its login lines work" "${ns[@]}" su - op -c "sh -e login.sh && rune admin token list" > /dev/null
 
 echo "--- install-server.sh fails when runed cannot start"
 wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install-server.sh
