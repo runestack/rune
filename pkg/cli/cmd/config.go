@@ -343,6 +343,9 @@ func loadContextConfig() (*ContextConfig, error) {
 	if err := yaml.Unmarshal(data, &config); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
+	if config.Contexts == nil { // an empty file, or "contexts:" without a value
+		config.Contexts = make(map[string]Context)
+	}
 
 	return &config, nil
 }
