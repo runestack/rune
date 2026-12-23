@@ -352,8 +352,10 @@ func (c *scalingController) undoSteps(ctx context.Context, op *types.ScalingOper
 		if checkService(op, &service) != nil || service.Metadata == nil {
 			return store.ErrSkipUpdate
 		}
-		// Not stepped yet: the stored scale is still where the stop began.
-		if service.Scale >= op.CurrentScale || service.Metadata.LastNonZeroScale <= service.Scale {
+		// Only a scale the stop's own last step left: not one it has yet to
+		// step from, nor one a cast set since.
+		if service.Scale >= op.CurrentScale || !leftBy(op, service.Scale) ||
+			service.Metadata.LastNonZeroScale <= service.Scale {
 			return store.ErrSkipUpdate
 		}
 		service.Scale = service.Metadata.LastNonZeroScale
@@ -650,12 +652,18 @@ func (c *scalingController) completeOperation(ctx context.Context, op *types.Sca
 	return c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
 }
 
-// failOperation marks a scaling operation as failed
+// failOperation marks a scaling operation as failed, unless it has ended
+// already: one a later request cancelled stays cancelled.
 func (c *scalingController) failOperation(ctx context.Context, op *types.ScalingOperation, reason string) error {
-	op.Status = types.ScalingOperationStatusFailed
-	op.EndTime = time.Now()
-	op.FailureReason = reason
-	return c.store.Update(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op)
+	return c.store.UpdateFunc(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, op, func() error {
+		if op.Status != types.ScalingOperationStatusInProgress {
+			return store.ErrSkipUpdate
+		}
+		op.Status = types.ScalingOperationStatusFailed
+		op.EndTime = time.Now()
+		op.FailureReason = reason
+		return nil
+	})
 }
 
 // abandonOperation records that an operation stopped early, since
