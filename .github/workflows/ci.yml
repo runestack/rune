@@ -78,7 +78,7 @@ jobs:
       # runner, not in a container: pulling a Go image is rate-limited too.
       - name: Volume teardown tests (root)
         run: |
-          command -v mkfs.ext4 sfdisk > /dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs fdisk > /dev/null; }
+          command -v mkfs.ext4 sfdisk mkfs.btrfs > /dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs fdisk btrfs-progs > /dev/null; }
           sudo -E env "PATH=$PATH" GOCACHE=/tmp/gocache-root GOMODCACHE=/tmp/gomod-root \
             RUNE_REQUIRE_PRIVILEGED_MOUNT=1 \
             go test ./pkg/storage/... ./internal/agent/volumes/... -count=1 -v

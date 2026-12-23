@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -30,14 +31,31 @@ type Dev struct {
 func (d Dev) String() string { return fmt.Sprintf("%d:%d", d.Major, d.Minor) }
 
 type entry struct {
-	id, parent int
-	dev        Dev
-	mountPoint string
+	id, parent     int
+	dev            Dev
+	mountPoint     string
+	fsType, source string
+	members        []Dev // of a btrfs file system; dev is then the one it was mounted from
+}
+
+// btrfsDevs returns the device a btrfs file system was mounted from and all of
+// its devices, or nothing when source isn't a device.
+type btrfsDevs func(source string) (Dev, []Dev)
+
+// resolve gives a btrfs mount, which shows an anonymous device number, the
+// device it was mounted from, so that every lookup here sees the same disk.
+func (e *entry) resolve(btrfs btrfsDevs) {
+	if e.fsType != "btrfs" {
+		return
+	}
+	if src, members := btrfs(e.source); len(members) > 0 {
+		e.dev, e.members = src, members
+	}
 }
 
 // parseStack reads mountinfo-format text and returns the devices mounted
 // exactly at path, bottom of the stack first.
-func parseStack(r io.Reader, path string) ([]Dev, error) {
+func parseStack(r io.Reader, path string, btrfs btrfsDevs) ([]Dev, error) {
 	// mountinfo records resolved paths.
 	if p, err := filepath.EvalSymlinks(path); err == nil {
 		path = p
@@ -52,6 +70,7 @@ func parseStack(r io.Reader, path string) ([]Dev, error) {
 			return nil, err
 		}
 		if e.mountPoint == path {
+			e.resolve(btrfs)
 			at = append(at, e)
 		}
 	}
@@ -62,8 +81,8 @@ func parseStack(r io.Reader, path string) ([]Dev, error) {
 }
 
 // parseMountPoints reads mountinfo-format text and returns every path
-// dev is mounted at.
-func parseMountPoints(r io.Reader, dev Dev) ([]string, error) {
+// dev is mounted at, any device of a btrfs file system counting.
+func parseMountPoints(r io.Reader, dev Dev, btrfs btrfsDevs) ([]string, error) {
 	var out []string
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -72,7 +91,8 @@ func parseMountPoints(r io.Reader, dev Dev) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e.dev == dev {
+		e.resolve(btrfs)
+		if e.dev == dev || slices.Contains(e.members, dev) {
 			out = append(out, e.mountPoint)
 		}
 	}
@@ -163,12 +183,20 @@ func parseLine(line string) (entry, error) {
 	if err != nil {
 		return entry{}, fmt.Errorf("mountinfo: minor in %q: %w", line, err)
 	}
-	return entry{
+	e := entry{
 		id:         id,
 		parent:     parent,
 		dev:        Dev{Major: uint32(major), Minor: uint32(minor)},
 		mountPoint: unescape(f[4]),
-	}, nil
+	}
+	// Optional fields end at "-", followed by the type and the source.
+	for i := 6; i+2 < len(f); i++ {
+		if f[i] == "-" {
+			e.fsType, e.source = f[i+1], unescape(f[i+2])
+			break
+		}
+	}
+	return e, nil
 }
 
 // unescape undoes the kernel's octal escaping of space, tab, newline and

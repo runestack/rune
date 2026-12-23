@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,24 +51,53 @@ func openDevice(path string) (*device, error) {
 	return d, nil
 }
 
-// take lets runed open the device for reading and writing. A cloud disk's node
-// is root:disk 0660, and runed, which isn't in that group, takes it over with
-// the CAP_CHOWN it has, keeping the group. Nothing is done when runed can open
-// it already: as root, or in the disk group.
-func (d *device) take() error {
-	if unix.Access(d.path, unix.R_OK|unix.W_OK) == nil {
-		return nil
-	}
+// take lets runed open the device for reading and writing, and reports
+// whether it changed the owner to do so. A cloud disk's node is root:disk
+// 0660, and runed, which isn't in that group, takes it over with the
+// CAP_CHOWN it has, keeping the group. Nothing is done when runed can open it
+// already: as root, or in the disk group.
+func (d *device) take() (bool, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(d.fd, &st); err != nil {
-		return err
+		return false, err
+	}
+	if d.canOpen(&st) {
+		return false, nil
 	}
 	if err := unix.Fchownat(d.fd, "", os.Geteuid(), int(st.Gid), unix.AT_EMPTY_PATH); err != nil {
-		return fmt.Errorf("%s belongs to %d:%d, mode %o, and runed can't take it over: %w; runed needs CAP_CHOWN, or to be in the device's group",
+		return false, fmt.Errorf("%s belongs to %d:%d, mode %o, and runed can't take it over: %w; runed needs CAP_CHOWN, or to be in the device's group",
 			d.path, st.Uid, st.Gid, st.Mode&0o777, err)
 	}
 	d.taken = true
-	return nil
+	return true, nil
+}
+
+// canOpen reports whether runed may open the node it holds for reading and
+// writing. Kernels before 5.8 can't answer that for a descriptor, so there
+// the node's mode decides.
+func (d *device) canOpen(st *unix.Stat_t) bool {
+	err := unix.Faccessat(d.fd, "", unix.R_OK|unix.W_OK, unix.AT_EMPTY_PATH|unix.AT_EACCESS)
+	if err == nil || errors.Is(err, unix.EACCES) {
+		return err == nil
+	}
+	groups, _ := os.Getgroups()
+	return modeAllows(st.Mode, st.Uid, st.Gid, os.Geteuid(), append(groups, os.Getegid()))
+}
+
+// modeAllows reports whether a node's mode lets uid, in groups, read and
+// write it. As in the kernel, only the owner's bits count for the owner.
+func modeAllows(mode, owner, group uint32, uid int, groups []int) bool {
+	if uid == 0 {
+		return true
+	}
+	rw := uint32(0o6)
+	switch {
+	case int(owner) == uid:
+		rw <<= 6
+	case slices.Contains(groups, int(group)):
+		rw <<= 3
+	}
+	return mode&rw == rw
 }
 
 // release gives the device back to its owner, unless udev has done so already,
@@ -98,12 +128,13 @@ func withDevice(path string, op func() error) error {
 	}
 	defer d.release()
 	for try := 1; ; try++ {
-		if err := d.take(); err != nil {
+		took, err := d.take()
+		if err != nil {
 			return err
 		}
 		afterTake(path)
-		err := op()
-		if !denied(err) || !d.setBack() {
+		err = op()
+		if !took || !denied(err) || !d.setBack() {
 			return err
 		}
 		if try == takeTries {
@@ -159,10 +190,19 @@ func usage(d mountinfo.Dev) (mounts, partMounts, holders []string, err error) {
 }
 
 // mountedOrHeld reports whether the device at path is mounted anywhere, and
-// errs if something else holds it.
+// errs if something else holds it or it is a partition: drivers pass only
+// whole disks, so a partition is a wrong path, likely to the host's own disk.
 func mountedOrHeld(path string) (bool, error) {
 	mounts, err := checkHeld(path)
-	return len(mounts) > 0, err
+	if err != nil {
+		return false, err
+	}
+	if dev, err := mountinfo.DeviceOf(path); err == nil {
+		if _, err := os.Stat(fmt.Sprintf("/sys/dev/block/%s/partition", dev)); err == nil {
+			return false, fmt.Errorf("%s is a partition, not a whole disk", path)
+		}
+	}
+	return len(mounts) > 0, nil
 }
 
 // checkHeld errs if something holds the device or a partition of it is
