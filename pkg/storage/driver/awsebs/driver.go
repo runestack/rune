@@ -88,6 +88,7 @@ func (d *ebsDriver) Provision(ctx context.Context, opctx driver.OpContext, req d
 	// id tag, reuse it (and its data) rather than creating a duplicate —
 	// the same recovery path do-volume gets via DO's name-uniqueness 409.
 	if existing, err := d.client.volumeByTag(ctx, tagRuneVolumeID, opctx.Volume.ID); err == nil {
+		req.Found()
 		return driver.VolumeHandle(existing.ID), nil
 	} else if !errors.Is(err, errNotFound) {
 		return "", fmt.Errorf("awsebs: lookup existing volume by tag: %w", err)

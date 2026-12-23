@@ -41,51 +41,41 @@ func TestVolumeRepo_Keep(t *testing.T) {
 	require.NotNil(t, get().Kept)
 	require.Equal(t, types.ReclaimPolicyRetain, get().ReclaimPolicy)
 
-	retain := types.ReclaimPolicyRetain
-	require.NoError(t, r.EndKeep(ctx, "default", "data", nil))
+	end := func(may func(*types.Volume) bool) *types.VolumeKept {
+		t.Helper()
+		ended, err := r.EndKeep(ctx, "default", "data", may)
+		require.NoError(t, err)
+		return ended
+	}
+	yes := func(*types.Volume) bool { return true }
+	require.Nil(t, end(func(v *types.Volume) bool { return v.Kept == nil }))
+	require.NotNil(t, get().Kept)
+	require.True(t, end(yes).Since.Equal(first.Kept.Since))
 	require.Nil(t, get().Kept)
 	require.Equal(t, types.ReclaimPolicyDelete, get().ReclaimPolicy)
-	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
-	require.Equal(t, types.ReclaimPolicyDelete, get().ReclaimPolicy, "only a kept volume takes the policy")
+	require.Nil(t, end(func(*types.Volume) bool { t.Error("it has no mark"); return true }))
 	_, err = r.Keep(ctx, "default", "data", false)
 	require.NoError(t, err)
-	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
+	end(func(v *types.Volume) bool { v.TakeRetain(&types.VolumeClaimTemplate{}); return true })
 	require.Equal(t, types.ReclaimPolicyRetain, get().ReclaimPolicy)
-	_, err = r.Keep(ctx, "default", "data", false)
-	require.NoError(t, err)
-	require.NoError(t, r.EndKeep(ctx, "default", "data", new(types.ReclaimPolicy)))
-	require.Empty(t, get().ReclaimPolicy)
 
-	// What a cast only protected for its own sake stays as it was.
-	left, err := r.Keep(ctx, "default", "data", true)
-	require.NoError(t, err)
-	require.True(t, left.Kept.Leftover)
-	again, err = r.Keep(ctx, "default", "data", true)
-	require.NoError(t, err)
-	require.True(t, again.Kept.Leftover)
-	require.NoError(t, r.EndKeep(ctx, "default", "data", &retain))
-	require.Empty(t, get().ReclaimPolicy)
-
-	// Until someone keeps it on purpose, or a release declares it.
-	_, err = r.Keep(ctx, "default", "data", true)
-	require.NoError(t, err)
-	again, err = r.Keep(ctx, "default", "data", false)
-	require.NoError(t, err)
-	require.False(t, again.Kept.Leftover)
-	again, err = r.Keep(ctx, "default", "data", true)
-	require.NoError(t, err)
-	require.False(t, again.Kept.Leftover)
-	require.NoError(t, r.EndKeep(ctx, "default", "data", nil))
-	for _, owner := range []*types.OwnedBy{nil, {Release: "app", Namespace: "default"}} {
-		left, err = r.Keep(ctx, "default", "data", true)
+	// One that nobody asked for stays so until someone does, whoever declares it.
+	for _, leftover := range []bool{true, true} {
+		left, err := r.Keep(ctx, "default", "data", leftover)
 		require.NoError(t, err)
-		left.OwnedBy = owner
+		require.True(t, left.Kept.Leftover)
+		left.OwnedBy = &types.OwnedBy{Release: "app", Namespace: "default"}
 		require.NoError(t, r.UpdateIf(ctx, left, func(*types.Volume) error { return nil }))
-		require.Equal(t, owner == nil, get().Kept.Leftover)
+		require.True(t, get().Kept.Leftover)
 	}
-	require.NoError(t, r.EndKeep(ctx, "default", "data", nil))
+	for _, leftover := range []bool{false, true} {
+		kept, err = r.Keep(ctx, "default", "data", leftover)
+		require.NoError(t, err)
+		require.False(t, kept.Kept.Leftover)
+	}
 
 	_, err = r.Keep(ctx, "default", "none", false)
 	require.ErrorIs(t, err, store.ErrNotFound)
-	require.ErrorIs(t, r.EndKeep(ctx, "default", "none", nil), store.ErrNotFound)
+	_, err = r.EndKeep(ctx, "default", "none", yes)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }

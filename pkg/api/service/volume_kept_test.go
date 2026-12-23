@@ -171,12 +171,11 @@ func TestDeleteVolume_KeptAndInUse(t *testing.T) {
 func TestDeleteVolume_AbandonStorageOrNothing(t *testing.T) {
 	svc, rec := keptVolumeFixture(t, types.ReclaimPolicyDelete, true)
 	rec.before = func() {
-		require.NoError(t, svc.repo.EndKeep(context.Background(), "ns", "data", ptr(types.ReclaimPolicyDelete)))
+		_, err := svc.repo.EndKeep(context.Background(), "ns", "data", func(*types.Volume) bool { return true })
+		require.NoError(t, err)
 	}
 	_, err := svc.DeleteVolume(context.Background(), &generated.DeleteVolumeRequest{Name: "data", Namespace: "ns", Force: true, AbandonStorage: true})
 	require.Equal(t, codes.Aborted, status.Code(err))
 	_, ok := storedDeleteFixture(t, svc)
 	require.True(t, ok)
 }
-
-func ptr[T any](v T) *T { return &v }

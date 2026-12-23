@@ -108,7 +108,10 @@ message ReleaseSpec {
 
 message ServiceMounts {
   OwnerRef service = 1;
+  // Those it claims by name.
   repeated OwnerRef volumes = 2;
+  // Those that its replicas have from a claimTemplate.
+  repeated OwnerRef made = 3;
 }
 
 // Action mirrors release.Action — the reconcile verb for a single resource.
@@ -131,6 +134,9 @@ message PlannedChange {
   // instances only pick up when they are next replaced.
   repeated string notes = 4;
   string owner = 5; // the release an adopted resource belongs to now, if any
+  // Volumes that someone chose to keep, and that this change takes into use. Once
+  // the cast is deployed, their reclaim policy applies, so clients ask first.
+  repeated OwnerRef ends_keep = 6;
 }
 
 // Plan is the full set of changes a cast revision would make, in apply order.
@@ -226,6 +232,7 @@ message KeptVolume {
   string namespace = 1;
   string name = 2;
   string since = 3;
+  string size = 4;
 }
 
 // RevealReleaseValuesRequest fetches the merged value set for one revision.

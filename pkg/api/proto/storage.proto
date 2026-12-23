@@ -133,12 +133,14 @@ message Volume {
   VolumeKept kept = 22;
 }
 
-// VolumeKept is the mark on a volume that is kept on purpose: until a cast that
+// VolumeKept is the mark on a volume that is kept: until a cast that
 // uses it is deployed, or someone deletes it by name.
 message VolumeKept {
   string since = 1;
   // The volume's own reclaim policy, which applies again without the mark.
   string reclaim_policy = 2;
+  // Nobody asked for it: the volume has data from before the cast that uses it.
+  bool leftover = 3;
 }
 
 message CreateVolumeRequest {

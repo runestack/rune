@@ -46,9 +46,9 @@ type ReleaseSpec struct {
 	// RollbackOf is the revision this cast restores, or 0.
 	RollbackOf int
 	Resources  []DesiredResource
-	// Mounts lists the volumes that each service mounts, by the service's key.
-	// Only planning needs it: a cast has the services themselves.
-	Mounts  map[string][]types.OwnerRef
+	// Mounts says which volumes each service mounts, by the service's key. Only
+	// planning needs it: a cast has the services themselves.
+	Mounts  map[string]Mounted
 	Options Options
 
 	// Expected is the plan the caller was shown, or nil. Prepare returns
@@ -68,12 +68,17 @@ type ReleaseSpec struct {
 	Atomic bool
 }
 
-// Mounts lists the volumes that each of services mounts, by the service's key.
-func Mounts(services map[string]*types.Service) map[string][]types.OwnerRef {
-	out := map[string][]types.OwnerRef{}
+// Mounted is the volumes that a service mounts: those it claims by name, and
+// those that its replicas have from a claimTemplate.
+type Mounted struct{ Claimed, Made []types.OwnerRef }
+
+// Mounts says which volumes each of services mounts, by the service's key.
+func Mounts(services map[string]*types.Service) map[string]Mounted {
+	out := map[string]Mounted{}
 	for key, svc := range services {
 		if svc != nil {
-			out[key] = svc.MountedVolumes()
+			claimed, made := svc.MountedVolumes()
+			out[key] = Mounted{Claimed: claimed, Made: made}
 		}
 	}
 	return out

@@ -56,6 +56,9 @@ type PlannedChange struct {
 	Conflict *Conflict
 	// Owner is the release an adopted resource belongs to now, if any.
 	Owner string
+	// EndsKeep lists volumes that someone chose to keep, and that this change
+	// takes into use: once the cast is deployed, their reclaim policy applies.
+	EndsKeep []types.OwnerRef
 	// Notes are human-readable caveats about the change, e.g. parts of a
 	// service update that running instances only pick up when replaced.
 	Notes []string
@@ -79,7 +82,7 @@ type Plan struct {
 func (p *Plan) Same(other *Plan) bool {
 	return p.Revision == other.Revision && p.CreatedAt.Unix() == other.CreatedAt.Unix() &&
 		slices.EqualFunc(p.Changes, other.Changes, func(a, b PlannedChange) bool {
-			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner
+			return a.Ref == b.Ref && a.Action == b.Action && a.Owner == b.Owner && slices.Equal(a.EndsKeep, b.EndsKeep)
 		})
 }
 

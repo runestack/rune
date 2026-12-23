@@ -141,7 +141,7 @@ func TestPrintKeptMounts(t *testing.T) {
 	})
 	require.Equal(t, 2, strings.Count(buf.String(), "\n"))
 	require.Contains(t, buf.String(), "b/shared")
-	require.Contains(t, buf.String(), "uses volume default/data-db-1, which stays kept on purpose (since 2026-01-02 03:04 UTC)")
+	require.Contains(t, buf.String(), "uses volume default/data-db-1, which stays as it is: kept on purpose since 2026-01-02 03:04 UTC")
 }
 
 // What was shown before asking isn't repeated after the apply.

@@ -91,6 +91,7 @@ func (d *pdDriver) Provision(ctx context.Context, opctx driver.OpContext, req dr
 	// existing disk and its data instead of failing on the name clash.
 	// Mirrors the adopt-on-conflict path in dovolume / aws-ebs.
 	if _, err := d.client.getDisk(ctx, project, zone, name); err == nil {
+		req.Found()
 		return driver.VolumeHandle(name), nil
 	} else if !errors.Is(err, errNotFound) {
 		return "", fmt.Errorf("gcepd: lookup existing disk %q: %w", name, err)

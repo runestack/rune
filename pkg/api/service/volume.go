@@ -200,7 +200,7 @@ func (s *VolumeService) UpdateVolume(ctx context.Context, req *generated.UpdateV
 var errDeleteRaced = errors.New("volume binding changed during delete")
 
 // setDeletePolicy gives v the reclaim policy that req asks for. It refuses a
-// volume that is kept on purpose, unless req confirms the delete or leaves the
+// volume that is kept, unless req confirms the delete or leaves the
 // storage.
 func setDeletePolicy(v *types.Volume, req *generated.DeleteVolumeRequest) error {
 	switch {
@@ -212,8 +212,8 @@ func setDeletePolicy(v *types.Volume, req *generated.DeleteVolumeRequest) error 
 			effect = "destroys its storage"
 		}
 		return status.Errorf(codes.FailedPrecondition,
-			"delete: volume %s is kept on purpose since %s, and deleting it %s. Use a rune CLI that asks for confirmation, or pass --yes to it",
-			v, v.Kept.SinceText(), effect)
+			"delete: volume %s is kept %s, and deleting it %s. Use a rune CLI that asks for confirmation, or pass --yes to it",
+			v, v.Kept.Why(), effect)
 	default:
 		v.EndKeep()
 	}
@@ -373,7 +373,7 @@ func volumeToProto(v *types.Volume) *generated.Volume {
 		CapacityBytes:    v.CapacityBytes,
 	}
 	if v.Kept != nil {
-		out.Kept = &generated.VolumeKept{Since: v.Kept.Since.Format(time.RFC3339), ReclaimPolicy: string(v.Kept.ReclaimPolicy)}
+		out.Kept = &generated.VolumeKept{Since: v.Kept.Since.Format(time.RFC3339), ReclaimPolicy: string(v.Kept.ReclaimPolicy), Leftover: v.Kept.Leftover}
 	}
 	if v.SnapshotSchedule != nil {
 		ret := v.SnapshotSchedule.Retention
@@ -413,7 +413,7 @@ func protoToVolume(p *generated.Volume) (*types.Volume, error) {
 		Message:          p.Message,
 	}
 	if p.Kept != nil {
-		v.Kept = &types.VolumeKept{ReclaimPolicy: types.ReclaimPolicy(p.Kept.ReclaimPolicy)}
+		v.Kept = &types.VolumeKept{ReclaimPolicy: types.ReclaimPolicy(p.Kept.ReclaimPolicy), Leftover: p.Kept.Leftover}
 	}
 	if p.SnapshotSchedule != nil {
 		v.SnapshotSchedule = &types.SnapshotSchedule{

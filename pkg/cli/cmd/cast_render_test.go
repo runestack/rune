@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -106,5 +107,5 @@ func TestToReleaseSpec_CarriesAdoptAndDetach(t *testing.T) {
 	require.True(t, spec.Detach)
 	require.Equal(t, "web", spec.Name)
 	shared := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "shared"}
-	require.Equal(t, []types.OwnerRef{shared}, spec.Mounts[spec.Resources[0].Ref.Key()])
+	require.Equal(t, release.Mounted{Claimed: []types.OwnerRef{shared}}, spec.Mounts[spec.Resources[0].Ref.Key()])
 }

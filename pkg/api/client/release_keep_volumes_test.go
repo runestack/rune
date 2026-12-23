@@ -95,14 +95,14 @@ func TestDeleteRelease_KeepVolumesRefusal(t *testing.T) {
 // release, and says which.
 func TestDeleteRelease_KeepVolumes(t *testing.T) {
 	svc := &keepVolumesSvc{canKeep: true, release: &generated.Release{Status: string(types.ReleaseStatusUninstalled)}}
-	svc.answer.KeptVolumes = []*generated.KeptVolume{{Namespace: "b", Name: "data-web-0", Since: "2026-01-02T03:04:05Z"}}
+	svc.answer.KeptVolumes = []*generated.KeptVolume{{Namespace: "b", Name: "data-web-0", Size: "10Gi", Since: "2026-01-02T03:04:05Z"}}
 	rc := &ReleaseClient{client: &Client{options: &ClientOptions{CallTimeout: time.Second}}, logger: log.NewTestLogger(), svc: svc}
 	kept, marked, err := rc.DeleteRelease("default", "app", true, false)
 	require.NoError(t, err)
 	require.True(t, marked)
 	require.Len(t, svc.deletes, 1)
 	require.True(t, svc.deletes[0].KeepVolumes)
-	require.Equal(t, []*types.Volume{{Namespace: "b", Name: "data-web-0", Kept: &types.VolumeKept{Since: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}}}, kept)
+	require.Equal(t, []*types.Volume{{Namespace: "b", Name: "data-web-0", Size: "10Gi", Kept: &types.VolumeKept{Since: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}}}, kept)
 }
 
 type volumeDeletes struct {
@@ -140,7 +140,7 @@ func TestDeleteVolume_AbandonStorage(t *testing.T) {
 
 func TestVolumeConversionHasTheMark(t *testing.T) {
 	v := &types.Volume{Name: "data", Namespace: "default", ReclaimPolicy: types.ReclaimPolicyRetain,
-		Kept: &types.VolumeKept{Since: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), ReclaimPolicy: types.ReclaimPolicyDelete}}
+		Kept: &types.VolumeKept{Since: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), ReclaimPolicy: types.ReclaimPolicyDelete, Leftover: true}}
 	require.Equal(t, v.Kept, ProtoToVolume(VolumeToProto(v)).Kept)
 }
 
@@ -149,10 +149,13 @@ func TestVolumeConversionHasTheMark(t *testing.T) {
 func TestSpecToProto_Mounts(t *testing.T) {
 	svc := types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: "default", Name: "web"}
 	vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data-web-0"}
-	got := specToProto(release.ReleaseSpec{Resources: []release.DesiredResource{{Ref: svc}, {Ref: vol}}, Mounts: map[string][]types.OwnerRef{svc.Key(): {vol}}})
+	claimed := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "b", Name: "shared"}
+	got := specToProto(release.ReleaseSpec{Resources: []release.DesiredResource{{Ref: svc}, {Ref: vol}},
+		Mounts: map[string]release.Mounted{svc.Key(): {Claimed: []types.OwnerRef{claimed}, Made: []types.OwnerRef{vol}}}})
 	require.Len(t, got.Mounts, 1)
 	require.Equal(t, "web", got.Mounts[0].Service.Name)
-	require.Equal(t, ownerRefToProto(vol).String(), got.Mounts[0].Volumes[0].String())
+	require.Equal(t, ownerRefToProto(claimed).String(), got.Mounts[0].Volumes[0].String())
+	require.Equal(t, ownerRefToProto(vol).String(), got.Mounts[0].Made[0].String())
 }
 
 // What an older server keeps.
