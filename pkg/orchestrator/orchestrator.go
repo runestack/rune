@@ -75,9 +75,7 @@ type Orchestrator interface {
 	// Lifecycle operations
 	GetInstanceByID(ctx context.Context, namespace, instanceID string) (*types.Instance, error)
 	RestartService(ctx context.Context, namespace, serviceName string) (templateGeneration int64, scale int, err error)
-	RestartInstance(ctx context.Context, namespace, instanceID string) error
 	StopService(ctx context.Context, namespace, serviceName string) error
-	StopInstance(ctx context.Context, namespace, instanceID string) error
 
 	// Deletion operations
 	GetDeletionStatus(ctx context.Context, namespace, name string) (*types.DeletionOperation, error)
@@ -116,8 +114,6 @@ type instanceOps interface {
 	Exec(ctx context.Context, instance *types.Instance, options types.ExecOptions) (types.ExecStream, error)
 	ExecDebug(ctx context.Context, instance *types.Instance, options types.ExecOptions) (types.ExecStream, error)
 	Dial(ctx context.Context, instance *types.Instance, port uint32) (net.Conn, error)
-	RestartInstance(ctx context.Context, instance *types.Instance, reason instancectl.RestartReason) error
-	StopInstance(ctx context.Context, instance *types.Instance) error
 	SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string)
 	BindsVolumes() bool
 	SetMountResolver(resolver wiring.MountResolver)
@@ -699,30 +695,8 @@ func (o *orchestrator) RestartService(ctx context.Context, namespace, serviceNam
 	return o.serviceController.RestartService(ctx, namespace, serviceName)
 }
 
-func (o *orchestrator) RestartInstance(ctx context.Context, namespace, instanceID string) error {
-	// Get the instance from store
-	instance, err := o.store.GetInstanceByID(ctx, namespace, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to get instance: %w", err)
-	}
-
-	// Delegate to instance controller for restart
-	return o.instanceController.RestartInstance(ctx, instance, instancectl.RestartReasonManual)
-}
-
 func (o *orchestrator) StopService(ctx context.Context, namespace, serviceName string) error {
 	return o.serviceController.StopService(ctx, namespace, serviceName)
-}
-
-func (o *orchestrator) StopInstance(ctx context.Context, namespace, instanceID string) error {
-	// Get the instance from store
-	instance, err := o.store.GetInstanceByID(ctx, namespace, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to get instance: %w", err)
-	}
-
-	// Delegate to instance controller for stop
-	return o.instanceController.StopInstance(ctx, instance)
 }
 
 // Deletion operations
