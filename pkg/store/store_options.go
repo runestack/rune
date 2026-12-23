@@ -18,6 +18,10 @@ type StoreOptions struct {
 	// KEKBytes is a precomputed KEK for tests
 	KEKBytes []byte
 
+	// MinFreeDiskMB is the free space below which the store's DiskGuard
+	// refuses new things. 0 turns it off, nil means the default.
+	MinFreeDiskMB *int
+
 	// Limits for secrets and configs
 	SecretLimits Limits
 	ConfigLimits Limits
