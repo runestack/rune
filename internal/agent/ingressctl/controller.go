@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -184,16 +185,35 @@ func New(cfg Config) *Controller {
 // the connection to it.
 type ingressTargets interface {
 	IngressTarget(serviceID string, port int, checkPolicy bool) (string, bool)
+	IngressTargetOther(failed string) (string, bool)
 	DialIngress(ctx context.Context, addr string) (net.Conn, error)
 }
 
 // DialUpstream implements ingress.UpstreamDialer, for the addresses Resolve
 // returns.
 func (c *Controller) DialUpstream(ctx context.Context, _, addr string) (net.Conn, error) {
+	var conn net.Conn
+	var err error
 	if c.cfg.Targets != nil {
-		return c.cfg.Targets.DialIngress(ctx, addr)
+		conn, err = c.cfg.Targets.DialIngress(ctx, addr)
+	} else {
+		conn, err = (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
 	}
-	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
+	// A dial cut short by its time limit failed; one cancelled because the
+	// request ended did not.
+	if err != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		err = fmt.Errorf("%w: %w", ingress.ErrUpstreamUnreachable, err)
+	}
+	return conn, err
+}
+
+// ResolveOther implements ingress.UpstreamRetrier: it names another instance
+// than the one in failed, an address from Resolve.
+func (c *Controller) ResolveOther(failed string) (string, bool) {
+	if c.cfg.Targets == nil {
+		return "", false
+	}
+	return c.cfg.Targets.IngressTargetOther(failed)
 }
 
 // Resolve implements ingress.UpstreamResolver. For a service with an address,
