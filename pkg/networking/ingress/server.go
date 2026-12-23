@@ -74,6 +74,12 @@ type UpstreamResolver interface {
 	Resolve(namespace, service string, port int) (target string, ok bool)
 }
 
+// UpstreamDialer is implemented by an UpstreamResolver whose targets need its
+// own dial.
+type UpstreamDialer interface {
+	DialUpstream(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
 // FuncResolver lets callers pass a closure where an UpstreamResolver
 // is required.
 type FuncResolver func(namespace, service string, port int) (string, bool)
@@ -142,10 +148,15 @@ func New(cfg Config) (*Subsystem, error) {
 		return nil, errors.New("ingress: TakeConn is required")
 	}
 	cfg.defaults()
+	upstreams := http.DefaultTransport.(*http.Transport).Clone()
+	upstreams.Proxy = nil // services are reached directly, whatever HTTP_PROXY says
+	if d, ok := cfg.UpstreamResolver.(UpstreamDialer); ok {
+		upstreams.DialContext = d.DialUpstream
+	}
 	return &Subsystem{
 		cfg:       cfg,
 		readyCh:   make(chan struct{}),
-		upstreams: http.DefaultTransport.(*http.Transport).Clone(),
+		upstreams: upstreams,
 	}, nil
 }
 
@@ -285,8 +296,8 @@ func (s *Subsystem) Stop(ctx context.Context) error {
 	if s.httpsSrv != nil {
 		_ = s.httpsSrv.Shutdown(drainCtx)
 	}
-	// Connections kept for reuse go through service VIPs, and the dataplane
-	// would wait for them when it stops.
+	// The dataplane counts connections kept for reuse as open, and would wait
+	// for them when it stops.
 	s.upstreams.CloseIdleConnections()
 	if cancel != nil {
 		cancel()
