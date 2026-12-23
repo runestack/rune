@@ -249,9 +249,9 @@ type ServiceMetadata struct {
 
 	// Finalizers are the ordered cleanup steps that must complete before the
 	// service record may be removed. Populated when DeletionTimestamp is set
-	// (instance-cleanup, then volume-cleanup iff the service has claimTemplate
-	// volumes). The reconciler pops each entry only after its work is fully
-	// done; when the list is empty the record is deleted (the terminal
+	// (instance-cleanup, then, iff the service has claimTemplate volumes,
+	// volume-cleanup, or volume-release to keep them). The reconciler pops each
+	// entry only after its work is fully done; when the list is empty the record is deleted (the terminal
 	// transition). This gate is what makes the record provably outlive its
 	// instances and volumes — orphans become impossible by construction.
 	Finalizers []FinalizerType `json:"finalizers,omitempty" yaml:"finalizers,omitempty"`

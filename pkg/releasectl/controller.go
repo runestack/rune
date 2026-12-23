@@ -160,11 +160,20 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 // and the notes describe stored state.
 func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
 	notes := c.serviceNotes(ctx, p)
+	mounts, err := c.keptMounts(ctx, p.Services)
+	if err != nil {
+		return nil, nil, err
+	}
+	kept := c.keptNotes(ctx, refsOf(p.Volumes), mounts)
 	started := time.Now()
 	rel, plan, err := c.cast(ctx, spec, p)
 	if err == nil {
 		c.addSkippedInitSteps(ctx, notes, p, started)
+		for key, n := range kept {
+			notes[key] = append(n, notes[key]...)
+		}
 		annotatePlan(plan, notes)
+		c.noteKeptPrunes(ctx, plan)
 	}
 	return rel, plan, err
 }
@@ -176,6 +185,16 @@ func (c *Controller) Cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 func (c *Controller) admitter(p Payloads) release.Admit {
 	return func(ctx context.Context, plan *release.Plan) error {
 		if err := c.admitPlan(ctx, plan); err != nil {
+			return err
+		}
+		mounts, err := c.keptMounts(ctx, p.Services)
+		if err != nil {
+			return err
+		}
+		if err := c.findEndsKeep(ctx, plan, mounts, func(types.OwnerRef) bool { return true }); err != nil {
+			return err
+		}
+		if err := c.admitEndsKeep(ctx, plan); err != nil {
 			return err
 		}
 		// Only the plan's own changes, each already admitted: a payload the
@@ -286,7 +305,12 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	if !spec.Detach {
 		ctx, cancel := context.WithDeadline(store.WaitForDisk(ctx, nil), hold.Started.Add(c.castTimeout))
 		defer cancel()
-		return release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
+		rel, plan, err := release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
+		if err == nil {
+			a.endKeep(ctx, plan)
+			annotatePlan(plan, a.found)
+		}
+		return rel, plan, err
 	}
 
 	// Detach (C3-a): plan + record the pending intent synchronously, then hand
@@ -308,8 +332,11 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// subject. The deadline counts from the cast's start, as the lock's does.
 	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(context.Background(), nil)), hold.Started.Add(c.castTimeout))
 	unlockOnReturn = false
-	// The caller gets a copy: Execute keeps writing the record it holds.
+	// The caller gets copies: Execute keeps writing the record it holds, and
+	// reads the plan, to which the caller adds notes.
 	pending := deepCopy(prep.Release)
+	plan := *prep.Plan
+	plan.Changes = slices.Clone(plan.Changes)
 	go func() {
 		defer unlock()
 		defer cancel()
@@ -318,9 +345,11 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 				log.Str("release", spec.Name),
 				log.Str("namespace", spec.Namespace),
 				log.Err(e))
+			return
 		}
+		a.endKeep(execCtx, prep.Plan)
 	}()
-	return pending, prep.Plan, nil
+	return pending, &plan, nil
 }
 
 // --- ReleaseRecords adapter over ReleaseRepo ---
@@ -442,9 +471,11 @@ func isAbsent(err error) bool {
 // --- Applier: materialize/prune/verify against the cluster ---
 
 type applier struct {
-	c     *Controller
-	p     Payloads
-	stamp types.OwnedBy
+	c *Controller
+	// keepVolumes keeps what the services it deletes made from a claimTemplate.
+	keepVolumes bool
+	p           Payloads
+	stamp       types.OwnedBy
 	// op is the Operation this cast or uninstall stamped on the release
 	// record. Empty skips the holder check.
 	op string
@@ -455,6 +486,9 @@ type applier struct {
 	// could not see coming: a service planned as an update that is created
 	// after its teardown finishes. Nil admits nothing extra.
 	admitCtx context.Context
+	// found has notes about data that this cast only came across, by the key of
+	// the change.
+	found map[string][]string
 
 	// pre holds the pre-image of every resource this cast has touched, keyed
 	// by OwnerRef.Key(), captured on the read-before-write each Apply/Prune
@@ -775,6 +809,9 @@ func (a *applier) applyService(ctx context.Context, change release.PlannedChange
 	}
 	sanitizeServerFields(created)
 	created.Metadata.OwnedBy = &stamp
+	if err := a.keepLeftovers(ctx, created); err != nil {
+		return err
+	}
 	return a.c.orch.CreateService(ctx, created)
 }
 
@@ -810,15 +847,18 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 		return err
 	}
 	switch outcome {
-	case outcomeKept, outcomeGone, outcomeAlreadyDeleting:
+	case outcomeKept, outcomeOnPurpose, outcomeGone, outcomeAlreadyDeleting:
 		// This prune deleted nothing, so a rollback has nothing to restore.
 		// Left here, the pre-image would have Revert recreate or rewrite our
 		// old copy over its new owner, or over whoever deleted it first.
 		if !hadPre {
 			delete(a.pre, ref.Key())
 		}
-		if outcome == outcomeKept {
+		switch outcome {
+		case outcomeKept:
 			a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
+		case outcomeOnPurpose:
+			a.c.log.Info("Not pruning a volume that is kept on purpose", log.Str("resource", ref.Key()))
 		}
 	case outcomeDeleted:
 		// Revert lifts or recreates only a teardown this prune started.
@@ -835,6 +875,9 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 // looked up.
 var errNotOurs = errors.New("not this release's resource")
 
+// errKeptOnPurpose aborts the delete of a volume that carries the mark.
+var errKeptOnPurpose = errors.New("volume is kept on purpose")
+
 // errBeingDeleted aborts a rollback's write over a service that someone else
 // is deleting.
 var errBeingDeleted = errors.New("service is being deleted")
@@ -846,6 +889,8 @@ const (
 	outcomeDeleted deleteOutcome = iota
 	// outcomeKept: another owner holds it now, so it was left alone.
 	outcomeKept
+	// outcomeOnPurpose: a volume that is kept on purpose.
+	outcomeOnPurpose
 	// outcomeGone: it was deleted before this delete reached it.
 	outcomeGone
 	// outcomeAlreadyDeleting: a service someone else had already marked for
@@ -875,6 +920,8 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 		resp, err = a.c.orch.DeleteService(ctx, &types.DeletionRequest{
 			Namespace: ref.Namespace,
 			Name:      ref.Name,
+
+			KeepVolumes: a.keepVolumes,
 			Precondition: func(cur *types.Service) error {
 				var owner *types.OwnedBy
 				if cur.Metadata != nil {
@@ -896,9 +943,12 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 			return check(cur.OwnedBy)
 		})
 	case types.ResourceTypeVolume:
-		// TODO: honor reclaim policy (retain → release, not destroy) and
-		// --keep-volumes before deleting the volume record.
+		// TODO: honor reclaim policy (retain → release, not destroy)
+		// before deleting the volume record.
 		err = a.c.volumes.DeleteIf(ctx, ref.Namespace, ref.Name, func(cur *types.Volume) error {
+			if cur.Kept != nil {
+				return errKeptOnPurpose
+			}
 			return check(cur.OwnedBy)
 		})
 	default:
@@ -910,6 +960,8 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 		return outcomeDeleted, nil
 	case errors.Is(err, errNotOurs):
 		return outcomeKept, nil
+	case errors.Is(err, errKeptOnPurpose):
+		return outcomeOnPurpose, nil
 	case gone(err):
 		return outcomeGone, nil
 	}
@@ -1184,8 +1236,8 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		}
 		// A delete-policy volume's storage went with its record, so a
 		// recreated record would point at nothing. Report it instead.
-		if pi.Volume.ReclaimPolicy == types.ReclaimPolicyDelete {
-			return fmt.Errorf("volume %s was pruned with reclaimPolicy: delete, so its storage is gone; "+
+		if pi.Volume.OwnReclaimPolicy() == types.ReclaimPolicyDelete {
+			return fmt.Errorf("volume %s was deleted with reclaimPolicy: delete, so its storage is gone, unless that was abandoned; "+
 				"not recreating an empty record", ref.Key())
 		}
 		return a.c.volumes.Create(ctx, pi.Volume)

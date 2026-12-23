@@ -119,7 +119,7 @@ func newCastCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.overrideNamespace, "override-namespace", false, "Put every resource in the namespace given with -n, also those that name another one. References between them aren't changed")
 	cmd.Flags().BoolVar(&opts.move, "move", false, "Let resources move to another namespace: the old ones are deleted, and their data isn't moved")
 	cmd.Flags().BoolVar(&opts.atomic, "atomic", false, "Roll back this cast's changes if it fails (note: a verify timeout also triggers rollback)")
-	cmd.Flags().BoolVar(&opts.yes, "yes", false, "Skip the confirmation prompt for plans that prune or adopt")
+	cmd.Flags().BoolVar(&opts.yes, "yes", false, "Skip the confirmation prompt for plans that prune, adopt or stop keeping volumes")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output format: json (emit structured plan + result)")
 	return cmd
 }
@@ -268,7 +268,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		return fmt.Errorf("cast aborted by user")
 	}
 
-	spec.Expected = expectedPlan(plan, opts)
+	spec.Expected, spec.EndKeep = agreedTo(plan, opts)
 
 	// 7) Apply via the Cast RPC (server reconciles: create → update → verify →
 	// prune-last; C1). A spinner shows activity while the blocking reconcile runs
@@ -308,6 +308,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		}
 		return err
 	}
+	shown := plan
 	if appliedPlan != nil {
 		plan = appliedPlan
 	}
@@ -317,18 +318,19 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		return writeCastJSON(buildCastJSON(rc.releaseName, rendered.namespace, false, plan, releaseToResult(rel)))
 	}
 	printCastReleaseSummary(rel, startTime, opts)
-	printPlanNotes(os.Stdout, plan)
+	printPlanNotes(os.Stdout, withoutNotes(plan, shown))
 	return nil
 }
 
-// expectedPlan is the only plan the server may apply, or nil for any. --yes and
-// --detach accept whatever the plan turns out to be. Otherwise only the one
-// shown was accepted, or needed no asking.
-func expectedPlan(plan *client.Plan, opts *castOptions) *release.Plan {
-	if opts.yes || opts.detach {
-		return nil
+// agreedTo returns the only plan the server may apply, or nil for any, and whether
+// any may also stop keeping volumes. --yes and --detach accept whatever the plan
+// turns out to be. Otherwise only the one shown was accepted, or needed no asking.
+// A detached cast asks about kept volumes, so the answer holds only for that plan.
+func agreedTo(plan *client.Plan, opts *castOptions) (expected *release.Plan, endKeep bool) {
+	if opts.yes || opts.detach && !planEndsKeep(plan) {
+		return nil, opts.yes
 	}
-	return plan.Expected()
+	return plan.Expected(), false
 }
 
 // releaseToResult projects an applied Release for the JSON output.

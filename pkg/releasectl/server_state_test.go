@@ -384,6 +384,30 @@ func TestRevert_BringsAPrunedServiceBackOnlyWithItsData(t *testing.T) {
 	}
 }
 
+// The service finds these again, record and data.
+func TestDataLoss_LeavesOutVolumesThatStay(t *testing.T) {
+	for name, change := range map[string]func(*types.Volume){
+		"kept":     func(v *types.Volume) { v.Keep(time.Now()) },
+		"declared": func(v *types.Volume) { v.OwnedBy = &types.OwnedBy{Release: "vols", Namespace: "default"} },
+	} {
+		for _, snapshot := range []string{"", "default/old"} {
+			c, _ := newTestController(t)
+			ctx := context.Background()
+			svc := stateService("ID", "nginx:1", 1)
+			svc.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{StorageClassName: "disk", Size: "1Gi",
+				Parameters: map[string]string{types.RestoreFromSnapshotParam: snapshot}}}}
+			require.NoError(t, c.orch.CreateService(ctx, svc))
+			vol := &types.Volume{Name: "data-web-0", Namespace: "default", StorageClassName: "disk", Size: "1Gi",
+				ReclaimPolicy: types.ReclaimPolicyDelete, OwnerService: "default/web", Handle: "/vols/web"}
+			change(vol)
+			require.NoError(t, c.volumes.Create(ctx, vol))
+			why, err := c.dataLoss(ctx, svcRef("default", "web"))
+			require.NoError(t, err)
+			assert.Empty(t, why, "%s, snapshot %q", name, snapshot)
+		}
+	}
+}
+
 // Each volume counts. The message must not invite a cast that would overwrite
 // one volume's newer data because another's is gone anyway.
 func TestDataLoss_NamesEveryVolumeTheSnapshotFirst(t *testing.T) {

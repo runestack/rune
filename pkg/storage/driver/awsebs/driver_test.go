@@ -412,14 +412,21 @@ func TestProvision_AdoptsExisting(t *testing.T) {
 	fake := newFakeEC2()
 	d, _ := newTestDriver(fake)
 	opctx := euw2OpCtx(mkVolume("data"))
-	req := driver.ProvisionRequest{SizeBytes: 5 << 30}
+	found := 0
+	req := driver.ProvisionRequest{SizeBytes: 5 << 30, FoundExisting: func() { found++ }}
 	first, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("first Provision: %v", err)
 	}
+	if found != 0 {
+		t.Fatal("the first one makes it")
+	}
 	second, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("second Provision (adopt): %v", err)
+	}
+	if found != 1 {
+		t.Fatalf("existing storage reported %d times, want once", found)
 	}
 	if second != first {
 		t.Fatalf("adopt returned %q, want existing %q", second, first)

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,6 +38,21 @@ func TestPlanHasConfirmable(t *testing.T) {
 	// Prune or adopt requires confirm.
 	require.True(t, planHasConfirmable(planWith(ch("prune", "configmap", "old"))))
 	require.True(t, planHasConfirmable(planWith(ch("adopt", "secret", "creds"))))
+}
+
+// Once such a cast is deployed, deleting the release can destroy the data again.
+func TestConfirmApply_AsksAboutKeptVolumes(t *testing.T) {
+	uses := ch("create", "service", "db")
+	uses.EndsKeep = []types.OwnerRef{{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data-db-0"}}
+	plan := planWith(ch("create", "service", "web"), uses)
+	for _, detach := range []bool{false, true} {
+		_, err := confirmApply(plan, &castOptions{detach: detach})
+		require.ErrorContains(t, err, "uses volumes that were kept")
+		ok, err := confirmApply(plan, &castOptions{detach: detach, yes: true})
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	require.Equal(t, []string{"default/data-db-0"}, buildCastJSON("app", "default", true, plan, nil).Plan[1].EndsKeep)
 }
 
 func TestConfirmApply_AutoSkips(t *testing.T) {
@@ -141,11 +157,20 @@ func TestPrintPlanNotes(t *testing.T) {
 	require.Equal(t, []string{"n"}, out.Plan[0].Notes)
 }
 
-func TestExpectedPlan(t *testing.T) {
+func TestAgreedTo(t *testing.T) {
 	plan := planWith(ch("create", "service", "web"))
-	require.NotNil(t, expectedPlan(plan, &castOptions{}))
-	require.Nil(t, expectedPlan(plan, &castOptions{yes: true}), "--yes accepts any plan")
-	require.Nil(t, expectedPlan(plan, &castOptions{detach: true}))
+	check := func(opts castOptions, anyPlan, endKeep bool) {
+		t.Helper()
+		expected, agreed := agreedTo(plan, &opts)
+		require.Equal(t, anyPlan, expected == nil)
+		require.Equal(t, endKeep, agreed)
+	}
+	check(castOptions{}, false, false)
+	check(castOptions{yes: true}, true, true)
+	check(castOptions{detach: true}, true, false)
+	plan.Changes[0].EndsKeep = []types.OwnerRef{{ResourceType: types.ResourceTypeVolume, Namespace: "default", Name: "data-web-0"}}
+	check(castOptions{detach: true}, false, false) // it was asked about these volumes
+	check(castOptions{detach: true, yes: true}, true, true)
 }
 
 func TestRenderPlanBlock_NamesWhoAnAdoptedResourceIsTakenFrom(t *testing.T) {

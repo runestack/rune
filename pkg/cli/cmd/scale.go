@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/cli/format"
+	"github.com/runestack/rune/pkg/types"
 	"github.com/runestack/rune/pkg/utils"
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc/codes"
@@ -136,6 +139,10 @@ func runScale(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to scale service: %w", err)
 	}
+	currentService.Scale = replicas
+	printKeptMounts(os.Stdout, currentService, func(namespace string) ([]*types.Volume, error) {
+		return client.NewVolumeClient(apiClient).ListVolumes(namespace, nil, nil)
+	})
 
 	if scaleDetach {
 		// Fire-and-forget: print a short note and exit.
@@ -151,6 +158,30 @@ func runScale(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	return nil
+}
+
+// printKeptMounts names the volumes of svc that are kept. Scaling
+// doesn't change that.
+func printKeptMounts(w io.Writer, svc *types.Service, list func(namespace string) ([]*types.Volume, error)) {
+	kept := map[string]map[string]*types.Volume{} // by namespace, then name
+	claimed, made := svc.MountedVolumes()
+	for _, m := range append(claimed, made...) {
+		if kept[m.Namespace] == nil {
+			kept[m.Namespace] = map[string]*types.Volume{}
+			vols, err := list(m.Namespace)
+			if err != nil {
+				continue // the caller may not read them
+			}
+			for _, v := range vols {
+				if v.Kept != nil {
+					kept[m.Namespace][v.Name] = v
+				}
+			}
+		}
+		if v := kept[m.Namespace][m.Name]; v != nil {
+			fmt.Fprintf(w, "  %s uses volume %s, which stays as it is: %s\n", format.Dim("→"), v, v.KeptText())
+		}
+	}
 }
 
 // waitOptions tunes auto-detach heuristics for waitForScalingComplete.
