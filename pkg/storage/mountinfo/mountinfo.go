@@ -35,15 +35,17 @@ type entry struct {
 	dev            Dev
 	mountPoint     string
 	fsType, source string
-	members        []Dev // of a btrfs file system; dev is then the one it was mounted from
+	members        []Dev // of a btrfs file system; dev is then the source mountinfo names
 }
 
-// btrfsDevs returns the device a btrfs file system was mounted from and all of
-// its devices, or nothing when source isn't a device.
+// btrfsDevs returns the device a btrfs mount's source names and all of the
+// file system's devices, or nothing when source isn't a device.
 type btrfsDevs func(source string) (Dev, []Dev)
 
 // resolve gives a btrfs mount, which shows an anonymous device number, the
-// device it was mounted from, so that every lookup here sees the same disk.
+// number of its source, so that every lookup here sees the same disk. For a
+// file system on several devices the kernel picks which one it names, not
+// necessarily the one passed to mount.
 func (e *entry) resolve(btrfs btrfsDevs) {
 	if e.fsType != "btrfs" {
 		return
