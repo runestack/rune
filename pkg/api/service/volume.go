@@ -169,7 +169,16 @@ func (s *VolumeService) UpdateVolume(ctx context.Context, req *generated.UpdateV
 		return nil, status.Errorf(codes.Internal, "get: %v", err)
 	}
 	types.CarryServerOwnedVolumeFields(stored, v)
-	if err := s.repo.Update(ctx, v, store.WithSource(store.EventSourceAPI)); err != nil {
+	// UpdateIf takes them from the volume as it is when this is written, except
+	// OwnedBy: a stale Initializing would let an init step run on a service's data.
+	if err := s.repo.UpdateIf(ctx, v, func(cur *types.Volume) error {
+		types.CarryServerOwnedVolumeFields(cur, v)
+		if v.StorageClassName == "" {
+			v.StorageClassName = cur.StorageClassName
+		}
+		v.CreatedAt, v.UpdatedAt = cur.CreatedAt, time.Now()
+		return nil
+	}, store.WithSource(store.EventSourceAPI)); err != nil {
 		if errors.Is(err, types.ErrStorageClassImmutable) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}

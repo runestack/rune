@@ -27,12 +27,13 @@ type CastFile struct {
 	// Collection of parsing errors (not serialized)
 	parseErrors []error `json:"-" yaml:"-"`
 
-	// Namespace for the cast file
-	overrideNamespace string `json:"-" yaml:"-"`
+	// Namespace for resources that don't name one
+	defaultNamespace string `json:"-" yaml:"-"`
 }
 
-// ParseCastFile reads and parses a cast file, handling template syntax
-func ParseCastFile(filename string, overrideNamespace string) (*CastFile, error) {
+// ParseCastFile reads and parses a cast file, handling template syntax.
+// defaultNamespace is for resources that don't name one.
+func ParseCastFile(filename string, defaultNamespace string) (*CastFile, error) {
 	data, err := os.ReadFile(filename)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file: %w", err)
@@ -48,7 +49,7 @@ func ParseCastFile(filename string, overrideNamespace string) (*CastFile, error)
 	var cf CastFile
 	cf.lineInfo = make(map[string]int)
 	cf.templateMap = templateMap // Store the template map
-	cf.overrideNamespace = overrideNamespace
+	cf.defaultNamespace = defaultNamespace
 
 	// Parse the preprocessed YAML (handles multi-document `---` streams).
 	if err := decodeCastDocuments(processedData, &cf); err != nil {
@@ -59,7 +60,7 @@ func ParseCastFile(filename string, overrideNamespace string) (*CastFile, error)
 }
 
 // ParseCastFileFromBytes is a helper used in tests to parse cast YAML content from memory.
-func ParseCastFileFromBytes(data []byte, overrideNamespace string) (*CastFile, error) {
+func ParseCastFileFromBytes(data []byte, defaultNamespace string) (*CastFile, error) {
 	// Preprocess templates to handle {{...}} syntax
 	processedData, templateMap, err := preprocessTemplates(data)
 	if err != nil {
@@ -70,7 +71,7 @@ func ParseCastFileFromBytes(data []byte, overrideNamespace string) (*CastFile, e
 	var cf CastFile
 	cf.lineInfo = make(map[string]int)
 	cf.templateMap = templateMap
-	cf.overrideNamespace = overrideNamespace
+	cf.defaultNamespace = defaultNamespace
 
 	// Parse the preprocessed YAML (handles multi-document `---` streams).
 	if err := decodeCastDocuments(processedData, &cf); err != nil {
@@ -198,9 +199,8 @@ func collectRepeatedSpecs(node *yaml.Node, cf *CastFile) {
 				spec.RestoreTemplateReferences(cf.templateMap)
 				spec.RestoreEnvFrom(cf.templateMap)
 			}
-			// If overrideNamespace is set, use it for the namespace
-			if cf.overrideNamespace != "" {
-				spec.Namespace = cf.overrideNamespace
+			if spec.Namespace == "" {
+				spec.Namespace = cf.defaultNamespace
 			}
 			if !spec.Skip {
 				cf.Services = append(cf.Services, spec)
@@ -226,9 +226,8 @@ func collectRepeatedSpecs(node *yaml.Node, cf *CastFile) {
 			if cf.templateMap != nil {
 				spec.RestoreTemplateReferences(cf.templateMap)
 			}
-			// If overrideNamespace is set, use it for the namespace
-			if cf.overrideNamespace != "" {
-				spec.Namespace = cf.overrideNamespace
+			if spec.Namespace == "" {
+				spec.Namespace = cf.defaultNamespace
 			}
 			if !spec.Skip {
 				cf.Secrets = append(cf.Secrets, spec)
@@ -270,9 +269,8 @@ func collectRepeatedSpecs(node *yaml.Node, cf *CastFile) {
 				continue
 			}
 			spec.rawNode = val
-			// If overrideNamespace is set, use it for the namespace
-			if cf.overrideNamespace != "" {
-				spec.Namespace = cf.overrideNamespace
+			if spec.Namespace == "" {
+				spec.Namespace = cf.defaultNamespace
 			}
 			if !spec.Skip {
 				cf.Configmaps = append(cf.Configmaps, spec)
@@ -304,9 +302,8 @@ func collectRepeatedSpecs(node *yaml.Node, cf *CastFile) {
 						spec.RestoreTemplateReferences(cf.templateMap)
 						spec.RestoreEnvFrom(cf.templateMap)
 					}
-					// If overrideNamespace is set, use it for the namespace
-					if cf.overrideNamespace != "" {
-						spec.Namespace = cf.overrideNamespace
+					if spec.Namespace == "" {
+						spec.Namespace = cf.defaultNamespace
 					}
 					if !spec.Skip {
 						cf.Services = append(cf.Services, spec)
@@ -335,9 +332,8 @@ func collectRepeatedSpecs(node *yaml.Node, cf *CastFile) {
 					if cf.templateMap != nil {
 						spec.RestoreTemplateReferences(cf.templateMap)
 					}
-					// If overrideNamespace is set, use it for the namespace
-					if cf.overrideNamespace != "" {
-						spec.Namespace = cf.overrideNamespace
+					if spec.Namespace == "" {
+						spec.Namespace = cf.defaultNamespace
 					}
 					if !spec.Skip {
 						cf.Secrets = append(cf.Secrets, spec)
@@ -363,9 +359,8 @@ func collectRepeatedSpecs(node *yaml.Node, cf *CastFile) {
 						continue
 					}
 					spec.rawNode = item
-					// If overrideNamespace is set, use it for the namespace
-					if cf.overrideNamespace != "" {
-						spec.Namespace = cf.overrideNamespace
+					if spec.Namespace == "" {
+						spec.Namespace = cf.defaultNamespace
 					}
 					if !spec.Skip {
 						cf.Configmaps = append(cf.Configmaps, spec)
@@ -442,6 +437,22 @@ func extractNameNamespace(m *yaml.Node) (name, namespace string) {
 		}
 	}
 	return name, namespace
+}
+
+// SetNamespace puts every resource in namespace, whichever one it names.
+func (cf *CastFile) SetNamespace(namespace string) {
+	for i := range cf.Services {
+		cf.Services[i].Namespace = namespace
+	}
+	for i := range cf.Secrets {
+		cf.Secrets[i].Namespace = namespace
+	}
+	for i := range cf.Configmaps {
+		cf.Configmaps[i].Namespace = namespace
+	}
+	for i := range cf.Volumes {
+		cf.Volumes[i].Namespace = namespace
+	}
 }
 
 // GetSpecs returns all specs defined in the cast file.
@@ -765,8 +776,8 @@ func collectVolumeNode(node *yaml.Node, cf *CastFile) {
 		cf.AddParseError(fmt.Errorf("failed to unmarshal volume at line %d: %w", node.Line, err))
 		return
 	}
-	if cf.overrideNamespace != "" {
-		v.Namespace = cf.overrideNamespace
+	if v.Namespace == "" {
+		v.Namespace = cf.defaultNamespace
 	}
 	cf.Volumes = append(cf.Volumes, v)
 	name, ns := extractNameNamespace(node)
@@ -794,7 +805,7 @@ func (cf *CastFile) GetStorageClasses() ([]*StorageClass, error) {
 }
 
 // GetVolumes returns concrete Volume objects parsed from the cast file,
-// defaulting an empty namespace to "default" (or to the cast-file override).
+// defaulting an empty namespace to "default" (or to the cast file's default).
 func (cf *CastFile) GetVolumes() ([]*Volume, error) {
 	if len(cf.Volumes) == 0 {
 		return nil, nil

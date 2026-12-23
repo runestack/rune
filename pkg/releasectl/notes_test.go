@@ -3,7 +3,9 @@ package releasectl
 import (
 	"context"
 	"testing"
+	"time"
 
+	"github.com/runestack/rune/pkg/orchestrator"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -202,4 +204,25 @@ func TestCast_FailedCastCarriesNoNotes(t *testing.T) {
 	for _, ch := range plan.Changes {
 		assert.Empty(t, ch.Notes)
 	}
+}
+
+// Such a service may be running on a volume that was never initialized.
+func TestCast_NotesInitStepsSkippedDuringIt(t *testing.T) {
+	c, _ := newTestController(t)
+	ref := svcRef("default", "web")
+	svc := notesService(func(s *types.Service) { s.InitSteps = []types.InitStep{{Name: "format"}} })
+	instance := func(name, service, reason string, at time.Time) {
+		c.orch.(*orchestrator.FakeOrchestrator).AddInstance(&types.Instance{ID: name, Name: name, ServiceName: service, Namespace: "default",
+			InitStates: []types.InitStepState{{Name: "format", Status: types.InitStepStatusSkipped, Reason: reason, Message: "because", FinishedAt: at}}})
+	}
+	later := time.Now().Add(time.Hour)
+	instance("web-0", "web", types.InitStepReasonVolumeInUse, later)
+	instance("web-1", "web", types.InitStepReasonVolumeInUse, time.Now().Add(-time.Hour))
+	instance("web-2", "web", "", later)
+	instance("db-0", "db", types.InitStepReasonVolumeInUse, later)
+	_, plan, err := c.Cast(context.Background(),
+		release.ReleaseSpec{Name: "app", Namespace: "default", Resources: []release.DesiredResource{{Ref: ref}}},
+		Payloads{Services: map[string]*types.Service{ref.Key(): svc}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{`init step "format" didn't run on web-0: because`}, plan.Changes[0].Notes)
 }

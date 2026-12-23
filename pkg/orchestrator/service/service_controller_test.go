@@ -941,6 +941,10 @@ func (fes *fakeExecStream) ResizeTerminal(width, height uint32) error {
 	return nil
 }
 
+func (fes *fakeExecStream) CloseStdin() error {
+	return nil
+}
+
 func (fes *fakeExecStream) Signal(signal string) error {
 	return nil
 }

@@ -71,6 +71,11 @@ func (r *renderedRelease) lint() error {
 			}
 		}
 	}
+	if r.namespace != "" {
+		if err := utils.ValidateDNS1123Name(r.namespace); err != nil {
+			errs = append(errs, fmt.Sprintf("the release's namespace %q is invalid: %v", r.namespace, err))
+		}
+	}
 	for _, s := range r.payloads.services {
 		check("service", s.Namespace, s.Name)
 		// Services carry a richer schema; reuse the same Validate the server runs
@@ -253,7 +258,7 @@ func renderRunesetValues(rc *resolvedCast, opts *castOptions, values map[string]
 	for i := range castFiles {
 		names[i] = filepath.Base(castFiles[i])
 	}
-	if err := collectRenderedCasts(out, rendered, names, ctx.Namespace); err != nil {
+	if err := collectRenderedCasts(out, rendered, names, opts.overrideNamespace); err != nil {
 		return nil, err
 	}
 	out.digest = digestRendered(rendered)
@@ -289,7 +294,7 @@ func renderInlineRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease,
 		rendered = append(rendered, b)
 		names = append(names, filepath.Base(fp))
 	}
-	if err := collectRenderedCasts(out, rendered, names, ns); err != nil {
+	if err := collectRenderedCasts(out, rendered, names, opts.overrideNamespace); err != nil {
 		return nil, err
 	}
 	out.digest = digestRendered(rendered)
@@ -299,17 +304,27 @@ func renderInlineRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease,
 // collectRenderedCasts parses each rendered castfile, lints it, and extracts the
 // concrete resources into the renderedRelease's desired-ref set and payloads.
 // Lint errors are aggregated and returned together (line-numbered, per file).
-func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []string, namespace string) error {
+// Resources that don't name a namespace go in the release's, or all do with override.
+func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []string, override bool) error {
 	var lintErrs []string
 	for i, b := range rendered {
 		name := names[i]
-		cf, err := types.ParseCastFileFromBytes(b, namespace)
+		cf, err := types.ParseCastFileFromBytes(b, out.namespace)
 		if err != nil {
 			return fmt.Errorf("failed to parse %s: %w", name, err)
+		}
+		if override {
+			cf.SetNamespace(out.namespace)
 		}
 		if errs := cf.Lint(); len(errs) > 0 {
 			for _, le := range errs {
 				lintErrs = append(lintErrs, fmt.Sprintf("%s: %s", name, le.Error()))
+			}
+			continue
+		}
+		if errs := unresolvedNamespaces(cf); len(errs) > 0 {
+			for _, e := range errs {
+				lintErrs = append(lintErrs, name+": "+e)
 			}
 			continue
 		}

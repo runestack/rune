@@ -12,15 +12,22 @@ import (
 // with reply.
 func startReplier(t *testing.T, reply string) int {
 	t.Helper()
-	tcp, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	var tcp net.Listener
+	var udp net.PacketConn
+	for try := 1; udp == nil; try++ {
+		var err error
+		if tcp, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
+		// The port may be taken for UDP; then take another.
+		if udp, err = net.ListenPacket("udp", tcp.Addr().String()); err != nil {
+			_ = tcp.Close()
+			if try == 20 {
+				t.Fatal(err)
+			}
+		}
 	}
 	port := tcp.Addr().(*net.TCPAddr).Port
-	udp, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", itoa(port)))
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { _ = tcp.Close(); _ = udp.Close() })
 	go func() {
 		for {

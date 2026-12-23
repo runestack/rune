@@ -147,14 +147,24 @@ type Volume struct {
 	// Message is a human-readable description of the status.
 	Message string `json:"message,omitempty" yaml:"message,omitempty"`
 
-	// InitializedFor records the wall-clock timestamp at which an init
-	// step (RUNE-121) belonging to a given service ran to Succeeded
-	// against this volume. Keys are service IDs ("<namespace>/<name>"
-	// for namespaced services). Used as the freshness anchor for
-	// runIf=freshVolume so that subsequent restarts and crash-recovery
-	// skip the step on volumes that already carry initialised data.
-	// Cleared by the volume controller on reclaim.
+	// InitializedFor records when a service's init steps all finished on
+	// this volume, by "<namespace>/<service ID>:<directory>", so that the
+	// freshVolume ones don't run there again. The key without a directory is
+	// for older versions, which know no other and would run the steps. Its time
+	// is zero if nothing was initialized, only skipped or refused.
+	//
+	// "<namespace>/<service ID>#<file>" records that the file of a fileMissing
+	// step was there, or that all steps finished, and with " by <step>" that
+	// only this one did.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
+
+	// InitReported holds, under the keys of InitializedFor, the init steps that
+	// need no warning if they are skipped again: the service has started since.
+	InitReported map[string][]string `json:"initReported,omitempty" yaml:"initReported,omitempty"`
+
+	// Initializing holds, by "<namespace>/<service name>", what a service's
+	// init steps have begun on this volume and not finished.
+	Initializing map[string]VolumeInit `json:"initializing,omitempty" yaml:"initializing,omitempty"`
 
 	// Creation timestamp.
 	CreatedAt time.Time `json:"createdAt" yaml:"createdAt"`
@@ -269,6 +279,28 @@ type VolumeMount struct {
 	// ("0775", "0750") so leading zero survives YAML parsing.
 	// Idempotent — applied only when current mode differs.
 	FSMode string `json:"fsMode,omitempty" yaml:"fsMode,omitempty"`
+}
+
+// VolumeInit is one service's unfinished initialization of a volume.
+type VolumeInit struct {
+	// Dirs are the directories that the service mounts, "." for all of the
+	// volume.
+	Dirs map[string]DirInit `json:"dirs,omitempty" yaml:"dirs,omitempty"`
+}
+
+// DirInit is the state of a directory that was empty when its initialization
+// began. Only init steps have written there since.
+type DirInit struct {
+	// Used means that it wasn't empty, so the steps don't run there.
+	Used bool `json:"used,omitempty" yaml:"used,omitempty"`
+	// StepsDone identifies the steps that finished.
+	StepsDone []string `json:"stepsDone,omitempty" yaml:"stepsDone,omitempty"`
+	// Left sums up what the directory held when a step last finished or
+	// stopped. It is empty if runed couldn't read the directory.
+	Left string `json:"left,omitempty" yaml:"left,omitempty"`
+	// Running are the instances whose steps may have written since. Without
+	// any, a difference from Left is somebody else's work.
+	Running []string `json:"running,omitempty" yaml:"running,omitempty"`
 }
 
 // VolumeClaim is a reference to an existing Volume.
@@ -571,6 +603,8 @@ func ZeroServerOwnedVolumeFields(v *Volume) {
 	v.StatusReason = ""
 	v.Message = ""
 	v.InitializedFor = nil
+	v.Initializing = nil
+	v.InitReported = nil
 	v.OwnedBy = nil
 }
 
@@ -593,6 +627,8 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 	v.StatusReason = stored.StatusReason
 	v.Message = stored.Message
 	v.InitializedFor = stored.InitializedFor
+	v.Initializing = stored.Initializing
+	v.InitReported = stored.InitReported
 	v.OwnedBy = stored.OwnedBy
 }
 
