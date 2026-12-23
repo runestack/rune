@@ -27,4 +27,6 @@ func TestSpecToProto_ReturnsTheShownPlan(t *testing.T) {
 	got := specToProto(release.ReleaseSpec{Expected: protoToPlan(shown).Expected()}).ExpectedPlan
 	require.True(t, proto.Equal(shown, got), "sent %v\nwant %v", got, shown)
 	require.Nil(t, specToProto(release.ReleaseSpec{}).ExpectedPlan)
+	require.False(t, specToProto(release.ReleaseSpec{}).EndKeep)
+	require.True(t, specToProto(release.ReleaseSpec{EndKeep: true}).EndKeep)
 }

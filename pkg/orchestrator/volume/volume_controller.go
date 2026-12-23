@@ -456,7 +456,7 @@ func (c *volumeController) reconcile(ctx context.Context, vol *types.Volume) err
 	}
 	if found && vol.Kept != nil {
 		c.emit(types.EventLevelWarn, vol, "ExistingStorageFound",
-			"the volume's storage was there before, so its data is kept: "+vol.Handle)
+			"the volume's storage was there before. It stays until a cast that uses the volume is deployed; then the volume's reclaimPolicy applies to it: "+vol.Handle)
 	}
 	return nil
 }
@@ -1140,7 +1140,8 @@ func keepFoundStorage(stored, _ *types.Volume) {
 	if stored.OwnReclaimPolicy() != types.ReclaimPolicyDelete {
 		return // the storage outlives the volume anyway
 	}
-	if stored.Keep(time.Now().UTC()) {
+	if stored.Kept == nil {
+		stored.Keep(time.Now().UTC())
 		stored.Kept.Leftover = true
 	}
 	if stored.OwnerService != "" && stored.OwnedBy == nil {

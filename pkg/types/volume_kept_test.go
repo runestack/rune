@@ -65,6 +65,10 @@ func TestCarryVolumeKept(t *testing.T) {
 	CarryVolumeKept(left, v)
 	require.True(t, v.Kept.Leftover)
 
+	require.True(t, left.Keep(time.Now()), "someone chooses to keep it now")
+	require.Equal(t, kept(ReclaimPolicyRetain).Kept, left.Kept)
+	require.False(t, left.Keep(time.Now()))
+
 	v = &Volume{ReclaimPolicy: ReclaimPolicyRetain, Kept: forged}
 	CarryVolumeKept(&Volume{}, v)
 	require.Equal(t, &Volume{ReclaimPolicy: "forged"}, v, "a write can't set the mark")
