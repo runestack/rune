@@ -23,14 +23,26 @@ type Route struct {
 	// AllowCIDRs, when non-empty, restricts inbound connections to these
 	// parsed source networks (matched against the real TCP peer). Empty =
 	// no restriction. Parsed once at Apply time so the request path does no
-	// parsing. See RUNE-0XX-Expose-Origin-Hardening-Design.md.
+	// parsing.
 	AllowCIDRs []*net.IPNet
+	// DenyAll makes PeerAllowed refuse every peer, regardless of AllowCIDRs.
+	// Set when a service configured a non-empty allowCidrs but none of its
+	// entries parsed: an empty AllowCIDRs would otherwise read as allow-all
+	// and silently widen access past what the operator asked for.
+	DenyAll bool
 	// RequireClientCert is true when the service declares expose.clientCert
 	// (inbound mTLS). Carried on the route — independent of whether the CA
 	// pool has loaded — so the listener can fail CLOSED: refuse plaintext
 	// (:80) and refuse :443 when the per-host CA pool isn't registered yet,
 	// instead of serving the origin unauthenticated.
 	RequireClientCert bool
+	// HostRequiresClientCert is true when some service on this route's host
+	// declares clientCert, even if this route's own service does not. It makes a
+	// plain sibling route on a protected host fail CLOSED against the host's CA
+	// union. Apply derives it from RequireClientCert over the normalized host, so
+	// callers set only RequireClientCert; the requirement and the route then swap
+	// in one Apply, with no window where one is live and the other is not.
+	HostRequiresClientCert bool
 }
 
 // Router is a host-keyed lookup for resolved upstream routes.
@@ -59,8 +71,28 @@ func (r *Router) Apply(routes []Route) {
 		rt.Host = h
 		byHost[h] = append(byHost[h], rt)
 	}
+	// Derive HostRequiresClientCert here, after normalization, so every route on
+	// a host where any service declares clientCert fails closed — including a
+	// plain sibling, and regardless of how the declaring service spelled its host
+	// (case, a port suffix, a leading dot). Deriving it anywhere that normalizes
+	// differently (e.g. a caller lowercasing only) leaves a sibling served
+	// unauthenticated until the CA loads.
+	protected := make(map[string]bool, len(byHost))
+	for h, s := range byHost {
+		for i := range s {
+			if s[i].RequireClientCert {
+				protected[h] = true
+				break
+			}
+		}
+	}
 	for h := range byHost {
 		s := byHost[h]
+		if protected[h] {
+			for i := range s {
+				s[i].HostRequiresClientCert = true
+			}
+		}
 		sort.Slice(s, func(i, j int) bool {
 			return len(s[i].Path) > len(s[j].Path)
 		})
@@ -92,6 +124,9 @@ func (r *Router) Match(host, path string) (Route, bool) {
 // match denies. A nil/unparseable peerIP denies when an allowlist is set
 // (fail closed: we can't prove the source is trusted).
 func (rt Route) PeerAllowed(peerIP net.IP) bool {
+	if rt.DenyAll {
+		return false
+	}
 	if len(rt.AllowCIDRs) == 0 {
 		return true
 	}
@@ -118,6 +153,11 @@ func (r *Router) Hosts() []string {
 	sort.Strings(out)
 	return out
 }
+
+// NormalizeHost canonicalizes a host the way the router and the mTLS gate do, so
+// callers that group or compare hosts (e.g. the controller's shared-host check)
+// match the route table exactly.
+func NormalizeHost(h string) string { return normalizeHost(h) }
 
 // normalizeHost strips a leading "." (some operators write
 // ".example.com"), lowercases ASCII, and drops a port suffix.
