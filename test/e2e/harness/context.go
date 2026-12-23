@@ -7,11 +7,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
 	apiclient "github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/api/generated"
 	"google.golang.org/grpc"
 )
 
@@ -70,11 +72,41 @@ func New(t *testing.T, options ...Option) *Context {
 
 	ctx := &Context{Server: server, CLI: cli, Token: token, t: t}
 	t.Cleanup(func() {
+		ctx.removeContainers()
 		if ctx.client != nil {
 			_ = ctx.client.Close()
 		}
 	})
 	return ctx
+}
+
+// removeContainers stops the server and removes the containers of its services.
+// They outlive it, and the next test's server takes them for its own if it has
+// a service of the same name.
+func (c *Context) removeContainers() {
+	docker, err := exec.LookPath("docker")
+	if err != nil {
+		return
+	}
+	rpc, cancel := c.Ctx()
+	defer cancel()
+	resp, err := generated.NewServiceServiceClient(c.Conn()).ListServices(rpc, &generated.ListServicesRequest{Namespace: "*"})
+	if err != nil {
+		c.t.Logf("harness: containers may be left, can't list services: %v", err)
+		return
+	}
+	c.Server.Stop() // or it replaces them
+	for _, svc := range resp.GetServices() {
+		out, err := exec.Command(docker, "ps", "-aq", "--filter", "label=rune.service.id="+svc.GetId()).Output()
+		if err != nil {
+			return // Docker isn't running, so there are none
+		}
+		for _, id := range strings.Fields(string(out)) {
+			if out, err := exec.Command(docker, "rm", "-f", "-v", id).CombinedOutput(); err != nil {
+				c.t.Logf("harness: remove container %s: %v: %s", id, err, out)
+			}
+		}
+	}
 }
 
 // Client returns the SDK client (lazily dialed, authenticated as the
