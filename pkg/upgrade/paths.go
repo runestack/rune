@@ -32,3 +32,7 @@ var (
 // StartingBudget is how long the host waits for a new server that already
 // answers but isn't ready. One that doesn't answer gets much less.
 const StartingBudget = 15 * time.Minute
+
+// HoldDown is how long the host watches a new version after it first answers
+// ready, before it keeps it. A crash later than that isn't rolled back.
+const HoldDown = time.Minute

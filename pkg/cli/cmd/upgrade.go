@@ -31,8 +31,8 @@ type upgradeOptions struct {
 // Timing. The stage RPC must outlive the server's ~4-minute CDN-504 retry
 // budget: the default 30s call timeout would cancel the download before the
 // retry ever ran. The watch deadline is derived from the applier's worst
-// case — checksum fetch (up to 4m) + swap + verify (3m) + hold-down + a
-// rollback restart and its verify (1m) — with margin. While the new server
+// case — checksum fetch (up to 4m) + swap + verify (3m) + watching the new
+// version (1m) + a rollback restart and its verify (1m) — with margin. While the new server
 // answers but is still starting, the host waits longer, and so does the CLI.
 // All are deliberately constants, not flags: on expiry the output names what to
 // check.
@@ -40,8 +40,8 @@ const (
 	upgradeStageTimeout  = 6 * time.Minute
 	upgradeWatchDeadline = 12 * time.Minute
 	// After the new server last answered as still starting: the host may wait
-	// three more minutes, and then rolls back.
-	upgradeStartingGrace = 6 * time.Minute
+	// three more minutes, watch it for one, and then roll back.
+	upgradeStartingGrace = 7 * time.Minute
 	upgradeWatchLimit    = upgradeWatchDeadline + upgrade.StartingBudget
 )
 
@@ -591,7 +591,7 @@ func (w *serverWatch) sawTarget() {
 		return
 	}
 	w.cameUp = true
-	fmt.Printf("  server: %s is up; waiting until the host is sure of it\n", w.target)
+	fmt.Printf("  server: %s is running; the host watches it for %s before it keeps it\n", w.target, humanMinutes(upgrade.HoldDown))
 }
 
 func (w *serverWatch) diagnosis(event string) error {
@@ -603,8 +603,15 @@ func (w *serverWatch) diagnosis(event string) error {
 
 // upgradeSettled is how long the new version must answer without a break if the
 // host doesn't say that it's sure, as after a downgrade to a release that has
-// no such event. It is longer than the host takes to notice a crash loop.
-const upgradeSettled = 40 * time.Second
+// no such event. It is longer than the host watches a new version.
+const upgradeSettled = upgrade.HoldDown + 20*time.Second
+
+func humanMinutes(d time.Duration) string {
+	if d == time.Minute {
+		return "a minute"
+	}
+	return d.String()
+}
 
 // eventApplied starts the reason of every event for an upgrade that was kept.
 const eventApplied = "UpgradeApplied"

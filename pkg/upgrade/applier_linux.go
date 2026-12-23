@@ -40,7 +40,7 @@ type Applier struct {
 	fetchSums  func(ctx context.Context, tag string) (Checksums, error)
 	readUnit   func() (LiveUnit, error)
 	serviceUID func() (uint32, error)
-	healthy    func(ctx context.Context, address func() (string, error), version string, requireReady bool, budget time.Duration) error
+	healthy    func(ctx context.Context, address func() (string, error), version string, requireReady bool, budget, holdDown time.Duration) error
 
 	cutShort bool // the run before this one was killed
 }
@@ -60,8 +60,9 @@ func NewApplier(stagingDir string) *Applier {
 
 const (
 	verifyBudget         = 180 * time.Second
-	verifyHoldDown       = 10 * time.Second
 	rollbackVerifyBudget = 60 * time.Second
+	// After a rollback, a shorter watch: there is nothing to go back to.
+	rollbackHoldDown = 10 * time.Second
 	// maxCrashes is how often runed may crash while it starts. One or two can
 	// have a passing cause.
 	maxCrashes = 3
@@ -296,7 +297,7 @@ func (a *Applier) replace(p *pending) error {
 
 // conclude decides the outcome of an upgrade whose files are all in place.
 func (a *Applier) conclude(ctx context.Context, p *pending) error {
-	if err := a.healthy(ctx, a.address, p.To, true, verifyBudget); err != nil {
+	if err := a.healthy(ctx, a.address, p.To, true, verifyBudget, HoldDown); err != nil {
 		return a.rollback(ctx, p, err)
 	}
 	if err := a.updateApplier(p); err != nil {
@@ -361,7 +362,7 @@ func (a *Applier) rollback(ctx context.Context, p *pending, cause error) error {
 	}
 	if rerr == nil {
 		// Answering is enough: there is nothing better to go back to.
-		rerr = a.healthy(ctx, a.address, p.From, false, rollbackVerifyBudget)
+		rerr = a.healthy(ctx, a.address, p.From, false, rollbackVerifyBudget, rollbackHoldDown)
 	}
 	outcome, reason := "rolled-back", cause
 	if rerr != nil {
@@ -715,10 +716,10 @@ func (a *Applier) address() (string, error) {
 }
 
 // waitHealthy waits until the server answers with the version wanted ("" accepts
-// any) and, if requireReady, doesn't say that it is still starting. Then it waits
-// and asks again, and checks that systemd didn't restart runed in between: a
-// crash-looping runed answers for a few seconds each time.
-func waitHealthy(ctx context.Context, address func() (string, error), version string, requireReady bool, budget time.Duration) error {
+// any) and, if requireReady, doesn't say that it is still starting. Then it
+// watches it for holdDown: a crash-looping runed answers for a few seconds each
+// time, and a release may crash later in its start.
+func waitHealthy(ctx context.Context, address func() (string, error), version string, requireReady bool, budget, holdDown time.Duration) error {
 	ask := func() *generated.GetServerVersionResponse {
 		addr, err := address()
 		if err != nil {
@@ -741,20 +742,56 @@ func waitHealthy(ctx context.Context, address func() (string, error), version st
 		case <-time.After(2 * time.Second):
 		}
 	}
-	before := readRunedState().restarts
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(verifyHoldDown):
+	logf("the server answers as %s; watching it for %s", version, holdDown)
+	if err := s.hold(ctx, ask, readRunedState, holdDown, holdPoll); err != nil {
+		return err
 	}
-	if !s.good(ask()) {
-		return fmt.Errorf("the server answered as %s but did not stay up for %s", version, verifyHoldDown)
-	}
-	if after := readRunedState().restarts; after != before {
-		return fmt.Errorf("runed restarted within %s (NRestarts %d -> %d): crash loop", verifyHoldDown, before, after)
-	}
-	logf("server answering healthy as %s, stable over %s", version, verifyHoldDown)
+	logf("the server stayed healthy as %s for %s", version, holdDown)
 	return nil
+}
+
+// holdPoll is how often hold looks. A variable only for tests.
+var holdPoll = 3 * time.Second
+
+// hold watches a server that has just answered well, for d. It gives up at the
+// first restart or wrong version, so that a crash rolls back at once, and after
+// three looks in a row without a good answer.
+func (s *start) hold(ctx context.Context, ask func() *generated.GetServerVersionResponse, state func() runedState, d, poll time.Duration) error {
+	before := state()
+	end := time.Now().Add(d)
+	bad := 0
+	for {
+		wait := poll
+		if left := time.Until(end); left < wait {
+			wait = left
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		now := state()
+		if now.failed || now.restarts != before.restarts || (before.pid != 0 && now.pid != before.pid) {
+			return fmt.Errorf("runed restarted within %s of answering as %s", d, s.version)
+		}
+		resp := ask()
+		switch {
+		case resp != nil && !s.right(resp):
+			return fmt.Errorf("the server answered as %s, then as %q", s.version, resp.GetVersion())
+		case s.good(resp):
+			bad = 0
+		default:
+			if bad++; bad >= 3 {
+				return fmt.Errorf("the server answered as %s, then stopped answering well within %s", s.version, d)
+			}
+		}
+		if !time.Now().Before(end) {
+			if bad > 0 {
+				return fmt.Errorf("the server answered as %s but did not stay up for %s", s.version, d)
+			}
+			return nil
+		}
+	}
 }
 
 // start follows a runed that was just started, and decides when to give up.

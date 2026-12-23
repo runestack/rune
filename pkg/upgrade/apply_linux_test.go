@@ -80,7 +80,7 @@ func newHost(t *testing.T) *host {
 		return u, nil
 	}
 	h.serviceUID = func() (uint32, error) { return uint32(os.Getuid()), nil }
-	h.healthy = func(_ context.Context, address func() (string, error), version string, _ bool, _ time.Duration) error {
+	h.healthy = func(_ context.Context, address func() (string, error), version string, _ bool, _, _ time.Duration) error {
 		if addr, _ := address(); addr != "127.0.0.1:7999" {
 			t.Errorf("health check asked %q", addr)
 		}
@@ -217,7 +217,7 @@ func TestApply_ForgetsTheLastResult(t *testing.T) {
 	}
 	h.stage(t, after, true)
 	seen := false
-	h.healthy = func(context.Context, func() (string, error), string, bool, time.Duration) error {
+	h.healthy = func(context.Context, func() (string, error), string, bool, time.Duration, time.Duration) error {
 		_, _, err := ReadResult()
 		seen = err == nil
 		return nil
@@ -307,7 +307,7 @@ func TestApply_FindsRunedAfterItMoved(t *testing.T) {
 		}
 		return nil
 	})
-	h.healthy = func(_ context.Context, address func() (string, error), _ string, _ bool, _ time.Duration) error {
+	h.healthy = func(_ context.Context, address func() (string, error), _ string, _ bool, _, _ time.Duration) error {
 		if addr, err := address(); addr != "127.0.0.1:8001" {
 			t.Errorf("asks %q, %v", addr, err)
 		}
@@ -380,7 +380,7 @@ func TestApply_RollsBackAnUnhealthyRelease(t *testing.T) {
 func TestApply_KeepsBackupsIfTheOldReleaseIsDownToo(t *testing.T) {
 	h := newHost(t)
 	h.stage(t, after, true)
-	h.healthy = func(context.Context, func() (string, error), string, bool, time.Duration) error {
+	h.healthy = func(context.Context, func() (string, error), string, bool, time.Duration, time.Duration) error {
 		return errors.New("down")
 	}
 	if h.Apply(t.Context()) == nil {
@@ -783,6 +783,54 @@ func TestStart(t *testing.T) {
 				case last && c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)):
 					t.Errorf("want %q, got %v, %v", c.err, up, err)
 				}
+			}
+		})
+	}
+}
+
+func TestStart_Hold(t *testing.T) {
+	yes, no := true, false
+	up := &generated.GetServerVersionResponse{Version: after, Ready: &yes}
+	starting := &generated.GetServerVersionResponse{Version: after, Ready: &no}
+	oldOne := &generated.GetServerVersionResponse{Version: before, Ready: &yes}
+	const poll, d = time.Millisecond, 50 * time.Millisecond
+	for _, c := range []struct {
+		name    string
+		looks   []*generated.GetServerVersionResponse // then up
+		restart int                                   // at this look, 0 for none
+		err     string
+	}{
+		{"stays up", nil, 0, ""},
+		{"a crash after 20 s", []*generated.GetServerVersionResponse{up, up}, 3, "restarted"},
+		{"the old version again", []*generated.GetServerVersionResponse{up, oldOne}, 0, "then as"},
+		{"silent three times", []*generated.GetServerVersionResponse{up, nil, starting, nil}, 0, "stopped answering"},
+		{"silent once", []*generated.GetServerVersionResponse{nil}, 0, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newStart(after, true, verifyBudget, time.Now(), runedState{})
+			n := 0
+			ask := func() *generated.GetServerVersionResponse {
+				defer func() { n++ }()
+				if n < len(c.looks) {
+					return c.looks[n]
+				}
+				return up
+			}
+			state := func() runedState {
+				if c.restart != 0 && n >= c.restart-1 {
+					return runedState{restarts: 1, pid: 2}
+				}
+				return runedState{pid: 1}
+			}
+			began := time.Now()
+			err := s.hold(t.Context(), ask, state, d, poll)
+			switch {
+			case c.err == "" && err != nil:
+				t.Errorf("want kept, got %v", err)
+			case c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)):
+				t.Errorf("want %q, got %v", c.err, err)
+			case c.err != "" && time.Since(began) >= d:
+				t.Errorf("gave up only at the end, after %s", time.Since(began))
 			}
 		})
 	}
