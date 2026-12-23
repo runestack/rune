@@ -28,7 +28,8 @@ import (
 // A token that may read everything but secrets must not find one in why an
 // instance failed to start, whatever the runtime puts in its error.
 func TestReadonlyToken_SeesNoSecretInFailedInstance(t *testing.T) {
-	const secret = "hunter2-value"
+	const secret = "hunter2&value"
+	const keyFile = `{"token_uri": "https://hunter2.example/token?a&b"}`
 	ctx := context.Background()
 	logger := log.NewTestLogger()
 	st := store.NewTestStoreWithOptions(store.StoreOptions{
@@ -37,7 +38,7 @@ func TestReadonlyToken_SeesNoSecretInFailedInstance(t *testing.T) {
 	})
 	require.NoError(t, SeedBuiltinPolicies(ctx, st))
 	require.NoError(t, repos.NewSecretRepo(st).CreateRef(ctx, types.FormatRef(types.ResourceTypeSecret, "default", "s"),
-		&types.Secret{ID: "s", Name: "s", Namespace: "default", Data: map[string]string{"pw": secret}}))
+		&types.Secret{ID: "s", Name: "s", Namespace: "default", Data: map[string]string{"pw": secret, "key": keyFile}}))
 	require.NoError(t, st.Create(ctx, types.ResourceTypeUser, "system", "reader",
 		&types.User{ID: "reader", Name: "reader", Policies: []string{"readonly"}}))
 	_, token, err := repos.NewTokenRepo(st).IssueStatic(ctx, "reader-tok", "reader", "user", "", 0)
@@ -50,13 +51,14 @@ func TestReadonlyToken_SeesNoSecretInFailedInstance(t *testing.T) {
 	require.NoError(t, err)
 
 	failing := runner.NewTestRunner()
-	failing.ErrorToReturn = errors.New("invalid environment variable: =" + secret)
+	failing.ErrorToReturn = errors.New("invalid environment variable: =" + secret +
+		`, {"pw":"hunter2\u0026value"}, Post "https://hunter2.example/token?a&b"`)
 	mgr := manager.NewTestRunnerManager(nil)
 	mgr.SetDockerRunner(failing)
 	mgr.SetProcessRunner(failing)
 	_, err = instance.NewController(st, mgr, logger, instance.WithEventLog(eventLog)).CreateInstance(ctx, &types.Service{
 		ID: "web", Name: "web", Namespace: "default", Image: "i", Runtime: "container",
-		Env: map[string]string{"PASSWORD": "{{secret:s/pw}}"},
+		Env: map[string]string{"PASSWORD": "{{secret:s/pw}}", "KEY": "{{secret:s/key}}"},
 	}, "web-0", 0)
 	require.Error(t, err)
 
@@ -82,10 +84,10 @@ func TestReadonlyToken_SeesNoSecretInFailedInstance(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, instances.Instances, 1)
 	require.Contains(t, instances.Instances[0].StatusMessage, "invalid environment variable: =***")
-	require.NotContains(t, instances.String(), secret)
+	require.NotContains(t, instances.String(), "hunter2")
 
 	evs, err := generated.NewEventServiceClient(conn).ListEvents(asReader, &generated.ListEventsRequest{Namespace: "default"})
 	require.NoError(t, err)
 	require.Contains(t, evs.String(), "invalid environment variable: =***")
-	require.NotContains(t, evs.String(), secret)
+	require.NotContains(t, evs.String(), "hunter2")
 }

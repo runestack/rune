@@ -8,14 +8,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/runestack/rune/pkg/types"
 )
 
 const (
-	// Not a word, as the reason for a failure is derived from words in it.
+	// Not a word, as the reason for a failure is derived from words in the message.
 	hiddenValue = "***"
 	// Shorter values, like "root" or "docker", are often ordinary words of the
 	// message, and a gap in a known sentence says what stood there. So they are
-	// only hidden after a "=" and in double quotes.
+	// only hidden after a "=" and in double quotes, and so is a longer one that
+	// is a phrase the reason is derived from, like "unauthorized".
 	minHiddenAnywhere = 8
 )
 
@@ -29,8 +32,8 @@ func (e *hiddenValueError) Error() string { return e.msg }
 func (e *hiddenValueError) Unwrap() error { return e.err }
 
 // HideValues replaces secret values in the message of err. A value that is also
-// in visible, which the reader of the message can see anyway, is left alone: a
-// gap there would only tell that the secret is the same.
+// in the JSON visible, which the reader of the message can see anyway, is left
+// alone: a gap there would only tell that the secret is the same.
 //
 // Call it before the message is shortened, as part of a value isn't recognized,
 // and neither is its base64 form.
@@ -40,7 +43,7 @@ func HideValues(err error, values []string, visible string) error {
 	}
 	msg := err.Error()
 	for _, v := range hiddenForms(values, visible) {
-		if len(v) >= minHiddenAnywhere {
+		if len(v) >= minHiddenAnywhere && !types.InReasonPhrase(v) {
 			msg = strings.ReplaceAll(msg, v, hiddenValue)
 			continue
 		}
@@ -61,11 +64,13 @@ func hiddenForms(values []string, visible string) []string {
 		for _, text := range append(partsOf(value), strings.TrimSpace(value)) {
 			quoted := strconv.Quote(text)
 			asJSON, _ := json.Marshal(text) // also writes "&", "<" and ">" as \u0026 and so on
-			forms = append(forms, text, quoted[1:len(quoted)-1], string(asJSON[1:len(asJSON)-1]),
-				url.QueryEscape(text), url.PathEscape(text))
+			inJSON := string(asJSON[1 : len(asJSON)-1])
+			if strings.Contains(visible, inJSON) { // also true if it's empty
+				continue
+			}
+			forms = append(forms, text, quoted[1:len(quoted)-1], inJSON, url.QueryEscape(text), url.PathEscape(text))
 		}
 	}
-	forms = slices.DeleteFunc(forms, func(v string) bool { return strings.Contains(visible, v) })
 	slices.SortFunc(forms, func(a, b string) int { return cmp.Or(len(b)-len(a), strings.Compare(a, b)) })
 	return slices.Compact(forms)
 }

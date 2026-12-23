@@ -152,3 +152,44 @@ func TestHideSecrets_KeepsTheReason(t *testing.T) {
 	require.NotEqual(t, msg, hidden)
 	assert.Equal(t, types.DeriveServiceReason(types.InstanceStatusFailed, msg), types.DeriveServiceReason(types.InstanceStatusFailed, hidden))
 }
+
+// A word of the message that happens to be a secret too.
+func TestHideSecrets_KeepsWordsTheReasonNeeds(t *testing.T) {
+	for _, c := range []struct{ msg, secret, hidden string }{
+		{"cannot schedule: PW=schedule", "schedule", "cannot schedule: PW=***"},
+		{"image i: Unauthorized", "Unauthorized", "image i: Unauthorized"},
+		{"configmap c not found", "configmap", "configmap c not found"},
+		// These only contain such a phrase, so they are hidden like any other.
+		{"bad my-unauthorized-pw", "my-unauthorized-pw", "bad ***"},
+		{"bad probe-hunter2", "probe-hunter2", "bad ***"},
+	} {
+		hidden := hideSecrets(errors.New(c.msg), []string{c.secret}, &types.Service{}).Error()
+		assert.Equal(t, c.hidden, hidden)
+		if strings.Contains(c.hidden, c.secret) {
+			assert.Equal(t, types.DeriveServiceReason(types.InstanceStatusFailed, c.msg), types.DeriveServiceReason(types.InstanceStatusFailed, hidden))
+		}
+	}
+}
+
+// A retry resolves and starts anew, and its error replaces the first one.
+func TestRetryCreateInstance_HidesSecretsInErrors(t *testing.T) {
+	ctx, testStore, _, controller := setupTestController(t)
+	require.NoError(t, repos.NewSecretRepo(testStore).CreateRef(ctx, types.FormatRef(types.ResourceTypeSecret, "default", "s"),
+		&types.Secret{ID: "s", Name: "s", Namespace: "default", Data: map[string]string{"pw": "hunter2-value"}}))
+	mgr := manager.NewTestRunnerManager(nil)
+	mgr.SetDockerRunner(&quotingRunner{TestRunner: runner.NewTestRunner(), failAt: "create"})
+	controller.runnerManager = mgr
+	service := &types.Service{ID: "web", Name: "web", Namespace: "default", Image: "i", Runtime: "container",
+		Env: map[string]string{"PW": "{{secret:s/pw}}"}}
+
+	_, err := controller.CreateInstance(ctx, service, "web-0", 0)
+	require.Error(t, err)
+	rec := storedOnly(ctx, t, testStore)
+	rec.StatusMessage = ""
+	err = controller.RetryCreateInstance(ctx, service, &rec)
+	require.ErrorIs(t, err, errQuoting)
+	for _, text := range []string{err.Error(), storedOnly(ctx, t, testStore).StatusMessage} {
+		assert.Contains(t, text, "PW=***")
+		assert.NotContains(t, text, "hunter2")
+	}
+}

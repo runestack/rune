@@ -35,9 +35,13 @@ func TestHideValues(t *testing.T) {
 		"a field's name in JSON":   {"token_uri is missing", "token_uri is missing", []string{keyFile}},
 		"empty":                    {"PW= is \"\"", "PW= is \"\"", []string{"", " ", "\n"}},
 		"visible":                  {"image postgres:16", "image postgres:16", []string{"postgres:16"}},
+		"visible, escaped there":   {`a<b>&c, a\u003cb\u003e\u0026c, a%3Cb%3E%26c`, `a<b>&c, a\u003cb\u003e\u0026c, a%3Cb%3E%26c`, []string{"a<b>&c"}},
+		"short line, after a =":    {"A=root", "A=root", []string{"root\nhunter2-b"}},
+		"word of the reason":       {`cannot schedule PW=schedule`, `cannot schedule PW=***`, []string{"schedule"}},
+		"has a word of the reason": {"bad probe-hunter2", "bad ***", []string{"probe-hunter2"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.EqualError(t, HideValues(errors.New(tc.msg), tc.values, `{"image":"postgres:16"}`), tc.want)
+			assert.EqualError(t, HideValues(errors.New(tc.msg), tc.values, `{"image":"postgres:16","command":"a\u003cb\u003e\u0026c"}`), tc.want)
 		})
 	}
 }
