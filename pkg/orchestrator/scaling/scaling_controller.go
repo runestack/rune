@@ -209,25 +209,26 @@ func (c *scalingController) processScalingOperationEvent(ctx context.Context, ev
 // startOperation applies a new operation, the newest request for its service
 // unless a later one is already waiting.
 func (c *scalingController) startOperation(ctx context.Context, created *types.ScalingOperation) {
-	unlock := c.lock(created.Namespace, created.ServiceName)
-	defer unlock()
+	_ = c.underLock(ctx, created.Namespace, created.ServiceName, func(ctx context.Context) error {
+		return c.startLocked(ctx, created)
+	})
+}
 
+func (c *scalingController) startLocked(ctx context.Context, created *types.ScalingOperation) error {
 	// The event's copy may predate a restart cancelling it. Whatever fails
 	// here fails the operation: left in progress, a waiting CLI never hears.
 	var op types.ScalingOperation
 	if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, created.Namespace, created.ID, &op); err != nil {
-		c.abandonOperation(ctx, created, fmt.Errorf("failed to read new scaling operation: %w", err))
-		return
+		return c.abandonOperation(ctx, created, fmt.Errorf("failed to read new scaling operation: %w", err))
 	}
 	if op.Status != types.ScalingOperationStatusInProgress {
-		return
+		return nil
 	}
 	if err := c.supersedeOthers(ctx, &op); err != nil {
-		c.abandonOperation(ctx, &op, fmt.Errorf("failed to supersede earlier requests: %w", err))
-		return
+		return c.abandonOperation(ctx, &op, fmt.Errorf("failed to supersede earlier requests: %w", err))
 	}
 	if op.Status != types.ScalingOperationStatusInProgress {
-		return
+		return nil
 	}
 
 	if op.Mode == types.ScalingModeGradual {
@@ -240,15 +241,37 @@ func (c *scalingController) startOperation(ctx context.Context, created *types.S
 		}
 		if err != nil {
 			// Left in progress, it would run at the next start instead.
-			c.abandonOperation(ctx, &op, err)
+			return c.abandonOperation(ctx, &op, err)
 		}
-		return
+		return nil
 	}
 	if err := c.executeImmediateScaling(ctx, &op); err != nil {
+		if errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
 		c.logger.Error("Failed to execute immediate scaling",
 			log.Str("service", op.ServiceName),
 			log.Str("operation_id", op.ID),
 			log.Err(err))
+	}
+	return nil
+}
+
+// underLock runs fn holding the service's lock. It waits for disk space
+// before taking the lock, and fn's writes are refused rather than wait: one
+// waiting under the lock would hold up a newer request or a restart. If space
+// ran out in between, fn runs again once there is room.
+func (c *scalingController) underLock(ctx context.Context, namespace, name string, fn func(context.Context) error) error {
+	for {
+		if err := store.DiskGuardOf(c.store).AwaitWrite(ctx); err != nil {
+			return err
+		}
+		unlock := c.lock(namespace, name)
+		err := fn(store.RefuseWhenFull(ctx))
+		unlock()
+		if !errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
 	}
 }
 
@@ -321,6 +344,7 @@ func (c *scalingController) cancelOperation(ctx context.Context, op *types.Scali
 func (c *scalingController) CancelPendingStops(ctx context.Context, namespace, serviceName string) error {
 	unlock := c.lock(namespace, serviceName)
 	defer unlock()
+	ctx = store.RefuseWhenFull(ctx) // a restart reports a full disk, not wait under the lock
 	pending, err := c.pendingOperations(ctx, namespace, serviceName, "")
 	if err != nil {
 		return err
@@ -442,13 +466,14 @@ func (c *scalingController) executeImmediateScaling(ctx context.Context, op *typ
 		service.Metadata.UpdatedAt = time.Now()
 		return nil
 	}, store.WithOrchestrator())
-	if err != nil {
+	if err != nil && !errors.Is(err, store.ErrDiskSpace) {
 		if ferr := c.failOperation(ctx, op, fmt.Sprintf("failed to update service scale: %v", err)); ferr != nil {
 			c.logger.Error("Failed to mark scaling operation as failed", log.Str("operation_id", op.ID), log.Err(ferr))
 		}
+	}
+	if err != nil {
 		return err
 	}
-
 	return c.completeOperation(ctx, op)
 }
 
@@ -457,7 +482,8 @@ func (c *scalingController) executeImmediateScaling(ctx context.Context, op *typ
 func (c *scalingController) startGradualScaling(ctx context.Context, op *types.ScalingOperation, scale int) error {
 	// Any older operation for the service was cancelled before this one
 	// started, so only a second start of the same operation is refused.
-	opCtx, opCancel := context.WithCancel(ctx)
+	// Its steps wait for space, though the caller's writes may not.
+	opCtx, opCancel := context.WithCancel(store.WaitForDisk(ctx, ctx.Done()))
 	if _, exists := c.ops.LoadOrStore(op.ID, opCancel); exists {
 		opCancel()
 		return fmt.Errorf("scaling operation %s is already running", op.ID)
@@ -468,35 +494,38 @@ func (c *scalingController) startGradualScaling(ctx context.Context, op *types.S
 		defer c.wg.Done()
 		defer c.ops.Delete(op.ID)
 		defer opCancel()
-		c.runGradualScaling(ctx, opCtx, op, scale)
+		c.runGradualScaling(opCtx, op, scale)
 	}()
 
 	return nil
 }
 
 // runGradualScaling takes one step at once and then one per interval, until
-// the operation ends or opCtx is cancelled.
-func (c *scalingController) runGradualScaling(ctx, opCtx context.Context, op *types.ScalingOperation, scale int) {
+// the operation ends or opCtx is cancelled. Cancelling it also ends a step's
+// wait for disk space.
+func (c *scalingController) runGradualScaling(opCtx context.Context, op *types.ScalingOperation, scale int) {
 	expect := scale
 	// step reports whether the operation goes on.
 	step := func() bool {
-		unlock := c.lock(op.Namespace, op.ServiceName)
-		defer unlock()
-		if opCtx.Err() != nil { // cancelled while waiting for the lock
-			return false
-		}
-		if err := c.processScalingStep(ctx, op, &expect); err != nil {
-			c.abandonOperation(ctx, op, err)
-			return false
-		}
-		var current types.ScalingOperation
-		if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &current); err != nil {
-			c.logger.Error("Failed to get scaling operation status",
-				log.Str("service", op.ServiceName),
-				log.Err(err))
-			return false
-		}
-		return current.Status == types.ScalingOperationStatusInProgress
+		goOn := false
+		err := c.underLock(opCtx, op.Namespace, op.ServiceName, func(ctx context.Context) error {
+			if opCtx.Err() != nil { // cancelled while waiting
+				return nil
+			}
+			if err := c.processScalingStep(ctx, op, &expect); err != nil {
+				return c.abandonOperation(ctx, op, err)
+			}
+			var current types.ScalingOperation
+			if err := c.store.Get(ctx, types.ResourceTypeScalingOperation, op.Namespace, op.ID, &current); err != nil {
+				c.logger.Error("Failed to get scaling operation status",
+					log.Str("service", op.ServiceName),
+					log.Err(err))
+				return nil
+			}
+			goOn = current.Status == types.ScalingOperationStatusInProgress
+			return nil
+		})
+		return err == nil && goOn
 	}
 
 	if !step() {
@@ -669,9 +698,15 @@ func (c *scalingController) failOperation(ctx context.Context, op *types.Scaling
 // abandonOperation records that an operation stopped early, since
 // nothing takes it up again while the server runs. A shutdown is not a
 // failure: the operation resumes at the next start.
-func (c *scalingController) abandonOperation(ctx context.Context, op *types.ScalingOperation, cause error) {
+//
+// A full disk fails nothing: it is returned, for underLock to try again once
+// there is room. So is a refused write of the failure.
+func (c *scalingController) abandonOperation(ctx context.Context, op *types.ScalingOperation, cause error) error {
 	if ctx.Err() != nil {
-		return
+		return nil
+	}
+	if errors.Is(cause, store.ErrDiskSpace) {
+		return cause
 	}
 	c.logger.Error("Scaling stopped",
 		log.Str("service", op.ServiceName),
@@ -681,7 +716,11 @@ func (c *scalingController) abandonOperation(ctx context.Context, op *types.Scal
 		c.logger.Error("Failed to mark scaling operation as failed",
 			log.Str("operation_id", op.ID),
 			log.Err(err))
+		if errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
 	}
+	return nil
 }
 
 // GetActiveOperation gets the active scaling operation for a service
@@ -727,13 +766,15 @@ func (c *scalingController) recoverInProgressOperations(ctx context.Context, ope
 // recoverOperation finishes, resumes or cancels one interrupted operation, or
 // fails it if it cannot go on, and reports whether it went on.
 func (c *scalingController) recoverOperation(ctx context.Context, op *types.ScalingOperation, all []types.ScalingOperation) bool {
-	unlock := c.lock(op.Namespace, op.ServiceName)
-	defer unlock()
-	if err := c.recoverLocked(ctx, op, all); err != nil {
-		c.abandonOperation(ctx, op, fmt.Errorf("failed to recover: %w", err))
-		return false
-	}
-	return true
+	wentOn := false
+	_ = c.underLock(ctx, op.Namespace, op.ServiceName, func(ctx context.Context) error {
+		if err := c.recoverLocked(ctx, op, all); err != nil {
+			return c.abandonOperation(ctx, op, fmt.Errorf("failed to recover: %w", err))
+		}
+		wentOn = true
+		return nil
+	})
+	return wentOn
 }
 
 func (c *scalingController) recoverLocked(ctx context.Context, op *types.ScalingOperation, all []types.ScalingOperation) error {
