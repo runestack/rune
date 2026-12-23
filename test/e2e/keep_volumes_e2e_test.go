@@ -52,27 +52,27 @@ func TestReleaseDelete_KeepVolumes(t *testing.T) {
 	if err := os.WriteFile(rows, []byte("customer data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	wants(uninstall("--keep-volumes"), "default/data-kept-db-0 (kept since ")
+	wants(uninstall("--keep-volumes"), "default/data-kept-db-0 (1Gi, kept since ")
 	has(true, "after a delete that keeps it")
 
 	if got := ctx.CLI.Run(t, "cast", broken, "--yes", "--release", "kept", "--atomic", "--timeout", "15s"); got.Succeeded() {
 		t.Fatalf("this cast must fail: %s", got.Stdout)
 	}
-	wants(uninstall(), "default/data-kept-db-0 (kept since ")
+	wants(uninstall(), "default/data-kept-db-0 (1Gi, kept since ")
 	has(true, "after a failed cast and a delete without the flag")
 
 	if got := ctx.CLI.Run(t, "cast", broken, "--yes", "--release", "kept", "--timeout", "15s"); got.Succeeded() {
 		t.Fatalf("this cast must fail: %s", got.Stdout)
 	}
-	wants(ctx.CLI.MustRun(t, "scale", "kept-db", "2", "--detach").Stdout, "default/data-kept-db-0, which stays kept on purpose")
+	wants(ctx.CLI.MustRun(t, "scale", "kept-db", "2", "--detach").Stdout, "uses volume default/data-kept-db-0, which stays as it is: 1Gi, kept on purpose since ")
 	uninstall()
 	has(true, "after a cast that failed and was scaled")
 
 	if got := ctx.CLI.Run(t, "volume", "delete", "data-kept-db-0"); got.Succeeded() {
 		t.Fatalf("deleting a kept volume without a terminal needs --yes: %s", got.Stdout)
 	}
-	wants(ctx.CLI.MustRun(t, "cast", manifest, "--dry-run", "--release", "kept").Stdout, "uses volumes that were kept")
-	wants(ctx.CLI.MustRun(t, "cast", manifest, "--yes", "--release", "kept").Stdout, "uses volumes that were kept, with their data: default/data-kept-db-0")
+	wants(ctx.CLI.MustRun(t, "cast", manifest, "--dry-run", "--release", "kept").Stdout, "uses kept volumes, with their data")
+	wants(ctx.CLI.MustRun(t, "cast", manifest, "--yes", "--release", "kept").Stdout, "their reclaimPolicy applies again: default/data-kept-db-0 (1Gi, kept on purpose since ")
 	has(true, "after the next cast")
 	if out := uninstall(); strings.Contains(out, "kept since") {
 		t.Fatalf("the deployed cast used it, so it is no longer kept: %s", out)
