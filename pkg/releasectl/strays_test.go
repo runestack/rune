@@ -187,6 +187,7 @@ func TestCast_DeletesADroppedVolumeWithItsService(t *testing.T) {
 
 func TestUninstall_KeepsAPendingVolumeInAnotherNamespace(t *testing.T) {
 	f := newKeptFixture(t)
+	f.made("unrelated", "")
 	db, ref := svcRef("default", "db"), types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: "b", Name: "shared"}
 	vol := declaredVolume("shared")
 	vol.Namespace = "b"
