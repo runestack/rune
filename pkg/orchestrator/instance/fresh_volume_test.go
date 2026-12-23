@@ -249,6 +249,7 @@ func TestFreshVolume_NotNextToARunningWriter(t *testing.T) {
 	for name, tc := range map[string]struct {
 		mode     types.AccessMode
 		status   types.InstanceStatus
+		reason   string
 		readOnly bool
 		subPath  string
 		from     int // the call of a step during which it starts, 0 for before
@@ -262,6 +263,9 @@ func TestFreshVolume_NotNextToARunningWriter(t *testing.T) {
 		"it only reads":              {mode: types.AccessModeROX, readOnly: true, runs: []string{"format", "format", "seed"}},
 		"it uses another directory":  {mode: types.AccessModeROX, subPath: "other", runs: []string{"format", "format", "seed"}},
 		"it hasn't started its main": {mode: types.AccessModeROX, status: types.InstanceStatusInitializing, runs: []string{"format", "format", "seed"}},
+		"it waits to be created":     {mode: types.AccessModeROX, status: types.InstanceStatusPending, runs: []string{"format", "format", "seed"}},
+		"it stopped while runed was down": {mode: types.AccessModeROX, status: types.InstanceStatusPending,
+			reason: ReasonStoppedWhileDown},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, ts, tr, c := setupTestController(t)
@@ -275,7 +279,7 @@ func TestFreshVolume_NotNextToARunningWriter(t *testing.T) {
 			require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", v))
 			web := &types.Instance{ID: "web-0", Name: "web-0", Namespace: "default", NodeID: "n", Status: types.InstanceStatusRunning}
 			if tc.status != "" {
-				web.Status = tc.status
+				web.Status, web.StatusReason = tc.status, tc.reason
 			}
 			mount := f.inst.Metadata.VolumeMounts[0]
 			mount.ReadOnly = tc.readOnly

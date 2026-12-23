@@ -26,6 +26,7 @@ const (
 	ReleaseService_History_FullMethodName             = "/rune.api.ReleaseService/History"
 	ReleaseService_DeleteRelease_FullMethodName       = "/rune.api.ReleaseService/DeleteRelease"
 	ReleaseService_Rollback_FullMethodName            = "/rune.api.ReleaseService/Rollback"
+	ReleaseService_CancelRelease_FullMethodName       = "/rune.api.ReleaseService/CancelRelease"
 	ReleaseService_RevealReleaseValues_FullMethodName = "/rune.api.ReleaseService/RevealReleaseValues"
 )
 
@@ -50,6 +51,9 @@ type ReleaseServiceClient interface {
 	// Unimplemented: it requires re-rendering historical source, which lands
 	// with the cast PR.
 	Rollback(ctx context.Context, in *RollbackReleaseRequest, opts ...grpc.CallOption) (*ReleaseResponse, error)
+	// CancelRelease stops the cast of a release that is in progress, and returns
+	// once it has recorded itself failed, and rolled back if it was atomic.
+	CancelRelease(ctx context.Context, in *CancelReleaseRequest, opts ...grpc.CallOption) (*CancelReleaseResponse, error)
 	// RevealReleaseValues returns a revision's merged value set. Gated on
 	// releases:reveal, which no builtin policy below admin grants — values can
 	// carry the same plaintext secrets:reveal exists to protect.
@@ -134,6 +138,16 @@ func (c *releaseServiceClient) Rollback(ctx context.Context, in *RollbackRelease
 	return out, nil
 }
 
+func (c *releaseServiceClient) CancelRelease(ctx context.Context, in *CancelReleaseRequest, opts ...grpc.CallOption) (*CancelReleaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelReleaseResponse)
+	err := c.cc.Invoke(ctx, ReleaseService_CancelRelease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *releaseServiceClient) RevealReleaseValues(ctx context.Context, in *RevealReleaseValuesRequest, opts ...grpc.CallOption) (*RevealReleaseValuesResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RevealReleaseValuesResponse)
@@ -165,6 +179,9 @@ type ReleaseServiceServer interface {
 	// Unimplemented: it requires re-rendering historical source, which lands
 	// with the cast PR.
 	Rollback(context.Context, *RollbackReleaseRequest) (*ReleaseResponse, error)
+	// CancelRelease stops the cast of a release that is in progress, and returns
+	// once it has recorded itself failed, and rolled back if it was atomic.
+	CancelRelease(context.Context, *CancelReleaseRequest) (*CancelReleaseResponse, error)
 	// RevealReleaseValues returns a revision's merged value set. Gated on
 	// releases:reveal, which no builtin policy below admin grants — values can
 	// carry the same plaintext secrets:reveal exists to protect.
@@ -199,6 +216,9 @@ func (UnimplementedReleaseServiceServer) DeleteRelease(context.Context, *DeleteR
 }
 func (UnimplementedReleaseServiceServer) Rollback(context.Context, *RollbackReleaseRequest) (*ReleaseResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Rollback not implemented")
+}
+func (UnimplementedReleaseServiceServer) CancelRelease(context.Context, *CancelReleaseRequest) (*CancelReleaseResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CancelRelease not implemented")
 }
 func (UnimplementedReleaseServiceServer) RevealReleaseValues(context.Context, *RevealReleaseValuesRequest) (*RevealReleaseValuesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RevealReleaseValues not implemented")
@@ -350,6 +370,24 @@ func _ReleaseService_Rollback_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ReleaseService_CancelRelease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelReleaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReleaseServiceServer).CancelRelease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReleaseService_CancelRelease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReleaseServiceServer).CancelRelease(ctx, req.(*CancelReleaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ReleaseService_RevealReleaseValues_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(RevealReleaseValuesRequest)
 	if err := dec(in); err != nil {
@@ -402,6 +440,10 @@ var ReleaseService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Rollback",
 			Handler:    _ReleaseService_Rollback_Handler,
+		},
+		{
+			MethodName: "CancelRelease",
+			Handler:    _ReleaseService_CancelRelease_Handler,
 		},
 		{
 			MethodName: "RevealReleaseValues",

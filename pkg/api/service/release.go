@@ -33,7 +33,12 @@ type ReleaseService struct {
 	ctl    *releasectl.Controller
 	repo   *repos.ReleaseRepo
 	logger log.Logger
+
+	noIngress bool
 }
+
+// SetNoIngress says that no node has the edge role.
+func (s *ReleaseService) SetNoIngress(v bool) { s.noIngress = v }
 
 // NewReleaseService builds the service from a constructed controller and store.
 func NewReleaseService(ctl *releasectl.Controller, coreStore store.Store, logger log.Logger) *ReleaseService {
@@ -69,7 +74,7 @@ func (s *ReleaseService) Cast(ctx context.Context, req *generated.CastRequest) (
 		if errors.Is(err, types.ErrReservedLabel) || errors.Is(err, releasectl.ErrInvalidPayload) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, release.ErrEndsKeep) {
+		if errors.Is(err, releasectl.ErrReleaseBusy) || errors.Is(err, release.ErrEndsKeep) || errors.Is(err, release.ErrCancelled) {
 			// Unprefixed: CI logs show it as the whole failure.
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
@@ -103,7 +108,7 @@ func (s *ReleaseService) Plan(ctx context.Context, req *generated.PlanRequest) (
 		}
 		return nil, status.Errorf(codes.Internal, "plan: %v", err)
 	}
-	return &generated.PlanResponse{Plan: toProtoPlan(plan), Status: &generated.Status{Code: int32(codes.OK)}}, nil
+	return &generated.PlanResponse{Plan: toProtoPlan(plan), Status: &generated.Status{Code: int32(codes.OK)}, NoIngress: s.noIngress}, nil
 }
 
 // ListReleases returns releases, optionally across all namespaces.
@@ -261,6 +266,25 @@ func (s *ReleaseService) DeleteRelease(ctx context.Context, req *generated.Delet
 		return nil, status.Errorf(codes.Internal, "uninstall: %v", err)
 	}
 	return out, nil
+}
+
+// CancelRelease stops the cast of a release that is in progress.
+func (s *ReleaseService) CancelRelease(ctx context.Context, req *generated.CancelReleaseRequest) (*generated.CancelReleaseResponse, error) {
+	if req.GetName() == "" {
+		return nil, status.Error(codes.InvalidArgument, "name is required")
+	}
+	done, err := s.ctl.Cancel(ctx, req.GetNamespace(), req.GetName(), int(req.GetRevision()))
+	switch {
+	case err == nil:
+		return &generated.CancelReleaseResponse{Revision: int32(done.Revision), RolledBack: done.RolledBack, Unrecorded: done.Unrecorded}, nil //nolint:gosec // revision is a small monotonic counter
+	case errors.Is(err, releasectl.ErrCancelDenied):
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, releasectl.ErrNotCancelled), errors.Is(err, releasectl.ErrStillStopping), errors.Is(err, release.ErrRollbackIncomplete):
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	case ctx.Err() != nil:
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	return nil, status.Errorf(codes.Internal, "cancel: %v", err)
 }
 
 // Rollback rolls a release forward to a prior revision.

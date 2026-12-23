@@ -403,6 +403,18 @@ func (d *pdDriver) diskName(v *types.Volume) string {
 	return sanitizeGCEName(d.cfg.DiskNamePrefix+v.Namespace+"-"+v.Name, 63)
 }
 
+// DescribeDisk implements driver.DiskDescriber.
+func (d *pdDriver) DescribeDisk(opctx driver.OpContext) string {
+	s := "a Google Cloud disk named " + d.diskName(opctx.Volume)
+	if zone, err := resolveZone(opctx, driver.ProvisionRequest{}); err == nil {
+		s += " in zone " + zone
+	}
+	if project := mergedParam(opctx.Parameters, "project"); project != "" {
+		s += " of project " + project
+	}
+	return s
+}
+
 // snapshotName: "<prefix><ns>-<name>-snap-..." sanitized to GCE's 63-char
 // limit; the snapshot's own name keeps it unique.
 func (d *pdDriver) snapshotName(s *types.Snapshot) string {

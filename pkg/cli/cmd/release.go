@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/types"
@@ -25,12 +26,13 @@ func newReleaseCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "release",
 		Aliases: []string{"releases"},
-		Short:   "Manage stateful runeset releases (list, status, history, diff, delete, rollback)",
+		Short:   "Manage stateful runeset releases (list, status, history, diff, cancel, delete, rollback)",
 	}
 	cmd.AddCommand(newReleaseListCmd())
 	cmd.AddCommand(newReleaseGetCmd())
 	cmd.AddCommand(newReleaseHistoryCmd())
 	cmd.AddCommand(newReleaseDiffCmd())
+	cmd.AddCommand(newReleaseCancelCmd())
 	cmd.AddCommand(newReleaseDeleteCmd())
 	cmd.AddCommand(newReleaseRollbackCmd())
 	return cmd
@@ -177,6 +179,64 @@ release it typically shows updates with no prunes.`,
 }
 
 // --- delete (alias: uninstall) ---
+
+// cancelTimeout is ample for a step to notice the cancel and for a usual
+// rollback. A slow one can go on until release.CleanupTimeout after the cast's
+// own deadline, which is longer than anyone wants to look at a spinner.
+const cancelTimeout = 5 * time.Minute
+
+func newReleaseCancelCmd() *cobra.Command {
+	var ns string
+	var revision int
+	cmd := &cobra.Command{
+		Use:   "cancel <name>",
+		Short: "Stop a cast of a release that is in progress",
+		Long: `Cancel stops the cast of a release that is still in progress, for example one with
+--detach whose service never gets ready. It works wherever the cast was started.
+
+The release is recorded as failed. With 'rune cast --atomic', the cast's changes are
+rolled back, and cancel waits for that; pressing Ctrl-C meanwhile doesn't stop the
+rollback. Otherwise, what the cast already applied stays.
+
+It needs the same permissions as the cast. An uninstall can't be cancelled.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			name := args[0]
+			if revision < 0 {
+				return fmt.Errorf("--revision must be positive")
+			}
+			api, err := newAPIClient("", "")
+			if err != nil {
+				return err
+			}
+			defer api.Close()
+			var done *client.CancelledCast
+			err = runWithSpinner("Cancelling…", func() (err error) {
+				done, err = client.NewReleaseClient(api).CancelRelease(ns, name, revision, cancelTimeout)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Println(cancelledMessage(ns, name, done))
+			return nil
+		},
+	}
+	addReleaseNamespaceFlag(cmd, &ns)
+	cmd.Flags().IntVar(&revision, "revision", 0, "Cancel only the cast of this revision (default: whichever is in progress)")
+	return cmd
+}
+
+func cancelledMessage(ns, name string, done *client.CancelledCast) string {
+	msg := fmt.Sprintf("Cancelled revision %d of %s/%s. ", done.Revision, ns, name)
+	switch {
+	case done.Unrecorded:
+		return msg + "It had changed nothing yet."
+	case done.RolledBack:
+		return msg + "Its changes were rolled back."
+	}
+	return msg + fmt.Sprintf("What it had already applied stays. Cast again, or remove the release with `rune release delete %s -n %s --yes`.", name, ns)
+}
 
 func newReleaseDeleteCmd() *cobra.Command {
 	var ns string

@@ -31,6 +31,8 @@ type ingressRow struct {
 	Port      string                   `json:"port,omitempty" yaml:"port,omitempty"`
 	TLSMode   string                   `json:"tlsMode,omitempty" yaml:"tlsMode,omitempty"`
 	Cert      *types.IngressCertStatus `json:"cert,omitempty" yaml:"cert,omitempty"`
+	// Unserved says that no node has the edge role to serve the host.
+	Unserved bool `json:"unserved,omitempty" yaml:"unserved,omitempty"`
 }
 
 // projectIngressRow returns the projected view of a service, plus
@@ -46,6 +48,7 @@ func projectIngressRow(svc *types.Service) (ingressRow, bool) {
 		Path:      svc.Expose.Path,
 		Port:      svc.Expose.Port,
 		Cert:      svc.IngressCert,
+		Unserved:  svc.ExposeUnserved,
 	}
 	if svc.Expose.TLS != nil {
 		switch {
@@ -120,8 +123,12 @@ func printIngressTable(w io.Writer, rows []ingressRow) error {
 		if tls == "" {
 			tls = "-"
 		}
+		host := r.Host
+		if r.Unserved {
+			host += " (not served)"
+		}
 		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			emptyDash(r.Namespace), r.Service, r.Host, tls, state, expires); err != nil {
+			emptyDash(r.Namespace), r.Service, host, tls, state, expires); err != nil {
 			return err
 		}
 	}
@@ -131,6 +138,9 @@ func printIngressTable(w io.Writer, rows []ingressRow) error {
 func printIngressDetail(w io.Writer, r ingressRow) error {
 	fmt.Fprintf(w, "service:   %s/%s\n", emptyDash(r.Namespace), r.Service)
 	fmt.Fprintf(w, "host:      %s\n", r.Host)
+	if r.Unserved {
+		fmt.Fprintln(w, "served:    no (no node has the edge role)")
+	}
 	if r.Path != "" {
 		fmt.Fprintf(w, "path:      %s\n", r.Path)
 	}
