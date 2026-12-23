@@ -122,7 +122,7 @@ cleanup() {
     # it. Skip if we never got that far. daemon-reload is cheap to call
     # again even when the unit didn't actually change.
     if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ]; then
-      cp -p "$BACKUP_UNIT" "$UNIT_PATH" || true
+      replace_unit "$BACKUP_UNIT" || true
       systemctl daemon-reload || true
       log "Restored previous systemd unit from $BACKUP_UNIT"
     fi
@@ -415,20 +415,20 @@ download_release() {
 }
 
 backup_binaries() {
-  local rune="$BIN_DIR/.rune.bak" runed="$BIN_DIR/.runed.bak"
-  # root owns the backups.
-  if [ -f "$BIN_DIR/rune" ]; then
-    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/rune" "$rune"
-  elif [ -f "$rune" ]; then
-    chown 0:0 "$rune"; chmod 0755 "$rune"
-  fi
-  if [ -f "$BIN_DIR/runed" ]; then
-    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/runed" "$runed"
-  else
-    die "$BIN_DIR/runed not found — is rune installed on this host?"
-  fi
+  local name bak
+  [ -f "$BIN_DIR/runed" ] || die "$BIN_DIR/runed not found — is rune installed on this host?"
+  for name in rune runed; do
+    bak=$BIN_DIR/.$name.bak
+    # Older versions of this script could leave empty binaries after a power
+    # cut. Then the backup from before is the good one.
+    if [ -s "$BIN_DIR/$name" ]; then
+      install -p -o 0 -g 0 -m 0755 "$BIN_DIR/$name" "$bak"
+    elif [ -f "$bak" ]; then
+      chown 0:0 "$bak"; chmod 0755 "$bak" # root owns the backups
+    fi
+  done
   # Only now: cleanup would restore a half-written backup.
-  BACKUP_RUNE=$rune BACKUP_RUNED=$runed
+  BACKUP_RUNE=$BIN_DIR/.rune.bak BACKUP_RUNED=$BIN_DIR/.runed.bak
   log "Backed up current binaries to $BACKUP_RUNE / $BACKUP_RUNED"
 }
 
@@ -484,6 +484,12 @@ warn_if_unit_missing_ambient() {
   done
 }
 
+# replace_unit makes $1 the unit file, the way replace_binaries does it: runed
+# doesn't start from an empty unit either.
+replace_unit() {
+  cp -p "$1" "$UNIT_PATH.new" && to_disk && mv -f "$UNIT_PATH.new" "$UNIT_PATH"
+}
+
 refresh_unit() {
   if [ "$REFRESH_UNIT" != true ]; then
     return
@@ -522,7 +528,8 @@ refresh_unit() {
     log "Backed up current unit to $BACKUP_UNIT"
   fi
 
-  install -m 0644 "$new_unit" "$UNIT_PATH"
+  chmod 0644 "$new_unit"
+  replace_unit "$new_unit"
   UNIT_REFRESHED=true
   log "Installed refreshed unit at $UNIT_PATH"
 

@@ -558,7 +558,7 @@ check "left runed running" test "$(pid)" = "$before"
 echo "--- a power cut at any moment leaves complete binaries"
 # It can undo or empty whatever was written since the last sync, so look at what
 # is there at each one. The builds are told apart by a byte added to the old ones.
-mkdir "$work/sync"
+mkdir "$work/sync"; unit=/etc/systemd/system/runed.service
 cat > "$work/sync/sync" <<EOF
 #!/bin/sh
 [ "\$1" != -f ] || [ ! -e "$work/sync/old-coreutils" ] || exit 1
@@ -568,8 +568,14 @@ is() {
   elif cmp -s "$dest/\$1" "$work/old/\$2"; then echo old
   else echo broken; fi
 }
+unit() {
+  if [ ! -e "$unit\$1" ]; then echo none
+  elif grep -q '^# older' "$unit\$1"; then echo old
+  elif grep -q '^ExecStart' "$unit\$1"; then echo new
+  else echo broken; fi
+}
 echo "\$(is rune rune) \$(is runed runed), backups \$(is .rune.bak rune) \$(is .runed.bak runed)," \
-  "beside \$(is .rune.new rune) \$(is .runed.new runed), \$(pgrep -x runed > /dev/null && echo up || echo down)" >> "$work/sync/log"
+  "beside \$(is .rune.new rune) \$(is .runed.new runed), unit \$(unit) \$(unit .new), \$(pgrep -x runed > /dev/null && echo up || echo down)" >> "$work/sync/log"
 EOF
 chmod +x "$work/sync/sync"
 synced() { # synced <name> <state at each sync...>
@@ -582,31 +588,39 @@ synced() { # synced <name> <state at each sync...>
 old_build() { # as a host with an older build, running
   wipe; run install-server.sh; systemctl stop runed
   printf x >> "$dest/rune"; printf x >> "$dest/runed"; rm -rf "$work/old"; mkdir "$work/old"; cp "$dest"/rune{,d} "$work/old/"
-  systemctl start runed; sleep 2
+  echo '# older' >> "$unit"; systemctl daemon-reload; systemctl start runed; sleep 2
 }
 mkdir "$work/new"; cp "$bins"/rune{,d} "$work/new/"
 wipe; PATH=$work/sync:$PATH run install-server.sh
 synced "install-server.sh on a new host" \
-  "none none, backups none none, beside new new, down" \
-  "new new, backups none none, beside none none, down" \
-  "new new, backups none none, beside none none, up"
+  "none none, backups none none, beside new new, unit none none, down" \
+  "new new, backups none none, beside none none, unit new none, down" \
+  "new new, backups none none, beside none none, unit new none, up"
 old_build; touch "$work/sync/old-coreutils"; PATH=$work/sync:$PATH run install-server.sh; rm "$work/sync/old-coreutils"
 synced "install-server.sh again, with a sync that has no -f" \
-  "old old, backups none none, beside new new, up" \
-  "new new, backups none none, beside none none, up" \
-  "new new, backups none none, beside none none, up"
-old_build; PATH=$work/sync:$PATH run upgrade-server.sh --no-keep-backup
+  "old old, backups none none, beside new new, unit old none, up" \
+  "new new, backups none none, beside none none, unit old none, up" \
+  "new new, backups none none, beside none none, unit old none, up"
+old_build; PATH=$work/sync:$PATH run upgrade-server.sh --refresh-unit --no-keep-backup
 synced "upgrade-server.sh" \
-  "old old, backups old old, beside new new, down" \
-  "new new, backups old old, beside none none, down" \
-  "new new, backups old old, beside none none, up"
-old_build; tar -C "$work/new" -xzf "$work/rel/$silent/rune_linux_$arch.tar.gz"; use=$silent PATH=$work/sync:$PATH run upgrade-server.sh
+  "old old, backups old old, beside new new, unit old none, down" \
+  "new new, backups old old, beside none none, unit old new, down" \
+  "new new, backups old old, beside none none, unit new none, down" \
+  "new new, backups old old, beside none none, unit new none, up"
+cat > "$work/brokenbins/runed" <<EOF # prints a unit, but doesn't start
+#!/bin/sh
+case "\$1" in --version) ;; print-systemd) grep -v '^# older' $unit ;; *) sleep 2; exit 1 ;; esac
+EOF
+release v0.0.1-dev.905 "$work/brokenbins"; cp "$work/brokenbins"/rune{,d} "$work/new/"
+old_build; use=v0.0.1-dev.905 PATH=$work/sync:$PATH run upgrade-server.sh --refresh-unit
 systemctl stop runed; sed -i 's/, up$/, down/' "$work/sync/log" # it may be between two crashes
 synced "upgrade-server.sh, rolling back" \
-  "old old, backups old old, beside new new, down" \
-  "new new, backups old old, beside none none, down" \
-  "new new, backups old old, beside old old, down" \
-  "old old, backups old old, beside none none, down"
+  "old old, backups old old, beside new new, unit old none, down" \
+  "new new, backups old old, beside none none, unit old new, down" \
+  "new new, backups old old, beside none none, unit new none, down" \
+  "new new, backups old old, beside old old, unit new none, down" \
+  "old old, backups old old, beside none none, unit new old, down" \
+  "old old, backups old old, beside none none, unit old none, down"
 
 echo "--- upgrade-server.sh leaves runed alone if there is no room for its backup"
 old_build; mkdir "$work/full"
@@ -619,6 +633,13 @@ chmod +x "$work/full/install"; before=$(pid); PATH=$work/full:$PATH run upgrade-
 check "exits non-zero" test "$rc" -ne 0
 check "runed is still the old one" cmp -s "$dest/runed" "$work/old/runed"
 check "and still running" test "$(pid)" = "$before"
+
+echo "--- upgrade-server.sh repairs a host with empty binaries, and keeps their backups"
+systemctl stop runed; for b in rune runed; do cp "$work/old/$b" "$dest/.$b.bak"; : > "$dest/$b"; done
+systemctl start runed; run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
+check "runed stays up" stays_up
+check "the backups are the old binaries" eval 'cmp -s "$work/old/rune" "$dest/.rune.bak" && cmp -s "$work/old/runed" "$dest/.runed.bak"'
 
 echo "--- upgrade-server.sh rolls back a build that crash-loops"
 wipe; run install-server.sh; change_owners
