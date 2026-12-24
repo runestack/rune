@@ -84,6 +84,13 @@ jobs:
           sudo -E env "PATH=$PATH" GOCACHE=/tmp/gocache-root GOMODCACHE=/tmp/gomod-root \
             RUNE_REQUIRE_PRIVILEGED_MOUNT=1 \
             go test ./pkg/storage/... ./internal/agent/volumes/... -count=1 -v
+      # The network tests need root for a network namespace of their own, so
+      # they skip in the job above. RUNE_REQUIRE_NETNS makes a skip here fail.
+      - name: Network namespace tests (root)
+        run: |
+          sudo -E env "PATH=$PATH" GOCACHE=/tmp/gocache-root GOMODCACHE=/tmp/gomod-root \
+            RUNE_REQUIRE_NETNS=1 \
+            go test ./internal/agent/dataplane ./pkg/networking/vip -count=1 -v
       # Fills a disk completely, so it gets a small one of its own.
       - name: Full disk test
         run: |
