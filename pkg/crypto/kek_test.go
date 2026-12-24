@@ -1,10 +1,12 @@
 package crypto
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -80,6 +82,91 @@ func TestLoadOrGenerateKEK_FilePermissions(t *testing.T) {
 	if len(key2) != 32 {
 		t.Fatalf("read back key length = %d", len(key2))
 	}
+}
+
+func TestLoadOrGenerateKEK_ThroughLinks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		dirs  []string
+		links map[string]string
+		path  string
+		want  string // where the key belongs; "" if none may be created
+	}{
+		{name: "no link", path: "data/kek", want: "data/kek"},
+		{name: "one link", dirs: []string{"keys"}, links: map[string]string{"a": "keys/kek"}, path: "a", want: "keys/kek"},
+		{name: "two links", links: map[string]string{"a": "b", "b": "c"}, path: "a", want: "c"},
+		{
+			name: "relative link in a linked directory", dirs: []string{"var", "var/keys", "disk/rune", "disk/keys"},
+			links: map[string]string{"var/rune": "../disk/rune", "disk/rune/kek": "../keys/kek"}, path: "var/rune/kek", want: "disk/keys/kek",
+		},
+		{
+			name: "path through a link and ..", dirs: []string{"var", "disk/rune"},
+			links: map[string]string{"var/rune": "../disk/rune"}, path: "var/rune/../kek", want: "disk/kek",
+		},
+		{name: "missing directory", links: map[string]string{"a": "mnt/kek"}, path: "a"},
+		{name: "missing directory behind two links", links: map[string]string{"a": "b", "b": "mnt/kek"}, path: "a"},
+		{name: "loop", links: map[string]string{"a": "b", "b": "a"}, path: "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := linkTree(t, tc.dirs, tc.links)
+			opts := KEKOptions{Source: KEKSourceFile, FilePath: root + "/" + tc.path, GenerateIfMissing: true}
+			key, err := LoadOrGenerateKEK(opts)
+			if (err == nil) != (tc.want != "") {
+				t.Fatalf("LoadOrGenerateKEK: %v", err)
+			}
+			if got := regularFiles(t, root); got != tc.want {
+				t.Errorf("files: %q, want %q", got, tc.want)
+			}
+			checkLinks(t, root, tc.links)
+			if err != nil {
+				return
+			}
+			if got, err := LoadKEK(opts); err != nil || !bytes.Equal(got, key) {
+				t.Errorf("the next start doesn't find the key: %v", err)
+			}
+		})
+	}
+}
+
+func linkTree(t *testing.T, dirs []string, links map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range links {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func checkLinks(t *testing.T, root string, links map[string]string) {
+	t.Helper()
+	for link, target := range links {
+		if got, _ := os.Readlink(filepath.Join(root, link)); got != target {
+			t.Errorf("%s is no longer a link to %s", link, target)
+		}
+	}
+}
+
+func regularFiles(t *testing.T, root string) string {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			rel, _ := filepath.Rel(root, p)
+			files = append(files, rel)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(files, " ")
 }
 
 func TestLoadOrGenerateKEK_FileNotFound(t *testing.T) {
