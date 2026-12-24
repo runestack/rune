@@ -126,7 +126,8 @@ host_network() {
 }
 run() { # run <script> [args...]; sets rc
   local script=$work/$1 wait=60; shift
-  # A build that never starts needs no minute to show it: it is started twice by then.
+  # Builds that never start needn't take a minute to show it: by then they are
+  # started twice. For any other, a slow host gets the full time.
   case "${use:-}" in "$broken"|"$silent"|"$chatty"|"$noisy"|"$broken_unit") wait=15 ;; esac
   local -x RUNE_TEST_WAIT=${patience:-$wait}
   began=$(date +%s) shown=""
@@ -851,7 +852,9 @@ check "and it runs" stays_up
 old_build; interrupt KILL journalctl "*--sync*"; systemctl restart runed; patience=60 use=$broken_unit run upgrade-server.sh
 check "the new runed was started, and works: goes back to that one" cmp -s "$dest/runed" "$bins/runed"
 check "and it runs" stays_up
+fi
 
+if part power-cut; then
 echo "--- upgrade-server.sh goes back to the last version, not to an older backup"
 old_build; systemctl stop runed; run upgrade-server.sh --skip-restart; systemctl start runed; sleep 2
 systemctl stop runed; use=$next run upgrade-server.sh --skip-restart; systemctl start runed; sleep 2
@@ -866,9 +869,7 @@ cp "$unit" "$work/next/unit"; run install-server.sh; systemctl stop runed; use=$
 check "after install-server.sh: to what that installed" cmp -s "$dest/runed" "$bins/runed"
 check "and the unit stays the new one" cmp -s "$unit" "$work/next/unit"
 check "it runs" stays_up
-fi
 
-if part power-cut; then
 echo "--- upgrade-server.sh puts everything back even if the disk reports errors"
 old_build
 cat > "$work/eio/sync" <<EOF
