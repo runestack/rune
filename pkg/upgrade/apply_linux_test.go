@@ -200,6 +200,7 @@ func (h *host) done(t *testing.T, outcome, version string) *Result {
 
 func TestApply(t *testing.T) {
 	h := newHost(t)
+	must(t, os.WriteFile(h.path("state/unfinished"), nil, 0o600)) // left by upgrade-server.sh
 	h.stage(t, after, true)
 	if err := h.Apply(t.Context()); err != nil {
 		t.Fatal(err)
@@ -212,7 +213,7 @@ func TestApply(t *testing.T) {
 	if !strings.Contains(string(calls), "install-upgrader") {
 		t.Errorf("the applier wasn't updated; calls: %s", calls)
 	}
-	if h.exists("state/backup") || h.exists("state/work") {
+	if h.exists("state/backup") || h.exists("state/work") || h.exists("state/unfinished") {
 		t.Error("files are left over")
 	}
 }
