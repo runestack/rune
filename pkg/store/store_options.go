@@ -1,7 +1,6 @@
 package store
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 
@@ -51,7 +50,7 @@ type SecretKeyGate struct {
 	usable bool
 	reason string
 
-	unreadable int
+	warning *types.Warning
 }
 
 // Set records the startup verdict. Called once, before serving. reason says
@@ -78,12 +77,12 @@ func (g *SecretKeyGate) Blocked() string {
 	return ""
 }
 
-// SetUnreadable records how many stored secrets a usable key couldn't decrypt.
-// Called once, before serving.
-func (g *SecretKeyGate) SetUnreadable(n int) {
+// SetWarning records what is wrong with a key that isn't refused. Called at
+// most once, before serving.
+func (g *SecretKeyGate) SetWarning(w types.Warning) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.unreadable = n
+	g.warning = &w
 }
 
 // Warnings reports what the startup check of the master key found, for
@@ -99,16 +98,10 @@ func (g *SecretKeyGate) Warnings() []types.Warning {
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	if g.unreadable == 0 {
+	if g.warning == nil {
 		return nil
 	}
-	// The key that opens these can't be the advice: with it, the others would
-	// be unreadable. Nor can `rune secret set`, which reads the old value.
-	return []types.Warning{{
-		Code:    "secrets-unreadable",
-		Message: fmt.Sprintf("%d of the stored secrets couldn't be read with the master key when runed started", g.unreadable),
-		Action:  "runed's log names them. Cast each one again, replace it with `rune secret update`, or delete it. They are counted again when runed restarts",
-	}}
+	return []types.Warning{*g.warning}
 }
 
 // Limits defines per-resource limits. The yaml tags are the runefile keys
