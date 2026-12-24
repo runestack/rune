@@ -16,6 +16,7 @@ import (
 // token, which the server never issues twice.
 type secretFile struct {
 	f       *os.File
+	info    fs.FileInfo
 	regular bool
 	created bool
 	saved   bool
@@ -70,6 +71,7 @@ func (s *secretFile) restrict() (regular bool, err error) {
 	if err != nil || !fi.Mode().IsRegular() {
 		return false, err
 	}
+	s.info = fi
 	return true, s.f.Chmod(0o600)
 }
 
@@ -99,12 +101,17 @@ func (s *secretFile) write(secret string) error {
 }
 
 // discard removes the file again if this opened it for nothing. Defer it.
+// Another run given the same path may have saved its token there meanwhile, so
+// a file that has content or isn't the one created here stays.
 func (s *secretFile) discard() {
 	if s.saved {
 		return
 	}
 	_ = s.f.Close()
-	if s.created {
+	if !s.created {
+		return
+	}
+	if fi, err := os.Lstat(s.f.Name()); err == nil && os.SameFile(fi, s.info) && fi.Size() == 0 {
 		_ = os.Remove(s.f.Name())
 	}
 }

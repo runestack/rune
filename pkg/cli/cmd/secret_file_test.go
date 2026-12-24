@@ -143,6 +143,33 @@ func TestSecretFilePrintsTheSecretItCannotWrite(t *testing.T) {
 	require.NoFileExists(t, path)
 }
 
+func TestSecretFileDiscardKeepsAnotherRunsToken(t *testing.T) {
+	t.Run("saved to the same file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "token")
+		refused, err := openSecretFile(path)
+		require.NoError(t, err)
+		other, err := openSecretFile(path)
+		require.NoError(t, err)
+		require.NoError(t, other.save("other-token", &bytes.Buffer{}))
+
+		refused.discard()
+		requireFile(t, path, "other-token")
+	})
+
+	t.Run("another file in its place, still empty", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "token")
+		refused, err := openSecretFile(path)
+		require.NoError(t, err)
+		require.NoError(t, os.Rename(path, path+".moved"))
+		other, err := openSecretFile(path)
+		require.NoError(t, err)
+
+		refused.discard()
+		require.NoError(t, other.save("other-token", &bytes.Buffer{}))
+		requireFile(t, path, "other-token")
+	})
+}
+
 func TestSecretFileIsPrivateEvenIfItExisted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
