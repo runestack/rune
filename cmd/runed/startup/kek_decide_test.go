@@ -51,7 +51,7 @@ func seedSecret(t *testing.T, st store.Store, key []byte, ns, name string) {
 // installs must still come up.
 func TestDecideSecretKey_EmptyStore_GeneratesKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "kek.b64")
-	key, usable, reason := decideSecretKey(context.Background(), store.NewTestStore(), fileKeyConfig(path), log.NewTestLogger())
+	key, usable, reason := decideSecretKey(context.Background(), store.NewTestStore(), fileKeyConfig(path), &store.SecretKeyGate{}, log.NewTestLogger())
 	if !usable {
 		t.Fatalf("empty store: usable=false reason=%q, want usable", reason)
 	}
@@ -68,7 +68,7 @@ func TestDecideSecretKey_CorrectKey_Usable(t *testing.T) {
 	writeKeyFile(t, path, 0xA)
 	st := store.NewTestStore()
 	seedSecret(t, st, keyBytes(0xA), "default", "s")
-	key, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	key, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), &store.SecretKeyGate{}, log.NewTestLogger())
 	if !usable {
 		t.Fatalf("correct key: usable=false reason=%q", reason)
 	}
@@ -82,7 +82,7 @@ func TestDecideSecretKey_WrongKey_Unusable(t *testing.T) {
 	st := store.NewTestStore()
 	seedSecret(t, st, keyBytes(0xA), "default", "s") // written under A
 	writeKeyFile(t, path, 0xB)                       // config points at B
-	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), &store.SecretKeyGate{}, log.NewTestLogger())
 	if usable {
 		t.Fatal("wrong key: usable=true, want unusable")
 	}
@@ -99,7 +99,7 @@ func TestDecideSecretKey_MissingKeyWithSecrets_Unusable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "kek.b64") // never written
 	st := store.NewTestStore()
 	seedSecret(t, st, keyBytes(0xA), "default", "s")
-	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), &store.SecretKeyGate{}, log.NewTestLogger())
 	if usable {
 		t.Fatal("missing key with secrets: usable=true, want unusable")
 	}
@@ -116,7 +116,7 @@ func TestDecideSecretKey_EnvMissing_NoSecrets_Unusable(t *testing.T) {
 	cfg.Secret.Encryption.KEK.Source = "env"
 	cfg.Secret.Encryption.KEK.File = ""
 	t.Setenv("RUNE_MASTER_KEY", "")
-	_, usable, reason := decideSecretKey(context.Background(), store.NewTestStore(), cfg, log.NewTestLogger())
+	_, usable, reason := decideSecretKey(context.Background(), store.NewTestStore(), cfg, &store.SecretKeyGate{}, log.NewTestLogger())
 	if usable {
 		t.Fatal("env source, empty var: usable=true, want unusable")
 	}
@@ -128,7 +128,7 @@ func TestDecideSecretKey_EnvMissing_NoSecrets_Unusable(t *testing.T) {
 func TestDecideSecretKey_GeneratedSource_Usable(t *testing.T) {
 	cfg := config.Default()
 	cfg.Secret.Encryption.KEK.Source = "generated"
-	key, usable, _ := decideSecretKey(context.Background(), store.NewTestStore(), cfg, log.NewTestLogger())
+	key, usable, _ := decideSecretKey(context.Background(), store.NewTestStore(), cfg, &store.SecretKeyGate{}, log.NewTestLogger())
 	if !usable {
 		t.Fatal("generated source should be usable (ephemeral by design)")
 	}
@@ -147,7 +147,7 @@ func TestDecideSecretKey_VerdictReachesRepo(t *testing.T) {
 	writeKeyFile(t, path, 0xB)
 
 	gate := &store.SecretKeyGate{}
-	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), gate, log.NewTestLogger())
 	gate.Set(usable, reason)
 
 	r := repos.NewSecretRepo(st, repos.WithKEKBytes(keyBytes(0xB)), repos.WithKEKGate(gate),
@@ -168,7 +168,7 @@ func TestDecideSecretKey_CorruptKeyWithSecrets_Unusable(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not-valid-base64-!!!"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), &store.SecretKeyGate{}, log.NewTestLogger())
 	if usable {
 		t.Fatal("corrupt key with secrets: usable=true, want unusable")
 	}
@@ -197,7 +197,7 @@ func TestDecideSecretKey_StoreError_Unusable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "kek.b64")
 	writeKeyFile(t, path, 0xA)
 	st := listAllFailStore{Store: store.NewTestStore(), err: errors.New("store unavailable")}
-	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), &store.SecretKeyGate{}, log.NewTestLogger())
 	if usable {
 		t.Fatal("store read error: usable=true, want unusable (fail closed)")
 	}
@@ -219,7 +219,7 @@ func TestDecideSecretKey_DamagedRecordAmongGood_Usable(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("plant damaged record: %v", err)
 	}
-	key, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	key, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), &store.SecretKeyGate{}, log.NewTestLogger())
 	if !usable {
 		t.Fatalf("damaged record among good: usable=false reason=%q, want usable", reason)
 	}
@@ -259,7 +259,7 @@ func TestDecideSecretKey_AllRecordsDamaged_BlamesStoreNotKey(t *testing.T) {
 			t.Fatalf("plant damaged record: %v", err)
 		}
 	}
-	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), log.NewTestLogger())
+	_, usable, reason := decideSecretKey(context.Background(), st, fileKeyConfig(path), &store.SecretKeyGate{}, log.NewTestLogger())
 	if usable {
 		t.Fatal("an all-damaged store must be unusable")
 	}

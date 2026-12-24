@@ -28,7 +28,9 @@ import (
 // secrets exist, or is absent/unreadable with secrets present; reason is the
 // operator-facing explanation. A store read failure is treated as unusable
 // rather than a crash, so a transient store problem does not strand the daemon.
-func decideSecretKey(ctx context.Context, st store.Store, cfg *config.Config, logger log.Logger) (key []byte, usable bool, reason string) {
+// The caller sets the verdict on gate; this only leaves the number of secrets
+// that a usable key can't open there.
+func decideSecretKey(ctx context.Context, st store.Store, cfg *config.Config, gate *store.SecretKeyGate, logger log.Logger) (key []byte, usable bool, reason string) {
 	opts := *cfg.KEKOptions()
 
 	// A generated source has no persistent key to check: mint one here and hand
@@ -99,7 +101,7 @@ func decideSecretKey(ctx context.Context, st store.Store, cfg *config.Config, lo
 	default:
 		// Key present with secrets stored: it must open at least one, or it is
 		// the wrong key and writing under it would strand the real secrets.
-		return probeKeyAgainstStoredSecrets(ctx, st, key, where, total, logger)
+		return probeKeyAgainstStoredSecrets(ctx, st, key, where, total, gate, logger)
 	}
 }
 
@@ -110,7 +112,7 @@ func decideSecretKey(ctx context.Context, st store.Store, cfg *config.Config, lo
 // Damaged records (ones that don't deserialize at all) are counted apart: when
 // every record is damaged the key is not at fault, so the operator is pointed at
 // the store rather than told to restore a different key.
-func probeKeyAgainstStoredSecrets(ctx context.Context, st store.Store, key []byte, where string, total int, logger log.Logger) ([]byte, bool, string) {
+func probeKeyAgainstStoredSecrets(ctx context.Context, st store.Store, key []byte, where string, total int, gate *store.SecretKeyGate, logger log.Logger) ([]byte, bool, string) {
 	probe := repos.NewSecretRepo(st, repos.WithKEKBytes(key))
 	readable, unreadable, damaged, _, err := probe.ProbeDecryptable(ctx)
 	if err != nil {
@@ -130,6 +132,7 @@ func probeKeyAgainstStoredSecrets(ctx context.Context, st store.Store, key []byt
 		logger.Error("The secret master key cannot decrypt any stored secret", log.Str("keyAt", where), log.Int("secrets", total))
 		return nil, false, "the secret master key doesn't fit the stored secrets; reads and writes are blocked. Restore the correct key and restart runed"
 	}
+	gate.SetUnreadable(len(unreadable))
 	if len(unreadable) > 0 {
 		logger.Warn("Some stored secrets cannot be decrypted with the current master key and are unavailable until the key they were written with is restored", log.Any("secrets", unreadable))
 	}

@@ -1,9 +1,12 @@
 package store
 
 import (
+	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/runestack/rune/pkg/crypto"
+	"github.com/runestack/rune/pkg/types"
 )
 
 // StoreOptions configure the core store
@@ -47,9 +50,12 @@ type SecretKeyGate struct {
 	set    bool
 	usable bool
 	reason string
+
+	unreadable int
 }
 
-// Set records the startup verdict. Called once, before serving.
+// Set records the startup verdict. Called once, before serving. reason says
+// what is wrong and, after the first ". ", what to do about it.
 func (g *SecretKeyGate) Set(usable bool, reason string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -70,6 +76,39 @@ func (g *SecretKeyGate) Blocked() string {
 		return g.reason
 	}
 	return ""
+}
+
+// SetUnreadable records how many stored secrets a usable key couldn't decrypt.
+// Called once, before serving.
+func (g *SecretKeyGate) SetUnreadable(n int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.unreadable = n
+}
+
+// Warnings reports what the startup check of the master key found, for
+// `rune status`.
+func (g *SecretKeyGate) Warnings() []types.Warning {
+	if g == nil {
+		return nil
+	}
+	if reason := g.Blocked(); reason != "" {
+		w := types.Warning{Code: "secrets-blocked", Error: true}
+		w.Message, w.Action, _ = strings.Cut(reason, ". ")
+		return []types.Warning{w}
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.unreadable == 0 {
+		return nil
+	}
+	// The key that opens these can't be the advice: with it, the others would
+	// be unreadable. Nor can `rune secret set`, which reads the old value.
+	return []types.Warning{{
+		Code:    "secrets-unreadable",
+		Message: fmt.Sprintf("%d of the stored secrets couldn't be read with the master key when runed started", g.unreadable),
+		Action:  "runed's log names them. Cast each one again, replace it with `rune secret update`, or delete it. They are counted again when runed restarts",
+	}}
 }
 
 // Limits defines per-resource limits. The yaml tags are the runefile keys

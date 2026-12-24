@@ -98,7 +98,7 @@ func loadRunefile(logger log.Logger, path string) (*config.Config, error) {
 // registry-bootstrap failure (fatal to the caller); a missing or wrong key is
 // not an error — it blocks secret reads/writes and leaves the rest serving.
 func secretKeyStartup(ctx context.Context, st store.Store, appCfg *config.Config, keyGate *store.SecretKeyGate, logger log.Logger, bootstrapRegistries func() error) error {
-	keyBytes, keyUsable, keyReason := decideSecretKey(ctx, st, appCfg, logger)
+	keyBytes, keyUsable, keyReason := decideSecretKey(ctx, st, appCfg, keyGate, logger)
 	keyGate.Set(keyUsable, keyReason)
 	if keyUsable && len(keyBytes) == 32 {
 		// Set before the first SecretRepo is built (registry bootstrap below), so
