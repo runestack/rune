@@ -216,6 +216,40 @@ func TestApply(t *testing.T) {
 	}
 }
 
+// A power cut brings back what was removed from a directory after its last sync,
+// and empties /run, where the result is.
+func TestApply_PowerCutAfterTheOutcome(t *testing.T) {
+	h := newHost(t)
+	h.stage(t, after, true)
+	onDisk, sync := "", syncDir
+	setVar(t, &syncDir, func(dir string) error {
+		if dir == stateDir {
+			onDisk = filepath.Join(t.TempDir(), "state")
+			must(t, os.CopyFS(onDisk, os.DirFS(stateDir)))
+			if h.exists("state/work") && !h.exists("state/pending.json") {
+				t.Error("a power cut now would say that nothing was replaced")
+			}
+		}
+		return sync(dir)
+	})
+	must(t, h.Apply(t.Context()))
+	h.done(t, "success", after)
+	stateLock.Close()
+
+	must(t, os.RemoveAll(stateDir))
+	must(t, os.Rename(onDisk, stateDir))
+	must(t, os.RemoveAll(resultDir))
+	for _, p := range []string{"state/pending.json", "state/work", "state/backup"} {
+		if h.exists(p) {
+			t.Errorf("%s is back", p)
+		}
+	}
+	must(t, h.Resume(t.Context()))
+	if r, _, err := ReadResult(); err == nil {
+		t.Errorf("a finished upgrade is reported as %q: %s", r.Outcome, r.Reason)
+	}
+}
+
 // Otherwise runed, restarted by this upgrade, reports the last one's outcome.
 func TestApply_ForgetsTheLastResult(t *testing.T) {
 	h := newHost(t)
