@@ -202,3 +202,39 @@ func TestBuildPlan_DoesNotPruneWhatIsNoLongerOurs(t *testing.T) {
 		t.Errorf("c: want prune, got %q", got)
 	}
 }
+
+func TestBuildPlan_AdoptNamesTheOwner(t *testing.T) {
+	a, b := svcRef("default", "a"), svcRef("default", "b")
+	live := fakeLive{
+		a.Key(): {Exists: true, OwnedBy: &types.OwnedBy{Release: "other", Namespace: "prod"}},
+		b.Key(): {Exists: true},
+	}
+	p, err := BuildPlan("rel", "default", desired(a, b), nil, live, Options{Adopt: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.Changes[0]; got.Action != ActionAdopt || got.Owner != "prod/other" {
+		t.Errorf("a: got %+v, want it adopted from prod/other", got)
+	}
+	if got := p.Changes[1]; got.Action != ActionAdopt || got.Owner != "" {
+		t.Errorf("b: got %+v, want it adopted from nobody", got)
+	}
+}
+
+// A claimTemplate makes volumes in the service's namespace only.
+func TestBuildPlan_PrunesAVolumeOfThatNameElsewhere(t *testing.T) {
+	ours := &types.OwnedBy{Release: "rel", Namespace: "default"}
+	db := types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: "default", Name: "db"}
+	uses := map[string]Uses{db.Key(): {Templates: map[string]types.ReclaimPolicy{"data": types.ReclaimPolicyDelete}}}
+	for namespace, returned := range map[string]bool{"default": true, "other": false} {
+		vol := types.OwnerRef{ResourceType: types.ResourceTypeVolume, Namespace: namespace, Name: "data-db-7"}
+		live := fakeLive{db.Key(): {Exists: true, OwnedBy: ours}, vol.Key(): {Exists: true, OwnedBy: ours}}
+		p, err := BuildPlan("rel", "default", desired(db), &types.Release{Owns: []types.OwnerRef{db, vol}}, live, Options{Uses: uses})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !p.Applyable() || p.HasPrune() == returned || (len(p.Returned) == 1) != returned {
+			t.Errorf("%s: %+v", namespace, p)
+		}
+	}
+}

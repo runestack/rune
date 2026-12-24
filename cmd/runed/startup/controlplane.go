@@ -15,24 +15,22 @@ import (
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/networking/vip"
 	"github.com/runestack/rune/pkg/observe"
+	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/orderedlog"
+	"github.com/runestack/rune/pkg/types"
 	watchsvc "github.com/runestack/rune/pkg/watch"
 	"google.golang.org/grpc"
 )
 
-// mustStartControlPlane runs startup phases 5-6 (RUNE-313): OrderedLog, VIP
-// allocator, watch server, event log, observability store, then the API
-// server — whose Start() constructs and starts the orchestrator and begins
-// reconciling.
+// mustPrepareControlPlane builds the OrderedLog, VIP allocator, watch server,
+// event log and observability store, then the API server and the orchestrator
+// inside it. Those two are not started: the node is built from them first,
+// and they start with its wiring (see mustStartControlPlane).
 //
-// Two constraints live here:
-//   - olog and the event recorder wrap the SAME *badger.DB the store owns, so
-//     the closer stack must tear them down before the store (see closerStack).
-//   - server.New seeds notReadyMountResolver via buildServerOptions, so the
-//     orchestrator's first reconcile always has a resolver. The REAL resolver
-//     is installed later, inside subsystem registration — see startup_node.go.
-func mustStartControlPlane(b *boot, cp *controlPlane) *controlPlane {
+// olog and the event recorder wrap the SAME *badger.DB the store owns, so
+// the closer stack must tear them down before the store (see closerStack).
+func mustPrepareControlPlane(b *boot, cp *controlPlane) *controlPlane {
 	ctx := b.ctx
 	logger := b.logger
 	closers := b.closers
@@ -50,7 +48,8 @@ func mustStartControlPlane(b *boot, cp *controlPlane) *controlPlane {
 		os.Exit(1)
 	}
 	olog := orderedlog.NewBadgerBackend(bs.DB(), orderedlog.BackendOptions{
-		Logger: logger.WithComponent("orderedlog"),
+		Logger:     logger.WithComponent("orderedlog"),
+		AwaitWrite: bs.Disk().AwaitWrite,
 	})
 	if err := olog.Open(); err != nil {
 		logger.Error("Failed to open orderedlog", log.Err(err))
@@ -87,13 +86,13 @@ func mustStartControlPlane(b *boot, cp *controlPlane) *controlPlane {
 	// Construct the persisted event log (RUNE-126 Phase 2). Sits on the
 	// shared Badger handle under its own `events/...` keyspace — no
 	// OrderedLog/Raft coupling; events are observability, not consensus.
-	eventLog, err := events.NewRecorder(bs.DB(), logger, events.Options{})
+	eventLog, err := events.NewRecorder(bs.DB(), logger, events.Options{CheckWrite: bs.Disk().CheckWrite})
 	if err != nil {
 		logger.Error("Failed to construct event log", log.Err(err))
 		os.Exit(1)
 	}
 
-	// Create and start API server (with WatchService registered).
+	// Build the API server (with WatchService registered).
 	// Fold reconciled UI flags onto the typed config so buildServerOptions
 	// can map a single struct into server.WithUI (RUNE-200). Handoff knobs
 	// have no flags and ride the runefile/config defaults.
@@ -110,7 +109,7 @@ func mustStartControlPlane(b *boot, cp *controlPlane) *controlPlane {
 	// enabled=false and `rune logs` stays on the live ephemeral stream.
 	var observeStore observe.LogStore
 	if appCfg != nil && appCfg.Observability.Enabled {
-		observeStore, err = buildObserveStore(appCfg, b.flags.DataDir, logger)
+		observeStore, err = buildObserveStore(appCfg, b.flags.DataDir, bs.Disk().CheckWrite, logger)
 		if err != nil {
 			logger.Error("Failed to construct observability store", log.Err(err))
 			os.Exit(1)
@@ -119,7 +118,12 @@ func mustStartControlPlane(b *boot, cp *controlPlane) *controlPlane {
 			log.Str("backend", observeStore.Capabilities().Backend))
 	}
 
-	serverOpts := buildServerOptions(b.flags.GRPCAddr, b.flags.HTTPAddr, stateStore, appCfg, logger, b.identity.NodeID, vipAllocator, vipAllocator, eventLog, observeStore, watchRegistrar)
+	serverOpts := buildServerOptions(b.flags.GRPCAddr, b.flags.HTTPAddr, stateStore, appCfg, logger, b.identity.NodeID, nodeLabels(b.identity, b.flags.NodeRole), vipAllocator, vipAllocator, eventLog, observeStore, watchRegistrar)
+	if stager := newUpgradeStager(b.flags.DataDir, b.identity.NodeID, eventLog, logger); stager != nil {
+		stager.RecordInterrupted()
+		serverOpts = append(serverOpts, server.WithUpgradeStager(stager))
+		go watchUpgradeResult(b.ctx, eventLog, b.identity.NodeID, reportedPath(stager.DataDir), logger.WithComponent("upgrade-result-watch"))
+	}
 	var tlsCfg config.TLS
 	if appCfg != nil {
 		tlsCfg = appCfg.Server.TLS
@@ -135,14 +139,10 @@ func mustStartControlPlane(b *boot, cp *controlPlane) *controlPlane {
 		os.Exit(1)
 	}
 
-	if err := apiServer.Start(); err != nil {
-		logger.Error("Failed to start API server", log.Err(err))
+	if err := apiServer.Prepare(); err != nil {
+		logger.Error("Failed to prepare API server", log.Err(err))
 		os.Exit(1)
 	}
-
-	// (notReadyMountResolver is pre-seeded via WithInitialMountResolver
-	// in buildServerOptions, before apiServer.Start runs the
-	// orchestrator's first reconcile.)
 
 	cp.events = eventLog
 	cp.olog = olog
@@ -152,16 +152,32 @@ func mustStartControlPlane(b *boot, cp *controlPlane) *controlPlane {
 	return cp
 }
 
-func buildServerOptions(grpcAddress, httpAddress string, st store.Store, appCfg *config.Config, logger log.Logger, nodeID string, netSP service.NetworkStatusProvider, vipAlloc service.VIPAllocator, eventLog events.EventLog, observeStore observe.LogStore, extraRegistrars ...func(grpc.ServiceRegistrar)) []server.Option {
+// mustStartControlPlane starts the orchestrator with the node's wiring and
+// begins serving the API. It runs before the agent starts rather than after,
+// because the agent mounts volumes as it starts, which can take minutes, and
+// a container that uses none need not wait for that.
+func mustStartControlPlane(b *boot, cp *controlPlane, w wiring.Node) {
+	// Before anything can create a container, and after the writes that end
+	// runed if they fail.
+	store.DiskGuardOf(cp.store).Start()
+	if err := cp.api.Start(w); err != nil {
+		b.logger.Error("Failed to start API server", log.Err(err))
+		os.Exit(1)
+	}
+}
+
+func buildServerOptions(grpcAddress, httpAddress string, st store.Store, appCfg *config.Config, logger log.Logger, nodeID string, labels map[string]string, netSP service.NetworkStatusProvider, vipAlloc service.VIPAllocator, eventLog events.EventLog, observeStore observe.LogStore, extraRegistrars ...func(grpc.ServiceRegistrar)) []server.Option {
 	opts := []server.Option{
 		server.WithGRPCAddr(grpcAddress),
 		server.WithHTTPAddr(httpAddress),
 		server.WithStore(st),
 		server.WithLogger(logger),
 	}
-	// Threaded here so the orchestrator's first reconcile — which runs
-	// inside apiServer.Start(), before the agent is up — already stamps
-	// the real node ID rather than a placeholder.
+	if !types.IsEdgeNode(labels) {
+		opts = append(opts, server.WithNoIngress())
+	}
+	// Threaded here so every instance is stamped with the real node ID
+	// rather than a placeholder.
 	if nodeID != "" {
 		opts = append(opts, server.WithNodeID(nodeID))
 	}
@@ -199,12 +215,6 @@ func buildServerOptions(grpcAddress, httpAddress string, st store.Store, appCfg 
 	// See RUNE-200 PR 3 — drivers receive plaintext via OpContext.Parameters
 	// regardless of where the ref lives in the parameter chain.
 	opts = append(opts, server.WithStorageSecretLookup(newStoreSecretLookup(st)))
-	// Pre-seed a never-ready MountResolver so the orchestrator's first
-	// reconcile tick (inside apiServer.Start) treats every volume as
-	// "not yet mounted — retry" rather than falling back to using
-	// Volume.Handle as the bind source. The agent's volumes Subsystem
-	// will replace this with its real resolver once it's up.
-	opts = append(opts, server.WithInitialMountResolver(notReadyMountResolver{}))
 	// Embedded dashboard + gRPC-Web transcoder (RUNE-200).
 	if appCfg != nil {
 		opts = append(opts, server.WithUI(server.UIOptions{
@@ -231,18 +241,25 @@ func buildServerOptions(grpcAddress, httpAddress string, st store.Store, appCfg 
 // from the runefile [observability] block (plan §5). Only called when
 // observability is enabled. An empty/embedded backend yields the in-process
 // store; clickhouse/loki yield the optional-sink skeletons.
-func buildObserveStore(appCfg *config.Config, dataDir string, logger log.Logger) (observe.LogStore, error) {
+func buildObserveStore(appCfg *config.Config, dataDir string, checkWrite func() error, logger log.Logger) (observe.LogStore, error) {
 	o := appCfg.Observability
 	// Persist the embedded store to node-local disk under the runed data dir
 	// so logs survive a restart; empty dataDir => in-memory only.
 	var embeddedDir string
 	if dataDir != "" {
 		embeddedDir = filepath.Join(dataDir, "observe")
+		if b := observebackend.Backend(o.Backend); b == "" || b == observebackend.BackendEmbedded {
+			// The store keeps logs in memory if it can't use the directory.
+			if err := privateDir(logger, embeddedDir); err != nil {
+				logger.Warn("Could not prepare the log directory", log.Str("path", embeddedDir), log.Err(err))
+			}
+		}
 	}
 	return observebackend.Open(observebackend.Backend(o.Backend), observebackend.Options{
 		Embedded: observebackend.EmbeddedConfig{
 			RetentionDays: o.RetentionDays,
 			Dir:           embeddedDir,
+			CheckWrite:    checkWrite,
 		},
 		Loki: observebackend.LokiConfig{
 			BaseURL:  o.Loki.URL,

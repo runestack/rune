@@ -100,11 +100,8 @@ Group={{.Group}}
 SupplementaryGroups=docker
 # Ensure non-interactive stdin under systemd
 StandardInput=null
-# --config makes the resolved runefile path explicit and survives
-# anyone running 'systemctl status runed' / 'cat /etc/systemd/system/runed.service'
-# trying to figure out where config came from. If the file is absent
-# runed falls through to its built-in defaults; the auto-discovery
-# search order is unchanged.
+# --config makes the runefile path visible in 'systemctl status runed'.
+# The file is required: runed exits if it is missing.
 ExecStart={{.BinaryPath}}{{if .ConfigPath}} --config {{.ConfigPath}}{{end}}
 Restart=on-failure
 RestartSec=5
@@ -115,11 +112,10 @@ LimitNOFILE=65536
 #     (do-volume + future) which attach a device and mount it under
 #     /var/lib/rune/mounts/. Without it, mount(2) returns EPERM and
 #     every cloud volume gets stuck post-Attach.
-#   - CAP_CHOWN, CAP_FOWNER — applyFSOwnership chown(2) + chmod(2) on
+#   - CAP_CHOWN — taking a cloud disk's root:disk device node over
+#     before blkid and mkfs open it; without it no cloud volume mounts.
+#     Also, with CAP_FOWNER, applyFSOwnership's chown(2) + chmod(2) on
 #     the mount root when VolumeMount.fsUser/fsGroup/fsMode is set.
-#     Cheap, inert when the operator hasn't opted in, and the
-#     alternative is "every operator who flips on fsUser hits an
-#     EPERM the first time".
 #   - CAP_NET_ADMIN — netlink AddrAdd to host each service's cluster
 #     VIP as a /32 on loopback (internal/agent/dataplane). Without it
 #     the dataplane cannot bind VIP listeners and service-to-service

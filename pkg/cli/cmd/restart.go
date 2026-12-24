@@ -101,23 +101,21 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 
 	renderer.start()
 
+	var lastErr error // the last failed poll, nil once one succeeds
 	for {
 		if time.Now().After(deadline) {
 			renderer.finish(false, "timeout")
-			problems := restartProblems(instanceClient, serviceName, namespace, templateGen)
-			hint := fmt.Sprintf("run `rune get instances -n %s` or `rune describe service %s -n %s` to investigate", namespace, serviceName, namespace)
-			if problems != "" {
-				return fmt.Errorf("timed out after %s waiting for restart to complete; problem instances: %s — %s", timeout, problems, hint)
-			}
-			return fmt.Errorf("timed out after %s waiting for restart to complete — %s", timeout, hint)
+			return restartTimeoutError(instanceClient, serviceName, namespace, templateGen, timeout, lastErr)
 		}
 
 		instances, err := instanceClient.ListInstances(namespace, serviceName, "", "")
 		if err != nil {
-			// Transient list failures shouldn't abort the wait.
+			// Keep waiting: runed may only be restarting.
+			lastErr = err
 			<-ticker.C
 			continue
 		}
+		lastErr = nil
 
 		// Surface WHY the update is where it is, and give up promptly on a
 		// stall instead of waiting out the full timeout. Without this an
@@ -125,6 +123,16 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 		// "timed out" — the reason was in the service record the whole time.
 		// Best-effort: a failed lookup just means no narration this tick.
 		if svc, serr := serviceClient.GetService(namespace, serviceName); serr == nil && svc != nil {
+			next, changed, err := restartScale(svc, scale, namespace)
+			if err != nil {
+				renderer.finish(false, "stopped")
+				return err
+			}
+			if next != scale {
+				scale = next
+				renderer.setTarget(scale)
+				renderer.note(changed)
+			}
 			if svc.StatusReason == types.ServiceReasonUpdateStalled {
 				renderer.finish(false, "stalled")
 				msg := svc.StatusMessage
@@ -137,7 +145,9 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 			}
 			// note() dedups, so a steady hold prints its reason once rather
 			// than on every poll.
-			if svc.Update != nil && svc.Update.Message != "" {
+			if svc.StatusReason == types.ServiceReasonUnknown && svc.StatusMessage != "" {
+				renderer.note(svc.StatusMessage)
+			} else if svc.Update != nil && svc.Update.Message != "" {
 				renderer.note(svc.Update.Message)
 			}
 		}
@@ -168,7 +178,7 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 				// it holds the slot and the reconciler will not retry it, so
 				// the replacement never gets created. It carries the OLD
 				// generation, so the fresh-instance check above never sees it
-				// and the wait used to print "0/N replaced and ready" until
+				// and the wait would print "0/N replaced and ready" until
 				// the timeout expired. Surface it and give up promptly. (A
 				// stale Failed instance is genuinely mid-retry — leave it.)
 				if inst.Status == types.InstanceStatusStalled {
@@ -179,13 +189,16 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 
 		if len(stuck) > 0 {
 			renderer.finish(false, "stalled")
-			return fmt.Errorf("restart cannot proceed: %s never got a container and remain stalled, "+
-				"so the replacement cannot be created. Either the instance exhausted its create "+
-				"attempts again (check `rune describe service %s -n %s` for the reason — an unpullable "+
-				"image or rejected registry credential is the usual cause), or this server predates "+
-				"the restart re-arm fix, in which case `rune scale %s 0 -n %s && rune scale %s 1 -n %s` "+
-				"clears the slot",
-				strings.Join(stuck, ", "), serviceName, namespace, serviceName, namespace, serviceName, namespace)
+			// The restart re-arms stalled instances, but not one whose last
+			// create attempt was still running when it looked, nor one
+			// whose re-arm failed to save; restarting again re-arms both.
+			// A server old enough to lack the re-arm sends Stalled as
+			// Pending, so it never gets here.
+			return fmt.Errorf("restart cannot proceed: %s used up its create attempts and is stalled, "+
+				"so its replacement cannot be created. Check `rune describe service %s -n %s` for the reason "+
+				"(an unpullable image or a rejected registry credential is the usual cause), fix it, and run "+
+				"`rune restart %s -n %s` again",
+				strings.Join(stuck, ", "), serviceName, namespace, serviceName, namespace)
 		}
 
 		// "pending" is everything still standing between us and a converged
@@ -203,6 +216,33 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 
 		<-ticker.C
 	}
+}
+
+// restartScale is how many replacements the wait counts: the service's scale
+// now, which a request during the restart may have changed. A stop ends the
+// wait, as no replacement will come; changed says what a new scale is.
+func restartScale(svc *types.Service, waiting int, namespace string) (scale int, changed string, err error) {
+	switch svc.Scale {
+	case 0:
+		return 0, "", fmt.Errorf("restart of %s ended: the service was stopped while it restarted — "+
+			"run `rune restart %s -n %s` to start it", svc.Name, svc.Name, namespace)
+	case waiting:
+		return waiting, "", nil
+	}
+	return svc.Scale, fmt.Sprintf("%s was scaled to %d while it restarted; waiting for %d", svc.Name, svc.Scale, svc.Scale), nil
+}
+
+// restartTimeoutError says why the wait gave up: why the last check failed,
+// or else the instances still in the way.
+func restartTimeoutError(instanceClient *client.InstanceClient, serviceName, namespace string, templateGen int64, timeout time.Duration, lastErr error) error {
+	hint := fmt.Sprintf("run `rune get instances -n %s` or `rune describe service %s -n %s` to investigate", namespace, serviceName, namespace)
+	if lastErr != nil {
+		return fmt.Errorf("timed out after %s waiting for restart to complete; the last check failed: %v — %s", timeout, lastErr, hint)
+	}
+	if problems := restartProblems(instanceClient, serviceName, namespace, templateGen); problems != "" {
+		return fmt.Errorf("timed out after %s waiting for restart to complete; problem instances: %s — %s", timeout, problems, hint)
+	}
+	return fmt.Errorf("timed out after %s waiting for restart to complete — %s", timeout, hint)
 }
 
 // restartProblems summarizes non-Running replacement instances for the

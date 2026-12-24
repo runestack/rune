@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -136,6 +137,7 @@ func newDeleteSecretSubCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "default", "Namespace of the secret")
 	cmd.Flags().BoolVar(&opts.ignoreNotFound, "ignore-not-found", false, "Don't error if the secret doesn't exist")
+	cmd.Flags().BoolVarP(&opts.force, "yes", "y", false, "Delete without confirmation, even if the secret can't be read with the current master key")
 	return cmd
 }
 
@@ -164,6 +166,7 @@ func newDeleteConfigSubCmd() *cobra.Command {
 // newDeleteSecretSubCmd for namespaced volumes.
 func newDeleteVolumeSubCmd() *cobra.Command {
 	opts := &deleteOptions{}
+	var volume volumeDeleteOptions
 	cmd := &cobra.Command{
 		Use:           "volume <name>",
 		Short:         "Delete a volume",
@@ -172,11 +175,11 @@ func newDeleteVolumeSubCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.namespace = effectiveCmdNS(opts.namespace)
-			return runDeleteVolume(cmd.Context(), args[0], opts, opts.force)
+			return runDeleteVolume(args[0], opts, volume)
 		},
 	}
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "default", "Namespace of the volume")
-	cmd.Flags().BoolVar(&opts.force, "force", false, "Delete even while an instance uses the volume (data-loss risk)")
+	volume.addFlags(cmd)
 	cmd.Flags().BoolVar(&opts.ignoreNotFound, "ignore-not-found", false, "Don't error if the volume doesn't exist")
 	return cmd
 }
@@ -217,8 +220,8 @@ var shorthandKinds = []deleteKind{
 	runDeleteSecret,
 	runDeleteConfigmap,
 	// Never forced: a volume in use is refused, not deleted.
-	func(ctx context.Context, target string, opts *deleteOptions) error {
-		return runDeleteVolume(ctx, target, opts, false)
+	func(_ context.Context, target string, opts *deleteOptions) error {
+		return runDeleteVolume(target, opts, volumeDeleteOptions{})
 	},
 	runDeleteStorageClass,
 }
@@ -457,6 +460,10 @@ func runServiceDelete(ctx context.Context, serviceName string, opts *deleteOptio
 			confirm = confirmAbandonFinalizers
 		}
 		if err := confirm(ctx, serviceClient, serviceName, opts.namespace); err != nil {
+			if opts.ignores(err) {
+				fmt.Printf("Service %s/%s not found (ignored)\n", opts.namespace, serviceName)
+				return nil
+			}
 			return err
 		}
 	}
@@ -552,32 +559,46 @@ func confirmDeletion(ctx context.Context, serviceClient *client.ServiceClient, s
 	fmt.Printf("Scale: %d\n", service.Scale)
 	fmt.Printf("Status: %s\n", service.Status)
 
-	// Prompt for confirmation
-	fmt.Print("Are you sure you want to delete this service? (y/N): ")
-	var response string
-	fmt.Scanln(&response)
-
-	if strings.ToLower(response) != "y" && strings.ToLower(response) != "yes" {
+	yes, err := askYesNo(os.Stdin, isInteractive(), "Are you sure you want to delete this service? (y/N): ")
+	if err == nil && !yes {
 		fmt.Println("Deletion cancelled.")
 		os.Exit(0)
 	}
+	return err
+}
 
-	return nil
+// askYesNo asks a question before a delete. No answer is an error, not a no: a
+// script would otherwise take it for a delete that worked. Other text is no
+// answer either: it may be the next line of a script that bash reads from the
+// same input. Only at a terminal does an empty line mean no.
+func askYesNo(in io.Reader, terminal bool, question string) (bool, error) {
+	fmt.Print(question)
+	line, err := readLine(in)
+	switch answer := strings.ToLower(strings.TrimSpace(line)); {
+	case answer == "y" || answer == "yes":
+		return true, nil
+	case answer == "n" || answer == "no", terminal && err == nil && answer == "":
+		return false, nil
+	}
+	fmt.Println()
+	return false, errors.New("nothing was deleted, because the question wasn't answered with y or n. Pipe in y to confirm, " +
+		"or pass --force, which also skips the check for services that depend on this one")
 }
 
 // confirmAbandonFinalizers asks before skipping a stuck teardown's remaining
 // cleanup, which cannot be undone.
-func confirmAbandonFinalizers(_ context.Context, _ *client.ServiceClient, serviceName, namespace string) error {
+func confirmAbandonFinalizers(_ context.Context, serviceClient *client.ServiceClient, serviceName, namespace string) error {
+	if _, err := serviceClient.GetService(namespace, serviceName); err != nil {
+		return fmt.Errorf("failed to get service details: %w", err)
+	}
 	fmt.Printf("Service %s/%s will be removed without finishing its cleanup.\n", namespace, serviceName)
 	fmt.Println("Anything that cleanup would have removed (e.g. owned volumes) is left for you.")
-	fmt.Print("Abandon the remaining cleanup? (y/N): ")
-	var response string
-	fmt.Scanln(&response)
-	if strings.ToLower(response) != "y" && strings.ToLower(response) != "yes" {
+	yes, err := askYesNo(os.Stdin, isInteractive(), "Abandon the remaining cleanup? (y/N): ")
+	if err == nil && !yes {
 		fmt.Println("Cancelled.")
 		os.Exit(0)
 	}
-	return nil
+	return err
 }
 
 // handleDryRun handles dry run mode
@@ -979,6 +1000,31 @@ func runDeleteSecret(ctx context.Context, name string, opts *deleteOptions) erro
 	}
 	defer apiClient.Close()
 	sc := client.NewSecretClient(apiClient)
+
+	// A secret the current master key can't read can still be deleted — delete
+	// needs no key — but the delete is permanent, so confirm first unless --yes.
+	if !opts.force {
+		if _, gerr := sc.GetSecret(opts.namespace, name); gerr != nil && isUnreadableSecretErr(gerr) {
+			fmt.Printf("Secret %s/%s cannot be read with the current master key.\n", opts.namespace, name)
+			if isStoreLockedErr(gerr) {
+				// The whole store is locked (no usable key), so "start fresh" advice fits.
+				fmt.Println("Deleting it is permanent. If the key is lost for good, deleting every secret lets runed start fresh on restart: it makes a new key for a file-based source; an env key (RUNE_MASTER_KEY) must be set.")
+			} else {
+				// The server is healthy; only this record was written under a
+				// different key. Deleting every secret is not the remedy.
+				fmt.Println("It was written under a different master key. Deleting it is permanent and cannot be undone.")
+			}
+			ok, aerr := askYesNoSecret(os.Stdin, isInteractive(), "Delete it anyway? (y/N): ")
+			if aerr != nil {
+				return aerr
+			}
+			if !ok {
+				fmt.Println("Nothing was deleted.")
+				return nil
+			}
+		}
+	}
+
 	if err := sc.DeleteSecret(opts.namespace, name); err != nil {
 		if opts.ignores(err) {
 			fmt.Printf("Secret %s/%s not found (ignored)\n", opts.namespace, name)
@@ -988,6 +1034,42 @@ func runDeleteSecret(ctx context.Context, name string, opts *deleteOptions) erro
 	}
 	fmt.Printf("Secret %s/%s deleted\n", opts.namespace, name)
 	return nil
+}
+
+// isUnreadableSecretErr reports a server error that means the secret exists but
+// the current master key cannot read it (missing or wrong key). The message is
+// the stable signal; the gRPC code (FailedPrecondition) is shared with other
+// preconditions, so we match on the master-key wording the server uses.
+func isUnreadableSecretErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "master key")
+}
+
+// isStoreLockedErr distinguishes a store-wide lock (no usable key at all — the
+// startup gate refused it) from a single record written under a different key
+// on an otherwise-healthy server. The server phrases the single-record case as
+// "the secret exists but cannot be decrypted"; every other master-key message
+// is store-level. Only the store-wide case warrants "start fresh" advice.
+func isStoreLockedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "master key") && !strings.Contains(msg, "the secret exists but cannot be decrypted")
+}
+
+// askYesNoSecret is askYesNo with a hint that fits `rune delete secret`, which
+// has --yes (not --force) to skip the prompt.
+func askYesNoSecret(in io.Reader, terminal bool, question string) (bool, error) {
+	fmt.Print(question)
+	line, err := readLine(in)
+	switch answer := strings.ToLower(strings.TrimSpace(line)); {
+	case answer == "y" || answer == "yes":
+		return true, nil
+	case answer == "n" || answer == "no", terminal && err == nil && answer == "":
+		return false, nil
+	}
+	fmt.Println()
+	return false, errors.New("nothing was deleted, because the question wasn't answered with y or n; pipe in y to confirm, or pass --yes")
 }
 
 // ignores reports an error that --ignore-not-found lets pass: only the
@@ -1019,22 +1101,18 @@ func runDeleteConfigmap(ctx context.Context, name string, opts *deleteOptions) e
 // Honours the volume's reclaimPolicy (driver decides whether the
 // underlying storage is destroyed); used by the `rune delete <name>`
 // shorthand chain.
-func runDeleteVolume(ctx context.Context, name string, opts *deleteOptions, force bool) error {
+func runDeleteVolume(name string, opts *deleteOptions, volume volumeDeleteOptions) error {
 	apiClient, err := createAPIClient(&opts.cmdOptions)
 	if err != nil {
 		return err
 	}
 	defer apiClient.Close()
-	vc := client.NewVolumeClient(apiClient)
-	if err := vc.DeleteVolume(opts.namespace, name, force); err != nil {
-		if opts.ignores(err) {
-			fmt.Printf("Volume %s/%s not found (ignored)\n", opts.namespace, name)
-			return nil
-		}
-		return err
+	err = deleteVolume(client.NewVolumeClient(apiClient), opts.namespace, name, volume, os.Stdin, isInteractive())
+	if err != nil && opts.ignores(err) {
+		fmt.Printf("Volume %s/%s not found (ignored)\n", opts.namespace, name)
+		return nil
 	}
-	fmt.Printf("Volume %s/%s deleted\n", opts.namespace, name)
-	return nil
+	return err
 }
 
 // runDeleteStorageClass deletes a cluster-scoped StorageClass by name

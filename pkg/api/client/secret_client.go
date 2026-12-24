@@ -201,6 +201,18 @@ func (s *SecretClient) DeleteSecret(namespace, name string) error {
 
 // ListSecrets lists secrets in a namespace.
 func (s *SecretClient) ListSecrets(namespace string, labelSelector string, fieldSelector string) ([]*types.Secret, error) {
+	secrets, _, err := s.ListSecretsWithLockReason(namespace, labelSelector, fieldSelector)
+	return secrets, err
+}
+
+// ListSecretsWithLockReason is ListSecrets plus the server's status message for
+// the listing. The server always returns every secret by its name with an OK
+// status; when some data can't be read it explains why in Status.Message — the
+// store is locked (the master key is unusable), some records can't be decrypted
+// with the current key, and/or some records are damaged. Plain ListSecrets drops
+// that message, so the listing gives no hint data is missing. reason is "" when
+// the server reported nothing to explain.
+func (s *SecretClient) ListSecretsWithLockReason(namespace string, labelSelector string, fieldSelector string) ([]*types.Secret, string, error) {
 	s.logger.Debug("Listing secrets", log.Str("namespace", namespace))
 
 	// Create the gRPC request
@@ -213,14 +225,21 @@ func (s *SecretClient) ListSecrets(namespace string, labelSelector string, field
 	resp, err := s.svc.ListSecrets(ctx, req)
 	if err != nil {
 		s.logger.Error("Failed to list secrets", log.Err(err), log.Str("namespace", namespace))
-		return nil, convertGRPCError("list secrets", err)
+		return nil, "", convertGRPCError("list secrets", err)
 	}
 
 	// Check if the API returned an error status
 	if resp.Status != nil && resp.Status.Code != int32(codes.OK) {
 		err := fmt.Errorf("API error: %s", resp.Status.Message)
 		s.logger.Error("Failed to list secrets", log.Err(err), log.Str("namespace", namespace))
-		return nil, err
+		return nil, "", err
+	}
+
+	// A locked store answers OK with the reason in Status.Message and the secrets
+	// listed by name only; carry the reason up so the caller can say so.
+	var reason string
+	if resp.Status != nil {
+		reason = resp.Status.Message
 	}
 
 	// Convert the proto messages to secrets
@@ -237,9 +256,9 @@ func (s *SecretClient) ListSecrets(namespace string, labelSelector string, field
 	// Apply client-side filtering
 	filtered, err := s.filterSecretsBySelectors(secrets, labelSelector, fieldSelector)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return filtered, nil
+	return filtered, reason, nil
 }
 
 // RevealSecret retrieves the plaintext data payload of a secret.
@@ -259,7 +278,7 @@ func (s *SecretClient) RevealSecret(namespace, name string) (*types.Secret, erro
 	if err != nil {
 		statusErr, ok := status.FromError(err)
 		if ok && statusErr.Code() == codes.NotFound {
-			return nil, fmt.Errorf("secret not found: %s/%s", namespace, name)
+			return nil, fmt.Errorf("secret %w: %s/%s", ErrNotFound, namespace, name)
 		}
 		s.logger.Error("Failed to reveal secret", log.Err(err), log.Str("name", name))
 		return nil, convertGRPCError("reveal secret", err)

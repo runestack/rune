@@ -42,7 +42,7 @@ func TestManagedDriverUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("driver.New: %v", err)
 	}
-	ur, ok := d.(driver.UsageReporter)
+	ur, ok := driver.As[driver.UsageReporter](d)
 	if !ok {
 		t.Fatal("local driver must implement UsageReporter")
 	}

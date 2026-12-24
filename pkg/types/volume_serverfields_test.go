@@ -10,7 +10,7 @@ import (
 // with ZeroServerOwnedVolumeFields / CarryServerOwnedVolumeFields.
 var helperManaged = []string{
 	"ID", "Handle", "DriverParameters", "OwnerService", "BoundNode",
-	"BoundClaim", "Status", "StatusReason", "Message", "InitializedFor", "OwnedBy",
+	"BoundClaim", "Status", "StatusReason", "Message", "InitializedFor", "Initializing", "OwnedBy", "Kept",
 }
 
 // fullVolume is a Volume with every field set to a non-zero value, so Zero
@@ -19,6 +19,7 @@ func fullVolume() *Volume {
 	return &Volume{
 		ID: "vid", Name: "n", Namespace: "ns", Labels: map[string]string{"k": "v"},
 		OwnedBy:          &OwnedBy{Release: "r"},
+		Kept:             &VolumeKept{Since: time.Unix(4, 0)},
 		StorageClassName: "sc", Size: "1Gi", AccessMode: AccessModeRWO,
 		ReclaimPolicy: ReclaimPolicyRetain, Parameters: map[string]string{"p": "q"},
 		DriverParameters: map[string]string{"d": "e"},
@@ -27,6 +28,8 @@ func fullVolume() *Volume {
 		OwnerService: "ns/s", BoundNode: "node", BoundClaim: "s/c/0",
 		Status: VolumeStatusAvailable, StatusReason: "why", Message: "msg",
 		InitializedFor: map[string]time.Time{"x": time.Unix(1, 0)},
+		Initializing:   map[string]VolumeInit{"y": {}},
+		InitReported:   map[string][]string{"z": {"s"}},
 		CreatedAt:      time.Unix(2, 0), UpdatedAt: time.Unix(3, 0),
 	}
 }
@@ -38,7 +41,8 @@ func TestVolumeFieldOwnershipIsExhaustive(t *testing.T) {
 	serverOwned := map[string]bool{
 		"ID": true, "Handle": true, "DriverParameters": true, "OwnerService": true,
 		"BoundNode": true, "BoundClaim": true, "Status": true, "StatusReason": true,
-		"Message": true, "InitializedFor": true, "OwnedBy": true,
+		"Message": true, "InitializedFor": true, "Initializing": true, "InitReported": true, "OwnedBy": true,
+		"Kept":      true,
 		"CreatedAt": true, "UpdatedAt": true, // repo-stamped
 		"UsedBytes": true, "CapacityBytes": true, // read-only usage (json:"-")
 		"NamespacedResource": true, // embedded key helper

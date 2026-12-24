@@ -40,7 +40,12 @@ type DescribeService struct {
 	store    store.Store
 	eventLog events.EventLog
 	logger   log.Logger
+
+	noIngress bool
 }
+
+// SetNoIngress says that no node has the edge role.
+func (s *DescribeService) SetNoIngress(v bool) { s.noIngress = v }
 
 // NewDescribeService constructs a DescribeService over the given store.
 // eventLog is optional (nil-safe): when set, describe folds the most
@@ -153,6 +158,10 @@ func (s *DescribeService) describeInstance(ctx context.Context, ns, name string)
 		}
 	}
 
+	if len(inst.InitStates) > 0 {
+		res.Sections = append(res.Sections, &generated.DescribeSection{Title: "Init steps", Lines: initStepLines(inst.InitStates)})
+	}
+
 	// Volume mount reference walk.
 	if inst.Metadata != nil && len(inst.Metadata.VolumeMounts) > 0 {
 		mounts := append([]types.ResolvedVolumeMount(nil), inst.Metadata.VolumeMounts...)
@@ -191,7 +200,7 @@ func (s *DescribeService) describeInstance(ctx context.Context, ns, name string)
 			ref.Unresolved = true
 			ref.Detail = fmt.Sprintf("[unresolved: %v]", err)
 		} else {
-			ref.Status = string(svc.Status)
+			ref.Status = string(svc.Status.Shown())
 			ref.StatusReason = svc.StatusReason
 		}
 		res.References = append(res.References, ref)
@@ -200,6 +209,17 @@ func (s *DescribeService) describeInstance(ctx context.Context, ns, name string)
 	res.Hints = []string{fmt.Sprintf("rune logs %s -n %s --tail=50", inst.Name, inst.Namespace)}
 	s.attachEvents(ctx, res, inst.Namespace, "Instance", inst.Name)
 	return res, nil
+}
+
+func initStepLines(states []types.InitStepState) []string {
+	lines := make([]string, len(states))
+	for i, st := range states {
+		lines[i] = fmt.Sprintf("%s: %s", st.Name, st.Status)
+		if st.Message != "" {
+			lines[i] += ", " + st.Message
+		}
+	}
+	return lines
 }
 
 func (s *DescribeService) describeService(ctx context.Context, ns, name string) (*generated.DescribeResult, error) {
@@ -212,7 +232,7 @@ func (s *DescribeService) describeService(ctx context.Context, ns, name string) 
 		Kind:      "Service",
 		Name:      svc.Name,
 		Namespace: svc.Namespace,
-		Status:    string(svc.Status),
+		Status:    string(svc.Status.Shown()),
 		Reason:    svc.StatusReason,
 		Message:   svc.StatusMessage,
 	}
@@ -282,7 +302,7 @@ func (s *DescribeService) describeService(ctx context.Context, ns, name string) 
 		})
 	}
 
-	if sec := serviceDiscoverySection(&svc); sec != nil {
+	if sec := serviceDiscoverySection(&svc, s.noIngress); sec != nil {
 		res.Sections = append(res.Sections, sec)
 	}
 
@@ -302,7 +322,7 @@ func (s *DescribeService) describeService(ctx context.Context, ns, name string) 
 //
 // Returns nil when there's nothing useful to show, so headless/degenerate
 // services don't get an empty block.
-func serviceDiscoverySection(svc *types.Service) *generated.DescribeSection {
+func serviceDiscoverySection(svc *types.Service, noIngress bool) *generated.DescribeSection {
 	vip := ""
 	mode := ""
 	if svc.Discovery != nil {
@@ -346,7 +366,11 @@ func serviceDiscoverySection(svc *types.Service) *generated.DescribeSection {
 	}
 
 	if exposed {
-		lines = append(lines, fmt.Sprintf("%-13s %s", "External:", serviceExternalEndpoint(svc)))
+		external := serviceExternalEndpoint(svc)
+		if noIngress {
+			external += "  (not served: no node has the edge role)"
+		}
+		lines = append(lines, fmt.Sprintf("%-13s %s", "External:", external))
 	}
 
 	return &generated.DescribeSection{Title: "Discovery", Lines: lines}

@@ -35,6 +35,10 @@ func TestPTermStatusLabelVolumePhases(t *testing.T) {
 		// Existing service/instance statuses must keep their colours.
 		{"Running", green},
 		{"Deploying", yellow},
+		{"Stopping", yellow},
+		{"Initializing", yellow},
+		{"Terminating", yellow},
+		{"Deleting", yellow},
 		{"Error", red},
 	}
 

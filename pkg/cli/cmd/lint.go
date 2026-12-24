@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,9 @@ var (
 	lintOutputFormat  string
 	lintContextLines  int
 	lintExpandContext bool
+	lintValuesFiles   []string
+	lintSetValues     []string
+	lintReleaseName   string
 )
 
 // lintCmd represents the lint command
@@ -32,9 +36,13 @@ var lintCmd = &cobra.Command{
 	Short: "Validate YAML specifications and Rune configuration files",
 	Long: `Lint Rune specs. Determines whether a file is a Rune config (runefile)
 or a resource spec (castfile). Runs the appropriate validator and reports all
-issues with helpful context. Examples:
+issues with helpful context.
+
+A directory with a runeset.yaml is linted as a runeset: its casts are rendered
+as 'rune cast' would, and checked after that. Examples:
 
   rune lint myservice.yaml
+  rune lint ./my-runeset --values prod.yaml
   rune lint ./manifests --recursive
   rune lint examples/config/rune.yaml --format json`,
 	Args: cobra.MinimumNArgs(1),
@@ -50,6 +58,9 @@ func init() {
 	lintCmd.Flags().BoolVar(&lintExitOnFail, "exit-on-fail", false, "Exit on first validation failure")
 	lintCmd.Flags().BoolVar(&lintAutoFix, "fix", false, "Attempt to auto-fix simple issues when possible")
 	lintCmd.Flags().StringVar(&lintOutputFormat, "format", "text", "Output format (text|json)")
+	lintCmd.Flags().StringArrayVarP(&lintValuesFiles, "values", "f", nil, "Values file(s) to render a runeset with (repeatable; last wins)")
+	lintCmd.Flags().StringArrayVar(&lintSetValues, "set", nil, "Values to render a runeset with (key=value; repeatable)")
+	lintCmd.Flags().StringVar(&lintReleaseName, "release", "", "Release name to render a runeset with (default: the one in runeset.yaml)")
 	lintCmd.Flags().IntVar(&lintContextLines, "context", 1, "Number of context lines to show around errors")
 	lintCmd.Flags().BoolVar(&lintExpandContext, "expand-context", false, "Show more context around errors (equivalent to --context=3)")
 }
@@ -73,6 +84,17 @@ func runLintCmd(cmd *cobra.Command, args []string) error {
 	}
 
 	startTime := time.Now()
+	opts := &castOptions{valuesFiles: lintValuesFiles, setValues: lintSetValues, releaseName: lintReleaseName}
+	if len(lintValuesFiles)+len(lintSetValues)+len(lintReleaseName) > 0 &&
+		!slices.ContainsFunc(filesToLint, func(f string) bool { return filepath.Base(f) == "runeset.yaml" }) {
+		return fmt.Errorf("--values, --set and --release are for runesets, and there is none to lint")
+	}
+	units, skipped := lintUnits(filesToLint, opts)
+	if !lintQuiet {
+		for _, f := range skipped {
+			fmt.Fprintf(os.Stderr, "%s not linted, as it's in a runeset but not one of its casts: %s\n", format.Dim("⚠"), f)
+		}
+	}
 	totalErrorCount := 0
 	totalFixCount := 0
 	hasErrors := false
@@ -87,22 +109,20 @@ func runLintCmd(cmd *cobra.Command, args []string) error {
 		TimeSeconds float64                  `json:"time"`
 	}{Files: make([]string, 0), Errors: make([]format.ValidationError, 0)}
 
-	for _, filePath := range filesToLint {
-		// Read file contents for context-aware formatting
-		data, readErr := os.ReadFile(filePath)
+	for _, unit := range units {
+		filePath := unit.path
+		if lintOutputFormat == "text" && !lintQuiet {
+			printFileLabel(filePath)
+		}
+
+		// Lint the file (handles detection, printing detailed errors, and autofix)
+		formatter, fileFixes, readErr := unit.lint()
 		if readErr != nil {
 			if lintOutputFormat == "text" {
 				fmt.Printf("%s %s\n", format.StatusSymbol(false), filePath)
 			}
 			return fmt.Errorf("error reading %s: %w", filePath, readErr)
 		}
-
-		if lintOutputFormat == "text" && !lintQuiet {
-			printFileLabel(filePath)
-		}
-
-		// Lint the file (handles detection, printing detailed errors, and autofix)
-		formatter, fileFixes := lintFile(filePath, data)
 		totalFixCount += fileFixes
 
 		// Finalize per-file reporting and aggregation
@@ -138,7 +158,7 @@ func runLintCmd(cmd *cobra.Command, args []string) error {
 		fmt.Println(string(b))
 	} else {
 		// Print overall stats in text mode
-		format.PrintLintSummary(len(filesToLint), totalErrorCount, totalFixCount, time.Since(startTime))
+		format.PrintLintSummary(len(units), totalErrorCount, totalFixCount, time.Since(startTime))
 	}
 
 	if hasErrors || totalErrorCount > 0 {
@@ -162,13 +182,35 @@ func printFileLabel(filePath string) {
 	fmt.Printf("%s%s ", label, dots)
 }
 
+func newLintFormatter(filePath string, data []byte) *format.ErrorFormatter {
+	formatter := format.NewErrorFormatter(filePath, data)
+	formatter.ContextLines = lintContextLines
+	formatter.OutputFormat = lintOutputFormat
+	return formatter
+}
+
+// printLintWarnings prints advisory findings. They do not fail the file — they
+// are things that are likely to disappoint, not things that are wrong, and a
+// warning that breaks CI is a warning nobody keeps.
+func printLintWarnings(cf *types.CastFile) {
+	for _, w := range cf.LintWarnings() {
+		printLintWarning(w)
+	}
+}
+
+func printLintWarning(w string) {
+	out := os.Stdout
+	if lintOutputFormat == "json" {
+		out = os.Stderr
+	}
+	fmt.Fprintf(out, "  %s %s\n", format.Dim("⚠"), w)
+}
+
 // lintFile detects file type, runs linting, prints detailed errors using the formatter,
 // attempts autofix if enabled, and returns the formatter and number of fixes applied.
 func lintFile(filePath string, data []byte) (*format.ErrorFormatter, int) {
-	formatter := format.NewErrorFormatter(filePath, data)
-	formatter.ContextLines = lintContextLines
+	formatter := newLintFormatter(filePath, data)
 	formatter.CanAutoFix = lintAutoFix
-	formatter.OutputFormat = lintOutputFormat
 
 	// Initial detection and linting
 	runDetectionAndLint := func() {
@@ -192,12 +234,7 @@ func lintFile(filePath string, data []byte) (*format.ErrorFormatter, int) {
 
 		// Try parsing as cast file directly (AST-based, tolerant of duplicate keys)
 		if cf, err := types.ParseCastFile(filePath, ""); err == nil {
-			// Advisory findings print but do not fail the file — they are
-			// things that are likely to disappoint, not things that are
-			// wrong, and a warning that breaks CI is a warning nobody keeps.
-			for _, w := range cf.LintWarnings() {
-				fmt.Printf("  %s %s\n", format.Dim("⚠"), w)
-			}
+			printLintWarnings(cf)
 			if errs := cf.Lint(); len(errs) > 0 {
 				for _, e := range errs {
 					ln := formatter.ExtractLineNumber(e.Error())

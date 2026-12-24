@@ -1,12 +1,26 @@
-name: E2E Tests (Manual)
+name: E2E Tests
 
 on:
+  # Every commit on dev gets its own run, because a release needs a green one on
+  # the exact commit it tags.
+  push:
+    branches: [ dev ]
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  # A new push to a PR replaces its running tests; runs on dev always finish.
+  group: e2e-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   e2e:
     name: Run E2E Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -17,6 +31,17 @@ jobs:
           go-version: '1.25.x'
           check-latest: true
           cache: true
+
+      # Hub rate-limits shared runners, and runed asks the registry each
+      # time it starts an instance, even for images pulled below. The last line
+      # fails the job if the mirror isn't in use.
+      - name: Pull Docker Hub images through a mirror
+        run: |
+          [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json
+          jq '."registry-mirrors" = ["https://mirror.gcr.io"]' /etc/docker/daemon.json > "$RUNNER_TEMP/daemon.json"
+          sudo cp "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info --format '{{.RegistryConfig.Mirrors}}' | grep mirror.gcr.io
 
       # Pre-pull the image the dataplane tests cast, so a Docker Hub
       # rate-limit or slow pull mid-test doesn't read as a Rune bug.

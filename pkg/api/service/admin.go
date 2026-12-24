@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -30,9 +31,16 @@ type NetworkStatusProvider interface {
 // AdminService implements generated.AdminServiceServer
 type AdminService struct {
 	generated.UnimplementedAdminServiceServer
-	st     store.Store
-	logger log.Logger
-	netSP  NetworkStatusProvider
+	st       store.Store
+	logger   log.Logger
+	netSP    NetworkStatusProvider
+	upgrader UpgradeStager
+	// registryMu serializes every registry RPC. They all read-modify-write the
+	// one global viper config (UnmarshalKey → edit → Set → WriteConfig), so
+	// without it two concurrent adds each start from the same snapshot and the
+	// last writer drops the other's entry, and a read racing a write trips
+	// "concurrent map read and map write" on viper's maps.
+	registryMu sync.Mutex
 }
 
 func NewAdminService(st store.Store, logger log.Logger) *AdminService {
@@ -224,6 +232,8 @@ func (s *AdminService) TokenList(ctx context.Context, _ *generated.TokenListRequ
 
 // Registry admin RPCs
 func (s *AdminService) ListRegistries(ctx context.Context, _ *generated.ListRegistriesRequest) (*generated.ListRegistriesResponse, error) {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	var out []*generated.RegistryConfig
 	if viper.IsSet("docker.registries") {
 		var regs []map[string]any
@@ -246,6 +256,7 @@ func buildRegistryFromMap(r map[string]any) *generated.RegistryConfig {
 		rc.Registry = reg
 	}
 	if authMap, ok := r["auth"].(map[string]any); ok {
+		authMap = normalizeAuthMap(authMap)
 		a := &generated.RegistryAuthConfig{Data: map[string]string{}}
 		if v, ok := authMap["type"].(string); ok {
 			a.Type = v
@@ -254,19 +265,16 @@ func buildRegistryFromMap(r map[string]any) *generated.RegistryConfig {
 			a.Username = v
 		}
 		if v, ok := authMap["password"].(string); ok {
-			a.Password = v
+			a.Password = redactSecret(v)
 		}
 		if v, ok := authMap["token"].(string); ok {
-			a.Token = v
+			a.Token = redactSecret(v)
 		}
 		if v, ok := authMap["region"].(string); ok {
 			a.Region = v
 		}
-		if v, ok := authMap["fromSecret"].(string); ok {
-			a.FromSecret = v
-		}
-		if v, ok := authMap["from_secret"].(string); ok {
-			a.FromSecret = v
+		if ref := fromSecretRef(authMap["fromSecret"]); ref != "" {
+			a.FromSecret = ref
 		}
 		if v, ok := authMap["bootstrap"].(bool); ok {
 			a.Bootstrap = v
@@ -280,13 +288,95 @@ func buildRegistryFromMap(r map[string]any) *generated.RegistryConfig {
 		if dm, ok := authMap["data"].(map[string]any); ok {
 			for k, val := range dm {
 				if sv, ok := val.(string); ok {
-					a.Data[k] = sv
+					a.Data[k] = redactSecret(sv)
 				}
 			}
 		}
 		rc.Auth = a
 	}
 	return rc
+}
+
+// redactedMask is what the read RPCs emit in place of a credential. Update must
+// treat an incoming value equal to it as "unchanged" so a list/get -> update
+// round-trip never stores the mask as the real secret.
+const redactedMask = "***redacted***"
+
+// checkRegistryResolvable refuses a registry whose fromSecret cannot be
+// resolved now, so add/update never write a runefile entry the puller will
+// silently fail on. A bootstrap entry is exempt: its secret is created from
+// inline data at startup and need not exist yet.
+func (s *AdminService) checkRegistryResolvable(ctx context.Context, rc *generated.RegistryConfig, alreadyBootstrap bool, effectiveType string) error {
+	auth := rc.GetAuth()
+	if auth == nil {
+		return nil
+	}
+	ref := auth.GetFromSecret()
+	// A bootstrap entry is exempt — its secret is created from inline data at
+	// startup and need not exist yet — whether the caller repeats --bootstrap-auth
+	// (auth.GetBootstrap()) or the stored entry is already bootstrap.
+	if ref == "" || auth.GetBootstrap() || alreadyBootstrap {
+		return nil
+	}
+	rr, err := types.ParseResourceRefWithDefaults(ref, types.ResourceTypeSecret, "system")
+	if err != nil {
+		return status.Errorf(codes.InvalidArgument, "fromSecret %q is not a valid secret reference: %v", ref, err)
+	}
+	sec, err := repos.NewSecretRepo(s.st).Get(ctx, rr.Namespace, rr.Name)
+	if err != nil {
+		return status.Errorf(codes.FailedPrecondition, "fromSecret %q: secret not found", ref)
+	}
+	if _, ok := registryauth.InferAuthFields(sec.Data); !ok {
+		// ECR/GCP can authenticate through the node's IAM role or service
+		// account, so a secret with no explicit credential is still usable — this
+		// matches what startup keeps (see processRegistryAuth). effectiveType is
+		// the kind this write settles on (the request's --type, else the stored
+		// type, else ecr inferred from a region), so a keyless ECR reference added
+		// or updated without an explicit --type is accepted just as startup keeps
+		// it. Any other type needs a credential in the secret.
+		if effectiveType != "ecr" && effectiveType != "gcp" {
+			return status.Errorf(codes.FailedPrecondition, "fromSecret %q carries no usable registry credential", ref)
+		}
+	}
+	return nil
+}
+
+// effectiveAuthType is the kind a write settles on: the request's explicit
+// --type, else the stored type, else ecr when a region is present (region
+// implies ECR). Used so the resolvable check and the canonicalize agree on the
+// kind even when the caller gives no --type.
+func effectiveAuthType(in *generated.RegistryAuthConfig, storedType, storedRegion string) string {
+	if t := in.GetType(); t != "" {
+		return t // an explicit --type always wins
+	}
+	// A --region in the command marks a cloud entry: ECR, unless the stored type
+	// is already GCP (also region-bearing), which a bare --region keeps. This is
+	// why `--region` switches a basic/token/none entry to ECR rather than silently
+	// dropping the region.
+	if in.GetRegion() != "" {
+		if storedType == "gcp" {
+			return "gcp"
+		}
+		return "ecr"
+	}
+	if storedType != "" {
+		return storedType
+	}
+	if storedRegion != "" {
+		return "ecr"
+	}
+	return ""
+}
+
+// redactSecret masks a credential value for display. The registry read RPCs
+// (list, get) must never return a password, token, or inline data value, and
+// there is deliberately no option to reveal them. An empty value stays empty so
+// callers can still tell an unset field from a set one.
+func redactSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	return redactedMask
 }
 
 func asString(v any) string {
@@ -296,7 +386,152 @@ func asString(v any) string {
 	return ""
 }
 
+func mapOf(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+func boolOf(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+// nonMask reports whether v is a real new value: non-empty and not the mask the
+// read RPCs emit in place of a stored secret.
+func nonMask(v string) bool { return v != "" && v != redactedMask }
+
+// fromSecretRef returns the secret reference an entry's fromSecret names, as a
+// string, whether it was written as a plain string ("name" or "ns/name") or as
+// the map form (`fromSecret: {name: …, namespace: …}`) that the runefile and the
+// startup resolver also accept. Read calls (list/get/status/test) and the
+// kind check use it so a map-form reference isn't mistaken for "no credential".
+func fromSecretRef(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case map[string]any:
+		name := asString(x["name"])
+		if name == "" {
+			return ""
+		}
+		if ns := asString(x["namespace"]); ns != "" {
+			return ns + "/" + name
+		}
+		return name
+	}
+	return ""
+}
+
+// credentialKeys is every credential-bearing key an entry may carry — every
+// inline spelling plus the fromSecret reference, the bootstrap seed, and the
+// cloud-identity fields. canonicalizeAuthByKind deletes the ones that don't
+// belong to the entry's kind; `type`, `manage` and `immutable` are metadata and
+// are never touched here.
+var credentialKeys = []string{
+	"username", "password", "user", "pass", "token", "tok", "dockerconfigjson",
+	"fromSecret", "data", "bootstrap", "region",
+	"awsAccessKeyId", "awsSecretAccessKey", "awsSessionToken",
+}
+
+// resolveWriteKind sets auth["type"] from what the caller supplied, so a switch
+// between kinds takes effect: an explicit --type wins; a fromSecret reference
+// keeps the entry a fromSecret entry (its type still says what the secret holds);
+// otherwise a token, a username/password, or a region each imply their kind. A
+// caller that sent no credential at all (e.g. only --manage) leaves the stored
+// kind untouched. Switching away from fromSecret drops the reference here so the
+// following canonicalize settles on the inline kind.
+func resolveWriteKind(auth map[string]any, in *generated.RegistryAuthConfig, storedType string) {
+	switch {
+	case nonMask(in.GetFromSecret()):
+		switch {
+		case nonMask(in.GetType()):
+			auth["type"] = in.GetType()
+		case nonMask(in.GetRegion()):
+			// A region in the command marks a cloud entry; keep an existing GCP,
+			// otherwise ECR.
+			if asString(auth["type"]) != "gcp" {
+				auth["type"] = "ecr"
+			}
+		case asString(auth["type"]) == "" && asString(auth["region"]) != "":
+			auth["type"] = "ecr"
+		}
+	case nonMask(in.GetType()):
+		auth["type"] = in.GetType()
+		delete(auth, "fromSecret")
+	case nonMask(in.GetToken()) && !nonMask(in.GetUsername()) && !nonMask(in.GetPassword()):
+		auth["type"] = "token"
+		delete(auth, "fromSecret")
+	case nonMask(in.GetUsername()) || nonMask(in.GetPassword()):
+		auth["type"] = "basic"
+		delete(auth, "fromSecret")
+	case nonMask(in.GetRegion()):
+		// A bare --region on a cloud entry (ECR or GCP) is just a region change:
+		// keep its kind and its fromSecret reference. On any other kind it marks a
+		// switch to a cloud entry — set ECR and drop the stored login, rather than
+		// discarding the region. The decision reads the *stored* type, not
+		// auth["type"]: the new region would otherwise make normalizeAuthMap infer
+		// ecr and mask a non-cloud origin.
+		switch storedType {
+		case "ecr", "gcp":
+			// plain region change; reference preserved
+		default:
+			auth["type"] = "ecr"
+			delete(auth, "fromSecret")
+		}
+	}
+}
+
+// canonicalizeAuthByKind keeps only the credential fields that belong to the
+// entry's kind and deletes the rest, so no stale credential is ever left in the
+// runefile after a write (a basic password beside a new token, a bootstrap seed
+// after a switch to inline, anything under --type none). The kind is read from
+// fromSecret (which takes precedence — the entry pulls through the secret
+// whatever its type says it contains) and otherwise from the type
+// normalizeAuthMap settled on.
+func canonicalizeAuthByKind(auth map[string]any) {
+	if auth == nil {
+		return
+	}
+	keep := map[string]bool{}
+	switch {
+	case fromSecretRef(auth["fromSecret"]) != "":
+		keep["fromSecret"] = true
+		keep["region"] = true // an ecr/gcp secret reference may carry a region
+		if boolOf(auth["bootstrap"]) {
+			keep["bootstrap"] = true
+			keep["data"] = true // the seed startup reads to create the secret
+		}
+	default:
+		switch asString(auth["type"]) {
+		case "none":
+			// no credential of any kind
+		case "ecr", "gcp":
+			keep["region"] = true
+			keep["awsAccessKeyId"] = true
+			keep["awsSecretAccessKey"] = true
+			keep["awsSessionToken"] = true
+		case "token":
+			keep["token"] = true
+			keep["tok"] = true
+		case "dockerconfigjson":
+			keep["dockerconfigjson"] = true
+		case "basic":
+			keep["username"] = true
+			keep["password"] = true
+			keep["user"] = true
+			keep["pass"] = true
+		}
+	}
+	for _, k := range credentialKeys {
+		if !keep[k] {
+			delete(auth, k)
+		}
+	}
+}
+
 func (s *AdminService) GetRegistry(ctx context.Context, req *generated.GetRegistryRequest) (*generated.GetRegistryResponse, error) {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	name := req.GetName()
 	if name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
@@ -312,16 +547,42 @@ func (s *AdminService) GetRegistry(ctx context.Context, req *generated.GetRegist
 	return nil, status.Error(codes.NotFound, "registry not found")
 }
 
-func normalizeAuthMap(a map[string]any) map[string]any {
-	if a == nil {
+// copyAuthMap returns a copy of an auth map so callers never mutate the maps
+// UnmarshalKey hands back — those can be viper's own, read concurrently by the
+// puller and other RPCs. Only the top level and the one nested map (data) need
+// copying; the rest are scalars.
+func copyAuthMap(in map[string]any) map[string]any {
+	a := make(map[string]any, len(in))
+	for k, v := range in {
+		a[k] = v
+	}
+	if dm, ok := a["data"].(map[string]any); ok {
+		cp := make(map[string]any, len(dm))
+		for k, v := range dm {
+			cp[k] = v
+		}
+		a["data"] = cp
+	}
+	return a
+}
+
+func normalizeAuthMap(in map[string]any) map[string]any {
+	if in == nil {
 		return nil
 	}
-	// harmonize key spelling
-	if v, ok := a["from_secret"]; ok {
-		if _, exists := a["fromSecret"]; !exists {
-			a["fromSecret"] = v
+	a := copyAuthMap(in)
+	// Harmonize key spelling to canonical fromSecret. Viper lowercases keys it
+	// loads from the runefile (fromSecret -> fromsecret), while an entry this
+	// process wrote via viper.Set keeps camelCase, so the same field can arrive
+	// under either spelling; operators may also write snake_case. Collapse them
+	// so every reader can look up one key.
+	for _, alt := range []string{"from_secret", "fromsecret"} {
+		if v, ok := a[alt]; ok {
+			if _, exists := a["fromSecret"]; !exists {
+				a["fromSecret"] = v
+			}
+			delete(a, alt)
 		}
-		delete(a, "from_secret")
 	}
 	// infer type if missing
 	if _, ok := a["type"]; !ok || a["type"] == "" {
@@ -339,9 +600,23 @@ func normalizeAuthMap(a map[string]any) map[string]any {
 }
 
 func (s *AdminService) AddRegistry(ctx context.Context, req *generated.AddRegistryRequest) (*generated.AddRegistryResponse, error) {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	rc := req.GetRegistry()
 	if rc == nil || rc.GetName() == "" || rc.GetRegistry() == "" {
 		return nil, status.Error(codes.InvalidArgument, "name and registry are required")
+	}
+	// No stored entry on add, so the effective type is the request's own (region
+	// implying ecr). Keyless ECR via a fromSecret with no explicit --type is
+	// accepted here, matching what startup keeps and what update allows.
+	if err := s.checkRegistryResolvable(ctx, rc, false, effectiveAuthType(rc.GetAuth(), "", "")); err != nil {
+		return nil, err
+	}
+	// --data is the bootstrap seed; it is meaningless without --bootstrap-auth.
+	// Refuse rather than store an entry that silently ignores it.
+	if len(rc.GetAuth().GetData()) > 0 && !rc.GetAuth().GetBootstrap() {
+		return nil, status.Error(codes.InvalidArgument,
+			"--data is the seed for a bootstrap secret; pass --bootstrap-auth as well, or omit --data")
 	}
 	var regs []map[string]any
 	_ = viper.UnmarshalKey("docker.registries", &regs)
@@ -359,10 +634,10 @@ func (s *AdminService) AddRegistry(ctx context.Context, req *generated.AddRegist
 		if v := rc.Auth.GetUsername(); v != "" {
 			auth["username"] = v
 		}
-		if v := rc.Auth.GetPassword(); v != "" {
+		if v := rc.Auth.GetPassword(); v != "" && v != redactedMask {
 			auth["password"] = v
 		}
-		if v := rc.Auth.GetToken(); v != "" {
+		if v := rc.Auth.GetToken(); v != "" && v != redactedMask {
 			auth["token"] = v
 		}
 		if v := rc.Auth.GetRegion(); v != "" {
@@ -381,9 +656,23 @@ func (s *AdminService) AddRegistry(ctx context.Context, req *generated.AddRegist
 			auth["immutable"] = true
 		}
 		if len(rc.Auth.GetData()) > 0 {
-			auth["data"] = rc.Auth.GetData()
+			data := map[string]any{}
+			for k, v := range rc.Auth.GetData() {
+				if v != "" && v != redactedMask {
+					data[k] = v
+				}
+			}
+			if len(data) > 0 {
+				auth["data"] = data
+			}
 		}
-		entry["auth"] = normalizeAuthMap(auth)
+		// Keep only the fields of the entry's kind, so an inline value supplied
+		// beside a fromSecret (ignored by the puller, left in the plaintext
+		// runefile) or alongside the wrong --type never persists.
+		auth = normalizeAuthMap(auth)
+		resolveWriteKind(auth, rc.Auth, "")
+		canonicalizeAuthByKind(auth)
+		entry["auth"] = auth
 	}
 	regs = append(regs, entry)
 	viper.Set("docker.registries", regs)
@@ -393,50 +682,223 @@ func (s *AdminService) AddRegistry(ctx context.Context, req *generated.AddRegist
 	return &generated.AddRegistryResponse{Registry: rc}, nil
 }
 
+// seedUsableError refuses a bootstrap seed that cannot authenticate on its own: a
+// lone password or a lone username (a half-basic credential) with no token or
+// docker config to stand in for the pair. A token, a docker config, or a
+// username+password pair is usable; any other shape is left for the kind-specific
+// resolvable/bootstrap checks. Mirrors the lone --password / --username refusal.
+func seedUsableError(seed map[string]any) error {
+	has := func(keys ...string) bool {
+		for _, k := range keys {
+			if asString(seed[k]) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	hasUser := has("username", "user")
+	hasPass := has("password", "pass")
+	if has("token", "tok", "dockerconfigjson", "identitytoken") || (hasUser && hasPass) {
+		return nil
+	}
+	if hasPass && !hasUser {
+		return status.Error(codes.InvalidArgument,
+			"a password with no username cannot authenticate; include a username in --data, or omit --data to reference the secret as it is")
+	}
+	if hasUser && !hasPass {
+		return status.Error(codes.InvalidArgument,
+			"a username with no password cannot authenticate; include a password in --data, or omit --data to reference the secret as it is")
+	}
+	return nil
+}
+
+// resolveBootstrapSeed decides, in one place, what bootstrap seed a registry
+// update writes — the invariant that stops an update from overwriting a shared
+// secret. When the update points the entry at a different fromSecret, the new
+// secret is seeded only by credentials supplied unmasked in THIS request;
+// nothing is carried over from the secret the entry used to name. Otherwise a
+// re-point that brought no fresh credentials would, at the next start, write the
+// old login into the secret the entry now names — overwriting it, not recreating
+// the old one.
+//
+// Only unmasked values count as a new seed: the read RPCs emit a redaction mask,
+// so a list/get -> update round-trip that echoes masked data (or a hand-written
+// fromSecret entry whose data is all masked) supplies no new seed and is accepted
+// rather than refused — the entry keeps its stored seed, or, on a non-bootstrap
+// reference, its unused inline data is dropped downstream. reqData is the
+// request's data map; oldData is the entry's stored seed;
+// refChanged is true when the request names a different fromSecret; reqBootstrap
+// is --bootstrap-auth; wasBootstrap is the stored flag.
+//
+// It returns whether the written entry is a bootstrap entry and the seed to
+// store (nil when it is not), or an error when the request cannot be satisfied
+// without reusing the old seed or silently dropping --data.
+func resolveBootstrapSeed(oldData map[string]any, reqData map[string]string, refChanged, reqBootstrap, wasBootstrap bool) (bootstrap bool, seed map[string]any, err error) {
+	newData := map[string]any{}
+	for k, v := range reqData {
+		if nonMask(v) {
+			newData[k] = v
+		}
+	}
+	switch {
+	case reqBootstrap:
+		// an explicit bootstrap request: resolved below
+	case wasBootstrap && refChanged && len(newData) == 0:
+		// Re-pointed at a different secret with no new seed: the entry becomes a
+		// plain reference to the new secret, dropping the old seed entirely.
+		return false, nil, nil
+	case wasBootstrap:
+		// stays a bootstrap entry
+	default:
+		// not a bootstrap entry; --data would be silently ignored by the puller.
+		if len(newData) > 0 {
+			return false, nil, status.Error(codes.InvalidArgument,
+				"--data is the seed for a bootstrap secret; pass --bootstrap-auth to create one, or omit --data")
+		}
+		return false, nil, nil
+	}
+	if refChanged {
+		if len(newData) == 0 {
+			return false, nil, status.Error(codes.InvalidArgument,
+				"a new --from-secret with --bootstrap-auth has no credentials to seed it; pass --data, or drop --bootstrap-auth to reference an existing secret")
+		}
+		// A re-point carries nothing from the old seed, so the new data must be a
+		// usable credential on its own. A lone password (or lone username) can't
+		// authenticate, and seeding it would replace the working secret with half a
+		// credential — refuse it, as a lone --password is refused.
+		if err := seedUsableError(newData); err != nil {
+			return false, nil, err
+		}
+		return true, newData, nil
+	}
+	// Same reference: this request's unmasked data overlays the stored seed.
+	merged := map[string]any{}
+	for k, v := range oldData {
+		merged[k] = v
+	}
+	for k, v := range newData {
+		merged[k] = v
+	}
+	if len(merged) == 0 {
+		return true, nil, nil
+	}
+	return true, merged, nil
+}
+
 func (s *AdminService) UpdateRegistry(ctx context.Context, req *generated.UpdateRegistryRequest) (*generated.UpdateRegistryResponse, error) {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	rc := req.GetRegistry()
 	if rc == nil || rc.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
 	var regs []map[string]any
 	_ = viper.UnmarshalKey("docker.registries", &regs)
+	// A stored bootstrap entry is exempt from the resolvable check: its secret is
+	// created at startup, so re-pointing or editing it must not demand the secret
+	// exist now. The stored type/region feed the effective kind, so re-pointing a
+	// stored ECR entry with --from-secret (no --type) is accepted.
+	existingBootstrap := false
+	existingType, existingRegion, existingFromSecret := "", "", ""
+	var existingData map[string]any
+	for _, r := range regs {
+		if asString(r["name"]) == rc.GetName() {
+			ea := normalizeAuthMap(mapOf(r["auth"]))
+			existingBootstrap = boolOf(ea["bootstrap"])
+			existingType = asString(ea["type"])
+			existingRegion = asString(ea["region"])
+			existingFromSecret = fromSecretRef(ea["fromSecret"])
+			existingData = mapOf(ea["data"])
+			break
+		}
+	}
+	cmdRef := ""
+	if nonMask(rc.GetAuth().GetFromSecret()) {
+		cmdRef = fromSecretRef(rc.GetAuth().GetFromSecret())
+	}
+	refChanged := nonMask(rc.GetAuth().GetFromSecret()) && cmdRef != existingFromSecret
+	willBootstrap, seed, err := resolveBootstrapSeed(existingData, rc.GetAuth().GetData(), refChanged, rc.GetAuth().GetBootstrap(), existingBootstrap)
+	if err != nil {
+		return nil, err
+	}
+	// A bootstrap entry is exempt from the resolvable check: its secret is created
+	// at startup, so re-pointing or editing it must not demand the secret exist now.
+	if err := s.checkRegistryResolvable(ctx, rc, willBootstrap, effectiveAuthType(rc.GetAuth(), existingType, existingRegion)); err != nil {
+		return nil, err
+	}
 	updated := false
 	for i, r := range regs {
 		if rname, ok := r["name"].(string); ok && rname == rc.GetName() {
 			entry := map[string]any{"name": rc.GetName(), "registry": utils.PickFirstNonEmpty(rc.GetRegistry(), asString(r["registry"]))}
 			if rc.Auth != nil {
-				auth := map[string]any{}
-				if v := rc.Auth.GetType(); v != "" {
-					auth["type"] = v
+				// Seed from the existing auth so a field the caller didn't send
+				// is preserved (a partial update must not drop the stored
+				// password), then overlay provided values. A value equal to the
+				// redaction mask means "unchanged": the read RPCs emit that mask,
+				// so a list/get -> update round-trip must never write it back.
+				auth := normalizeAuthMap(mapOf(r["auth"]))
+				if auth == nil {
+					auth = map[string]any{}
 				}
-				if v := rc.Auth.GetUsername(); v != "" {
-					auth["username"] = v
+				// A lone username or a lone password can't authenticate. Refuse
+				// either on its own when the entry has no counterpart to pair it with
+				// (a fromSecret, token, or cloud entry): applying it would drop the
+				// working credential (resolveWriteKind switches the entry to basic and
+				// canonicalize clears fromSecret/token) and store an unusable
+				// half-basic entry. A basic entry that already has the counterpart is
+				// fine — that's an ordinary rotation.
+				onlyPassword := nonMask(rc.Auth.GetPassword()) && !nonMask(rc.Auth.GetUsername())
+				onlyUsername := nonMask(rc.Auth.GetUsername()) && !nonMask(rc.Auth.GetPassword())
+				loneBasicField := (onlyPassword || onlyUsername) &&
+					!nonMask(rc.Auth.GetToken()) && !nonMask(rc.Auth.GetFromSecret())
+				hasUser := asString(auth["username"]) != "" || asString(auth["user"]) != ""
+				hasPass := asString(auth["password"]) != "" || asString(auth["pass"]) != ""
+				if loneBasicField && onlyPassword && !hasUser {
+					return nil, status.Error(codes.InvalidArgument,
+						"a password with no username cannot authenticate; pass --username as well")
 				}
-				if v := rc.Auth.GetPassword(); v != "" {
-					auth["password"] = v
+				if loneBasicField && onlyUsername && !hasPass {
+					return nil, status.Error(codes.InvalidArgument,
+						"a username with no password cannot authenticate; pass --password as well")
 				}
-				if v := rc.Auth.GetToken(); v != "" {
-					auth["token"] = v
+				set := func(key, v string) {
+					if nonMask(v) {
+						auth[key] = v
+					}
 				}
-				if v := rc.Auth.GetRegion(); v != "" {
-					auth["region"] = v
-				}
-				if v := rc.Auth.GetFromSecret(); v != "" {
-					auth["fromSecret"] = v
-				}
-				if rc.Auth.GetBootstrap() {
-					auth["bootstrap"] = true
-				}
-				if v := rc.Auth.GetManage(); v != "" {
-					auth["manage"] = v
-				}
+				set("type", rc.Auth.GetType())
+				set("username", rc.Auth.GetUsername())
+				set("password", rc.Auth.GetPassword())
+				set("token", rc.Auth.GetToken())
+				set("region", rc.Auth.GetRegion())
+				set("fromSecret", rc.Auth.GetFromSecret())
+				set("manage", rc.Auth.GetManage())
 				if rc.Auth.GetImmutable() {
 					auth["immutable"] = true
 				}
-				if len(rc.Auth.GetData()) > 0 {
-					auth["data"] = rc.Auth.GetData()
+				// Apply the one seed decision made above: a bootstrap entry stores
+				// exactly `seed` (for a re-point, only this request's new credentials —
+				// never the old secret's), and a non-bootstrap entry carries no seed.
+				delete(auth, "bootstrap")
+				delete(auth, "data")
+				if willBootstrap {
+					auth["bootstrap"] = true
+					if len(seed) > 0 {
+						auth["data"] = seed
+					}
 				}
-				entry["auth"] = normalizeAuthMap(auth)
+				// Settle the entry on one kind and keep only that kind's fields, so
+				// no stale credential is left in the plaintext runefile: the puller
+				// prefers fromSecret (an inline value beside it is ignored), a new
+				// inline credential fully replaces the old so a rotation or a
+				// basic<->token switch takes effect, a switch to a cloud-identity type
+				// drops the old password, and --type none clears everything. A
+				// bootstrap entry keeps its inline `data` — the seed startup uses to
+				// create the referenced secret.
+				auth = normalizeAuthMap(auth)
+				resolveWriteKind(auth, rc.Auth, existingType)
+				canonicalizeAuthByKind(auth)
+				entry["auth"] = auth
 			} else if a, ok := r["auth"].(map[string]any); ok {
 				entry["auth"] = normalizeAuthMap(a)
 			}
@@ -456,6 +918,8 @@ func (s *AdminService) UpdateRegistry(ctx context.Context, req *generated.Update
 }
 
 func (s *AdminService) RemoveRegistry(ctx context.Context, req *generated.RemoveRegistryRequest) (*generated.RemoveRegistryResponse, error) {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	name := req.GetName()
 	if name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
@@ -481,7 +945,16 @@ func (s *AdminService) RemoveRegistry(ctx context.Context, req *generated.Remove
 	return &generated.RemoveRegistryResponse{Deleted: true}, nil
 }
 
+// BootstrapAuth creates the referenced Secret for each selected entry that
+// carries inline bootstrap data, copying that credential into the encrypted
+// secret store (the inline data stays in the runefile — it is the seed read on
+// every startup). It deliberately writes nothing back to the runefile: persisting
+// a resolved fromSecret value or an expanded ${ENV} value there would put that
+// credential in plaintext on disk. Entries stay as the operator wrote them; the
+// runtime resolves fromSecret references in memory at startup.
 func (s *AdminService) BootstrapAuth(ctx context.Context, req *generated.BootstrapAuthRequest) (*generated.BootstrapAuthResponse, error) {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	var regs []map[string]any
 	_ = viper.UnmarshalKey("docker.registries", &regs)
 	if len(regs) == 0 {
@@ -493,166 +966,57 @@ func (s *AdminService) BootstrapAuth(ctx context.Context, req *generated.Bootstr
 	updated := int32(0)
 
 	secRepo := repos.NewSecretRepo(s.st)
-	var outRegs []map[string]any
 	for _, r := range regs {
-		selected := all
-		if !selected && nameFilter != "" {
-			if n, ok := r["name"].(string); ok && n == nameFilter {
-				selected = true
-			}
-		}
-		if !selected && typeFilter != "" {
-			if a, ok := r["auth"].(map[string]any); ok {
-				if t, ok := a["type"].(string); ok && t == typeFilter {
-					selected = true
-				}
-			}
-		}
-
-		if !selected {
-			// keep as-is
-			outRegs = append(outRegs, r)
+		a := normalizeAuthMap(mapOf(r["auth"]))
+		selected := all ||
+			(nameFilter != "" && asString(r["name"]) == nameFilter) ||
+			(typeFilter != "" && a != nil && asString(a["type"]) == typeFilter)
+		if !selected || a == nil {
 			continue
 		}
-
-		entry := map[string]any{
-			"name":     r["name"],
-			"registry": r["registry"],
+		fromSecret := fromSecretRef(a["fromSecret"])
+		if fromSecret == "" || !boolOf(a["bootstrap"]) {
+			continue
 		}
-		authOut := map[string]any{}
-		if a, ok := r["auth"].(map[string]any); ok {
-			// copy through simple fields
-			if v, ok := a["type"].(string); ok {
-				authOut["type"] = v
-			}
-			if v, ok := a["region"].(string); ok {
-				authOut["region"] = v
-			}
-			// resolve fromSecret, or fall back to direct fields
-			fromSecret := ""
-			if v, ok := a["fromSecret"].(string); ok {
-				fromSecret = v
-			}
-			if v, ok := a["from_secret"].(string); ok {
-				fromSecret = v
-			}
-			if fromSecret != "" {
-				// Bootstrap if requested
-				bootstrap := false
-				if v, ok := a["bootstrap"].(bool); ok {
-					bootstrap = v
-				}
-				immutable := false
-				if v, ok := a["immutable"].(bool); ok {
-					immutable = v
-				}
-				manage := ""
-				if v, ok := a["manage"].(string); ok {
-					manage = v
-				}
-				data := map[string]string{}
-				if dm, ok := a["data"].(map[string]any); ok {
-					for k, val := range dm {
-						if sv, ok := val.(string); ok {
-							data[k] = os.ExpandEnv(sv)
-						}
-					}
-				}
-				rr, rerr := types.ParseResourceRefWithDefaults(fromSecret, types.ResourceTypeSecret, "system")
-				if rerr != nil {
-					return nil, rerr
-				}
-				ns := rr.Namespace
-				nameOnly := rr.Name
-				if bootstrap && len(data) > 0 {
-					_ = s.bootstrapRegistrySecret(ctx, secRepo, ns, nameOnly, data, immutable, manage)
-				}
-				// resolve into authOut
-				_ = s.resolveRegistrySecret(ctx, secRepo, ns, nameOnly, authOut)
-				// ensure region kept
-				if v, ok := a["region"].(string); ok {
-					authOut["region"] = v
-				}
-			} else {
-				// Direct fields with env expansion
-				if v, ok := a["username"].(string); ok {
-					authOut["username"] = os.ExpandEnv(v)
-				}
-				if v, ok := a["password"].(string); ok {
-					authOut["password"] = os.ExpandEnv(v)
-				}
-				if v, ok := a["token"].(string); ok {
-					authOut["token"] = os.ExpandEnv(v)
-				}
-				if _, ok := authOut["type"]; !ok {
-					if _, ok := authOut["token"].(string); ok {
-						authOut["type"] = "token"
-					} else if _, uok := authOut["username"].(string); uok {
-						if _, pok := authOut["password"].(string); pok {
-							authOut["type"] = "basic"
-						}
-					}
+		data := map[string]string{}
+		if dm, ok := a["data"].(map[string]any); ok {
+			for k, val := range dm {
+				if sv, ok := val.(string); ok {
+					data[k] = os.ExpandEnv(sv)
 				}
 			}
 		}
-		entry["auth"] = authOut
-		outRegs = append(outRegs, entry)
+		if len(data) == 0 {
+			continue
+		}
+		rr, err := types.ParseResourceRefWithDefaults(fromSecret, types.ResourceTypeSecret, "system")
+		if err != nil {
+			return nil, err
+		}
+		if err := s.bootstrapRegistrySecret(ctx, secRepo, rr.Namespace, rr.Name, data, boolOf(a["immutable"]), asString(a["manage"])); err != nil {
+			s.logger.Warn("Failed to bootstrap registry secret", log.Str("registry", asString(r["name"])), log.Err(err))
+			continue
+		}
 		updated++
-	}
-
-	viper.Set("docker.registries", outRegs)
-	if err := viper.WriteConfig(); err != nil {
-		s.logger.Warn("Failed to write runefile config", log.Err(err))
 	}
 	return &generated.BootstrapAuthResponse{Updated: updated}, nil
 }
 
+// resolveRegistrySecret loads the secret at ns/name and writes the credential
+// it carries into auth, via the same inference the puller and startup use so
+// there is one definition of a "usable" registry credential. Used only to
+// exercise a fromSecret entry (TestRegistry); it persists nothing.
 func (s *AdminService) resolveRegistrySecret(ctx context.Context, secRepo *repos.SecretRepo, ns, name string, auth map[string]any) error {
 	sc, err := secRepo.Get(ctx, ns, name)
 	if err != nil {
 		return err
 	}
-	if val, ok := sc.Data[".dockerconfigjson"]; ok && val != "" {
-		auth["type"] = "dockerconfigjson"
-		auth["dockerconfigjson"] = val
-		return nil
+	fields, ok := registryauth.InferAuthFields(sc.Data)
+	if !ok {
+		return fmt.Errorf("registry secret %q carries no usable credential", name)
 	}
-	if tk, ok := sc.Data["token"]; ok && tk != "" {
-		auth["type"] = "token"
-		auth["token"] = tk
-		return nil
-	}
-	if tk, ok := sc.Data["tok"]; ok && tk != "" {
-		auth["type"] = "token"
-		auth["tok"] = tk
-		return nil
-	}
-	if u, uok := sc.Data["username"]; uok {
-		if p, pok := sc.Data["password"]; pok {
-			auth["type"] = "basic"
-			auth["username"] = u
-			auth["password"] = p
-			return nil
-		}
-	}
-	if u, uok := sc.Data["user"]; uok {
-		if p, pok := sc.Data["pass"]; pok {
-			auth["type"] = "basic"
-			auth["user"] = u
-			auth["pass"] = p
-			return nil
-		}
-	}
-	if ak, ok := sc.Data["awsAccessKeyId"]; ok {
-		auth["type"] = "ecr"
-		auth["awsAccessKeyId"] = ak
-		if sk, ok := sc.Data["awsSecretAccessKey"]; ok {
-			auth["awsSecretAccessKey"] = sk
-		}
-		if st, ok := sc.Data["awsSessionToken"]; ok {
-			auth["awsSessionToken"] = st
-		}
-		return nil
+	for k, v := range fields {
+		auth[k] = v
 	}
 	return nil
 }
@@ -681,24 +1045,64 @@ func (s *AdminService) TestRegistry(ctx context.Context, req *generated.TestRegi
 	if name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
-	// Build a single-entry provider config from current viper
-	var regs []map[string]any
-	_ = viper.UnmarshalKey("docker.registries", &regs)
-	var target map[string]any
-	for _, r := range regs {
-		if rname, ok := r["name"].(string); ok && rname == name {
-			target = r
-			break
+	// Read the entry and resolve its fromSecret under the lock (both touch shared
+	// state — viper's maps and the secret store), then release it before the
+	// provider's Resolve, which can make a slow cloud call (ECR/GCP). Holding the
+	// lock across that call would block every other registry RPC, e.g. list, for
+	// the duration.
+	resolved, early, err := func() (map[string]any, *generated.TestRegistryResponse, error) {
+		s.registryMu.Lock()
+		defer s.registryMu.Unlock()
+		var regs []map[string]any
+		_ = viper.UnmarshalKey("docker.registries", &regs)
+		var target map[string]any
+		for _, r := range regs {
+			if rname, ok := r["name"].(string); ok && rname == name {
+				target = r
+				break
+			}
 		}
+		if target == nil {
+			return nil, nil, status.Error(codes.NotFound, "registry not found")
+		}
+		resolved := map[string]any{"name": target["name"], "registry": target["registry"]}
+		if auth := normalizeAuthMap(mapOf(target["auth"])); auth != nil {
+			ra := map[string]any{}
+			for k, v := range auth {
+				ra[k] = v
+			}
+			if fs := fromSecretRef(auth["fromSecret"]); fs != "" {
+				rr, perr := types.ParseResourceRefWithDefaults(fs, types.ResourceTypeSecret, "system")
+				if perr != nil {
+					return nil, &generated.TestRegistryResponse{Ok: false, Message: fmt.Sprintf("fromSecret %q: %v", fs, perr)}, nil
+				}
+				if rerr := s.resolveRegistrySecret(ctx, repos.NewSecretRepo(s.st), rr.Namespace, rr.Name, ra); rerr != nil {
+					// The entry points at a secret the puller can't use (missing, or no
+					// usable credential). Report it rather than silently testing an
+					// anonymous pull that would look ok while real pulls fail. ECR/GCP
+					// are exempt: they can still authenticate via the node's role.
+					if t := asString(auth["type"]); t != "ecr" && t != "gcp" {
+						return nil, &generated.TestRegistryResponse{Ok: false, Message: fmt.Sprintf("fromSecret %q: %v", fs, rerr)}, nil
+					}
+				}
+				delete(ra, "fromSecret")
+			}
+			resolved["auth"] = ra
+		}
+		return resolved, nil, nil
+	}()
+	if err != nil {
+		return nil, err
 	}
-	if target == nil {
-		return nil, status.Error(codes.NotFound, "registry not found")
+	if early != nil {
+		return early, nil
 	}
-	providers := registryauth.BuildProviders(ctx, []map[string]any{target})
+
+	providers := registryauth.BuildProviders(ctx, []map[string]any{resolved})
 	if len(providers) == 0 {
 		return &generated.TestRegistryResponse{Ok: false, Message: "no provider for registry"}, nil
 	}
-	// For now, just attempt to resolve auth; providers that need network may do so internally.
+	// Attempt to resolve auth; providers that need network may do so internally.
 	p := providers[0]
 	if _, err := p.Resolve(ctx, "", req.GetImageRef()); err != nil {
 		return &generated.TestRegistryResponse{Ok: false, Message: err.Error()}, nil
@@ -707,6 +1111,8 @@ func (s *AdminService) TestRegistry(ctx context.Context, req *generated.TestRegi
 }
 
 func (s *AdminService) RegistriesStatus(ctx context.Context, _ *generated.RegistriesStatusRequest) (*generated.RegistriesStatusResponse, error) {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	var regs []map[string]any
 	_ = viper.UnmarshalKey("docker.registries", &regs)
 	var out []*generated.RegistryRuntimeStatus
@@ -724,6 +1130,12 @@ func (s *AdminService) RegistriesStatus(ctx context.Context, _ *generated.Regist
 				authConfigured = true
 			}
 			if !authConfigured {
+				// A fromSecret reference is configured auth even though the
+				// credential lives in the secret store, not here — including the map
+				// form (`fromSecret: {name, namespace}`).
+				if fromSecretRef(a["fromSecret"]) != "" {
+					authConfigured = true
+				}
 				if _, ok := a["token"].(string); ok {
 					authConfigured = true
 				}

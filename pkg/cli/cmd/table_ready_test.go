@@ -32,3 +32,15 @@ func TestBucketInstances_ReadyExcludesWithdrawn(t *testing.T) {
 	assert.Equal(t, 3, total)
 	assert.Equal(t, 2, states.Running, "a withdrawn instance is still Running")
 }
+
+// Statuses the API used to send as Pending now arrive as themselves.
+func TestBucketInstances_CountsEveryComingUpAndGoingStatus(t *testing.T) {
+	_, total, states := bucketInstances([]*types.Instance{
+		{Status: types.InstanceStatusPending},
+		{Status: types.InstanceStatusInitializing},
+		{Status: types.InstanceStatusTerminating},
+		{Status: types.InstanceStatusStalled},
+	})
+	assert.Equal(t, 4, total)
+	assert.Equal(t, instanceStateCounts{Starting: 2, Terminating: 1, Stalled: 1}, states)
+}

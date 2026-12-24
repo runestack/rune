@@ -285,6 +285,13 @@ func (r *phaseRenderer) line(frame string) string {
 		format.Dim("(%s)", elapsed))
 }
 
+// setTarget changes the instance count the phase waits for.
+func (r *phaseRenderer) setTarget(target int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.target = utils.ToInt32NonNegative(target)
+}
+
 // note emits a permanent line alongside the progress display — a warning the
 // operator should keep seeing after the phase moves on. It is deduped by
 // text, because callers poll: without that, a warning that stays true prints

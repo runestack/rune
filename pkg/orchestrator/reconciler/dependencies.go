@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 
+	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -36,7 +37,11 @@ func (r *Reconciler) dependenciesReady(ctx context.Context, service *types.Servi
 
 		readyFound := false
 		for _, inst := range instances {
-			if inst.Status == types.InstanceStatusRunning && inst.IsReady() {
+			// One whose container stopped while runed was down counts as
+			// the Running record it was: after a reboot, dependents are
+			// started again as soon as before, not after the next resync.
+			running := inst.Status == types.InstanceStatusRunning || instancectl.StoppedWhileDown(&inst)
+			if running && inst.IsReady() {
 				readyFound = true
 				break
 			}

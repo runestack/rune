@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	resourceWatcher "github.com/runestack/rune/pkg/cli/watcher"
-	"github.com/runestack/rune/pkg/networking/policy"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/cobra"
 )
@@ -225,7 +225,7 @@ func handleIngressGet(cmd *cobra.Command, opts *getOptions, resourceName string)
 		}
 		row, ok := projectIngressRow(svc)
 		if !ok {
-			return fmt.Errorf("service %s/%s is not exposed (no spec.expose.host)", svc.Namespace, svc.ID)
+			return fmt.Errorf("service %s/%s is not exposed (no spec.expose.host)", svc.Namespace, serviceName(svc))
 		}
 		return writeIngressDetail(os.Stdout, row, output)
 	}
@@ -310,9 +310,7 @@ func handleNetpolicyGet(_ *cobra.Command, opts *getOptions, resourceName string)
 		if err != nil {
 			return fmt.Errorf("get service %s: %w", resourceName, err)
 		}
-		compiled := policy.Compile(svc)
-		out := compiled.Explain()
-		out.EgressUnenforced = egressUnenforcedReason(svc, out)
+		out := explainService(svc)
 		switch opts.outputFormat {
 		case "json":
 			enc := json.NewEncoder(os.Stdout)
@@ -358,7 +356,7 @@ func printNetpolicyTable(svcs []*types.Service) error {
 		np := s.NetworkPolicy
 		in := fmt.Sprintf("%d rule(s)", len(np.Ingress))
 		eg := fmt.Sprintf("%d rule(s)", len(np.Egress))
-		fmt.Printf("%-15s %-30s %-15s %-15s\n", emptyDash(s.Namespace), s.ID, in, eg)
+		fmt.Printf("%-15s %-30s %-15s %-15s\n", emptyDash(s.Namespace), serviceName(s), in, eg)
 	}
 	return nil
 }
@@ -564,20 +562,25 @@ func handleSecretGet(cmd *cobra.Command, opts *getOptions, resourceName string) 
 
 	// Otherwise, list secrets based on the namespace flag
 	var secrets []*types.Secret
+	var lockReason string
 	var err error
 
 	if opts.allNamespaces {
 		// List secrets across all namespaces using the asterisk wildcard
-		secrets, err = secretClient.ListSecrets("*", opts.labelSelector, opts.fieldSelector)
+		secrets, lockReason, err = secretClient.ListSecretsWithLockReason("*", opts.labelSelector, opts.fieldSelector)
 		if err != nil {
 			return fmt.Errorf("failed to list secrets across all namespaces: %w", err)
 		}
 	} else {
-		secrets, err = secretClient.ListSecrets(opts.namespace, opts.labelSelector, opts.fieldSelector)
+		secrets, lockReason, err = secretClient.ListSecretsWithLockReason(opts.namespace, opts.labelSelector, opts.fieldSelector)
 		if err != nil {
 			return fmt.Errorf("failed to list secrets: %w", err)
 		}
 	}
+
+	// stdout (table/json/yaml) stays just the resources; the server's own
+	// explanation goes to stderr.
+	printSecretListNote(os.Stderr, lockReason)
 
 	// Apply limit if specified
 	if opts.limit > 0 && len(secrets) > opts.limit {
@@ -585,6 +588,18 @@ func handleSecretGet(cmd *cobra.Command, opts *getOptions, resourceName string) 
 	}
 
 	return outputResource(secrets, opts)
+}
+
+// printSecretListNote surfaces the server's explanation for data it couldn't
+// fully return — a locked key, a wrong key for some records, or damaged records.
+// Those are distinct cases, so the server's message is printed as-is rather than
+// forced into one "locked" wording. Nothing is printed when there's nothing to
+// explain.
+func printSecretListNote(w io.Writer, reason string) {
+	if reason == "" {
+		return
+	}
+	fmt.Fprintf(w, "note: %s\n", reason)
 }
 
 // handleConfigmapGet handles get operations for configs

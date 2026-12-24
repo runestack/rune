@@ -21,7 +21,8 @@ var _ Orchestrator = (*FakeOrchestrator)(nil)
 // FakeOrchestrator provides a simple fake implementation for testing
 // It implements the Orchestrator interface
 type FakeOrchestrator struct {
-	mu sync.RWMutex
+	mu         sync.RWMutex
+	scalingOps sync.Map // ns/id → types.ScalingOperation
 
 	// Fake data
 	services          map[string]*types.Service
@@ -130,7 +131,7 @@ func (fo *FakeOrchestrator) WatchServices(ctx context.Context, namespace string)
 }
 
 // Start implements Orchestrator interface
-func (fo *FakeOrchestrator) Start(ctx context.Context) error {
+func (fo *FakeOrchestrator) Start(_ context.Context, _ wiring.Node) error {
 	fo.mu.Lock()
 	defer fo.mu.Unlock()
 	fo.started = true
@@ -452,9 +453,13 @@ func (fo *FakeOrchestrator) GetServiceStatus(ctx context.Context, namespace, ser
 	if st == types.ServiceStatusPending {
 		st = types.ServiceStatusRunning
 	}
-	info := &types.ServiceStatusInfo{Status: st}
+	info := &types.ServiceStatusInfo{Status: st, DesiredInstances: svc.Scale}
 	if svc.Metadata != nil {
+		info.Generation = svc.Metadata.Generation
 		info.ObservedGeneration = svc.Metadata.ObservedGeneration
+		if svc.Status == types.ServiceStatusPending {
+			info.ObservedGeneration = info.Generation
+		}
 	}
 	return info, nil
 }
@@ -469,16 +474,6 @@ func (fo *FakeOrchestrator) StopService(ctx context.Context, namespace, serviceN
 	return nil
 }
 
-// RestartInstance implements Orchestrator interface
-func (fo *FakeOrchestrator) RestartInstance(ctx context.Context, namespace, instanceID string) error {
-	return nil
-}
-
-// StopInstance implements Orchestrator interface
-func (fo *FakeOrchestrator) StopInstance(ctx context.Context, namespace, instanceID string) error {
-	return nil
-}
-
 // CreateScalingOperation implements Orchestrator interface
 func (fo *FakeOrchestrator) CreateScalingOperation(ctx context.Context, service *types.Service, params types.ScalingOperationParams) error {
 	// For fake implementation, immediately apply the target scale
@@ -490,7 +485,26 @@ func (fo *FakeOrchestrator) CreateScalingOperation(ctx context.Context, service 
 		// Update pointer passed in as well to reflect change in response
 		service.Scale = params.TargetScale
 	}
+	if params.ID != "" {
+		fo.SetScalingOperation(&types.ScalingOperation{ID: params.ID, Namespace: service.Namespace,
+			ServiceName: service.Name, TargetScale: params.TargetScale, Status: types.ScalingOperationStatusCompleted})
+	}
 	return nil
+}
+
+// SetScalingOperation stores op for GetScalingOperation.
+func (fo *FakeOrchestrator) SetScalingOperation(op *types.ScalingOperation) {
+	fo.scalingOps.Store(op.Namespace+"/"+op.ID, *op)
+}
+
+// GetScalingOperation implements Orchestrator interface
+func (fo *FakeOrchestrator) GetScalingOperation(ctx context.Context, namespace, id string) (*types.ScalingOperation, error) {
+	v, ok := fo.scalingOps.Load(namespace + "/" + id)
+	if !ok {
+		return nil, fmt.Errorf("scaling operation %s/%s %w", namespace, id, store.ErrNotFound)
+	}
+	op := v.(types.ScalingOperation)
+	return &op, nil
 }
 
 // GetActiveScalingOperation implements Orchestrator interface
@@ -499,13 +513,7 @@ func (fo *FakeOrchestrator) GetActiveScalingOperation(ctx context.Context, names
 	return nil, nil
 }
 
-// SetEndpointPublisher implements Orchestrator interface; no-op for the fake.
-func (fo *FakeOrchestrator) SetEndpointPublisher(_ wiring.EndpointPublisher, _ string) {}
-
 func (fo *FakeOrchestrator) BindsVolumes() bool { return false }
-
-// SetMountResolver implements Orchestrator interface; no-op for the fake.
-func (fo *FakeOrchestrator) SetMountResolver(_ wiring.MountResolver) {}
 
 // fakeExecStream implements types.ExecStream for testing
 type fakeExecStream struct {
@@ -541,6 +549,10 @@ func (fes *fakeExecStream) ExitCode() (int, error) {
 }
 
 func (fes *fakeExecStream) ResizeTerminal(width, height uint32) error {
+	return nil
+}
+
+func (fes *fakeExecStream) CloseStdin() error {
 	return nil
 }
 

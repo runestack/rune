@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -69,8 +68,7 @@ If --set-current is provided, the new context will become the current context.`,
 			// so it never appears on the process argv where it could be
 			// captured by /proc, ps, shell history, or CI log scrubbers.
 			if token == "" && tokenStdin {
-				r := bufio.NewReader(cmd.InOrStdin())
-				line, err := r.ReadString('\n')
+				line, err := readLine(cmd.InOrStdin())
 				if err != nil && line == "" {
 					return fmt.Errorf("failed to read token from stdin: %w", err)
 				}

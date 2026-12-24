@@ -1,9 +1,8 @@
-// Package wiring holds the orchestrator's inbound seams — the
-// interfaces the runed agent implements and wires into a live
-// orchestrator after start (RUNE-311 Phase 4). They live here, not in
-// the instance package, so internal/agent/* implements them without
-// importing instance-lifecycle API, and not in the orchestrator package
-// because the instance controller consumes them (which would cycle).
+// Package wiring holds the orchestrator's inbound seams — what the runed
+// agent supplies before the orchestrator starts. They live here, not in the
+// instance package, so internal/agent/* implements them without importing
+// instance-lifecycle API, and not in the orchestrator package because the
+// instance controller consumes them (which would cycle).
 package wiring
 
 import (
@@ -12,14 +11,42 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
+// Node is everything about this node that creating an instance depends on.
+// Orchestrator.Start takes it, and nothing can be added afterwards: the
+// first reconcile creates containers, and a container keeps the settings it
+// was created with. If a container comes to need something else from the
+// node, it belongs here, not in a setter called later.
+//
+// The zero value is a node with no data plane, which is what in-process
+// tests want.
+type Node struct {
+	// ID keys what this node owns: volume bindings and published endpoints.
+	// Without it the orchestrator binds no volumes.
+	ID string
+
+	// Publisher receives endpoint changes. Nil publishes nothing.
+	Publisher EndpointPublisher
+
+	// Mounts reports where the agent mounted a volume. With nil, a volume's
+	// handle is used as its path, which is right only for local drivers.
+	Mounts MountResolver
+
+	// DNSServers are the resolver addresses given to every container, and
+	// DNSSearch the search domains added after the instance's own. With no
+	// servers, containers get the host's resolver and cannot look up
+	// services.
+	DNSServers []string
+	DNSSearch  []string
+}
+
 // MountResolver is the orchestrator-side surface of the agent's
 // volumes Subsystem. The runed agent supplies an implementation
 // backed by internal/agent/volumes.Subsystem.
 type MountResolver interface {
 	// MountTargetFor returns the host-side mount target on this node for
-	// the volume with this Volume.MountKey(), plus a presence flag. A false return means
-	// the subsystem has not (yet) mounted the volume locally; callers
-	// should treat this as a transient "not ready" condition.
+	// the volume with this Volume.MountKey(), plus a presence flag. A false
+	// return means the subsystem has not (yet) mounted the volume locally;
+	// callers should treat this as a transient "not ready" condition.
 	MountTargetFor(mountKey string) (string, bool)
 }
 
