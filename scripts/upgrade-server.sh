@@ -119,7 +119,7 @@ ensure_root() {
 # Cleanup runs on every exit. On failure (non-zero exit) it also restores
 # the backups so the operator isn't left with a half-upgraded host.
 cleanup() {
-  local rc=$? failed="" pid service
+  local rc=$? failed="" bak name pid service
   # A second Ctrl-C must not stop the rollback, nor a terminal that is gone,
   # where every message fails.
   trap '' HUP INT PIPE TERM
@@ -133,16 +133,11 @@ cleanup() {
   elif [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -s "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
     [ -s "$BACKUP_RUNE" ] || BACKUP_RUNE=""
-    if ! replace_binaries ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED"; then
-      to_disk # no room for copies, so the backups themselves
-      [ -z "$BACKUP_RUNE" ] || mv -f "$BACKUP_RUNE" "$BIN_DIR/rune" || failed=1
-      mv -f "$BACKUP_RUNED" "$BIN_DIR/runed" || failed=1
-    fi
-    # Restore the previous unit if --refresh-unit had already swapped
-    # it. Skip if we never got that far.
-    rm -f "$UNIT_PATH.new"
+    # runed last: if this is cut short, the installed runed is still the new one,
+    # which tells check_backups to go on from the same backups.
+    rm -f "$UNIT_PATH.new" "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
     if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ] && ! cmp -s "$BACKUP_UNIT" "$UNIT_PATH"; then
-      # Like the binaries: if it can't be copied or synced, the backup itself.
+      # If it can't be copied or synced, the backup itself.
       if replace_unit "$BACKUP_UNIT" || mv -f "$BACKUP_UNIT" "$UNIT_PATH"; then
         log "Restored previous systemd unit from $BACKUP_UNIT"
       else
@@ -150,6 +145,12 @@ cleanup() {
       fi
       systemctl daemon-reload || true
     fi
+    for bak in ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED"; do
+      name=${bak##*/.}; name=${name%.bak}
+      # What wasn't replaced stays: after a write error, the backup may be damaged.
+      cmp -s "$bak" "$BIN_DIR/$name" && continue
+      replace_binaries "$bak" || { to_disk; mv -f "$bak" "$BIN_DIR/$name"; } || failed=1
+    done
     if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
     to_disk || true
     pid=$(runed_pid)
@@ -523,7 +524,7 @@ backup_binaries() {
 swap_binaries() {
   # One after the other, so for a moment the two versions differ. That's fine:
   # neither binary needs the other to start. runed first, and last in a rollback:
-  # while it is the new one, check_backups keeps both backups.
+  # while it is the new one, check_backups keeps the backups.
   note_unfinished "$(checksum "$TMP_DIR/runed")" "$(checksum "$TMP_DIR/rune")"
   replace_binaries "$TMP_DIR/runed" "$TMP_DIR/rune" || die "could not write rune and runed to $BIN_DIR"
   log "Installed new binaries to $BIN_DIR"

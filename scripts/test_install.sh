@@ -661,22 +661,26 @@ synced "upgrade-server.sh, rolling back" \
   "old old, backups old old, beside new new, unit old none, up" \
   "new new, backups old old, beside none none, unit old new, up" \
   "new new, backups old old, beside none none, unit new none, up" \
-  "new new, backups old old, beside old old, unit new none, down" \
-  "old old, backups old old, beside none none, unit new old, down" \
+  "new new, backups old old, beside none none, unit new old, down" \
+  "new new, backups old old, beside old none, unit old none, down" \
+  "old new, backups old old, beside none old, unit old none, down" \
   "old old, backups old old, beside none none, unit old none, down"
 
 echo "--- a write error stops both scripts before they change anything"
 mkdir "$work/eio"
 printf '#!/bin/sh\n[ "$1" != -f ] || { echo "sync: error syncing: Input/output error" >&2; exit 1; }\nexec /usr/bin/sync "$@"\n' > "$work/eio/sync"
-chmod +x "$work/eio/sync"; old_build; before=$(pid)
+chmod +x "$work/eio/sync"; old_build; before=$(pid); inodes=$(stat -c %i "$dest"/rune{,d})
 for s in install-server.sh upgrade-server.sh; do
   PATH=$work/eio:$PATH run $s
   check "$s exits non-zero" test "$rc" -ne 0
   check "$s shows it" said "ERROR: could not write everything to the disk: $dest"
   check "$s left the old files in place" is_old
+  # Not even replaced by their backups, which may not have reached the disk.
+  check "$s didn't touch them" test "$(stat -c %i "$dest"/rune{,d})" = "$inodes"
   check "$s left nothing beside them" no_leftovers
   check "$s didn't stop runed" test "$(pid)" = "$before"
 done
+check "and the backups are still there" test -s "$dest/.rune.bak" -a -s "$dest/.runed.bak"
 
 echo "--- upgrade-server.sh leaves runed alone if there is no room for its backup"
 old_build; mkdir "$work/full"
@@ -693,9 +697,9 @@ check "and still running" test "$(pid)" = "$before"
 echo "--- upgrade-server.sh rolls back without room for copies, and says so if it can't"
 mkdir "$work/stuck"
 printf '#!/bin/sh\ncase "$*" in *".bak %s/"*.new) exit 1 ;; esac\nexec /usr/bin/install "$@"\n' "$dest" > "$work/stuck/install"
-printf '#!/bin/sh\ncase "$*" in *.runed.new*) exit 1 ;; *.bak*) [ ! -e %s/stuck/all ] || exit 1 ;; esac\nexec /usr/bin/mv "$@"\n' "$work" > "$work/stuck/mv"
+printf '#!/bin/sh\ncase "$*" in *.rune.new*) exit 1 ;; *.bak*) [ ! -e %s/stuck/all ] || exit 1 ;; esac\nexec /usr/bin/mv "$@"\n' "$work" > "$work/stuck/mv"
 chmod +x "$work/stuck"/*; before=$(pid)
-PATH=$work/stuck:$PATH run upgrade-server.sh # fails with the new rune already in place
+PATH=$work/stuck:$PATH run upgrade-server.sh # fails with the new runed already in place
 check "exits non-zero" test "$rc" -ne 0
 check "put the old binaries back" eval 'cmp -s "$work/old/rune" "$dest/rune" && cmp -s "$work/old/runed" "$dest/runed"'
 check "says so" said "Rolled back to previous state"
@@ -756,6 +760,23 @@ for after in "is still running" "was replaced by the new one, which crashes"; do
   [ "$after" = "is still running" ] || { systemctl restart runed; sleep 3; }
   use=$broken_unit run upgrade-server.sh --refresh-unit
   check "the old runed $after: exits non-zero" test "$rc" -ne 0
+  check "the old files are back" is_old
+  check "the old build runs" stays_up
+done
+mkdir "$work/half"
+for file in runed.service rune runed; do
+  cat > "$work/half/mv" <<EOF # kills the script right after the rollback has put back a file
+#!/bin/sh
+/usr/bin/mv "\$@" || exit
+case "\$*" in *"/$file") if [ -e "$work/half/on" ]; then kill -KILL \$PPID; fi ;; esac
+EOF
+  # The rollback begins once the new runed has crashed.
+  printf '#!/bin/sh\ntouch "%s"\nexec "%s" "$@"\n' "$work/half/on" "$(command -v journalctl)" > "$work/half/journalctl"
+  chmod +x "$work/half"/{mv,journalctl}; rm -f "$work/half/on"
+  old_build; use=$broken_unit PATH=$work/half:$PATH run upgrade-server.sh --refresh-unit
+  check "killed in a rollback, after $file: it was" test "$rc" -eq 137
+  use=$broken_unit run upgrade-server.sh
+  check "killed in a rollback, after $file: exits non-zero" test "$rc" -ne 0
   check "the old files are back" is_old
   check "the old build runs" stays_up
 done
