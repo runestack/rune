@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"os"
@@ -79,6 +80,39 @@ func TestLoadOrGenerateKEK_FilePermissions(t *testing.T) {
 
 	if len(key2) != 32 {
 		t.Fatalf("read back key length = %d", len(key2))
+	}
+}
+
+func TestLoadOrGenerateKEK_WritesOnlyTheKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	path, target := filepath.Join(dir, "kek.b64"), filepath.Join(dir, "real", "kek.b64")
+	if err := os.Symlink(filepath.Join("real", "kek.b64"), path); err != nil {
+		t.Fatal(err)
+	}
+	opts := KEKOptions{Source: KEKSourceFile, FilePath: path, GenerateIfMissing: true}
+
+	// The link's directory may be a disk that isn't mounted: no key elsewhere.
+	if _, err := LoadOrGenerateKEK(opts); err == nil {
+		t.Fatal("generated a key although the link's directory is missing")
+	}
+	if fi, err := os.Lstat(path); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the link is gone: %v, %v", fi, err)
+	}
+
+	if err := os.Mkdir(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, err := LoadOrGenerateKEK(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadKEK(KEKOptions{Source: KEKSourceFile, FilePath: target}); err != nil || !bytes.Equal(got, key) {
+		t.Fatalf("the link's target doesn't hold the key: %v", err)
+	}
+	for d, want := range map[string]int{dir: 2, filepath.Dir(target): 1} {
+		if files, err := os.ReadDir(d); err != nil || len(files) != want {
+			t.Errorf("%s holds %v, %v", d, files, err)
+		}
 	}
 }
 

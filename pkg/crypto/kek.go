@@ -5,8 +5,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
+	"path/filepath"
 )
 
 // KEKSource defines how to load the master key (KEK)
@@ -118,14 +118,54 @@ func generateAndPersistKEK(path string) ([]byte, error) {
 	}
 	b64 := base64.StdEncoding.EncodeToString(key)
 	// Ensure directory exists
-	if err := os.MkdirAll(dirOf(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, fmt.Errorf("failed to create dir for kek: %w", err)
 	}
-	// Write with 0600 permissions
-	if err := os.WriteFile(path, []byte(b64), fs.FileMode(0600)); err != nil {
+	if err := writeKeyFile(path, b64); err != nil {
 		return nil, fmt.Errorf("failed to write kek file: %w", err)
 	}
 	return key, nil
+}
+
+// writeKeyFile returns once a power cut can't take the key away any more:
+// whatever is encrypted with it would be lost too. Until then there is no file
+// at path, since runed doesn't start with an empty or partial one.
+func writeKeyFile(path, b64 string) (err error) {
+	// Through a link to a file that doesn't exist yet, not over the link.
+	if target, err := os.Readlink(path); err == nil {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		path = target
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".kek-*") // 0600
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tmp.Close()
+		if err != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if _, err := tmp.WriteString(b64); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	return dir.Sync()
 }
 
 func randomKey(n int) ([]byte, error) {
@@ -158,18 +198,4 @@ func trimSpaceBytes(b []byte) []byte {
 		end--
 	}
 	return b[start:end]
-}
-
-func dirOf(path string) string {
-	// minimal split, avoids importing filepath for simple case
-	last := -1
-	for i := 0; i < len(path); i++ {
-		if path[i] == '/' {
-			last = i
-		}
-	}
-	if last <= 0 {
-		return "."
-	}
-	return path[:last]
 }
