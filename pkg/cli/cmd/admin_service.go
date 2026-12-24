@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -109,6 +108,13 @@ Examples:
 				return err
 			}
 			defer api.Close()
+			var out *secretFile
+			if outFile != "" {
+				if out, err = openSecretFile(outFile); err != nil {
+					return err
+				}
+				defer out.discard()
+			}
 
 			adminCli := generated.NewAdminServiceClient(api.Conn())
 			authCli := generated.NewAuthServiceClient(api.Conn())
@@ -157,9 +163,9 @@ Examples:
 				return fmt.Errorf("server did not return a token secret")
 			}
 
-			if outFile != "" {
-				if err := os.WriteFile(outFile, []byte(tokResp.Secret), 0o600); err != nil {
-					return fmt.Errorf("write token to %s: %w", outFile, err)
+			if out != nil {
+				if err := out.save(tokResp.Secret, cmd.OutOrStdout()); err != nil {
+					return err
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "Service account %q created. Token written to %s (mode 0600).\n", name, outFile)
 				return nil
