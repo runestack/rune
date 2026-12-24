@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/runestack/rune/internal/config"
+	"github.com/runestack/rune/pkg/crypto"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
 )
@@ -113,7 +114,12 @@ func secretKeyStartup(ctx context.Context, st store.Store, appCfg *config.Config
 	}
 	// Registry credentials are secrets, so resolve them only with a usable key,
 	// and only after it is set on the store.
-	return bootstrapRegistries()
+	if err := bootstrapRegistries(); err != nil {
+		return err
+	}
+	// After the bootstrap, because that writes unreadable registry secrets again.
+	warnOfUnreadableSecrets(ctx, st, crypto.KEKSource(appCfg.Secret.Encryption.KEK.Source), keyBytes, keyGate, logger)
+	return nil
 }
 
 // privateDir creates path for runed's use only, and closes an existing one to

@@ -1,9 +1,11 @@
 package store
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/runestack/rune/pkg/crypto"
+	"github.com/runestack/rune/pkg/types"
 )
 
 // StoreOptions configure the core store
@@ -47,9 +49,12 @@ type SecretKeyGate struct {
 	set    bool
 	usable bool
 	reason string
+
+	warning *types.Warning
 }
 
-// Set records the startup verdict. Called once, before serving.
+// Set records the startup verdict. Called once, before serving. reason says
+// what is wrong and, after the first ". ", what to do about it.
 func (g *SecretKeyGate) Set(usable bool, reason string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -70,6 +75,33 @@ func (g *SecretKeyGate) Blocked() string {
 		return g.reason
 	}
 	return ""
+}
+
+// SetWarning records what is wrong with a key that isn't refused. Called at
+// most once, before serving.
+func (g *SecretKeyGate) SetWarning(w types.Warning) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.warning = &w
+}
+
+// Warnings reports what the startup check of the master key found, for
+// `rune status`.
+func (g *SecretKeyGate) Warnings() []types.Warning {
+	if g == nil {
+		return nil
+	}
+	if reason := g.Blocked(); reason != "" {
+		w := types.Warning{Code: "secrets-blocked", Error: true}
+		w.Message, w.Action, _ = strings.Cut(reason, ". ")
+		return []types.Warning{w}
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.warning == nil {
+		return nil
+	}
+	return []types.Warning{*g.warning}
 }
 
 // Limits defines per-resource limits. The yaml tags are the runefile keys

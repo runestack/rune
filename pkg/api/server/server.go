@@ -233,6 +233,7 @@ func (s *APIServer) Prepare() error {
 	s.portForwardService = service.NewPortForwardService(s.logger, s.orchestrator, controlPlaneAddr)
 	s.healthService = service.NewHealthService(s.store, s.runnerManager, s.logger)
 	s.healthService.AddWarnings(store.DiskGuardOf(s.store).Warnings)
+	s.healthService.AddWarnings(s.store.GetOpts().KEKGate.Warnings)
 	for _, source := range s.options.Warnings {
 		s.healthService.AddWarnings(source)
 	}
