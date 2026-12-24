@@ -160,6 +160,29 @@ func TestCastNamespace(t *testing.T) {
 		releases(t, "noflag", 1)
 	})
 
+	t.Run("upgrade with the file's namespace as -n", func(t *testing.T) {
+		app := []string{writeManifest(t, "service:\n  name: till\n  namespace: shop\n  image: nginx:alpine\n  scale: 0\n"), "--release", "samens"}
+		asBefore(t, "default", app...)
+		want := "release samens in default already has service till. This cast starts a second copy in shop"
+		first := append([]string{"cast", "-n", "shop"}, app...)
+		if res := cli.MustRun(t, append(first, "--dry-run")...); !res.StdoutContains(want) {
+			t.Errorf("no warning:\n%s", res)
+		}
+		for _, flag := range []string{"--dry-run", "--yes"} {
+			res := cli.MustRun(t, append(first, "-o", "json", flag)...)
+			var out struct{ Warnings []string }
+			if err := json.Unmarshal([]byte(res.Stdout), &out); err != nil || len(out.Warnings) == 0 || !strings.HasPrefix(out.Warnings[0], want) {
+				t.Errorf("%s as JSON: %v\n%s", flag, err, res)
+			}
+		}
+		if res := cli.MustRun(t, first...); res.Contains("second copy") {
+			t.Errorf("warned about an update:\n%s", res)
+		}
+		// What the warning says to do.
+		cli.MustRun(t, append([]string{"cast", "-n", "default", "--override-namespace"}, app...)...)
+		releases(t, "samens", 2)
+	})
+
 	t.Run("upgrade a runeset", func(t *testing.T) {
 		dir := t.TempDir()
 		pack := func(ver, ns string) string {

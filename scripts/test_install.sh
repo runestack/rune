@@ -43,9 +43,17 @@ noisy=v0.0.1-dev.904 # a release whose runed logs another error after the one ab
 printf '#!/bin/sh\n[ "$1" = --version ] || { sleep 2; echo "ERR Failed to start agent error=\\"listen tcp :80: bind: address already in use\\""; echo "ERR Instance watch channel closed, restarting watch"; exit 1; }\n' > "$work/brokenbins/runed"
 release "$noisy" "$work/brokenbins"
 rel=$work/rel/$version
+marker=$(sed -n "s/.*\(rune-upgrade-applier-[0-9a-f]*\).*/\1/p" "$here/upgrade-server.sh")
+older=v0.0.1-dev.899 # a release from before `rune upgrade`
+mkdir "$work/olderbins" && cp "$bins/rune" "$work/olderbins/"
+sed "s/$marker/${marker//[a-z]/x}/g" "$bins/runed" > "$work/olderbins/runed"; chmod +x "$work/olderbins/runed"
+release "$older" "$work/olderbins"
 # Docker lowers this inside containers, which hides a runed without
 # CAP_NET_BIND_SERVICE. Real hosts have 1024.
 sysctl -qw net.ipv4.ip_unprivileged_port_start=1024
+# GitHub's runners let every user write here, and the installers rightly don't set
+# up `rune upgrade` on such a host.
+chmod go-w /usr/local /usr/local/bin /usr/local/lib
 for s in install-server.sh install.sh install-cli.sh upgrade-server.sh; do
   sed -E -e "s#https://github.com/(runestack/rune|\\$\{REPO\})/releases/download/#file://$work/rel/#" \
     -e "s#https://raw.githubusercontent.com/runestack/rune/released/scripts/#file://$work/#" "$here/$s" > "$work/$s"
@@ -75,6 +83,8 @@ wipe() {
   systemctl disable --now runed >/dev/null 2>&1
   systemctl reset-failed runed 2>/dev/null
   rm -rf /etc/rune /var/lib/rune /etc/systemd/system/runed.service* /usr/local/bin/rune /usr/local/bin/runed /usr/local/bin/.rune*.bak
+  systemctl disable --now runed-upgrade.path runed-upgrade-resume.service >/dev/null 2>&1
+  rm -rf /etc/systemd/system/runed-upgrade* /usr/local/lib/rune /var/lib/rune-upgrade
   systemctl daemon-reload
 }
 # own_network gives runed and the scripts a network of their own, because the host
@@ -119,6 +129,10 @@ change_owners() { # of the binaries and their backups
   for b in rune runed; do cp "$dest/$b" "$dest/.$b.bak"; done
   change_owner "$dest"/{rune,runed,.rune.bak,.runed.bak}
 }
+ready_for_upgrade() { # `rune upgrade` can work here, with the installed release
+  cmp -s /usr/local/lib/rune/apply-upgrade "$dest/runed" && roots /usr/local/lib/rune{,/apply-upgrade} &&
+    systemctl is-active --quiet runed-upgrade.path && systemctl is-enabled --quiet runed-upgrade.path runed-upgrade-resume.service
+}
 lints() { /usr/local/bin/rune lint "$1" > "$out" 2>&1; }
 stays_up() { # the same process for longer than RestartSec
   local before
@@ -139,12 +153,22 @@ check "the block is not empty" test -s "$work/install-server.sh.block"
 echo "--- install-server.sh with no flags leaves a running server"
 wipe; run install-server.sh
 check "exits zero" test "$rc" -eq 0
+cp "$out" "$work/first-install.out"
 check "wrote $runefile" test -s "$runefile"
 check "this build knows every key and value" lints "$runefile"
 check "role is worker" grep -q '^role = "worker"' "$runefile"
 check "root owns the binaries" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
 check "runed can create service VIPs" has_net_admin
+check "the host is ready for rune upgrade" ready_for_upgrade
+check "says how to log in" grep -qF "rune admin bootstrap --api-server grpc://localhost:7863 --out-file ~/.rune/token" "$work/first-install.out"
+check "doesn't warn about the CLI config" not grep -qE "CLI config not found|No primary user" "$work/first-install.out"
+# The lines as printed, run by a user who isn't root, then a call that needs the token.
+id -u op >/dev/null 2>&1 || useradd -m op
+sed -n '/To log in, run this/{n;p;n;p;n;p;}' "$work/first-install.out" | sed 's/^  //' > ~op/login.sh; chown op ~op/login.sh
+check "prints three login lines" test "$(wc -l < ~op/login.sh)" -eq 3
+check "its login lines work" "${ns[@]}" su - op -c "sh -e login.sh && rune admin token list" > /dev/null
+check "the token is the user's alone" test "$(stat -c '%U %a' ~op/.rune/token)" = "op 600"
 
 echo "--- install-server.sh re-run keeps the runefile and restarts runed"
 echo '# operator edit' >> "$runefile"
@@ -159,6 +183,7 @@ check "runed can't start on root's files" not stays_up
 mkdir "$data/mounts/disk" "$work/disk"; mount --bind "$work/disk" "$data/mounts/disk" # as older versions did
 before=$(pid); change_owners; PATH=.:$PATH run install-server.sh
 check "exits zero" test "$rc" -eq 0
+check "doesn't repeat the login steps" not said "rune admin bootstrap"
 check "left a mounted disk to root" test "$(stat -c %U "$data/mounts/disk")" = root
 umount "$data/mounts/disk"; rmdir "$data/mounts/disk"
 check "root owns the binaries and backups" roots "$dest"/{rune,runed,.rune.bak,.runed.bak}
@@ -174,6 +199,25 @@ check "runefile untouched" grep -q '^# operator edit' "$runefile"
 check "runed restarted" test "$(pid)" != "$before"
 run install-server.sh --edge
 check "says which flags it ignored" said "only shape a new runefile: --edge."
+
+echo "--- install-server.sh says how to log in after a first try that failed, on runed's port"
+# The port is in the runefile the first try wrote; the retry doesn't name it.
+wipe; use=$silent run install-server.sh --grpc-port 7870
+check "the first try fails" test "$rc" -ne 0
+run install-server.sh
+check "the retry exits zero" test "$rc" -eq 0
+check "bootstrap goes to runed's port" said "rune admin bootstrap --api-server grpc://localhost:7870 --out-file ~/.rune/token"
+check "and the login" said "rune login local --server localhost:7870 --token-file ~/.rune/token"
+rm -rf ~op/.rune; sed -n '/To log in, run this/{n;p;n;p;n;p;}' "$out" | sed 's/^  //' > ~op/login.sh
+check "its login lines work for a user whose CLI asks for TLS elsewhere" "${ns[@]}" su - op -c \
+  "mkdir -p ~/.rune && printf 'current-context: far\ncontexts:\n  far:\n    server: grpcs://far.invalid:7863\n    tls: true\n' > ~/.rune/config.yaml && sh -e login.sh && rune admin token list" > /dev/null
+
+echo "--- install-server.sh sends a server with TLS to the docs instead"
+wipe; mkdir -p /etc/rune; printf 'data_dir = "/var/lib/rune"\n[server.tls]\nenabled = true\n' > "$runefile"
+run install-server.sh
+check "exits zero" test "$rc" -eq 0
+check "says it serves TLS" said "runed serves gRPC over TLS"
+check "prints no plaintext login steps" not said "rune admin bootstrap"
 
 echo "--- install-server.sh fails when runed cannot start"
 wipe; mkdir -p /etc/rune; echo '[server' > "$runefile"; run install-server.sh
@@ -247,6 +291,7 @@ check "kept that runefile" not test -e "$runefile"
 echo "--- install-server.sh under a strict umask"
 wipe; (umask 077; run install-server.sh; exit "$rc")
 check "exits zero" test $? -eq 0
+check "the host is ready for rune upgrade" ready_for_upgrade
 
 echo "--- install.sh, piped into dash, does the same"
 wipe; run install.sh
@@ -388,6 +433,27 @@ check "root owns the binaries and backups" roots "$dest"/{rune,runed,.rune.bak,.
 check "installed the new build" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
 check "runed stays up" stays_up
 
+check "the host is ready for rune upgrade" ready_for_upgrade
+
+echo "--- upgrade-server.sh and rune upgrade don't work at the same time"
+mkdir -p /run/systemd/system/runed-upgrade.service.d
+printf '[Unit]\nConditionPathExists=\n[Service]\nExecStart=\nExecStart=/usr/bin/flock /var/lib/rune-upgrade/lock sleep 600\n' > /run/systemd/system/runed-upgrade.service.d/busy.conf
+systemctl daemon-reload; systemctl start --no-block runed-upgrade.service; sleep 1
+before=$(pid); bin=$(sum /usr/local/bin/runed); run upgrade-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "says why" said "is working on this host right now"
+check "left runed running" test "$(pid)" = "$before"
+systemctl stop runed-upgrade.service; rm -r /run/systemd/system/runed-upgrade.service.d; systemctl daemon-reload
+
+echo "--- upgrade-server.sh to a release without rune upgrade, and back"
+mkdir -p /var/lib/rune-upgrade; echo '{}' > /var/lib/rune-upgrade/pending.json
+use=$older run upgrade-server.sh
+check "exits zero" test "$rc" -eq 0
+check "removed the units" test -z "$(ls -d /etc/systemd/system/runed-upgrade* /etc/systemd/system/*.wants/runed-upgrade* /usr/local/lib/rune/* 2>/dev/null)"
+check "dropped the unfinished upgrade" not test -e /var/lib/rune-upgrade/pending.json
+run upgrade-server.sh
+check "back: the host is ready for rune upgrade" ready_for_upgrade
+
 echo "--- upgrade-server.sh on a Terraform-style unit: env file, root, no --config"
 systemctl stop runed; echo 'RUNE_SERVER_GRPC_ADDRESS=:7999' > /etc/rune/runed.env
 printf '[Service]\nEnvironmentFile=-/etc/rune/runed.env\nExecStart=/usr/local/bin/runed\nRestart=on-failure\nRestartSec=5s\n' > /etc/systemd/system/runed.service
@@ -489,6 +555,112 @@ check "exits non-zero" test "$rc" -ne 0
 check "says nothing was changed" said "Nothing was changed"
 check "left runed running" test "$(pid)" = "$before"
 
+echo "--- a power cut at any moment leaves complete binaries"
+# It can undo or empty whatever was written since the last sync, so look at what
+# is there at each one. The builds are told apart by a byte added to the old ones.
+mkdir "$work/sync"; unit=/etc/systemd/system/runed.service
+cat > "$work/sync/sync" <<EOF
+#!/bin/sh
+want="-f $dest /etc/systemd/system $runefile /var/lib/rune"
+if [ -e "$work/sync/old-coreutils" ]; then want=""; [ "\$1" != -f ] || exit 1; fi
+[ "\$*" = "\$want" ] || echo "called as: sync \$*" >> "$work/sync/log"
+is() {
+  if [ ! -e "$dest/\$1" ]; then echo none
+  elif cmp -s "$dest/\$1" "$work/new/\$2"; then echo new
+  elif cmp -s "$dest/\$1" "$work/old/\$2"; then echo old
+  else echo broken; fi
+}
+unit() {
+  if [ ! -e "$unit\$1" ]; then echo none
+  elif grep -q '^# older' "$unit\$1"; then echo old
+  elif grep -q '^ExecStart' "$unit\$1"; then echo new
+  else echo broken; fi
+}
+echo "\$(is rune rune) \$(is runed runed), backups \$(is .rune.bak rune) \$(is .runed.bak runed)," \
+  "beside \$(is .rune.new rune) \$(is .runed.new runed), unit \$(unit) \$(unit .new), \$(pgrep -x runed > /dev/null && echo up || echo down)" >> "$work/sync/log"
+EOF
+chmod +x "$work/sync/sync"
+synced() { # synced <name> <state at each sync...>
+  local name=$1; shift
+  printf '%s\n' "$@" > "$work/sync/want"
+  check "$name" quiet diff "$work/sync/want" "$work/sync/log"
+  cmp -s "$work/sync/want" "$work/sync/log" || diff "$work/sync/want" "$work/sync/log" | sed 's/^/       | /'
+  rm -f "$work/sync/log"
+}
+old_build() { # as a host with an older build, running
+  wipe; run install-server.sh; systemctl stop runed
+  printf x >> "$dest/rune"; printf x >> "$dest/runed"; rm -rf "$work/old"; mkdir "$work/old"; cp "$dest"/rune{,d} "$work/old/"
+  echo '# older' >> "$unit"; systemctl daemon-reload; systemctl start runed; sleep 2
+}
+mkdir "$work/new"; cp "$bins"/rune{,d} "$work/new/"
+wipe; PATH=$work/sync:$PATH run install-server.sh
+synced "install-server.sh on a new host" \
+  "none none, backups none none, beside new new, unit none none, down" \
+  "new new, backups none none, beside none none, unit new none, down" \
+  "new new, backups none none, beside none none, unit new none, up"
+old_build; touch "$work/sync/old-coreutils"; PATH=$work/sync:$PATH run install-server.sh; rm "$work/sync/old-coreutils"
+synced "install-server.sh again, with a sync that has no -f" \
+  "old old, backups none none, beside new new, unit old none, up" \
+  "new new, backups none none, beside none none, unit old none, up" \
+  "new new, backups none none, beside none none, unit old none, up"
+old_build; PATH=$work/sync:$PATH run upgrade-server.sh --refresh-unit --no-keep-backup
+synced "upgrade-server.sh" \
+  "old old, backups old old, beside new new, unit old none, down" \
+  "new new, backups old old, beside none none, unit old new, down" \
+  "new new, backups old old, beside none none, unit new none, down" \
+  "new new, backups old old, beside none none, unit new none, up"
+cat > "$work/brokenbins/runed" <<EOF # prints a unit, but doesn't start
+#!/bin/sh
+case "\$1" in --version) ;; print-systemd) grep -v '^# older' $unit ;; *) sleep 2; exit 1 ;; esac
+EOF
+release v0.0.1-dev.905 "$work/brokenbins"; cp "$work/brokenbins"/rune{,d} "$work/new/"
+old_build; use=v0.0.1-dev.905 PATH=$work/sync:$PATH run upgrade-server.sh --refresh-unit
+systemctl stop runed; sed -i 's/, up$/, down/' "$work/sync/log" # it may be between two crashes
+synced "upgrade-server.sh, rolling back" \
+  "old old, backups old old, beside new new, unit old none, down" \
+  "new new, backups old old, beside none none, unit old new, down" \
+  "new new, backups old old, beside none none, unit new none, down" \
+  "new new, backups old old, beside old old, unit new none, down" \
+  "old old, backups old old, beside none none, unit new old, down" \
+  "old old, backups old old, beside none none, unit old none, down"
+
+echo "--- upgrade-server.sh leaves runed alone if there is no room for its backup"
+old_build; mkdir "$work/full"
+cat > "$work/full/install" <<EOF
+#!/bin/sh
+case "\$*" in *"$dest/.runed.bak") echo half > "$dest/.runed.bak"; exit 1 ;; esac
+exec /usr/bin/install "\$@"
+EOF
+chmod +x "$work/full/install"; before=$(pid); PATH=$work/full:$PATH run upgrade-server.sh
+check "exits non-zero" test "$rc" -ne 0
+check "runed is still the old one" cmp -s "$dest/runed" "$work/old/runed"
+check "and still running" test "$(pid)" = "$before"
+
+echo "--- upgrade-server.sh rolls back without room for copies, and says so if it can't"
+mkdir "$work/stuck"
+printf '#!/bin/sh\ncase "$*" in *".bak %s/"*.new) exit 1 ;; esac\nexec /usr/bin/install "$@"\n' "$dest" > "$work/stuck/install"
+printf '#!/bin/sh\ncase "$*" in *.runed.new*) exit 1 ;; *.bak*) [ ! -e %s/stuck/all ] || exit 1 ;; esac\nexec /usr/bin/mv "$@"\n' "$work" > "$work/stuck/mv"
+chmod +x "$work/stuck"/*
+PATH=$work/stuck:$PATH run upgrade-server.sh # fails with the new rune already in place
+check "exits non-zero" test "$rc" -ne 0
+check "put the old binaries back" eval 'cmp -s "$work/old/rune" "$dest/rune" && cmp -s "$work/old/runed" "$dest/runed"'
+check "says so" said "Rolled back to previous state"
+touch "$work/stuck/all"; PATH=$work/stuck:$PATH run upgrade-server.sh
+check "says that it failed, and where the backups are" said "The rollback failed. What is left of the previous version is in: $dest/.runed.bak $dest/.rune.bak"
+check "doesn't claim it worked" not said "Rolled back to previous state"
+
+echo "--- upgrade-server.sh repairs a host with empty files, and keeps their backups"
+empty() { # as a power cut could leave them
+  systemctl stop runed; for b in "$@"; do : > "$b"; done; systemctl daemon-reload
+}
+old_build; cp "$work/old/rune" "$dest/.rune.bak"; cp "$work/old/runed" "$dest/.runed.bak"; cp "$unit" "$work/old/unit"; cp "$unit" "$unit.bak"
+empty "$dest/rune" "$dest/runed" "$unit"; run upgrade-server.sh --refresh-unit
+check "exits zero" test "$rc" -eq 0
+check "runed stays up" stays_up
+check "the backups are the old files" eval 'cmp -s "$work/old/rune" "$dest/.rune.bak" && cmp -s "$work/old/runed" "$dest/.runed.bak" && cmp -s "$work/old/unit" "$unit.bak"'
+empty "$dest"/{rune,runed,.rune.bak,.runed.bak}; use=$silent run upgrade-server.sh
+check "doesn't restore an empty backup" test -s "$dest/runed" -a -s "$dest/rune"
+
 echo "--- upgrade-server.sh rolls back a build that crash-loops"
 wipe; run install-server.sh; change_owners
 # Change the backups too, once the broken build is in, to see what a rollback sets.
@@ -501,6 +673,41 @@ check "put the old build back" test "$(sum /usr/local/bin/runed)" = "$(sum "$bin
 check "root owned the backups" test -e "$work/backed-up"
 check "root owns what it put back" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
+
+echo "--- runed's unit can format and mount a cloud disk"
+# The drivers' own code, run with the unit's user, groups and capabilities, on
+# a device that is root:disk 0660 like a cloud disk. Built by CI next to the
+# binaries: go test -c -o bin/dovolume.test ./pkg/storage/driver/dovolume, and
+# the same for ./pkg/storage/driver/blockfs.
+as_runed() { # as_runed <supplementary groups> <device> <command...>
+  local groups=$1 dev=$2; shift 2
+  systemd-run --quiet --wait --pipe --collect -p User=rune -p Group=rune -p "SupplementaryGroups=$groups" \
+    -p "AmbientCapabilities=$(systemctl show -p AmbientCapabilities --value runed)" \
+    -p "CapabilityBoundingSet=$(systemctl show -p CapabilityBoundingSet --value runed)" \
+    -E RUNE_TEST_BLOCK_DEVICE="$dev" -E RUNE_TEST_MOUNT_DIR="$work/mnt" "$@"
+}
+mounts_disk() { # mounts_disk <supplementary groups>
+  as_runed "$1" "$disk" "$work/dovolume.test" -test.run TestDevice_MountWithTheServiceRights -test.v > "$out" 2>&1 && said "--- PASS"
+}
+blank_disk() { # a new root:disk 0660 loop device in $disk
+  truncate -s 64M "$work/disk.img"; disk=$(losetup -f --show "$work/disk.img")
+  chown root:disk "$disk"; chmod 0660 "$disk"
+}
+owned_as_before() { test "$(stat -c %U:%G:%a "$disk")" = root:disk:660; }
+wipe; run install-server.sh
+groups=$(systemctl show -p SupplementaryGroups --value runed)
+check "the unit gives runed no disk group" not grep -qw disk <<< "$groups"
+cp "$bins/dovolume.test" "$bins/blockfs.test" "$work/" && chmod 0755 "$work" "$work"/{dovolume,blockfs}.test
+mkdir -p "$work/mnt" && chown rune:rune "$work/mnt"
+blank_disk
+check "it formats and mounts a blank disk, and mounts it again" mounts_disk "$groups"
+check "the disk is root's again" owned_as_before
+check "with the disk group, as the workaround gave it, it still can" mounts_disk "$groups disk"
+losetup -d "$disk"; rm -f "$work/disk.img"
+blank_disk
+check "it formats a disk whose owner is set back between two opens" eval 'as_runed "$groups" "$disk" "$work/blockfs.test" -test.run TestDevice_OwnerSetBack -test.v > "$out" 2>&1 && said "--- PASS"'
+check "and gives that one back too" owned_as_before
+losetup -d "$disk"; rm -f "$work/disk.img"
 
 wipe; rm -rf "$work"
 echo "=== $pass passed, $fail failed"

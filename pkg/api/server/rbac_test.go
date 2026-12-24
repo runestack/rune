@@ -265,10 +265,21 @@ func TestRBACCastPolicyAllowsReleases(t *testing.T) {
 	if err := call("/rune.api.ReleaseService/Plan", planReq); err != nil {
 		t.Fatalf("cast policy must allow ReleaseService/Plan: %v", err)
 	}
+	if err := call("/rune.api.ReleaseService/CancelRelease", &generated.CancelReleaseRequest{Name: "api", Namespace: "app"}); err != nil {
+		t.Fatalf("whoever may cast may cancel a cast: %v", err)
+	}
 	// Uninstall is NOT part of cast — must be denied.
 	delReq := &generated.DeleteReleaseRequest{Name: "api", Namespace: "app"}
 	if err := call("/rune.api.ReleaseService/DeleteRelease", delReq); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("cast policy must NOT allow DeleteRelease (uninstall), got %v", err)
+	}
+}
+
+func TestMethodToAction_CancelNeedsWhatACastNeeds(t *testing.T) {
+	castRes, castVerb := methodToAction("/rune.api.ReleaseService/Cast")
+	res, verb := methodToAction("/rune.api.ReleaseService/CancelRelease")
+	if res != castRes || verb != castVerb {
+		t.Fatalf("cancel needs %s:%s, a cast %s:%s", res, verb, castRes, castVerb)
 	}
 }
 

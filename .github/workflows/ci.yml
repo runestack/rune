@@ -78,7 +78,9 @@ jobs:
       # runner, not in a container: pulling a Go image is rate-limited too.
       - name: Volume teardown tests (root)
         run: |
-          command -v mkfs.ext4 sfdisk > /dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs fdisk > /dev/null; }
+          for bin in mkfs.ext4 sfdisk mkfs.btrfs; do
+            command -v "$bin" > /dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs fdisk btrfs-progs > /dev/null; break; }
+          done
           sudo -E env "PATH=$PATH" GOCACHE=/tmp/gocache-root GOMODCACHE=/tmp/gomod-root \
             RUNE_REQUIRE_PRIVILEGED_MOUNT=1 \
             go test ./pkg/storage/... ./internal/agent/volumes/... -count=1 -v
@@ -119,7 +121,10 @@ jobs:
           check-latest: true
           cache: true
       - name: Build
-        run: make build
+        run: |
+          make build
+          go test -c -o bin/dovolume.test ./pkg/storage/driver/dovolume
+          go test -c -o bin/blockfs.test ./pkg/storage/driver/blockfs
       - name: Install, re-install, fail and upgrade
         run: sudo RUNE_INSTALL_TEST=1 scripts/test_install.sh bin
 

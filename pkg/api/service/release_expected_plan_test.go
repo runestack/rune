@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,6 +50,40 @@ func TestCast_RefusesAPlanThatChanged(t *testing.T) {
 	again.Plan.CreatedAt = ""
 	_, err = cast(again.Plan)
 	require.Equal(t, codes.Aborted, status.Code(err), "%v", err)
+}
+
+func TestCast_RefusesToMove(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	s := NewReleaseService(releasectl.NewController(orchestrator.NewFakeOrchestrator(), st, log.NewTestLogger()), st, log.NewTestLogger())
+	in := func(namespace string) *generated.CastRequest {
+		raw, err := json.Marshal(&types.Service{Name: "web", Namespace: namespace, Image: "nginx:1"})
+		require.NoError(t, err)
+		return &generated.CastRequest{Spec: &generated.ReleaseSpec{
+			Name: "app", Namespace: "default",
+			Resources: []*generated.OwnerRef{{ResourceType: "service", Namespace: namespace, Name: "web"}},
+			Payloads:  &generated.RenderedPayloads{Services: map[string]string{"service/" + namespace + "/web": string(raw)}},
+		}}
+	}
+	_, err := s.Cast(ctx, in("prod"))
+	require.NoError(t, err)
+
+	_, err = s.Cast(ctx, in("default"))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.True(t, strings.HasPrefix(status.Convert(err).Message(), "this would move resources"), "%v", err)
+
+	req := in("default")
+	req.Spec.Move = true
+	_, err = s.Cast(ctx, req)
+	require.NoError(t, err)
+
+	req.Spec.FileNamespaces = true
+	spec, err := protoToSpec(req.Spec)
+	require.NoError(t, err)
+	require.True(t, spec.Move && spec.FileNamespaces)
+	spec, err = protoToSpec(in("default").Spec)
+	require.NoError(t, err)
+	require.False(t, spec.Move || spec.FileNamespaces)
 }
 
 func TestProtoToExpectedPlan_KeepsEveryAction(t *testing.T) {

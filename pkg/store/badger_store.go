@@ -538,6 +538,21 @@ func (s *BadgerStore) Delete(ctx context.Context, resourceType types.ResourceTyp
 	return nil
 }
 
+// newIterator is txn.NewIterator with an error if the store is closed, where
+// Badger panics. A cast in the background can outlive the store when runed stops.
+func newIterator(txn *badger.Txn, opts badger.IteratorOptions) (it *badger.Iterator, err error) {
+	defer func() {
+		switch p := recover(); p {
+		case nil:
+		case badger.ErrDBClosed:
+			err = fmt.Errorf("the store is closed: %w", badger.ErrDBClosed)
+		default:
+			panic(p)
+		}
+	}()
+	return txn.NewIterator(opts), nil
+}
+
 // List retrieves all resources of a given type in a namespace.
 func (s *BadgerStore) List(ctx context.Context, resourceType types.ResourceType, namespace string, resource interface{}) error {
 	var resources []interface{}
@@ -551,7 +566,10 @@ func (s *BadgerStore) List(ctx context.Context, resourceType types.ResourceType,
 
 	// Create an iterator with the prefix
 	opts := badger.DefaultIteratorOptions
-	it := txn.NewIterator(opts)
+	it, err := newIterator(txn, opts)
+	if err != nil {
+		return err
+	}
 	defer it.Close()
 
 	// Iterate over items with the prefix
@@ -619,7 +637,10 @@ func (s *BadgerStore) GetHistory(ctx context.Context, resourceType types.Resourc
 	// Create an iterator with the prefix
 	opts := badger.DefaultIteratorOptions
 	opts.Reverse = true // Get newest versions first
-	it := txn.NewIterator(opts)
+	it, err := newIterator(txn, opts)
+	if err != nil {
+		return nil, err
+	}
 	defer it.Close()
 
 	// Iterate over items with the prefix

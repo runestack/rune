@@ -239,20 +239,6 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		Now:            time.Now(),
 		CreatesBlocked: createsBlocked,
 	})
-	if plan.Holding && r.queue != nil {
-		// Crossing minReady changes availability without a store event.
-		// Wake for the first such transition; recompute against live state then.
-		var next time.Time
-		for _, v := range views {
-			if v.Class != instancectl.CompatBroken && !v.Terminating &&
-				!v.AvailableAt.IsZero() && (next.IsZero() || v.AvailableAt.Before(next)) {
-				next = v.AvailableAt
-			}
-		}
-		if !next.IsZero() {
-			r.queue.AddAfter(service.Namespace+"/"+service.Name, time.Until(next))
-		}
-	}
 
 	// 1. Retire, oldest/least-valuable first as the planner ordered them.
 	//
@@ -404,7 +390,25 @@ func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Servi
 		}
 		views = append(views, v)
 	}
+	r.wakeWhenAvailable(service, views)
 	return views, nil
+}
+
+// wakeWhenAvailable reconciles the service again when the first of its
+// instances leaves its minimum-ready window: updates and repairs wait for
+// that, and nothing writes to the store when it happens. Once the window has
+// ended AvailableAt is zero, so the pass it wakes sets no wake for it.
+func (r *Reconciler) wakeWhenAvailable(service *types.Service, views []instanceView) {
+	var next time.Time
+	for _, v := range views {
+		if v.Class != instancectl.CompatBroken && !v.Terminating &&
+			!v.AvailableAt.IsZero() && (next.IsZero() || v.AvailableAt.Before(next)) {
+			next = v.AvailableAt
+		}
+	}
+	if !next.IsZero() && r.queue != nil {
+		r.queue.AddAfter(serviceKey(service), time.Until(next))
+	}
 }
 
 // classify falls back on the runner's list for a container that the runner

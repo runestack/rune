@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/runestack/rune/pkg/storage/driver"
@@ -173,12 +174,13 @@ func (d *managedDriver) Name() string { return DriverNameLocal }
 
 func (d *managedDriver) Capabilities() driver.Capabilities {
 	return driver.Capabilities{
-		AccessModes:  []types.AccessMode{types.AccessModeRWO},
-		Snapshots:    true,
-		Expand:       false,
-		OnlineExpand: false,
-		BlockDevice:  false,
-		TopologyKeys: []string{types.TopologyLabelRegion, types.TopologyLabelHostPathRoot},
+		AccessModes:       []types.AccessMode{types.AccessModeRWO},
+		Snapshots:         true,
+		RestoreRepeatable: true,
+		Expand:            false,
+		OnlineExpand:      false,
+		BlockDevice:       false,
+		TopologyKeys:      []string{types.TopologyLabelRegion, types.TopologyLabelHostPathRoot},
 	}
 }
 
@@ -228,7 +230,7 @@ func (d *managedDriver) Delete(ctx context.Context, opctx driver.OpContext, hand
 		return fmt.Errorf("local: refusing to delete: %w", err)
 	}
 	if err := os.RemoveAll(abs); err != nil {
-		return fmt.Errorf("local: rm -rf %q: %w", abs, err)
+		return fmt.Errorf("local: %w", deleteError(opctx, abs, err))
 	}
 	if opctx.Volume != nil {
 		_ = os.RemoveAll(filepath.Join(filepath.Dir(abs), restoresDir, filepath.Base(abs)))
@@ -280,18 +282,156 @@ func (d *managedDriver) Snapshot(ctx context.Context, opctx driver.OpContext, re
 	if req.Snapshot == nil {
 		return "", fmt.Errorf("local: Snapshot called with nil Snapshot: %w", driver.ErrInvalidConfig)
 	}
-	snapNS := types.NS(req.Snapshot.Namespace)
-	if err := pathSegments(snapNS, req.Snapshot.Name); err != nil {
+	dst, err := d.snapshotDir(req.Snapshot)
+	if err != nil {
 		return "", fmt.Errorf("local: snapshot: %w", err)
 	}
-	dst := filepath.Join(d.cfg.SnapshotRoot, snapNS, req.Snapshot.Name)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return "", fmt.Errorf("local: mkdir snapshot parent %q: %w", filepath.Dir(dst), err)
+	owners, err := snapshotTree(src, dst, flush)
+	if err != nil {
+		return "", fmt.Errorf("local: snapshot copy %q -> %q: %w", src, dst, diskFull(snapshotError(volumeName(opctx, src), err)))
 	}
-	if err := copyTree(src, dst); err != nil {
-		return "", fmt.Errorf("local: snapshot copy %q -> %q: %w", src, dst, err)
+	if note := owners.notKept(); note != "" && req.Note != nil {
+		req.Note(types.SnapshotReasonOwnersNotKept, note)
 	}
 	return driver.SnapshotHandle(dst), nil
+}
+
+// unfinishedDir is next to the snapshots of a namespace, as a rename can't
+// cross file systems. While runed works on a snapshot, it has a directory of
+// that name with:
+//   - "new": the copy, until it is complete
+//   - "old": what the new copy replaces
+//   - "deleted": a snapshot on its way out
+const unfinishedDir = ".unfinished"
+
+func unfinished(snapshot string, elem ...string) string {
+	dir := filepath.Join(filepath.Dir(snapshot), unfinishedDir, filepath.Base(snapshot))
+	return filepath.Join(append([]string{dir}, elem...)...)
+}
+
+// snapshotTree copies src to dst, so that dst is a complete copy or unchanged.
+// What is already in dst may be a good snapshot whose record got lost, so it
+// only goes once there is a new one.
+func snapshotTree(src, dst string, flush func(dir string) error) (from owners, err error) {
+	if err := cleanUpSnapshot(dst); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, cleanUpSnapshot(dst))
+		}
+	}()
+	if err := os.MkdirAll(unfinished(dst), 0o750); err != nil {
+		return nil, err
+	}
+	from, err = copyTree(src, unfinished(dst, "new"))
+	if err != nil {
+		return nil, err
+	}
+	if err := flush(unfinished(dst)); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(dst, unfinished(dst, "old")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := os.Rename(unfinished(dst, "new"), dst); err != nil {
+		return nil, err
+	}
+	if err := flush(filepath.Dir(dst)); err != nil {
+		return nil, errors.Join(err, os.Rename(dst, unfinished(dst, "new"))) // for the old one to come back
+	}
+	_ = cleanUpSnapshot(dst) // the snapshot is good, whatever is left of the old one
+	return from, nil
+}
+
+// cleanUpSnapshot removes what an interrupted snapshotTree or deleteSnapshotTree
+// left. If that was between the two renames, dst gets its old content back.
+func cleanUpSnapshot(dst string) error {
+	switch _, err := os.Lstat(dst); {
+	case errors.Is(err, os.ErrNotExist):
+		if err := os.Rename(unfinished(dst, "old"), dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	case err != nil:
+		return err
+	}
+	if err := os.RemoveAll(unfinished(dst)); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Dir(unfinished(dst))) // if it's empty
+	return nil
+}
+
+// deleteSnapshotTree takes the snapshot away as a whole before it removes the
+// files, so that there is never half a snapshot under its name.
+func deleteSnapshotTree(dst string) error {
+	if err := cleanUpSnapshot(dst); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dst)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := os.MkdirAll(unfinished(dst), 0o750); err != nil {
+		return err
+	}
+	if info.IsDir() {
+		_ = os.Chmod(dst, 0o700) // a read-only directory can't be moved
+	}
+	if err := os.Rename(dst, unfinished(dst, "deleted")); err != nil {
+		if info.IsDir() {
+			_ = os.Chmod(dst, info.Mode())
+		}
+		return err
+	}
+	return cleanUpSnapshot(dst)
+}
+
+// DeleteFailedSnapshot implements driver.SnapshotCleaner.
+func (d *managedDriver) DeleteFailedSnapshot(_ context.Context, snap *types.Snapshot) (other string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	dir, err := d.snapshotDir(snap)
+	if err != nil {
+		return "", nil // nothing was ever copied under such a name
+	}
+	if err := cleanUpSnapshot(dir); err != nil {
+		return "", fmt.Errorf("local: remove what is left of snapshot %q: %w", dir, err)
+	}
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return dir, nil
+}
+
+// CleanUpSnapshots implements driver.SnapshotCleaner.
+func (d *managedDriver) CleanUpSnapshots(context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	namespaces, err := os.ReadDir(d.cfg.SnapshotRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("local: %w", err)
+	}
+	var errs []error
+	for _, ns := range namespaces {
+		dir := filepath.Join(d.cfg.SnapshotRoot, ns.Name())
+		names, _ := os.ReadDir(filepath.Join(dir, unfinishedDir)) // most have none
+		for _, name := range names {
+			errs = append(errs, cleanUpSnapshot(filepath.Join(dir, name.Name())))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// diskFull says so first if that is why a copy failed.
+func diskFull(err error) error {
+	if errors.Is(err, syscall.ENOSPC) {
+		return fmt.Errorf("the disk is full, so the copy was removed again: %w", err)
+	}
+	return err
 }
 
 func (d *managedDriver) RestoreFromSnapshot(ctx context.Context, opctx driver.OpContext, req driver.RestoreRequest) (driver.VolumeHandle, error) {
@@ -317,7 +457,7 @@ func (d *managedDriver) RestoreFromSnapshot(ctx context.Context, opctx driver.Op
 	restore := fmt.Sprintf("%s %s %s %s", opctx.Volume.ID, opctx.Volume.CreatedAt.UTC().Format(time.RFC3339Nano),
 		req.SourceHandle, req.Source.CreatedAt.UTC().Format(time.RFC3339Nano))
 	if err := restoreTree(src, dst, restore); err != nil {
-		return "", fmt.Errorf("local: restore %q -> %q: %w", req.SourceHandle, dst, err)
+		return "", fmt.Errorf("local: restore %q -> %q: %w", req.SourceHandle, dst, diskFull(err))
 	}
 	return driver.VolumeHandle(dst), nil
 }
@@ -351,25 +491,53 @@ func restoreTree(src, dst, restore string) (err error) {
 	if err := os.RemoveAll(work); err != nil { // from a restore that was interrupted
 		return err
 	}
+	inPlace := false
 	defer func() {
-		if err != nil {
+		if err != nil && !inPlace {
 			_ = os.RemoveAll(work)
 		}
 	}()
 	if err := os.MkdirAll(work, 0o750); err != nil {
 		return err
 	}
-	if err := copyTree(src, data); err != nil {
+	if err := ifKept(src, func() error { _, err := copyTree(src, data); return err }); err != nil {
 		return err
 	}
 	if err := os.WriteFile(record, []byte(restore), 0o600); err != nil {
+		return err
+	}
+	if err := flush(work); err != nil {
 		return err
 	}
 	// Unlike RemoveAll, this fails if something was written there meanwhile.
 	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return os.Rename(data, dst)
+	if err := os.Rename(data, dst); err != nil {
+		return err
+	}
+	inPlace = true
+	return flush(filepath.Dir(dst))
+}
+
+// ifKept runs copy, and fails if the snapshot was deleted or replaced meanwhile.
+// Both take away the whole directory before they touch a file.
+func ifKept(snapshot string, copy func() error) error {
+	dir, err := os.Open(snapshot) // while it's open, no other directory can look like it
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	before, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	copyErr := copy()
+	now, err := os.Lstat(snapshot)
+	if errors.Is(err, os.ErrNotExist) || err == nil && !os.SameFile(before, now) {
+		return errors.New("the snapshot was deleted during the restore")
+	}
+	return errors.Join(copyErr, err)
 }
 
 func (d *managedDriver) Expand(ctx context.Context, opctx driver.OpContext, handle driver.VolumeHandle, newSize string) error {
@@ -381,19 +549,20 @@ func (d *managedDriver) DeleteSnapshot(ctx context.Context, opctx driver.OpConte
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	dir := string(handle)
-	if dir == "" {
+	if handle == "" {
 		return nil
 	}
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	abs, err := d.ownSnapshotPath(opctx.Snapshot, dir)
-	if err != nil {
+	dir, ownErr := d.snapshotDir(opctx.Snapshot)
+	if _, err := os.Lstat(string(handle)); errors.Is(err, os.ErrNotExist) {
+		// An earlier attempt may have got as far as taking it away.
+		if ownErr != nil || dir != string(handle) {
+			return nil
+		}
+	} else if _, err := d.ownSnapshotPath(opctx.Snapshot, string(handle)); err != nil {
 		return fmt.Errorf("local: refusing to delete snapshot: %w", err)
 	}
-	if err := os.RemoveAll(abs); err != nil {
-		return fmt.Errorf("local: rm -rf snapshot %q: %w", abs, err)
+	if err := deleteSnapshotTree(dir); err != nil {
+		return fmt.Errorf("local: rm -rf snapshot %q: %w", dir, err)
 	}
 	return nil
 }
@@ -447,7 +616,7 @@ func (d *managedDriver) snapshotPath(handle string) (string, error) {
 	}
 	r, _ := filepath.EvalSymlinks(d.cfg.SnapshotRoot)
 	rel, err := filepath.Rel(r, p)
-	if err != nil || len(strings.Split(rel, string(filepath.Separator))) != 2 {
+	if err != nil || len(strings.Split(rel, string(filepath.Separator))) != 2 || filepath.Base(rel) == unfinishedDir {
 		return "", fmt.Errorf("%q is not a snapshot directory under %q: %w", handle, d.cfg.SnapshotRoot, driver.ErrInvalidConfig)
 	}
 	return p, nil
@@ -465,28 +634,47 @@ func (d *managedDriver) ownSnapshotPath(snap *types.Snapshot, handle string) (st
 	if err != nil {
 		return "", err
 	}
-	ns := types.NS(snap.Namespace)
-	if err := pathSegments(ns, snap.Name); err != nil {
+	want, err := d.snapshotDir(snap)
+	if err != nil {
 		return "", err
 	}
-	want := filepath.Join(d.cfg.SnapshotRoot, ns, snap.Name)
 	if w, werr := filepath.EvalSymlinks(want); werr != nil || w != p {
-		return "", fmt.Errorf("%q is not snapshot %s/%s's directory %q: %w", handle, ns, snap.Name, want, driver.ErrInvalidConfig)
+		return "", fmt.Errorf("%q is not snapshot %s/%s's directory %q: %w", handle, types.NS(snap.Namespace), snap.Name, want, driver.ErrInvalidConfig)
 	}
 	return p, nil
+}
+
+// snapshotDir is snap's directory, <snapshotRoot>/<namespace>/<name>.
+func (d *managedDriver) snapshotDir(snap *types.Snapshot) (string, error) {
+	if snap == nil {
+		return "", fmt.Errorf("no snapshot given: %w", driver.ErrInvalidConfig)
+	}
+	ns := types.NS(snap.Namespace)
+	if err := ownName(ns, snap.Name); err != nil {
+		return "", err
+	}
+	return filepath.Join(d.cfg.SnapshotRoot, ns, snap.Name), nil
 }
 
 func (d *managedDriver) volumeDir(v *types.Volume) (string, error) {
 	// Volumes live at <root>/<namespace>/<name>/. ID would also work but
 	// keeping the human-readable layout makes operator debugging easier.
 	ns := types.NS(v.Namespace)
-	if err := pathSegments(ns, v.Name); err != nil {
+	if err := ownName(ns, v.Name); err != nil {
 		return "", fmt.Errorf("local: volume %s: %w", v.String(), err)
 	}
-	if v.Name == restoresDir {
-		return "", fmt.Errorf("local: volume %s: the name is reserved: %w", v.String(), driver.ErrInvalidConfig)
-	}
 	return filepath.Join(d.cfg.LocalVolumeRoot, ns, v.Name), nil
+}
+
+// ownName checks that a volume or snapshot can have a directory of this name.
+func ownName(ns, name string) error {
+	if err := pathSegments(ns, name); err != nil {
+		return err
+	}
+	if name == restoresDir || name == unfinishedDir {
+		return fmt.Errorf("the name %q is reserved: %w", name, driver.ErrInvalidConfig)
+	}
+	return nil
 }
 
 // pathSegments checks each name can be used as exactly one path segment.
@@ -739,12 +927,15 @@ func pathHasPrefix(path, prefix string) bool {
 
 // copyTree recursively copies a directory tree. Used by the managed
 // driver's filesystem-level snapshot path. Intentionally simple — btrfs
-// subvolume snapshot is a future optimization.
-func copyTree(src, dst string) error {
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+// subvolume snapshot is a future optimization. The copy belongs to runed's user;
+// from is who the originals belong to.
+func copyTree(src, dst string) (from owners, err error) {
+	from = owners{}
+	err = filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
+		from.add(info)
 		rel, err := filepath.Rel(src, path)
 		if err != nil {
 			return err
@@ -763,6 +954,15 @@ func copyTree(src, dst string) error {
 			return copyFile(path, target, info.Mode().Perm())
 		}
 	})
+	return from, err
+}
+
+// volumeName is for messages.
+func volumeName(opctx driver.OpContext, dir string) string {
+	if opctx.Volume == nil {
+		return filepath.Base(dir)
+	}
+	return opctx.Volume.Namespace + "/" + opctx.Volume.Name
 }
 
 func copyFile(src, dst string, perm os.FileMode) error {

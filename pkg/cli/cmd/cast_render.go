@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -453,11 +454,31 @@ func (r *renderedRelease) toReleaseSpec(name string, src types.ReleaseSource, op
 		Options:        release.Options{Adopt: opts.adopt, Uses: release.UsesOf(r.payloads.services)},
 		Detach:         opts.detach,
 		Atomic:         opts.atomic,
+		Move:           opts.move,
+		FileNamespaces: !opts.overrideNamespace,
 	}
 }
 
 // totalResources counts every desired resource (for display).
 func (r *renderedRelease) totalResources() int { return len(r.resources) }
+
+// ingressWarnings warns once if services are exposed on a server that serves no
+// public address. The cast goes on, as the role can be added later.
+func (r *renderedRelease) ingressWarnings(plan *client.Plan) []string {
+	var urls []string
+	for _, svc := range r.payloads.services {
+		if url := externalURL(svc); url != "" {
+			urls = append(urls, url)
+		}
+	}
+	if !plan.NoIngress || len(urls) == 0 {
+		return nil
+	}
+	slices.Sort(urls)
+	return []string{fmt.Sprintf("this server doesn't serve public addresses: no node has the edge role, so nothing answers at %s. "+
+		"To turn it on, add \"edge\" to node.role in the server's runefile (or to --node-role, which overrides it) and restart runed",
+		strings.Join(slices.Compact(urls), ", "))}
+}
 
 // printUpdateWarnings renders advisory findings under the plan block. Same
 // glyph and shape as `rune lint` so the two read as one thing.

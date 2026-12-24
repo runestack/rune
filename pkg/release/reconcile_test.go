@@ -682,3 +682,42 @@ func TestReconcile_PendingPrunesCarryOver(t *testing.T) {
 		require.Empty(t, rel.PendingPrune)
 	}
 }
+
+// Writing a configmap never waits, so the cast itself has to look.
+func TestExecute_StopsBeforeTheNextChangeOnceCancelled(t *testing.T) {
+	stale := svcRef("default", "stale")
+	for _, at := range []string{"apply", "verify"} {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		recs := newFakeRecords()
+		recs.rels["default/rel"] = &types.Release{Name: "rel", Namespace: "default", Revision: 1, Owns: []types.OwnerRef{stale}}
+		applier := &cancelsAt{at: at, cancel: func() { cancel(ErrCancelled) }}
+		rel, _, err := Reconcile(ctx, ReleaseSpec{
+			Name: "rel", Namespace: "default", Atomic: true,
+			Resources: desired(secretRef("default", "a"), svcRef("default", "web")),
+		}, recs, fakeLive{stale.Key(): {Exists: true, OwnedBy: &types.OwnedBy{Release: "rel", Namespace: "default", Revision: 1}}}, applier, nil)
+		require.ErrorIs(t, err, ErrCancelled)
+		require.Equal(t, types.ReleaseStatusFailed, rel.Status)
+		require.Empty(t, applier.pruned)
+		require.Len(t, applier.reverted, map[string]int{"apply": 1, "verify": 2}[at])
+	}
+}
+
+type cancelsAt struct {
+	fakeApplier
+	at     string
+	cancel func()
+}
+
+func (a *cancelsAt) Apply(ctx context.Context, c PlannedChange) error {
+	if a.at == "apply" {
+		a.cancel()
+	}
+	return a.fakeApplier.Apply(ctx, c)
+}
+
+func (a *cancelsAt) Verify(ctx context.Context, refs []types.OwnerRef) error {
+	if a.at == "verify" {
+		a.cancel()
+	}
+	return a.fakeApplier.Verify(ctx, refs)
+}

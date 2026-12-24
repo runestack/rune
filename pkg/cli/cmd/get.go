@@ -225,7 +225,7 @@ func handleIngressGet(cmd *cobra.Command, opts *getOptions, resourceName string)
 		}
 		row, ok := projectIngressRow(svc)
 		if !ok {
-			return fmt.Errorf("service %s/%s is not exposed (no spec.expose.host)", svc.Namespace, svc.ID)
+			return fmt.Errorf("service %s/%s is not exposed (no spec.expose.host)", svc.Namespace, serviceName(svc))
 		}
 		return writeIngressDetail(os.Stdout, row, output)
 	}

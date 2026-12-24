@@ -54,8 +54,13 @@ type ScalingOperation struct {
 	// this one is deleted. Empty on operations stored before it was recorded.
 	ServiceID string `json:"service_id,omitempty"`
 
-	// Current scale when operation started
+	// The scale the current step began from. Steps update it.
 	CurrentScale int `json:"current_scale"`
+
+	// The scale when the operation was asked for. A stop remembers it as the
+	// service's last non-zero scale. Zero on operations stored before it was
+	// recorded.
+	StartScale int `json:"start_scale,omitempty"`
 
 	// Target scale to reach
 	TargetScale int `json:"target_scale"`

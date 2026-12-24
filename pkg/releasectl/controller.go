@@ -64,7 +64,9 @@ type Controller struct {
 	// one still rolls back.
 	castTimeout time.Duration
 	castGrace   time.Duration
-	locks       releaseLocks
+	// admitWait is how long a cancel waits for a cast to be admitted.
+	admitWait time.Duration
+	locks     releaseLocks
 
 	// admission gates payload-shaped authorization (services.privileged).
 	// The orchestrator enforces the same gate, but a release must be
@@ -152,6 +154,7 @@ func NewController(orch orchestrator.Orchestrator, st store.Store, logger log.Lo
 		// prunes after.
 		castTimeout: 20 * time.Minute,
 		castGrace:   release.CleanupTimeout,
+		admitWait:   30 * time.Second,
 	}
 }
 
@@ -191,6 +194,16 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		if err := c.admitPlan(ctx, plan); err != nil {
 			return err
 		}
+		mounts, err := c.keptMounts(ctx, p.Services)
+		if err != nil {
+			return err
+		}
+		if err := c.findEndsKeep(ctx, plan, mounts, func(types.OwnerRef) bool { return true }); err != nil {
+			return err
+		}
+		if err := c.admitEndsKeep(ctx, plan); err != nil {
+			return err
+		}
 		// Refuse up front if this cast would delete a secret this release owns
 		// while the master key is unusable — with a wrong key it would delete one
 		// the right key could still open, with a missing key it would leave the
@@ -201,16 +214,6 @@ func (c *Controller) admitter(p Payloads) release.Admit {
 		} else if len(blocked) > 0 {
 			return fmt.Errorf("refusing to cast: it would delete secret(s) %s while the secret master key is unusable (%s); restore the key, or delete those secrets by name first",
 				strings.Join(blocked, ", "), c.secrets.KeyBlockedReason())
-		}
-		mounts, err := c.keptMounts(ctx, p.Services)
-		if err != nil {
-			return err
-		}
-		if err := c.findEndsKeep(ctx, plan, mounts, func(types.OwnerRef) bool { return true }); err != nil {
-			return err
-		}
-		if err := c.admitEndsKeep(ctx, plan); err != nil {
-			return err
 		}
 		if err := c.findOtherUsers(ctx, plan); err != nil {
 			return err
@@ -271,7 +274,7 @@ func (c *Controller) checkReservedLabels(ctx context.Context, svc *types.Service
 	return types.CheckReservedLabels(stored, svc.Labels)
 }
 
-func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (*types.Release, *release.Plan, error) {
+func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Payloads) (_ *types.Release, _ *release.Plan, err error) {
 	// Admit before planning: nothing in this release reaches the store
 	// unless every payload passes.
 	if err := c.admit(ctx, p); err != nil {
@@ -285,6 +288,7 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	unlockOnReturn := true
 	defer func() {
 		if unlockOnReturn {
+			hold.err = err
 			unlock()
 		}
 	}()
@@ -318,13 +322,19 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	spec.Operation = uuid.New().String()
 	a.op = spec.Operation
 	spec.Options.Uses = release.UsesOf(p.Services)
-	recs := &records{repo: c.releases}
+	recs := &records{repo: c.releases, cancelled: hold.ctx.Done()}
 	live := &liveLookup{c: c}
+	admit := c.cancellableOnce(hold, spec.Atomic, p)
+	ctx, unbind := hold.bind(ctx)
+	defer unbind()
 
 	if !spec.Detach {
 		ctx, cancel := context.WithDeadline(store.WaitForDisk(ctx, nil), hold.Started.Add(c.castTimeout))
 		defer cancel()
-		rel, plan, err := release.Reconcile(ctx, spec, recs, live, a, c.admitter(p))
+		rel, plan, err := release.Reconcile(ctx, spec, recs, live, a, admit)
+		if hold.recorded = rel != nil; !hold.recorded {
+			err = orCancelled(ctx, err)
+		}
 		if err == nil {
 			a.endKeep(ctx, plan)
 			annotatePlan(plan, a.found)
@@ -337,19 +347,22 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	// context (the request ctx is cancelled once Cast returns), and return the
 	// pending release immediately. Prepare already rejects a detach plan that
 	// prunes (ErrDetachWouldPrune), so the background half is never destructive.
-	prep, err := release.Prepare(ctx, spec, recs, live, c.admitter(p))
+	prep, err := release.Prepare(ctx, spec, recs, live, admit)
 	if err != nil {
+		err = orCancelled(ctx, err)
 		if prep != nil {
 			return nil, prep.Plan, err
 		}
 		return nil, nil, err
 	}
+	hold.recorded = true
 	// The request context dies with Cast, taking the authenticated subject
 	// with it. admit() already ran synchronously above, over this exact
 	// payload set, so mark the detached apply as an already-admitted system
 	// write rather than letting the orchestrator gate deny it for having no
 	// subject. The deadline counts from the cast's start, as the lock's does.
-	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(context.Background(), nil)), hold.Started.Add(c.castTimeout))
+	background, unbindExec := hold.bind(context.Background())
+	execCtx, cancel := context.WithDeadline(authz.WithSystem(store.WaitForDisk(background, nil)), hold.Started.Add(c.castTimeout))
 	unlockOnReturn = false
 	// The caller gets copies: Execute keeps writing the record it holds, and
 	// reads the plan, to which the caller adds notes.
@@ -358,8 +371,10 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 	plan.Changes = slices.Clone(plan.Changes)
 	go func() {
 		defer unlock()
+		defer unbindExec()
 		defer cancel()
 		if _, e := prep.Execute(execCtx, a); e != nil {
+			hold.err = e
 			c.log.Warn("detached release reconcile failed",
 				log.Str("release", spec.Name),
 				log.Str("namespace", spec.Namespace),
@@ -373,7 +388,16 @@ func (c *Controller) cast(ctx context.Context, spec release.ReleaseSpec, p Paylo
 
 // --- ReleaseRecords adapter over ReleaseRepo ---
 
-type records struct{ repo *repos.ReleaseRepo }
+type records struct {
+	repo *repos.ReleaseRepo
+	// cancelled ends the wait for disk space to record a cast's result, which
+	// holds the release. Nil never does.
+	cancelled <-chan struct{}
+}
+
+// errDeployedUnrecorded is a cast that did all it had to, but whose record can't be
+// written until there is disk space.
+var errDeployedUnrecorded = errors.New("everything is deployed, but the release shows as pending until the server has disk space again")
 
 func (r *records) Get(ctx context.Context, namespace, name string) (*types.Release, bool, error) {
 	rel, err := r.repo.GetByName(ctx, namespace, name)
@@ -389,14 +413,21 @@ func (r *records) Get(ctx context.Context, namespace, name string) (*types.Relea
 	}
 }
 
-// Save records rel. If a cast's time is up while the disk is full, its result
-// is recorded once there is space: without it, the release stays pending.
+// Save records rel. If a cast's time is up or it is cancelled while the disk is
+// full, its result is recorded once there is space: without it, the release
+// stays pending.
 func (r *records) Save(ctx context.Context, rel *types.Release, expect int) error {
-	err := r.save(ctx, rel, expect)
-	if errors.Is(err, store.ErrDiskSpace) && rel.Status != types.ReleaseStatusPending {
+	if rel.Status == types.ReleaseStatusPending {
+		return r.save(ctx, rel, expect)
+	}
+	err := r.save(store.WaitForDisk(ctx, r.cancelled), rel, expect)
+	if errors.Is(err, store.ErrDiskSpace) {
 		late := deepCopy(rel)
 		// Refused if another cast or uninstall has taken the release since.
 		go func() { _ = r.save(store.WaitForDisk(context.Background(), nil), late, expect) }()
+		if rel.Status == types.ReleaseStatusDeployed {
+			return fmt.Errorf("%w: %w", errDeployedUnrecorded, err)
+		}
 	}
 	return err
 }

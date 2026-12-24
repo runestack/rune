@@ -258,6 +258,12 @@ func (s *Subsystem) IngressTarget(serviceID string, port int, checkPolicy bool) 
 	return s.proxy.ingressTarget(serviceID, port, checkPolicy)
 }
 
+// IngressTargetOther returns an address for another instance than the one in
+// failed, an address from IngressTarget the ingress couldn't connect to.
+func (s *Subsystem) IngressTargetOther(failed string) (string, bool) {
+	return s.proxy.ingressTargetOther(failed)
+}
+
 // DialIngress connects the ingress to an address IngressTarget returned, or to
 // any other address as it is.
 func (s *Subsystem) DialIngress(ctx context.Context, addr string) (net.Conn, error) {

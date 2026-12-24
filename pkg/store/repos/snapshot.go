@@ -111,6 +111,16 @@ func (r *SnapshotRepo) Update(ctx context.Context, s *types.Snapshot, opts ...st
 	return r.base.Update(ctx, s.Namespace, s.Name, s, opts...)
 }
 
+// UpdateFunc runs mutate on the stored Snapshot and writes it back, in one
+// transaction. mutate may run more than once.
+func (r *SnapshotRepo) UpdateFunc(ctx context.Context, namespace, name string, mutate func(cur *types.Snapshot) error, opts ...store.UpdateOption) error {
+	var stored types.Snapshot
+	return r.base.core.UpdateFunc(ctx, types.ResourceTypeSnapshot, namespace, name, &stored, func() error {
+		stored.UpdatedAt = time.Now()
+		return mutate(&stored)
+	}, opts...)
+}
+
 // Delete removes a Snapshot row. The orchestrator's SnapshotController
 // watches for the resulting DELETED event and runs the per-driver
 // reclaim path.

@@ -95,7 +95,7 @@ const (
 var serviceFieldOwnership = map[string]ownership{
 	"NamespacedResource": serverOwned, "ID": serverOwned, "Status": serverOwned, "StatusReason": serverOwned,
 	"StatusMessage": serverOwned, "IngressCert": serverOwned, "Instances": serverOwned, "Update": serverOwned,
-	"Metadata": serverOwned,
+	"Metadata": serverOwned, "ExposeUnserved": serverOwned,
 
 	"Process": refused,
 

@@ -207,6 +207,44 @@ func TestRenderPlanBlock_NamesWhoAnAdoptedResourceIsTakenFrom(t *testing.T) {
 	require.Contains(t, out.String(), "configmap/shared from release prod/other")
 }
 
+func TestCastRefusal(t *testing.T) {
+	used, foreign := ch("prune", "volume", "data"), ch("adopt", "configmap", "shared")
+	used.Conflict, foreign.Conflict = "service default/web still uses it", "owned by release prod/other"
+	conflict := func(c client.PlannedChange) *client.Plan {
+		p := planWith(c)
+		p.Applyable = false
+		return p
+	}
+	moved := ch("prune", "volume", "data")
+	moved.Namespace = "live"
+	created := ch("create", "volume", "data")
+	created.Namespace = "prod"
+	for name, tc := range map[string]struct {
+		plan *client.Plan
+		opts castOptions
+		want string
+	}{
+		"goes through":              {planWith(ch("create", "service", "web")), castOptions{}, ""},
+		"only has to be confirmed":  {planWith(ch("prune", "configmap", "old")), castOptions{}, ""},
+		"volume in use":             {conflict(used), castOptions{}, "would drop a volume that is still needed: " + used.Namespace + "/data"},
+		"volume in use, as JSON":    {conflict(used), castOptions{outputJSON: true}, "service default/web still uses it"},
+		"volume in use, detached":   {conflict(used), castOptions{detach: true}, "still needed"},
+		"owned by another release":  {conflict(foreign), castOptions{}, "pass --adopt"},
+		"detached, but prunes":      {planWith(ch("prune", "configmap", "old")), castOptions{detach: true}, "--detach is not allowed"},
+		"moves a volume":            {planWith(moved, created), castOptions{}, "would move resources to another namespace"},
+		"moves a volume, on demand": {planWith(moved, created), castOptions{move: true}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := castRefusal(tc.plan, &tc.opts, "app")
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
 func TestWriteDryRunJSON(t *testing.T) {
 	plan := &client.Plan{Applyable: true}
 	for name, refused := range map[string]error{"goes through": nil, "refused": errors.New("it would move")} {

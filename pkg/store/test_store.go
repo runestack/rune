@@ -156,22 +156,66 @@ func (s *TestStore) CreateResource(ctx context.Context, resourceType types.Resou
 	return s.Create(ctx, resourceType, nn.Namespace, nn.Name, resource)
 }
 
-// deepCopy returns a copy of the resource so stored values don't alias caller
-// memory. For any pointer-to-struct it performs the same shallow value copy
-// the old per-type switch did (`copied := *v`), but generically — every
-// resource type, present and future, gets identical treatment without
-// registration. (Deliberately NOT a JSON round-trip: that would drop
-// unexported and json:"-" fields such as the embedded NamespacedResource.)
+// deepCopy returns a copy of the resource that shares no memory with it, so
+// that neither the caller nor the store can change the other's copy, as with
+// a real store. (Not a JSON round-trip: that would drop unexported and
+// json:"-" fields such as the embedded NamespacedResource.)
 func (s *TestStore) deepCopy(resource interface{}) interface{} {
 	rv := reflect.ValueOf(resource)
 	if rv.Kind() == reflect.Ptr && !rv.IsNil() {
-		out := reflect.New(rv.Elem().Type())
-		out.Elem().Set(rv.Elem())
-		return out.Interface()
+		return copyValue(rv).Interface()
 	}
 	// Non-pointer values (maps, plain structs) are stored as-is, matching the
 	// old default branch.
 	return resource
+}
+
+// copyValue copies v and everything it points to through exported fields,
+// slices, maps and interfaces. Unexported fields are copied as they are.
+func copyValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Slice, reflect.Map, reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+	case reflect.Struct:
+		return copyStruct(v)
+	default:
+		return v
+	}
+	switch v.Kind() {
+	case reflect.Ptr:
+		out := reflect.New(v.Elem().Type())
+		out.Elem().Set(copyValue(v.Elem()))
+		return out
+	case reflect.Slice:
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := 0; i < v.Len(); i++ {
+			out.Index(i).Set(copyValue(v.Index(i)))
+		}
+		return out
+	case reflect.Map:
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for it := v.MapRange(); it.Next(); {
+			out.SetMapIndex(it.Key(), copyValue(it.Value()))
+		}
+		return out
+	default: // interface
+		out := reflect.New(v.Type()).Elem()
+		out.Set(copyValue(v.Elem()))
+		return out
+	}
+}
+
+func copyStruct(v reflect.Value) reflect.Value {
+	out := reflect.New(v.Type()).Elem()
+	out.Set(v)
+	for i := 0; i < v.NumField(); i++ {
+		if f := out.Field(i); f.CanSet() {
+			f.Set(copyValue(v.Field(i)))
+		}
+	}
+	return out
 }
 
 // Create implements the Store interface.
@@ -265,7 +309,7 @@ func (s *TestStore) Get(ctx context.Context, resourceType types.ResourceType, na
 			dv := reflect.ValueOf(data)
 			// stored *T -> target *T  (the `*target = *stored` cases)
 			if dv.Kind() == reflect.Ptr && !dv.IsNil() && dv.Elem().Type() == te.Type() {
-				te.Set(dv.Elem())
+				te.Set(copyValue(dv.Elem()))
 				return nil
 			}
 			// stored T -> target *T  (the value-stored cases, incl. maps)

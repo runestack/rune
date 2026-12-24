@@ -18,6 +18,7 @@ import (
 	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/orderedlog"
+	"github.com/runestack/rune/pkg/types"
 	watchsvc "github.com/runestack/rune/pkg/watch"
 	"google.golang.org/grpc"
 )
@@ -117,7 +118,12 @@ func mustPrepareControlPlane(b *boot, cp *controlPlane) *controlPlane {
 			log.Str("backend", observeStore.Capabilities().Backend))
 	}
 
-	serverOpts := buildServerOptions(b.flags.GRPCAddr, b.flags.HTTPAddr, stateStore, appCfg, logger, b.identity.NodeID, vipAllocator, vipAllocator, eventLog, observeStore, watchRegistrar)
+	serverOpts := buildServerOptions(b.flags.GRPCAddr, b.flags.HTTPAddr, stateStore, appCfg, logger, b.identity.NodeID, nodeLabels(b.identity, b.flags.NodeRole), vipAllocator, vipAllocator, eventLog, observeStore, watchRegistrar)
+	if stager := newUpgradeStager(b.flags.DataDir, b.identity.NodeID, eventLog, logger); stager != nil {
+		stager.RecordInterrupted()
+		serverOpts = append(serverOpts, server.WithUpgradeStager(stager))
+		go watchUpgradeResult(b.ctx, eventLog, b.identity.NodeID, reportedPath(stager.DataDir), logger.WithComponent("upgrade-result-watch"))
+	}
 	var tlsCfg config.TLS
 	if appCfg != nil {
 		tlsCfg = appCfg.Server.TLS
@@ -160,12 +166,15 @@ func mustStartControlPlane(b *boot, cp *controlPlane, w wiring.Node) {
 	}
 }
 
-func buildServerOptions(grpcAddress, httpAddress string, st store.Store, appCfg *config.Config, logger log.Logger, nodeID string, netSP service.NetworkStatusProvider, vipAlloc service.VIPAllocator, eventLog events.EventLog, observeStore observe.LogStore, extraRegistrars ...func(grpc.ServiceRegistrar)) []server.Option {
+func buildServerOptions(grpcAddress, httpAddress string, st store.Store, appCfg *config.Config, logger log.Logger, nodeID string, labels map[string]string, netSP service.NetworkStatusProvider, vipAlloc service.VIPAllocator, eventLog events.EventLog, observeStore observe.LogStore, extraRegistrars ...func(grpc.ServiceRegistrar)) []server.Option {
 	opts := []server.Option{
 		server.WithGRPCAddr(grpcAddress),
 		server.WithHTTPAddr(httpAddress),
 		server.WithStore(st),
 		server.WithLogger(logger),
+	}
+	if !types.IsEdgeNode(labels) {
+		opts = append(opts, server.WithNoIngress())
 	}
 	// Threaded here so every instance is stamped with the real node ID
 	// rather than a placeholder.

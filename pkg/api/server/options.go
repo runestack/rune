@@ -64,6 +64,11 @@ type Options struct {
 	// (RUNE-040).
 	NetworkStatusProvider service.NetworkStatusProvider
 
+	// UpgradeStager, if set, is wired into AdminService so UpgradeServer
+	// can stage server upgrades. Unset (dev shells, tests) the RPC
+	// answers Unimplemented.
+	UpgradeStager service.UpgradeStager
+
 	// VIPAllocator, if set, is plugged into ServiceService so each
 	// CreateService call assigns a stable VIP from the pool.
 	// Supplied by runed at startup.
@@ -99,6 +104,9 @@ type Options struct {
 	// node ID as their volumes and log streams, and to the runner manager
 	// so container-derived instances agree.
 	NodeID string
+
+	// NoIngress is set if no node has the edge role.
+	NoIngress bool
 
 	// EventLog is the persisted resource event log (RUNE-126 Phase 2).
 	// When set, the orchestrator wires it into the instance and volume
@@ -248,6 +256,14 @@ func WithExtraGRPCRegistrar(reg func(grpc.ServiceRegistrar)) Option {
 	}
 }
 
+// WithUpgradeStager plugs the stager into AdminService so UpgradeServer can
+// stage server upgrades.
+func WithUpgradeStager(u service.UpgradeStager) Option {
+	return func(opts *Options) {
+		opts.UpgradeStager = u
+	}
+}
+
 // WithWarnings adds a source of warnings for `rune status` and the dashboard.
 // It is called on every request, so it should report what is already known. See
 // types.Warning for what the texts must not contain.
@@ -312,6 +328,14 @@ func WithStoragePreserveOnDelete(preserve bool) Option {
 func WithStorageSecretLookup(lookup driverparams.SecretLookup) Option {
 	return func(opts *Options) {
 		opts.StorageSecretLookup = lookup
+	}
+}
+
+// WithNoIngress says that no node has the edge role, so clients can tell that
+// nothing serves the addresses in expose.
+func WithNoIngress() Option {
+	return func(opts *Options) {
+		opts.NoIngress = true
 	}
 }
 

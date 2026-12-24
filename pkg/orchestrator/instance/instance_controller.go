@@ -18,6 +18,8 @@ import (
 type RestartReason string
 
 const (
+	// RestartReasonManual is no longer given; records stored by older
+	// releases may still carry it.
 	RestartReasonManual             RestartReason = "manual"
 	RestartReasonHealthCheckFailure RestartReason = "health-check-failure"
 	RestartReasonUpdate             RestartReason = "update"

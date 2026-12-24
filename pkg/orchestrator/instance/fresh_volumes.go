@@ -493,7 +493,7 @@ func (f *freshVolumes) writer(ctx context.Context, m *initMount) (string, error)
 		return "", fmt.Errorf("check which instances use volume %s: %w", m.volume(), err)
 	}
 	for _, in := range types.VolumeUsers(vol, instances, f.instance.ID) {
-		if in.Status == types.InstanceStatusPending || in.Status == types.InstanceStatusInitializing || in.Metadata == nil {
+		if beforeMain(&in) || in.Metadata == nil {
 			continue
 		}
 		for _, o := range in.Metadata.VolumeMounts {

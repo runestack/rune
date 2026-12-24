@@ -46,6 +46,16 @@ type ServiceService struct {
 	runnerManager *manager.RunnerManager
 	logger        log.Logger
 	vipAllocator  VIPAllocator // optional; nil disables VIP allocation
+	noIngress     bool
+}
+
+// SetNoIngress says that no node has the edge role.
+func (s *ServiceService) SetNoIngress(v bool) { s.noIngress = v }
+
+func (s *ServiceService) toProto(service *types.Service) *generated.Service {
+	p := client.ServiceToProto(service)
+	p.ExposeUnserved = s.noIngress && p.GetExpose().GetHost() != ""
+	return p
 }
 
 // NewServiceService creates a new ServiceService with the given orchestrator and logger.
@@ -180,7 +190,7 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 
 	// Convert back to protobuf message
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(service),
+		Service: s.toProto(service),
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
 			Message: "Service created successfully",
@@ -232,7 +242,7 @@ func (s *ServiceService) GetService(ctx context.Context, req *generated.GetServi
 
 	// Convert to protobuf message
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(service),
+		Service: s.toProto(service),
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
 			Message: "Service retrieved successfully",
@@ -290,7 +300,7 @@ func (s *ServiceService) ListServices(ctx context.Context, req *generated.ListSe
 			enrichEmbeddedUsage(ctx, s.runnerManager, service.Instances, s.logger)
 		}
 
-		protoService := client.ServiceToProto(service)
+		protoService := s.toProto(service)
 		if err != nil {
 			s.logger.Error("Failed to convert service to proto", log.Err(err))
 			continue
@@ -344,7 +354,7 @@ func matchSelectors(service *types.Service, labels map[string]string, fields map
 				return false
 			}
 		case "status":
-			if string(service.Status) != v {
+			if string(service.Status) != v && string(service.Status.Shown()) != v {
 				return false
 			}
 		case "runtime":
@@ -437,7 +447,7 @@ func (s *ServiceService) UpdateService(ctx context.Context, req *generated.Updat
 
 	// Convert back to protobuf message
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(updated),
+		Service: s.toProto(updated),
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
 			Message: "Service updated successfully",
@@ -961,7 +971,7 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 		message = fmt.Sprintf("Service already at scale %d", targetScale)
 	}
 	return &generated.ServiceResponse{
-		Service:            client.ServiceToProto(service),
+		Service:            s.toProto(service),
 		ScalingOperationId: params.ID,
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
@@ -1055,7 +1065,7 @@ func (s *ServiceService) WatchServices(req *generated.WatchServicesRequest, stre
 
 		// Send to client
 		err = stream.Send(&generated.WatchServicesResponse{
-			Service:   client.ServiceToProto(service),
+			Service:   s.toProto(service),
 			EventType: generated.EventType_EVENT_TYPE_ADDED,
 			Status:    &generated.Status{Code: int32(codes.OK)},
 		})
@@ -1121,7 +1131,7 @@ func (s *ServiceService) WatchServices(req *generated.WatchServicesRequest, stre
 
 			// Send to client
 			err = stream.Send(&generated.WatchServicesResponse{
-				Service:   client.ServiceToProto(&service),
+				Service:   s.toProto(&service),
 				EventType: eventType,
 				Status:    &generated.Status{Code: int32(codes.OK)},
 			})
@@ -1364,8 +1374,9 @@ func summarizeInstances(instances []*types.Instance) instanceSummary {
 			out.running++
 			out.live++
 		case types.InstanceStatusPending,
-			types.InstanceStatusStarting,
-			types.InstanceStatusCreated:
+			types.InstanceStatusCreated,
+			types.InstanceStatusInitializing,
+			types.InstanceStatusStarting:
 			out.pending++
 			out.live++
 		case types.InstanceStatusFailed:

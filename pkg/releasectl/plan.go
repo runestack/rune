@@ -65,6 +65,7 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	annotatePlan(plan, c.keptNotes(ctx, declared, spec.Mounts))
 	c.noteKeptPrunes(ctx, plan)
 	noteReturned(plan)
+	spec.NoteMoves(plan)
 	// Show in the dry run that a secret deletion would be refused while the key
 	// is unusable, so the operator sees it before running the cast for real.
 	blocked, err := c.secretPrunesBlocked(ctx, plan)

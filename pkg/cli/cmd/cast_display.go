@@ -120,6 +120,27 @@ func usedVolumeError(plan *client.Plan, shown bool) error {
 	return nil
 }
 
+// castRefusal says why a cast with this plan would be refused, or is nil. A plan
+// that has to be confirmed isn't refused.
+func castRefusal(plan *client.Plan, opts *castOptions, releaseName string) error {
+	if err := usedVolumeError(plan, !opts.outputJSON); err != nil {
+		return err
+	}
+	if opts.detach && planHasPrune(plan) {
+		return fmt.Errorf("--detach is not allowed: this plan prunes resources (detach is create/update-only)\n"+
+			"hint: drop --detach to apply the destructive plan, or run 'rune release diff %s' to inspect it", releaseName)
+	}
+	if !plan.Applyable {
+		return errors.New("plan has unresolved ownership conflicts; pass --adopt to take ownership")
+	}
+	if !opts.move {
+		if err := refuseMove(plan, opts.overrideNamespace); err != nil {
+			return err
+		}
+	}
+	return refuseKeyBlockedSecretPrune(plan)
+}
+
 // adoptHelps reports whether --adopt resolves any of the conflicts.
 func adoptHelps(plan *client.Plan) bool {
 	return slices.ContainsFunc(plan.Changes, func(ch client.PlannedChange) bool {
@@ -254,10 +275,11 @@ type castJSONOutput struct {
 	Status    string             `json:"status,omitempty"`
 	DryRun    bool               `json:"dryRun"`
 	Applyable bool               `json:"applyable"`
-	Refused   string             `json:"refused,omitempty"` // why not, if it isn't a conflict in the plan
+	Refused   string             `json:"refused,omitempty"` // why it isn't applyable
 	Plan      []castJSONChange   `json:"plan"`
 	Counts    map[string]int     `json:"counts"`
 	Owns      []castJSONResource `json:"owns,omitempty"`
+	Warnings  []string           `json:"warnings,omitempty"`
 }
 
 type castJSONChange struct {

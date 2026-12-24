@@ -240,6 +240,7 @@ type statusSummary struct {
 	Running   int `json:"running" yaml:"running"`
 	Deploying int `json:"deploying" yaml:"deploying"`
 	Stopping  int `json:"stopping" yaml:"stopping"`
+	Deleting  int `json:"deleting" yaml:"deleting"`
 	Pending   int `json:"pending" yaml:"pending"`
 	Failed    int `json:"failed" yaml:"failed"`
 	// Instances is the total count of non-deleted instances in the namespace.
@@ -268,7 +269,7 @@ func bucketInstances(insts []*types.Instance) (ready map[string]int, total int, 
 			if inst.IsReady() {
 				ready[inst.ServiceName]++
 			}
-		case types.InstanceStatusStarting, types.InstanceStatusPending, types.InstanceStatusCreated:
+		case types.InstanceStatusStarting, types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusInitializing:
 			states.Starting++
 		case types.InstanceStatusFailed:
 			states.Failed++
@@ -282,7 +283,7 @@ func bucketInstances(insts []*types.Instance) (ready map[string]int, total int, 
 }
 
 // instanceStateCounts buckets non-deleted instances by status for the
-// summary. Starting folds in Pending/Created (all "coming up" states).
+// summary. Starting folds in Pending, Created and Initializing (all "coming up" states).
 type instanceStateCounts struct {
 	Running     int `json:"running" yaml:"running"`
 	Starting    int `json:"starting" yaml:"starting"`
@@ -629,6 +630,7 @@ func collectNamespace(sc *client.ServiceClient, ic *client.InstanceClient, sec *
 		nr.Summary.Running += boolToInt(s.Status == types.ServiceStatusRunning)
 		nr.Summary.Deploying += boolToInt(s.Status == types.ServiceStatusDeploying)
 		nr.Summary.Stopping += boolToInt(s.Status == types.ServiceStatusStopping)
+		nr.Summary.Deleting += boolToInt(s.Status == types.ServiceStatusDeleting)
 		nr.Summary.Pending += boolToInt(s.Status == types.ServiceStatusPending)
 		nr.Summary.Failed += boolToInt(s.Status == types.ServiceStatusFailed)
 	}
@@ -659,7 +661,7 @@ func statusPriority(status string) int {
 	switch types.ServiceStatus(status) {
 	case types.ServiceStatusFailed:
 		return 0
-	case types.ServiceStatusStopping:
+	case types.ServiceStatusStopping, types.ServiceStatusDeleting:
 		return 1
 	case types.ServiceStatusDeploying:
 		return 2
@@ -859,7 +861,7 @@ func renderAllNamespaces(w *os.File, report *statusReport, opts *statusOptions) 
 		return nil
 	}
 
-	rows := [][]string{{"NAMESPACE", "SERVICES", "RUNNING", "DEPLOYING", "STOPPING", "FAILED", "PENDING", "INSTANCES"}}
+	rows := [][]string{{"NAMESPACE", "SERVICES", "RUNNING", "DEPLOYING", "STOPPING", "DELETING", "FAILED", "PENDING", "INSTANCES"}}
 	for _, nr := range report.Namespaces {
 		s := nr.Summary
 		rows = append(rows, []string{
@@ -868,6 +870,7 @@ func renderAllNamespaces(w *os.File, report *statusReport, opts *statusOptions) 
 			countCell(s.Running, types.ServiceStatusRunning),
 			countCell(s.Deploying, types.ServiceStatusDeploying),
 			countCell(s.Stopping, types.ServiceStatusStopping),
+			countCell(s.Deleting, types.ServiceStatusDeleting),
 			countCell(s.Failed, types.ServiceStatusFailed),
 			countCell(s.Pending, types.ServiceStatusPending),
 			instancesCell(s),
@@ -926,6 +929,7 @@ func renderHeader(w *os.File, nr namespaceReport, hideRollUp bool) {
 	}{
 		{types.ServiceStatusFailed, "Failed", s.Failed},
 		{types.ServiceStatusStopping, "Stopping", s.Stopping},
+		{types.ServiceStatusDeleting, "Deleting", s.Deleting},
 		{types.ServiceStatusDeploying, "Deploying", s.Deploying},
 		{types.ServiceStatusPending, "Pending", s.Pending},
 		{types.ServiceStatusRunning, "Running", s.Running},
@@ -1047,6 +1051,11 @@ func glyphFor(status types.ServiceStatus) string {
 			return format.Warning("⏸")
 		}
 		return "STOP "
+	case types.ServiceStatusDeleting:
+		if useUnicode {
+			return format.Warning("⊖")
+		}
+		return "DEL  "
 	case types.ServiceStatusFailed:
 		if useUnicode {
 			return format.Error("⚠")
@@ -1069,7 +1078,7 @@ func colorStatus(status string) string {
 		return format.Success("%s", status)
 	case types.ServiceStatusFailed:
 		return format.Error("%s", status)
-	case types.ServiceStatusStopping:
+	case types.ServiceStatusStopping, types.ServiceStatusDeleting:
 		return format.Warning("%s", status)
 	case types.ServiceStatusDeploying:
 		return format.Info("%s", status)
@@ -1087,7 +1096,7 @@ func countCell(n int, status types.ServiceStatus) string {
 	switch status {
 	case types.ServiceStatusFailed:
 		return format.Error("%d", n)
-	case types.ServiceStatusStopping:
+	case types.ServiceStatusStopping, types.ServiceStatusDeleting:
 		return format.Warning("%d", n)
 	case types.ServiceStatusDeploying:
 		return format.Info("%d", n)

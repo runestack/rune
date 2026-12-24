@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/types"
@@ -25,12 +26,13 @@ func newReleaseCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "release",
 		Aliases: []string{"releases"},
-		Short:   "Manage stateful runeset releases (list, status, history, diff, delete, rollback)",
+		Short:   "Manage stateful runeset releases (list, status, history, diff, cancel, delete, rollback)",
 	}
 	cmd.AddCommand(newReleaseListCmd())
 	cmd.AddCommand(newReleaseGetCmd())
 	cmd.AddCommand(newReleaseHistoryCmd())
 	cmd.AddCommand(newReleaseDiffCmd())
+	cmd.AddCommand(newReleaseCancelCmd())
 	cmd.AddCommand(newReleaseDeleteCmd())
 	cmd.AddCommand(newReleaseRollbackCmd())
 	return cmd
@@ -177,6 +179,114 @@ release it typically shows updates with no prunes.`,
 }
 
 // --- delete (alias: uninstall) ---
+
+// cancelTimeout is ample for a step to notice the cancel and for a usual
+// rollback. A slow one can go on until release.CleanupTimeout after the cast's
+// own deadline, which is longer than anyone wants to look at a spinner.
+const cancelTimeout = 5 * time.Minute
+
+func newReleaseCancelCmd() *cobra.Command {
+	var ns string
+	var revision int
+	cmd := &cobra.Command{
+		Use:   "cancel <name>",
+		Short: "Stop a cast of a release that is in progress",
+		Long: `Cancel stops the cast of a release that is still in progress, for example one with
+--detach whose service never gets ready. It works wherever the cast was started.
+
+The release is recorded as failed. With 'rune cast --atomic', the cast's changes are
+rolled back, and cancel waits for that; pressing Ctrl-C meanwhile doesn't stop the
+rollback. Otherwise, what the cast already applied stays.
+
+It needs the same permissions as the cast. An uninstall can't be cancelled.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			name := args[0]
+			if revision < 0 {
+				return fmt.Errorf("--revision must be positive")
+			}
+			api, err := newAPIClient("", "")
+			if err != nil {
+				return err
+			}
+			defer api.Close()
+			rcl := client.NewReleaseClient(api)
+			var done *client.CancelledCast
+			err = runWithSpinner("Cancelling…", func() (err error) {
+				done, err = rcl.CancelRelease(ns, name, revision, cancelTimeout)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Println(cancelledMessage(ns, name, done, func() []releaseRevision { return readRevisions(rcl, ns, name) }))
+			return nil
+		},
+	}
+	addReleaseNamespaceFlag(cmd, &ns)
+	cmd.Flags().IntVar(&revision, "revision", 0, "Cancel only the cast of this revision (default: whichever is in progress)")
+	return cmd
+}
+
+// readRevisions returns nil if it can't: the cast is cancelled either way.
+func readRevisions(rcl *client.ReleaseClient, ns, name string) []releaseRevision {
+	current, err := rcl.GetRelease(ns, name)
+	if err != nil {
+		return nil
+	}
+	history, err := rcl.History(ns, name)
+	if err != nil {
+		return nil
+	}
+	return releaseRevisions(current, history)
+}
+
+func cancelledMessage(ns, name string, done *client.CancelledCast, revisions func() []releaseRevision) string {
+	msg := fmt.Sprintf("Cancelled revision %d of %s/%s. ", done.Revision, ns, name)
+	switch {
+	case done.Unrecorded:
+		return msg + "It had changed nothing yet."
+	case done.RolledBack:
+		return msg + "Its changes were rolled back."
+	}
+	msg += "What it had already applied stays. Cast again"
+	before, first := deployedBefore(revisions(), done.Revision)
+	switch {
+	case first:
+		msg += fmt.Sprintf(", or remove the release and everything in it with `rune release delete %s -n %s`", name, ns)
+	case before == nil:
+	case checkReproducible(*before) != nil:
+		msg += fmt.Sprintf(", or go back by casting the version of revision %d again", before.number)
+	default:
+		// With --to, as rollback skips a revision with the same contents.
+		msg += fmt.Sprintf(", or go back with `rune release rollback %s -n %s --to %d`", name, ns, before.number)
+	}
+	return msg + "."
+}
+
+// deployedBefore returns the last revision deployed before the given one, if the
+// release wasn't uninstalled since. first means that there never was one; with
+// neither, that isn't known.
+func deployedBefore(revs []releaseRevision, revision int) (before *releaseRevision, first bool) {
+	next := revision
+	for i := range revs {
+		rev := &revs[i]
+		if rev.number > next {
+			continue
+		}
+		if rev.number != next {
+			return nil, false // the history has a gap
+		}
+		next--
+		switch {
+		case rev.final.Status == types.ReleaseStatusUninstalled || rev.final.Status == types.ReleaseStatusUninstalling:
+			return nil, false
+		case rev.deployed:
+			return rev, false
+		}
+	}
+	return nil, next == 0
+}
 
 func newReleaseDeleteCmd() *cobra.Command {
 	var ns string

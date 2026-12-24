@@ -31,9 +31,10 @@ type NetworkStatusProvider interface {
 // AdminService implements generated.AdminServiceServer
 type AdminService struct {
 	generated.UnimplementedAdminServiceServer
-	st     store.Store
-	logger log.Logger
-	netSP  NetworkStatusProvider
+	st       store.Store
+	logger   log.Logger
+	netSP    NetworkStatusProvider
+	upgrader UpgradeStager
 	// registryMu serializes every registry RPC. They all read-modify-write the
 	// one global viper config (UnmarshalKey → edit → Set → WriteConfig), so
 	// without it two concurrent adds each start from the same snapshot and the

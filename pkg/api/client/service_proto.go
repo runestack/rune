@@ -238,7 +238,7 @@ func ServiceToProto(service *types.Service) *generated.Service {
 	}
 
 	// Convert status
-	switch service.Status {
+	switch service.Status.Shown() {
 	case types.ServiceStatusPending:
 		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_PENDING
 	case types.ServiceStatusRunning:
@@ -247,6 +247,10 @@ func ServiceToProto(service *types.Service) *generated.Service {
 		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_UPDATING
 	case types.ServiceStatusFailed:
 		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_FAILED
+	case types.ServiceStatusStopping:
+		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_STOPPING
+	case types.ServiceStatusDeleting:
+		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_DELETING
 	default:
 		protoService.Status = generated.ServiceStatus_SERVICE_STATUS_UNSPECIFIED
 	}
@@ -673,6 +677,10 @@ func ProtoToService(proto *generated.Service) (*types.Service, error) {
 		service.Status = types.ServiceStatusDeploying
 	case generated.ServiceStatus_SERVICE_STATUS_FAILED:
 		service.Status = types.ServiceStatusFailed
+	case generated.ServiceStatus_SERVICE_STATUS_STOPPING:
+		service.Status = types.ServiceStatusStopping
+	case generated.ServiceStatus_SERVICE_STATUS_DELETING:
+		service.Status = types.ServiceStatusDeleting
 	default:
 		service.Status = types.ServiceStatusPending
 	}
@@ -769,6 +777,7 @@ func ProtoToService(proto *generated.Service) (*types.Service, error) {
 		service.NetworkPolicy = networkPolicyFromProto(proto.NetworkPolicy)
 	}
 
+	service.ExposeUnserved = proto.ExposeUnserved
 	if len(proto.Instances) > 0 {
 		service.Instances = make([]types.Instance, 0, len(proto.Instances))
 		for _, pi := range proto.Instances {
@@ -803,7 +812,7 @@ func embeddedInstanceToProto(i *types.Instance) *generated.Instance {
 		NodeId:         i.NodeID,
 		Labels:         i.Labels,
 		Ip:             i.IP,
-		Status:         instanceStatusToProto(i.Status),
+		Status:         InstanceStatusToProto(i.Status),
 		StatusMessage:  i.StatusMessage,
 		ContainerId:    i.ContainerID,
 		Pid:            utils.ToInt32NonNegative(i.PID),
@@ -859,7 +868,7 @@ func embeddedInstanceFromProto(p *generated.Instance) *types.Instance {
 		NodeID:        p.NodeId,
 		Labels:        p.Labels,
 		IP:            p.Ip,
-		Status:        instanceStatusFromProto(p.Status),
+		Status:        InstanceStatusFromProto(p.Status),
 		StatusMessage: p.StatusMessage,
 		ContainerID:   p.ContainerId,
 		PID:           int(p.Pid),
@@ -877,50 +886,40 @@ func embeddedInstanceFromProto(p *generated.Instance) *types.Instance {
 	return inst
 }
 
-func instanceStatusToProto(s types.InstanceStatus) generated.InstanceStatus {
-	switch s {
-	case types.InstanceStatusPending:
-		return generated.InstanceStatus_INSTANCE_STATUS_PENDING
-	case types.InstanceStatusCreated:
-		return generated.InstanceStatus_INSTANCE_STATUS_CREATED
-	case types.InstanceStatusStarting:
-		return generated.InstanceStatus_INSTANCE_STATUS_STARTING
-	case types.InstanceStatusRunning:
-		return generated.InstanceStatus_INSTANCE_STATUS_RUNNING
-	case types.InstanceStatusStopped:
-		return generated.InstanceStatus_INSTANCE_STATUS_STOPPED
-	case types.InstanceStatusFailed:
-		return generated.InstanceStatus_INSTANCE_STATUS_FAILED
-	case types.InstanceStatusExited:
-		return generated.InstanceStatus_INSTANCE_STATUS_EXITED
-	case types.InstanceStatusDeleted:
-		return generated.InstanceStatus_INSTANCE_STATUS_DELETED
-	default:
-		return generated.InstanceStatus_INSTANCE_STATUS_PENDING
-	}
+// instanceStatusToWire pairs each status with its wire value. Unknown is
+// absent: no runner reports it, and it would travel as UNSPECIFIED.
+var instanceStatusToWire = map[types.InstanceStatus]generated.InstanceStatus{
+	types.InstanceStatusPending:      generated.InstanceStatus_INSTANCE_STATUS_PENDING,
+	types.InstanceStatusCreated:      generated.InstanceStatus_INSTANCE_STATUS_CREATED,
+	types.InstanceStatusInitializing: generated.InstanceStatus_INSTANCE_STATUS_INITIALIZING,
+	types.InstanceStatusStarting:     generated.InstanceStatus_INSTANCE_STATUS_STARTING,
+	types.InstanceStatusRunning:      generated.InstanceStatus_INSTANCE_STATUS_RUNNING,
+	types.InstanceStatusTerminating:  generated.InstanceStatus_INSTANCE_STATUS_TERMINATING,
+	types.InstanceStatusStopped:      generated.InstanceStatus_INSTANCE_STATUS_STOPPED,
+	types.InstanceStatusFailed:       generated.InstanceStatus_INSTANCE_STATUS_FAILED,
+	types.InstanceStatusExited:       generated.InstanceStatus_INSTANCE_STATUS_EXITED,
+	types.InstanceStatusDeleted:      generated.InstanceStatus_INSTANCE_STATUS_DELETED,
+	types.InstanceStatusStalled:      generated.InstanceStatus_INSTANCE_STATUS_STALLED,
 }
 
-func instanceStatusFromProto(s generated.InstanceStatus) types.InstanceStatus {
-	switch s {
-	case generated.InstanceStatus_INSTANCE_STATUS_PENDING:
-		return types.InstanceStatusPending
-	case generated.InstanceStatus_INSTANCE_STATUS_CREATED:
-		return types.InstanceStatusCreated
-	case generated.InstanceStatus_INSTANCE_STATUS_STARTING:
-		return types.InstanceStatusStarting
-	case generated.InstanceStatus_INSTANCE_STATUS_RUNNING:
-		return types.InstanceStatusRunning
-	case generated.InstanceStatus_INSTANCE_STATUS_STOPPED:
-		return types.InstanceStatusStopped
-	case generated.InstanceStatus_INSTANCE_STATUS_FAILED:
-		return types.InstanceStatusFailed
-	case generated.InstanceStatus_INSTANCE_STATUS_EXITED:
-		return types.InstanceStatusExited
-	case generated.InstanceStatus_INSTANCE_STATUS_DELETED:
-		return types.InstanceStatusDeleted
-	default:
-		return types.InstanceStatusPending
+// InstanceStatusToProto gives an instance status's wire value.
+func InstanceStatusToProto(s types.InstanceStatus) generated.InstanceStatus {
+	return instanceStatusToWire[s] // UNSPECIFIED when there is none
+}
+
+// InstanceStatusFromProto reads a wire value back. A value this build does
+// not know, from a newer server, reads as Pending, as it always has.
+func InstanceStatusFromProto(s generated.InstanceStatus) types.InstanceStatus {
+	for status, wire := range instanceStatusToWire {
+		if wire == s {
+			return status
+		}
 	}
+	if s == generated.InstanceStatus_INSTANCE_STATUS_STOPPING {
+		// No server sends it; it is the same phase as Terminating.
+		return types.InstanceStatusTerminating
+	}
+	return types.InstanceStatusPending
 }
 
 // initStepToProto converts a types.InitStep to its proto form.

@@ -335,7 +335,7 @@ func (d *doVolumeDriver) DeleteSnapshot(ctx context.Context, opctx driver.OpCont
 		return nil
 	}
 	ctx = withToken(ctx, mergedParam(opctx.Parameters, "apiToken"))
-	if err := d.client.deleteSnapshot(ctx, string(handle)); err != nil {
+	if err := d.client.deleteSnapshot(ctx, string(handle)); err != nil && !errors.Is(err, errDONotFound) {
 		return fmt.Errorf("dovolume: deleteSnapshot %s: %w", handle, err)
 	}
 	return nil
@@ -391,6 +391,11 @@ func (d *doVolumeDriver) actionPollInterval() time.Duration {
 func (d *doVolumeDriver) doVolumeName(v *types.Volume) string {
 	raw := d.cfg.VolumeNamePrefix + v.Namespace + "-" + v.Name
 	return sanitizeDOName(raw, 64)
+}
+
+// DescribeDisk implements driver.DiskDescriber.
+func (d *doVolumeDriver) DescribeDisk(opctx driver.OpContext) string {
+	return fmt.Sprintf("a DigitalOcean volume named %s in region %s", d.doVolumeName(opctx.Volume), mergedParam(opctx.Parameters, "region"))
 }
 
 // doSnapshotName: <volumeDOName>-snap-<snap.Name>, sanitized.
