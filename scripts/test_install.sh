@@ -530,9 +530,11 @@ echo "--- upgrade-server.sh --refresh-unit on a unit from before AmbientCapabili
 wipe; run install-server.sh; systemctl stop runed
 sed -i '/Capabilit.*=/d' /etc/systemd/system/runed.service; systemctl daemon-reload
 setcap cap_net_bind_service=+ep /usr/local/bin/runed; systemctl start runed
-run upgrade-server.sh --refresh-unit
+mkdir "$work/nosetcap"; printf '#!/bin/sh\nexit 1\n' > "$work/nosetcap/setcap"; chmod +x "$work/nosetcap/setcap"
+PATH=$work/nosetcap:$PATH run upgrade-server.sh --refresh-unit
 check "exits zero" test "$rc" -eq 0
 check "runed can create service VIPs" has_net_admin
+check "no warning about ports: the new unit grants them" not said "can't use ports below 1024"
 
 echo "--- upgrade-server.sh gives runed a lost file capability back"
 wipe; run install-server.sh; systemctl stop runed
@@ -670,7 +672,7 @@ chmod +x "$work/eio/sync"; old_build; before=$(pid)
 for s in install-server.sh upgrade-server.sh; do
   PATH=$work/eio:$PATH run $s
   check "$s exits non-zero" test "$rc" -ne 0
-  check "$s shows it" said "Input/output error"
+  check "$s shows it" said "ERROR: could not write everything to the disk: $dest"
   check "$s left the old files in place" is_old
   check "$s left nothing beside them" no_leftovers
   check "$s didn't stop runed" test "$(pid)" = "$before"
@@ -706,7 +708,8 @@ echo "--- upgrade-server.sh, interrupted, puts the old version back"
 mkdir "$work/signal"
 interrupt() { # interrupt <signal> <command> <its arguments>: runs it with a signal each time it calls that
   rm -f "$work/signal"/*
-  printf '#!/bin/sh\ncase "$*" in %s) kill -%s $PPID ;; esac\nexec %s "$@"\n' "$3" "$1" "$(command -v "$2")" > "$work/signal/$2"
+  # After KILL, the command would go on, and hold the script's lock.
+  printf '#!/bin/sh\ncase "$*" in %s) kill -%s $PPID; [ %s != KILL ] || exit ;; esac\nexec %s "$@"\n' "$3" "$1" "$1" "$(command -v "$2")" > "$work/signal/$2"
   chmod +x "$work/signal/$2"; PATH=$work/signal:$PATH run upgrade-server.sh --refresh-unit
 }
 while read -r signal status when command args; do
@@ -759,6 +762,37 @@ done
 interrupt KILL journalctl "*--sync*"; systemctl restart runed; use=$broken_unit run upgrade-server.sh
 check "the new runed was started, and works: goes back to that one" cmp -s "$dest/runed" "$bins/runed"
 check "and it runs" stays_up
+
+echo "--- upgrade-server.sh goes back to the last version, not to an older backup"
+mkdir "$work/next"; cp "$bins"/rune{,d} "$work/next/"; printf y | tee -a "$work/next"/rune{,d} > /dev/null
+next=v0.0.1-dev.906; release "$next" "$work/next"
+old_build; systemctl stop runed; run upgrade-server.sh --skip-restart; systemctl start runed; sleep 2
+systemctl stop runed; use=$next run upgrade-server.sh --skip-restart; systemctl start runed; sleep 2
+systemctl stop runed; use=$broken_unit run upgrade-server.sh
+check "twice with --skip-restart, while runed was stopped" cmp -s "$dest/runed" "$work/next/runed"
+check "it runs" stays_up
+old_build; run upgrade-server.sh --skip-restart; use=$broken_unit run upgrade-server.sh
+check "with --skip-restart, and not restarted: to the one that still ran" cmp -s "$dest/runed" "$work/old/runed"
+check "it runs" stays_up
+old_build; use=$next run upgrade-server.sh --refresh-unit --skip-restart; systemctl restart runed; sleep 2
+cp "$unit" "$work/next/unit"; run install-server.sh; systemctl stop runed; use=$broken_unit run upgrade-server.sh
+check "after install-server.sh: to what that installed" cmp -s "$dest/runed" "$bins/runed"
+check "and the unit stays the new one" cmp -s "$unit" "$work/next/unit"
+check "it runs" stays_up
+
+echo "--- upgrade-server.sh puts everything back even if the disk reports errors"
+old_build
+cat > "$work/eio/sync" <<EOF
+#!/bin/sh
+grep -q '^# older' "$unit" || touch "$work/eio/failing" # from then on
+[ "\$1" != -f ] || [ ! -e "$work/eio/failing" ] || exit 1
+exec /usr/bin/sync "\$@"
+EOF
+PATH=$work/eio:$PATH run upgrade-server.sh --refresh-unit
+check "exits non-zero" test "$rc" -ne 0
+check "it failed after the new unit was in place" said "Installed refreshed unit"
+check "the old files are back" is_old
+check "says so" said "Rolled back to previous state"
 
 echo "--- upgrade-server.sh repairs a host with empty files, and keeps their backups"
 empty() { # as a power cut could leave them

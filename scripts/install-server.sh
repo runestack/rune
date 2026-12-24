@@ -187,7 +187,7 @@ resolve_latest() {
 # the backups upgrade-server.sh keeps beside them.
 place_binaries() {
   local bak
-  replace_binaries "$1/rune" "$1/runed"
+  replace_binaries "$1/rune" "$1/runed" || die "could not write rune and runed to $BIN_DIR"
   for bak in "$BIN_DIR/.rune.bak" "$BIN_DIR/.runed.bak"; do
     if [ -f "$bak" ]; then chown 0:0 "$bak"; chmod 0755 "$bak"; fi
   done
@@ -347,12 +347,12 @@ to_disk() {
   for path in "$BIN_DIR" /etc/systemd/system "$RUNEFILE" /var/lib/rune /var/lib/rune-upgrade; do
     if [ -e "$path" ]; then paths+=("$path"); fi
   done
-  sync -f "${paths[@]}"
+  sync -f "${paths[@]}" || { log "ERROR: could not write everything to the disk: ${paths[*]}" >&2; return 1; }
 }
 
 # into_place gives $1.new the name $1 once it is on the disk, so a power cut
 # doesn't leave an empty file under that name.
-into_place() { to_disk && mv -f "$1.new" "$1"; }
+into_place() { { to_disk && mv -f "$1.new" "$1"; } || { rm -f "$1.new"; return 1; }; }
 
 # replace_binaries puts files named rune and runed, or their .rune.bak and
 # .runed.bak, in place in BIN_DIR. The new files are on the disk before they take
@@ -366,8 +366,9 @@ replace_binaries() {
       return 1
     fi
   done
-  # Before it is in place: runed may restart at any moment.
-  if [ "${SKIP_CAPS:-}" != true ]; then set_file_caps "$BIN_DIR/.runed.new"; fi
+  # Before it is in place: runed may restart at any moment. The caller does it
+  # again, with the warnings, once the unit is final: it depends on that.
+  if [ "${SKIP_CAPS:-}" != true ]; then set_file_caps "$BIN_DIR/.runed.new" >/dev/null 2>&1 || true; fi
   if ! to_disk; then
     rm -f "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
     return 1
@@ -530,6 +531,7 @@ require_runed_up() {
   log "Waiting for runed to come up and stay up"
   if wait_for_runed; then
     RUNED_UP=true # before the message, which fails if nobody reads it any more
+    rm -f /var/lib/rune-upgrade/unfinished # see upgrade-server.sh
     log "✅ runed is running${PORT:+ and listening on gRPC port $PORT}"
     return 0
   fi
@@ -614,7 +616,7 @@ write_runefile() {
 
   RUNEFILE=/etc/rune/runefile.toml
   install -d -m 0755 /etc/rune # runed reads it as the rune user
-  cat > "$RUNEFILE.new" <<EOF
+  cat > "$RUNEFILE.new" <<EOF || die "could not write $RUNEFILE"
 data_dir = "$DATA_DIR"
 
 [server]
@@ -668,7 +670,7 @@ install_systemd() {
     log "Systemd unit exists: $unit"
   else
     log "Installing systemd unit: $unit"
-    cat >"$unit.new" <<UNIT
+    cat >"$unit.new" <<UNIT || die "could not write $unit"
 [Unit]
 Description=Rune Server
 After=network-online.target docker.service
@@ -713,7 +715,7 @@ UNIT
 
 
   systemctl daemon-reload
-  set_file_caps /usr/local/bin/runed # again: it depends on the unit
+  set_file_caps /usr/local/bin/runed
   warn_if_no_vips
   systemctl enable runed
   start_runed
