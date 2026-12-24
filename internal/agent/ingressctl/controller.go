@@ -11,8 +11,10 @@ package ingressctl
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
+	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -24,19 +26,41 @@ import (
 	"github.com/runestack/rune/pkg/networking/acme"
 	"github.com/runestack/rune/pkg/networking/ingress"
 	"github.com/runestack/rune/pkg/store"
-	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
 )
 
+// secretGetter is the subset of *repos.SecretRepo the controller reads secrets
+// through. An interface so a test can inject a store that fails, to prove a
+// transient read error keeps the existing clientCert pool rather than
+// withdrawing it (which would take a protected site down on a store hiccup).
+type secretGetter interface {
+	Get(ctx context.Context, namespace, name string) (*types.Secret, error)
+}
+
+// routeApplier is the one method the controller uses on the ingress route
+// table: replace the whole table each reconcile. *ingress.Router satisfies it.
+type routeApplier interface {
+	Apply([]ingress.Route)
+}
+
 // Config bundles the controller's required dependencies.
 type Config struct {
-	// Router is the ingress route table to keep in sync. Required.
-	Router *ingress.Router
+	// Router is the ingress route table to keep in sync. Required. It is the
+	// narrow applier interface (satisfied by *ingress.Router) rather than the
+	// concrete type, so a test can observe the route swap against the
+	// clientCert-host publish and pin their order.
+	Router routeApplier
 	// Store is the agent's local state store. Required.
 	Store store.Store
 	// Cache is the dataplane endpoint cache used by Resolve to
 	// answer ingress.UpstreamResolver lookups. Required.
 	Cache *dataplane.Cache
+	// NodeID is this node, for services that prefer or require a local
+	// instance.
+	NodeID string
+	// Targets chooses an instance for each request to a service that has an
+	// address. Without it, the ingress dials the address.
+	Targets ingressTargets
 	// ACME is the optional certificate orchestrator. When non-nil,
 	// the controller submits a Request for every service whose
 	// Expose.TLS asks for ACME on each reconcile.
@@ -45,16 +69,16 @@ type Config struct {
 	// manual` exposes by reading the named Secret and pushing its
 	// `tls.crt` / `tls.key` data into Certs on each reconcile (so
 	// secret rotation flows through without operator action).
-	Secrets *repos.SecretRepo
+	Secrets secretGetter
 	// Certs is the same CertStore the ACME orchestrator + ingress
 	// cert loader are wired against. Required to enable manual
 	// mode; nil disables manual-mode handling.
 	Certs acme.CertStore
-	// ClientCAs is the per-host client-CA registry shared with the
+	// ClientCAs is the per-service client-CA registry shared with the
 	// ingress listener for inbound mTLS. When set (and Secrets is
 	// available), the controller resolves each exposed service's
-	// clientCert.caSecret into a pool and pushes it here. nil disables
-	// clientCert handling.
+	// clientCert.caSecret into that service's pool and pushes it here. nil
+	// disables clientCert handling.
 	ClientCAs *ingress.ClientCARegistry
 	// Logger is the structured logger. Defaults to "ingressctl".
 	Logger log.Logger
@@ -62,9 +86,8 @@ type Config struct {
 	// route table from the store as a safety net. Defaults to 2s.
 	ReconcilePeriod time.Duration
 	// ReservedHostPorts are host ports owned by the edge ingress
-	// listener (typically 80/443). The dataplane does not open VIP
-	// listeners on these ports, so Resolve must dial container
-	// endpoints from the cache instead of the service VIP.
+	// listener (typically 80/443). Resolve dials containers directly for
+	// services on them, instead of the service VIP.
 	ReservedHostPorts []int
 }
 
@@ -88,15 +111,17 @@ type Controller struct {
 	// each other's cert every pass.
 	manualPairs map[string]map[string]manualPair
 
-	// clientCAPushed is the (host, caSecret-version) last pushed to the
-	// ClientCAs registry, so a CA rotation re-pushes but steady state
-	// skips the PEM parse.
-	clientCAPushed map[string]int
-
-	// clientCAHosts is the set of hosts that had a clientCert in the
-	// last reconcile, so hosts that drop it get Forget'd from the
-	// registry (disabling mTLS) on the next pass.
-	clientCAHosts map[string]struct{}
+	// clientCAApplied records what was last pushed to the ClientCAs registry,
+	// keyed by "<namespace>/<name>" of the owning service. A pass re-parses and
+	// re-pushes only when something changes. The hash is of the ca.crt content,
+	// not the secret version, because a rollback can recreate a secret at
+	// version 1 with different content (releasectl Revert -> Create). The host
+	// is tracked so moving a service to a new host re-pushes (the registry keys
+	// pools by host, so the old host must be rebuilt). The ref is tracked so a
+	// caSecret repointed to a now-unreadable secret withdraws rather than keeps
+	// the old CA. Entries are dropped when a service stops declaring clientCert
+	// or its CA is withdrawn.
+	clientCAApplied map[string]caApplied
 
 	// manualLogged dedups warning logs on manual-TLS failures so a
 	// single bad secret doesn't spam the journal at the 2 s reconcile
@@ -104,6 +129,12 @@ type Controller struct {
 	// suppressed until ManualLogRepeat has elapsed (or the next
 	// successful push clears the entry).
 	manualLogged map[string]time.Time
+
+	// sharedHostWarned remembers hosts we have already warned about carrying both
+	// a clientCert route and a plain route, so the warning (that enabling
+	// clientCert now makes the plain siblings require a cert too) logs once on the
+	// transition, not every reconcile. Dropped when the host stops being shared.
+	sharedHostWarned map[string]struct{}
 }
 
 // manualPair identifies a source secret's contents. createdAt tells a
@@ -113,6 +144,15 @@ type manualPair struct {
 	version   int
 	createdAt int64
 	err       error
+}
+
+// caApplied is what applyClientCert last pushed for a service: the ca.crt
+// content hash, the host it was pushed under, and the caSecret ref it came
+// from.
+type caApplied struct {
+	hash [32]byte
+	host string
+	ref  string
 }
 
 // ManualLogRepeat is how often we re-emit "still failing" warnings
@@ -131,27 +171,59 @@ func New(cfg Config) *Controller {
 		cfg.ReconcilePeriod = 2 * time.Second
 	}
 	return &Controller{
-		cfg:            cfg,
-		lastHosts:      map[string]struct{}{},
-		manualPairs:    map[string]map[string]manualPair{},
-		manualLogged:   map[string]time.Time{},
-		svcSnapshot:    map[string]*types.Service{},
-		clientCAPushed: map[string]int{},
-		clientCAHosts:  map[string]struct{}{},
+		cfg:              cfg,
+		lastHosts:        map[string]struct{}{},
+		manualPairs:      map[string]map[string]manualPair{},
+		manualLogged:     map[string]time.Time{},
+		svcSnapshot:      map[string]*types.Service{},
+		clientCAApplied:  map[string]caApplied{},
+		sharedHostWarned: map[string]struct{}{},
 	}
 }
 
-// Resolve implements ingress.UpstreamResolver. It prefers the service
-// cluster VIP (dataplane proxy) so ingress does not dial stale
-// container IPs after restarts. The dataplane cache is keyed by
-// service ID; when no VIP is assigned yet, it falls back to the first
-// healthy cached endpoint for that ID.
+// ingressTargets is the dataplane's choice of an instance for one request, and
+// the connection to it.
+type ingressTargets interface {
+	IngressTarget(serviceID string, port int, checkPolicy bool) (string, bool)
+	IngressTargetOther(failed string) (string, bool)
+	DialIngress(ctx context.Context, addr string) (net.Conn, error)
+}
+
+// DialUpstream implements ingress.UpstreamDialer, for the addresses Resolve
+// returns.
+func (c *Controller) DialUpstream(ctx context.Context, _, addr string) (net.Conn, error) {
+	var conn net.Conn
+	var err error
+	if c.cfg.Targets != nil {
+		conn, err = c.cfg.Targets.DialIngress(ctx, addr)
+	} else {
+		conn, err = (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
+	}
+	// A dial cut short by its time limit failed; one cancelled because the
+	// request ended, or the ingress stopped, did not.
+	if err != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		err = fmt.Errorf("%w: %w", ingress.ErrUpstreamUnreachable, err)
+	}
+	return conn, err
+}
+
+// ResolveOther implements ingress.UpstreamRetrier: it names another instance
+// than the one in failed, an address from Resolve.
+func (c *Controller) ResolveOther(failed string) (string, bool) {
+	if c.cfg.Targets == nil {
+		return "", false
+	}
+	return c.cfg.Targets.IngressTargetOther(failed)
+}
+
+// Resolve implements ingress.UpstreamResolver. For a service with an address,
+// the dataplane chooses an instance for each request, as the address would for
+// a connection. Until the service has an address, a healthy cached endpoint is
+// chosen.
 //
-// port is the service's port. The VIP listens on it; a container listens on
-// its targetPort. If the ingress owns either, the container is dialled: a
-// reserved port has no VIP listener, and a network policy can't name the
-// ingress, so sending a reserved targetPort through the VIP could cut off a
-// service that works.
+// port is the service's port. If the ingress owns it or the targetPort, the
+// service's network policy is skipped: those services always bypassed it, and
+// a policy can't name the ingress, so applying it could cut off one that works.
 func (c *Controller) Resolve(namespace, service string, port int) (string, bool) {
 	if service == "" || port == 0 {
 		return "", false
@@ -160,30 +232,39 @@ func (c *Controller) Resolve(namespace, service string, port int) (string, bool)
 	if !ok {
 		return "", false
 	}
-	// Prefer the cluster VIP: the dataplane proxy owns it and tracks
-	// healthy endpoints, so ingress never dials a stale container IP.
-	// We return vip:port without confirming the dataplane listener is
-	// already open — at worst there's a brief connection-refused
-	// window right after startup until the dataplane binds it, which
-	// is self-correcting on the client retry.
 	p := types.ServicePort{Port: port}
 	if declared := tcpPort(svc, port); declared != nil {
 		p = *declared
 	}
 	direct := dataplane.PortReserved(c.cfg.ReservedHostPorts, port) ||
 		dataplane.PortReserved(c.cfg.ReservedHostPorts, p.TargetPort)
-	if vip := serviceVIP(svc); vip != "" && !direct {
-		return net.JoinHostPort(vip, strconv.Itoa(port)), true
+	if vip := serviceVIP(svc); vip != "" {
+		if c.cfg.Targets == nil {
+			if direct {
+				return c.pick(svc, p)
+			}
+			return net.JoinHostPort(vip, strconv.Itoa(port)), true
+		}
+		if target, ok := c.cfg.Targets.IngressTarget(svc.ID, port, !direct); ok || !direct {
+			return target, ok
+		}
+		// The ingress's own ports skip the policy, so a listener that isn't
+		// open yet is no reason to refuse.
 	}
+	return c.pick(svc, p)
+}
+
+// pick chooses a healthy cached endpoint of svc for port p.
+func (c *Controller) pick(svc *types.Service, p types.ServicePort) (string, bool) {
 	if c.cfg.Cache == nil || svc.ID == "" {
 		return "", false
 	}
-	eps, ok := c.cfg.Cache.Healthy(svc.ID)
-	if !ok || len(eps) == 0 {
-		return "", false
+	pref := ""
+	if svc.Discovery != nil {
+		pref = svc.Discovery.LocalityPreference
 	}
-	ep := eps[0]
-	if ep.IP == "" {
+	ep, ok := c.cfg.Cache.Pick(svc.ID, pref, c.cfg.NodeID)
+	if !ok || ep.IP == "" {
 		return "", false
 	}
 	return net.JoinHostPort(ep.IP, strconv.Itoa(ep.TargetPortFor(p))), true
@@ -257,7 +338,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 
 	routes := make([]ingress.Route, 0)
 	hosts := make(map[string]struct{})
-	clientCAHosts := make(map[string]struct{})
+	clientCADeclared := make(map[string]struct{})
+	clientCertHosts := make(map[string]struct{})
+	plainHosts := make(map[string]struct{})
 	c.pruneManualPairs(svcs)
 	for i := range svcs {
 		s := &svcs[i]
@@ -268,13 +351,18 @@ func (c *Controller) reconcile(ctx context.Context) {
 		if port == 0 {
 			continue
 		}
+		allowCIDRs := parseAllowCIDRs(s.Expose.AllowCIDRs, s.Expose.Host, c.cfg.Logger)
 		routes = append(routes, ingress.Route{
-			Host:              s.Expose.Host,
-			Namespace:         s.Namespace,
-			Service:           s.Name,
-			Port:              port,
-			Path:              s.Expose.Path,
-			AllowCIDRs:        parseAllowCIDRs(s.Expose.AllowCIDRs, s.Expose.Host, c.cfg.Logger),
+			Host:       s.Expose.Host,
+			Namespace:  s.Namespace,
+			Service:    s.Name,
+			Port:       port,
+			Path:       s.Expose.Path,
+			AllowCIDRs: allowCIDRs,
+			// A configured allowlist whose entries all failed to parse must deny,
+			// not fall through to allow-all. Cast validates allowCidrs, but an
+			// older record or another write path could store an invalid entry.
+			DenyAll:           len(s.Expose.AllowCIDRs) > 0 && len(allowCIDRs) == 0,
 			RequireClientCert: s.Expose.ClientCert != nil && s.Expose.ClientCert.CASecret != "",
 		})
 		hosts[s.Expose.Host] = struct{}{}
@@ -287,13 +375,22 @@ func (c *Controller) reconcile(ctx context.Context) {
 		} else if usesManualTLS(s) {
 			c.applyManualTLS(ctx, s)
 		}
+		// Normalized exactly as the router and the gate do (lowercase, no port, no
+		// leading dot), so the shared-host check sees two spellings of one host as
+		// the same host. The per-route clientCert requirement is stamped by
+		// Router.Apply, which normalizes identically.
+		host := ingress.NormalizeHost(s.Expose.Host)
 		if s.Expose.ClientCert != nil && s.Expose.ClientCert.CASecret != "" {
+			clientCADeclared[s.Namespace+"/"+s.Name] = struct{}{}
+			clientCertHosts[host] = struct{}{}
 			c.applyClientCert(ctx, s)
-			clientCAHosts[s.Expose.Host] = struct{}{}
+		} else {
+			plainHosts[host] = struct{}{}
 		}
 	}
 	c.cfg.Router.Apply(routes)
-	c.pruneClientCAs(clientCAHosts)
+	c.pruneClientCAs(clientCADeclared)
+	c.warnSharedClientCertHosts(clientCertHosts, plainHosts)
 
 	// Log only when the host set changes so steady-state reconciles
 	// stay quiet.
@@ -457,88 +554,148 @@ func (c *Controller) pruneManualPairs(svcs []types.Service) {
 	}
 }
 
-// applyClientCert resolves Expose.ClientCert.CASecret into an x509 pool
-// and pushes it into the shared ClientCAs registry, so the ingress
-// listener requires + verifies a client cert for this host. Idempotent per
-// (host, caSecret-version): a CA rotation re-pushes, steady state skips the
-// PEM parse. A misconfigured CA leaves the host's prior pool in place (or
-// absent) and warns — it does NOT silently disable mTLS, which would be a
-// fail-open regression on a lockdown control.
+// applyClientCert resolves Expose.ClientCert.CASecret into the owning
+// service's CA pool in the shared ClientCAs registry, so the ingress listener
+// verifies client certs for this service's routes against it. Pools are keyed
+// by service, not host, so two services sharing a host never affect each
+// other's trust.
+//
+// It reloads only when the ca.crt content changes (keyed on its hash, not the
+// secret version, which a rollback can reset). A CA that is deleted, missing,
+// or unusable withdraws the service's pool so its routes fail closed (503) —
+// never served unauthenticated. A store error that is not "not found" keeps
+// the current pool and warns, so a transient store blip doesn't drop mTLS.
 func (c *Controller) applyClientCert(ctx context.Context, s *types.Service) {
 	if c.cfg.ClientCAs == nil || c.cfg.Secrets == nil {
 		return
 	}
 	host := s.Expose.Host
+	id := s.Namespace + "/" + s.Name
 	cc := s.Expose.ClientCert
+
+	withdraw := func(kind, msg string, fields ...log.Field) {
+		c.cfg.ClientCAs.ForgetService(s.Namespace, s.Name)
+		c.mu.Lock()
+		delete(c.clientCAApplied, id)
+		c.mu.Unlock()
+		c.warnManualOnce(host, kind, msg, fields...)
+	}
 
 	ref, refErr := types.ParseResourceRefWithDefaults(cc.CASecret, types.ResourceTypeSecret, s.Namespace)
 	if refErr != nil || ref.Type != types.ResourceTypeSecret {
-		c.warnManualOnce(host, "ca-ref", "clientCert: caSecret ref parse failed",
+		withdraw("ca-ref", "clientCert: caSecret ref invalid; refusing host",
 			log.Str("host", host), log.Str("namespace", s.Namespace),
 			log.Str("caSecret", cc.CASecret), log.Err(refErr))
 		return
 	}
+	refStr := ref.Namespace + "/" + ref.Name
+
+	c.mu.Lock()
+	prev, hadPrev := c.clientCAApplied[id]
+	c.mu.Unlock()
+
 	secret, err := c.cfg.Secrets.Get(ctx, ref.Namespace, ref.Name)
 	if err != nil {
-		c.warnManualOnce(host, "ca-lookup", "clientCert: caSecret lookup failed",
+		if errors.Is(err, store.ErrNotFound) {
+			withdraw("ca-lookup", "clientCert: caSecret deleted; refusing host",
+				log.Str("host", host), log.Str("namespace", s.Namespace),
+				log.Str("caSecret", refStr))
+			return
+		}
+		// Keep the current pool only on a transient error for the *same* ref:
+		// if caSecret was repointed to a secret we now can't read, don't go on
+		// trusting the CA from the old one.
+		if hadPrev && prev.ref == refStr {
+			c.warnManualOnce(host, "ca-lookup", "clientCert: caSecret lookup failed; keeping current CA",
+				log.Str("host", host), log.Str("namespace", s.Namespace),
+				log.Str("caSecret", refStr), log.Err(err))
+			return
+		}
+		withdraw("ca-lookup", "clientCert: caSecret unreadable; refusing host",
 			log.Str("host", host), log.Str("namespace", s.Namespace),
-			log.Str("caSecret", ref.Namespace+"/"+ref.Name), log.Err(err))
+			log.Str("caSecret", refStr), log.Err(err))
 		return
 	}
 	pem := secret.Data["ca.crt"]
 	if pem == "" {
-		c.warnManualOnce(host, "ca-missing", "clientCert: caSecret missing 'ca.crt' data key",
+		withdraw("ca-missing", "clientCert: caSecret missing 'ca.crt'; refusing host",
 			log.Str("host", host), log.Str("namespace", s.Namespace),
-			log.Str("caSecret", ref.Namespace+"/"+ref.Name))
+			log.Str("caSecret", refStr))
 		return
 	}
 
-	// Skip the parse + push when this (host, secret-version) already landed.
-	c.mu.Lock()
-	if prev, ok := c.clientCAPushed[host]; ok && prev == secret.Version {
-		c.mu.Unlock()
+	// Reload only when the content, host, or source ref changed. Hash the PEM
+	// before parsing, so an unchanged CA costs no x509 work each 2 s pass.
+	sum := sha256.Sum256([]byte(pem))
+	if hadPrev && prev.hash == sum && prev.host == host && prev.ref == refStr {
 		return
 	}
-	c.mu.Unlock()
-
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM([]byte(pem)) {
-		c.warnManualOnce(host, "ca-parse", "clientCert: caSecret ca.crt contains no valid PEM certificate",
+	certs := ingress.ParseCACerts([]byte(pem))
+	if len(certs) == 0 {
+		withdraw("ca-parse", "clientCert: caSecret ca.crt has no usable certificate; refusing host",
 			log.Str("host", host), log.Str("namespace", s.Namespace),
-			log.Str("caSecret", ref.Namespace+"/"+ref.Name))
+			log.Str("caSecret", refStr))
 		return
 	}
-	c.cfg.ClientCAs.Set(host, pool)
+	c.cfg.ClientCAs.SetService(s.Namespace, s.Name, host, certs)
 	c.mu.Lock()
-	c.clientCAPushed[host] = secret.Version
+	c.clientCAApplied[id] = caApplied{hash: sum, host: host, ref: refStr}
 	c.mu.Unlock()
 	c.clearManualWarns(host)
 	c.cfg.Logger.Info("clientCert: CA pool loaded from secret",
 		log.Str("host", host), log.Str("namespace", s.Namespace),
-		log.Str("caSecret", ref.Namespace+"/"+ref.Name),
-		log.Int("secretVersion", secret.Version))
+		log.Str("service", s.Name),
+		log.Str("caSecret", refStr))
 }
 
-// pruneClientCAs forgets registry entries (and version cache) for hosts
-// that no longer declare a clientCert, so removing clientCert from a
-// service disables mTLS for its host on the next reconcile.
-func (c *Controller) pruneClientCAs(current map[string]struct{}) {
+// pruneClientCAs forgets the pool for any service that no longer declares a
+// clientCert (field removed, or the service is gone), so mTLS turns off on the
+// next reconcile. declared holds "<namespace>/<name>" for every service that
+// declared clientCert this pass.
+func (c *Controller) pruneClientCAs(declared map[string]struct{}) {
 	if c.cfg.ClientCAs == nil {
 		return
 	}
 	c.mu.Lock()
 	var dropped []string
-	for h := range c.clientCAHosts {
-		if _, ok := current[h]; !ok {
-			dropped = append(dropped, h)
-			delete(c.clientCAPushed, h)
+	for id := range c.clientCAApplied {
+		if _, ok := declared[id]; !ok {
+			dropped = append(dropped, id)
+			delete(c.clientCAApplied, id)
 		}
 	}
-	c.clientCAHosts = current
 	c.mu.Unlock()
-	for _, h := range dropped {
-		c.cfg.ClientCAs.Forget(h)
-		c.cfg.Logger.Info("clientCert: disabled (clientCert removed)", log.Str("host", h))
+	for _, id := range dropped {
+		ns, name, _ := strings.Cut(id, "/")
+		c.cfg.ClientCAs.ForgetService(ns, name)
+		c.cfg.Logger.Info("clientCert: disabled (clientCert removed)",
+			log.Str("namespace", ns), log.Str("service", name))
+	}
+}
+
+// warnSharedClientCertHosts logs once, on the transition, when a host carries
+// both a clientCert route and a plain route: the plain route now requires a
+// client cert too (or is refused while the CA is unloaded). Operators enabling
+// clientCert on one service of a shared host rarely expect the siblings to
+// change, so the surprise is worth a line. The warning clears when the host
+// stops being shared, so it fires again if the overlap returns.
+func (c *Controller) warnSharedClientCertHosts(clientCertHosts, plainHosts map[string]struct{}) {
+	for host := range clientCertHosts {
+		if _, shared := plainHosts[host]; !shared {
+			delete(c.sharedHostWarned, host)
+			continue
+		}
+		if _, warned := c.sharedHostWarned[host]; warned {
+			continue
+		}
+		c.sharedHostWarned[host] = struct{}{}
+		c.cfg.Logger.Warn("clientCert: a plain route shares a host with a clientCert route; the plain route now requires a client certificate on this host",
+			log.Str("host", host))
+	}
+	for host := range c.sharedHostWarned {
+		if _, ok := clientCertHosts[host]; !ok {
+			delete(c.sharedHostWarned, host)
+		}
 	}
 }
 
@@ -595,6 +752,13 @@ func parseAllowCIDRs(cidrs []string, host string, logger log.Logger) []*net.IPNe
 			continue
 		}
 		out = append(out, n)
+	}
+	// Every entry was invalid: the route goes from allow-all to deny-all
+	// (Route.DenyAll), so say why — otherwise the operator sees only a sudden
+	// 403 with no cause.
+	if len(out) == 0 && logger != nil {
+		logger.Warn("ingress: all allowCidrs entries invalid; denying all traffic to host",
+			log.Str("host", host))
 	}
 	return out
 }

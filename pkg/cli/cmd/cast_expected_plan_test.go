@@ -83,7 +83,7 @@ func TestPlanRollback_ExpectsThePlanItShowed(t *testing.T) {
 	target := releaseRevision{number: 2, final: &types.Release{}}
 	rendered := &renderedRelease{namespace: "default", payloads: newCastPayloads()}
 
-	spec, err := planRollback(api, &types.Release{Name: "app", Revision: 3}, target, rendered,
+	spec, _, err := planRollback(api, &types.Release{Name: "app", Revision: 3}, target, rendered,
 		optsNS("default", &castOptions{releaseName: "app", yes: true}), false)
 	require.NoError(t, err)
 	require.NotNil(t, spec.Expected, "also with --yes")

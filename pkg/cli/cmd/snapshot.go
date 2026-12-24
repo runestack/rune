@@ -10,6 +10,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/cobra"
 )
@@ -146,12 +148,15 @@ If --name is not given, a generated name "<volume>-snap-<unix>" is used.`,
 
 func newSnapshotDeleteCmd() *cobra.Command {
 	var ns string
+	var abandonStorage bool
 	cmd := &cobra.Command{
 		Use:     "delete <name>",
 		Aliases: []string{"remove", "rm"},
 		Short:   "Delete a snapshot by name",
 		Long: `Marks the named Snapshot for deletion. The snapshot controller then
-calls Driver.DeleteSnapshot and removes the row.`,
+removes its data and the row. If that fails, the row stays, with the reason,
+and you can run this again. If it can never work, for example because the
+credentials are gone, --abandon-storage removes only the row.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ns = effectiveCmdNS(ns)
@@ -160,15 +165,32 @@ calls Driver.DeleteSnapshot and removes the row.`,
 				return err
 			}
 			defer api.Close()
-			if err := client.NewSnapshotClient(api).DeleteSnapshot(ns, args[0]); err != nil {
+			snapshots := client.NewSnapshotClient(api)
+			if abandonStorage {
+				snap, err := snapshots.AbandonSnapshot(ns, args[0])
+				if err != nil {
+					return err
+				}
+				fmt.Printf("Record of snapshot %s/%s deleted\n%s\n", ns, args[0], snapshotLeft(snap))
+				return nil
+			}
+			if err := snapshots.DeleteSnapshot(ns, args[0]); err != nil {
 				return err
 			}
-			fmt.Printf("Snapshot %s/%s deleted\n", ns, args[0])
+			fmt.Printf("Deleting snapshot %s/%s\n", ns, args[0])
 			return nil
 		},
 	}
 	cmd.Flags().StringVarP(&ns, "namespace", "n", "default", "Namespace")
+	cmd.Flags().BoolVar(&abandonStorage, "abandon-storage", false, "Delete only Rune's record of the snapshot, and leave the snapshot itself")
 	return cmd
+}
+
+func snapshotLeft(s *types.Snapshot) string {
+	if s.Handle == "" {
+		return fmt.Sprintf("Rune doesn't know if the driver (%s) had made anything for it. If so, that is still there, and may cost money.", emptyDash(s.Driver))
+	}
+	return fmt.Sprintf("The snapshot itself is still there, and may cost money: %s (driver %s)", s.Handle, emptyDash(s.Driver))
 }
 
 func newSnapshotRestoreCmd() *cobra.Command {
@@ -196,6 +218,7 @@ named snapshot's handle. The snapshot must be in phase Ready.`,
 			}
 			fmt.Printf("Volume %s/%s created from snapshot %s/%s (status=%s)\n",
 				vol.Namespace, vol.Name, ns, args[0], vol.Status)
+			printSnapshotNote(os.Stdout, client.NewSnapshotClient(api).GetSnapshot, ns, args[0])
 			return nil
 		},
 	}
@@ -204,6 +227,14 @@ named snapshot's handle. The snapshot must be in phase Ready.`,
 	cmd.Flags().StringVar(&targetNS, "target-namespace", "", "Namespace for the new volume (default: source snapshot namespace)")
 	cmd.Flags().StringVar(&scName, "storage-class", "", "Override storage class for the new volume (default: source volume's class)")
 	return cmd
+}
+
+// printSnapshotNote prints what someone who restores the snapshot should know.
+// It is only a hint, so it says nothing if the snapshot can't be read.
+func printSnapshotNote(w io.Writer, get func(namespace, name string) (*types.Snapshot, error), ns, name string) {
+	if s, err := get(ns, name); err == nil && s.Message != "" {
+		fmt.Fprintf(w, "%s %s\n", format.Warning("⚠"), s.Message)
+	}
 }
 
 // --- rendering helpers ---

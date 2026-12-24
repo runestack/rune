@@ -77,7 +77,7 @@ func New(name string, config map[string]any) (Driver, error) {
 	if d.Name() != name {
 		return nil, fmt.Errorf("storage driver %q: factory returned driver named %q", name, d.Name())
 	}
-	return d, nil
+	return hideSecrets(d), nil
 }
 
 // Registered returns the sorted list of currently-registered driver names.

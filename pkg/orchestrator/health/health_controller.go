@@ -138,7 +138,7 @@ func (c *healthController) Start(ctx context.Context) error {
 
 	// Create a context with cancel for all background operations
 	c.ctxMu.Lock()
-	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
 	c.ctxMu.Unlock()
 
 	return nil
@@ -203,8 +203,8 @@ func (c *healthController) AddInstance(service *types.Service, instance *types.I
 	// UUID, so keying backoff purely on in-memory per-UUID state reset
 	// it to zero each cycle — a chronically failing probe restarted the
 	// slot every ~40s forever (the probed-services churn loop) instead
-	// of backing off. RestartInstance carries Metadata.RestartCount to
-	// the replacement, and the replacement's CreatedAt IS the moment of
+	// of backing off. The replacement takes over Metadata.RestartCount,
+	// and its CreatedAt IS the moment of
 	// that restart; restartInstanceWithBackoff forgives the history
 	// after healthBackoffResetWindow of stable running.
 	priorRestarts := 0
@@ -637,6 +637,9 @@ func (c *healthController) updateHealthStatus(instanceID string, result types.He
 						ih2.promoted = false // allow the next readiness pass to retry
 					}
 					c.mu.Unlock()
+					if errors.Is(err, store.ErrDiskSpace) {
+						return // every probe retries; the store logs that the disk is full
+					}
 					c.logger.Warn("Failed to promote instance to Running on readiness pass",
 						log.Str("instance", id),
 						log.Err(err))
@@ -753,7 +756,7 @@ func (c *healthController) applyReadinessThresholdsLocked(ih *instanceHealth, in
 			ih2.readyWriting = false
 		}
 		c.mu.Unlock()
-		if err != nil {
+		if err != nil && !errors.Is(err, store.ErrDiskSpace) {
 			// The next probe resyncs ih.ready from the store and retries.
 			c.logger.Warn("Failed to record instance readiness",
 				log.Str("instance", instanceID),
@@ -886,6 +889,11 @@ func (c *healthController) restartInstanceWithBackoff(instanceID string, ih *ins
 		// Not enough time has elapsed, skip this restart
 		return fmt.Errorf("%w: next eligible in %v",
 			errRestartBackoff, backoff-(now.Sub(ih.lastRestartTime)))
+	}
+
+	// The restart would be refused, and the instance no longer monitored.
+	if err := store.DiskGuardOf(c.store).CheckWrite(); err != nil {
+		return fmt.Errorf("%w: %w", errRestartBackoff, err)
 	}
 
 	// Log the restart attempt

@@ -9,6 +9,7 @@ import (
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/log"
+	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
@@ -155,7 +156,7 @@ func (s *InstanceService) ListInstances(ctx context.Context, req *generated.List
 
 		// Apply status filter if provided
 		if req.Status != generated.InstanceStatus_INSTANCE_STATUS_UNSPECIFIED {
-			protoStatus := s.instanceStatusToProto(instance.Status)
+			protoStatus := client.InstanceStatusToProto(instance.Status)
 			if protoStatus != req.Status {
 				continue
 			}
@@ -233,6 +234,9 @@ func (s *InstanceService) start(ctx context.Context, instance *types.Instance) (
 		return nil, err
 	}
 	if err := runnerToUse.Start(ctx, instance); err != nil {
+		var service types.Service
+		_ = s.store.Get(ctx, types.ResourceTypeService, instance.Namespace, instance.ServiceName, &service) // without it, more is hidden
+		err = instancectl.HideInstanceSecrets(err, instance, &service)
 		s.logger.Error("Failed to start instance", log.Str("id", instance.ID), log.Err(err))
 		return nil, status.Errorf(codes.Internal, "failed to start instance: %v", err)
 	}
@@ -450,7 +454,7 @@ func (s *InstanceService) instanceModelToProto(instance *types.Instance) (*gener
 	}
 
 	// Convert status
-	protoInstance.Status = s.instanceStatusToProto(instance.Status)
+	protoInstance.Status = client.InstanceStatusToProto(instance.Status)
 
 	// Convert resources
 	if instance.Resources != nil {
@@ -473,30 +477,6 @@ func (s *InstanceService) instanceModelToProto(instance *types.Instance) (*gener
 	return protoInstance, nil
 }
 
-// instanceStatusToProto converts a domain model instance status to a protobuf enum value.
-func (s *InstanceService) instanceStatusToProto(status types.InstanceStatus) generated.InstanceStatus {
-	switch status {
-	case types.InstanceStatusPending:
-		return generated.InstanceStatus_INSTANCE_STATUS_PENDING
-	case types.InstanceStatusCreated:
-		return generated.InstanceStatus_INSTANCE_STATUS_CREATED
-	case types.InstanceStatusStarting:
-		return generated.InstanceStatus_INSTANCE_STATUS_STARTING
-	case types.InstanceStatusRunning:
-		return generated.InstanceStatus_INSTANCE_STATUS_RUNNING
-	case types.InstanceStatusStopped:
-		return generated.InstanceStatus_INSTANCE_STATUS_STOPPED
-	case types.InstanceStatusFailed:
-		return generated.InstanceStatus_INSTANCE_STATUS_FAILED
-	case types.InstanceStatusExited:
-		return generated.InstanceStatus_INSTANCE_STATUS_EXITED
-	case types.InstanceStatusDeleted:
-		return generated.InstanceStatus_INSTANCE_STATUS_DELETED
-	default:
-		return generated.InstanceStatus_INSTANCE_STATUS_UNSPECIFIED
-	}
-}
-
 // mergeInstanceStatus combines the orchestrator store status with a runtime
 // runner observation (e.g. Docker container.State.Running). Store-owned
 // transitional states must not be collapsed to Running just because the
@@ -507,6 +487,13 @@ func mergeInstanceStatus(stored, observed types.InstanceStatus) types.InstanceSt
 		return observed
 	}
 	if observed == "" {
+		return stored
+	}
+	switch stored {
+	case types.InstanceStatusStalled, types.InstanceStatusInitializing:
+		// What the runner finds is not the instance's own container: a
+		// stalled one's leftover from a failed start, or an init step's,
+		// which carries the instance's label.
 		return stored
 	}
 	if instanceStatusStoreAuthoritative(stored) {
@@ -526,7 +513,6 @@ func instanceStatusStoreAuthoritative(stored types.InstanceStatus) bool {
 		types.InstanceStatusPending,
 		types.InstanceStatusCreated,
 		types.InstanceStatusTerminating,
-		types.InstanceStatusStalled,
 		types.InstanceStatusDeleted,
 		types.InstanceStatusFailed,
 		types.InstanceStatusStopped:

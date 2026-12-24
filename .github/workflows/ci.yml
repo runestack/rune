@@ -44,18 +44,17 @@ jobs:
           go-version: '1.25.x'
           check-latest: true
           cache: true
-      # Seed the image the docker runner tests use. Shared runners hit Docker
-      # Hub's anonymous pull rate limit ("toomanyrequests"), so pull from the
-      # ECR Public mirror of the Docker official images (no anonymous limit)
-      # and retag; fall back to Docker Hub if the mirror is unavailable. The
-      # tests use imagePull=missing, so a seeded image means zero Hub pulls.
-      - name: Seed test images (avoid Docker Hub rate limits)
+      # Seed the image the docker runner tests use. Docker Hub and ECR Public
+      # both limit anonymous pulls per address, and shared runners share
+      # addresses, so try Google's Hub mirror first, then ECR, then Hub. The
+      # tests use imagePull=missing, so a seeded image means no further pulls.
+      - name: Seed test images (avoid registry rate limits)
         run: |
-          if docker pull public.ecr.aws/docker/library/alpine:latest; then
-            docker tag public.ecr.aws/docker/library/alpine:latest alpine:latest
-          else
-            for i in 1 2 3; do docker pull alpine:latest && break || sleep $((i * 15)); done
-          fi
+          for src in mirror.gcr.io/library/alpine:latest public.ecr.aws/docker/library/alpine:latest alpine:latest; do
+            for i in 1 2; do docker pull -q "$src" && break 2 || sleep $((i * 10)); done
+          done
+          [ "$src" = alpine:latest ] || docker tag "$src" alpine:latest
+          docker image inspect alpine:latest > /dev/null
       - name: Run unit tests with race detection
         run: make test-unit-race
       # Replays a volume upgrade on loop devices with real Docker binds:
@@ -75,13 +74,30 @@ jobs:
       # mounts are unavailable to the ordinary runner user, so the tests that
       # matter most skip silently in the job above. Without this step the
       # package's central guarantee — that a detach cannot discard writes a
-      # container still holds — is asserted only by comments.
-      - name: Volume teardown tests (privileged)
+      # container still holds — is asserted only by comments. As root on the
+      # runner, not in a container: pulling a Go image is rate-limited too.
+      - name: Volume teardown tests (root)
         run: |
-          docker run --rm --privileged -e RUNE_REQUIRE_PRIVILEGED_MOUNT=1 \
-            -v "$PWD":/src -w /src public.ecr.aws/docker/library/golang:1.25 sh -c '
-            apt-get -qq update && apt-get -qq install -y e2fsprogs fdisk >/dev/null &&
-            go test ./pkg/storage/... ./internal/agent/volumes/... -v'
+          for bin in mkfs.ext4 sfdisk mkfs.btrfs; do
+            command -v "$bin" > /dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs fdisk btrfs-progs > /dev/null; break; }
+          done
+          sudo -E env "PATH=$PATH" GOCACHE=/tmp/gocache-root GOMODCACHE=/tmp/gomod-root \
+            RUNE_REQUIRE_PRIVILEGED_MOUNT=1 \
+            go test ./pkg/storage/... ./internal/agent/volumes/... -count=1 -v
+      # The network tests need root for a network namespace of their own, so
+      # they skip in the job above. RUNE_REQUIRE_NETNS makes a skip here fail.
+      - name: Network namespace tests (root)
+        run: |
+          sudo -E env "PATH=$PATH" GOCACHE=/tmp/gocache-root GOMODCACHE=/tmp/gomod-root \
+            RUNE_REQUIRE_NETNS=1 \
+            go test ./internal/agent/dataplane ./pkg/networking/vip -count=1 -v
+      # Fills a disk completely, so it gets a small one of its own.
+      - name: Full disk test
+        run: |
+          small="$RUNNER_TEMP/small"
+          mkdir -p "$small"
+          sudo mount -t tmpfs -o "size=1500m,uid=$(id -u),gid=$(id -g)" tmpfs "$small"
+          RUNE_TEST_SMALL_DISK="$small" go test ./pkg/store -run SurvivesAFullDisk -count=1 -v
 
   build:
     name: Build
@@ -101,8 +117,12 @@ jobs:
   # The runner is a real systemd host, so the installers run unmodified except
   # for the download URL.
   installers:
-    name: Server installers (systemd)
+    name: Server installers (${{ matrix.part }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [install, upgrade, power-cut, rollback]
     steps:
       - uses: actions/checkout@v4
       - name: Set up Go
@@ -112,9 +132,12 @@ jobs:
           check-latest: true
           cache: true
       - name: Build
-        run: make build
+        run: |
+          make build
+          go test -c -o bin/dovolume.test ./pkg/storage/driver/dovolume
+          go test -c -o bin/blockfs.test ./pkg/storage/driver/blockfs
       - name: Install, re-install, fail and upgrade
-        run: sudo RUNE_INSTALL_TEST=1 scripts/test_install.sh bin
+        run: sudo RUNE_INSTALL_TEST=1 scripts/test_install.sh bin ${{ matrix.part }}
 
   docker-build:
     name: Docker Build (sanity)

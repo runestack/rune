@@ -23,7 +23,7 @@ func validPayload() *types.Service {
 func TestValidatePayloads(t *testing.T) {
 	key := svcRef("default", "web").Key()
 	check := func(svc *types.Service) error {
-		return ValidatePayloads(Payloads{Services: map[string]*types.Service{key: svc}})
+		return ValidatePayloads(Payloads{Services: map[string]*types.Service{key: svc}}, false)
 	}
 
 	require.NoError(t, check(validPayload()))
@@ -31,6 +31,12 @@ func TestValidatePayloads(t *testing.T) {
 	noImage := validPayload()
 	noImage.Image = ""
 	assert.ErrorIs(t, check(noImage), ErrInvalidPayload, "an invalid spec is refused before planning")
+
+	noEnvName := validPayload()
+	noEnvName.Env = map[string]string{"": "x"}
+	assert.ErrorIs(t, check(noEnvName), ErrInvalidPayload)
+	assert.NoError(t, ValidatePayloads(Payloads{Services: map[string]*types.Service{key: noEnvName}}, true), "a rollback")
+	assert.ErrorIs(t, ValidatePayloads(Payloads{Services: map[string]*types.Service{key: noImage}}, true), ErrInvalidPayload)
 
 	withProcess := validPayload()
 	withProcess.Process = &types.ProcessSpec{Command: "/bin/sh", SecurityContext: &types.ProcessSecurityContext{User: "root"}}
@@ -95,7 +101,7 @@ const (
 var serviceFieldOwnership = map[string]ownership{
 	"NamespacedResource": serverOwned, "ID": serverOwned, "Status": serverOwned, "StatusReason": serverOwned,
 	"StatusMessage": serverOwned, "IngressCert": serverOwned, "Instances": serverOwned, "Update": serverOwned,
-	"Metadata": serverOwned,
+	"Metadata": serverOwned, "ExposeUnserved": serverOwned,
 
 	"Process": refused,
 

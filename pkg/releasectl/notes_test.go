@@ -3,7 +3,9 @@ package releasectl
 import (
 	"context"
 	"testing"
+	"time"
 
+	"github.com/runestack/rune/pkg/orchestrator"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -119,6 +121,45 @@ func TestClaimTemplateNotes(t *testing.T) {
 			want: []string{"volume data: the claim template change applies only to replicas without a volume yet"},
 		},
 		{
+			name: "a kept volume never goes from retain to delete",
+			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.ReclaimPolicy = types.ReclaimPolicyDelete },
+			vols: []*types.Volume{func() *types.Volume { v := claimVolume("data-web-0", "10Gi"); v.Keep(time.Now()); return v }()},
+			want: []string{"volume data: volumes that were kept with reclaimPolicy retain stay that way, though the claimTemplate says delete"},
+		},
+		{
+			name: "also from an earlier cast, that may have failed",
+			stored: func(s *types.Service) {
+				s.Volumes[0].ClaimTemplate.ReclaimPolicy, s.Volumes[0].ClaimTemplate.Size = types.ReclaimPolicyDelete, "20Gi"
+			},
+			mut: func(s *types.Service) {
+				s.Volumes[0].ClaimTemplate.ReclaimPolicy, s.Volumes[0].ClaimTemplate.Size = types.ReclaimPolicyDelete, "20Gi"
+			},
+			vols: []*types.Volume{func() *types.Volume { v := claimVolume("data-web-0", "10Gi"); v.Keep(time.Now()); return v }()},
+			want: []string{"volume data: volumes that were kept with reclaimPolicy retain stay that way, though the claimTemplate says delete"},
+		},
+		{
+			name: "nor does a leftover",
+			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.ReclaimPolicy = types.ReclaimPolicyDelete },
+			vols: []*types.Volume{func() *types.Volume {
+				v := claimVolume("data-web-0", "10Gi")
+				v.Keep(time.Now())
+				v.Kept.Leftover = true
+				return v
+			}()},
+			want: []string{"volume data: volumes that were kept with reclaimPolicy retain stay that way, though the claimTemplate says delete"},
+		},
+		{
+			name: "a kept volume takes retain from an old template",
+			mut:  func(*types.Service) {},
+			vols: []*types.Volume{func() *types.Volume {
+				v := claimVolume("data-web-0", "10Gi")
+				v.ReclaimPolicy = types.ReclaimPolicyDelete
+				v.Keep(time.Now())
+				return v
+			}(), claimVolume("data-web-1", "10Gi")},
+			want: []string{"volume data: volumes that were kept get its reclaimPolicy, retain, unless a release declares them"},
+		},
+		{
 			name: "another service's or another mount's volumes",
 			mut:  func(s *types.Service) { s.Volumes[0].ClaimTemplate.Size = "20Gi" },
 			vols: []*types.Volume{
@@ -202,4 +243,25 @@ func TestCast_FailedCastCarriesNoNotes(t *testing.T) {
 	for _, ch := range plan.Changes {
 		assert.Empty(t, ch.Notes)
 	}
+}
+
+// Such a service may be running on a volume that was never initialized.
+func TestCast_NotesInitStepsSkippedDuringIt(t *testing.T) {
+	c, _ := newTestController(t)
+	ref := svcRef("default", "web")
+	svc := notesService(func(s *types.Service) { s.InitSteps = []types.InitStep{{Name: "format"}} })
+	instance := func(name, service, reason string, at time.Time) {
+		c.orch.(*orchestrator.FakeOrchestrator).AddInstance(&types.Instance{ID: name, Name: name, ServiceName: service, Namespace: "default",
+			InitStates: []types.InitStepState{{Name: "format", Status: types.InitStepStatusSkipped, Reason: reason, Message: "because", FinishedAt: at}}})
+	}
+	later := time.Now().Add(time.Hour)
+	instance("web-0", "web", types.InitStepReasonVolumeInUse, later)
+	instance("web-1", "web", types.InitStepReasonVolumeInUse, time.Now().Add(-time.Hour))
+	instance("web-2", "web", "", later)
+	instance("db-0", "db", types.InitStepReasonVolumeInUse, later)
+	_, plan, err := c.Cast(context.Background(),
+		release.ReleaseSpec{Name: "app", Namespace: "default", Resources: []release.DesiredResource{{Ref: ref}}},
+		Payloads{Services: map[string]*types.Service{ref.Key(): svc}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{`init step "format" didn't run on web-0: because`}, plan.Changes[0].Notes)
 }

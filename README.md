@@ -24,9 +24,7 @@ On a fresh Linux server (for example Ubuntu 24.04), as a user with `sudo`:
 
 ```bash
 # 1. Install: Docker, runed (the server) and rune (the CLI)
-VER=v0.0.1-dev.152
-curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-server.sh" \
-  | sudo bash -s -- --version "$VER"
+curl -fsSL https://install.runestack.io | sudo sh
 
 # 2. Log in
 mkdir -p -m 700 ~/.rune
@@ -54,25 +52,42 @@ The token in `~/.rune/token` has full admin rights. Next:
 
 ## Installation
 
-The quick start installs a server. Find the latest tag on the
-[releases page](https://github.com/runestack/rune/releases); the examples use
-`v0.0.1-dev.152`.
+`install.runestack.io` installs a server: Docker, `runed` and the CLI.
 
-For an edge node, also pass `--edge` to the server installer, and
-`--acme-email you@example.com` for your Let's Encrypt contact. Other server
-options (e.g. `--http-port 7861`) go after `-s --`.
-
-To install only the CLI, on your own machine (`/usr/local/bin` with sudo,
-`~/.local/bin` without):
+For an edge node, pass `--edge`, and `--acme-email you@example.com` for your
+Let's Encrypt contact. Other server options (e.g. `--http-port 7861`) go after
+`-s --` too:
 
 ```bash
-VER=v0.0.1-dev.152
-curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-cli.sh" \
+curl -fsSL https://install.runestack.io | sudo sh -s -- --edge --acme-email you@example.com
+```
+
+`install-cli.runestack.io` installs only the CLI, for example on your own
+machine: into `/usr/local/bin` with sudo, `~/.local/bin` without.
+
+```bash
+curl -fsSL https://install-cli.runestack.io | sh
+```
+
+Both addresses always install the newest release.
+
+To install a fixed version, for example in CI, take the script of that release
+(tags are on the [releases page](https://github.com/runestack/rune/releases)).
+The server:
+
+```bash
+VER=v0.0.1-dev.154
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-server.sh" \
   | sudo bash -s -- --version "$VER"
 ```
 
-> `get.runestack.io` / `install.runestack.io` still serve older scripts, so use
-> the URLs above.
+Only the CLI:
+
+```bash
+VER=v0.0.1-dev.154
+curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/install-cli.sh" \
+  | sudo bash -s -- --version "$VER"
+```
 
 ### From source
 
@@ -89,25 +104,37 @@ bin/rune version
 `runed` needs a runefile to start: `bin/runed --config=/path/to/runefile.toml`
 (see [Configuration](#configuration)).
 
-### Upgrade runed
+### Upgrade
 
-#### Scripted upgrade (recommended)
+```bash
+rune upgrade            # the server your CLI is connected to, then the CLI
+```
+
+It rolls back if the new server doesn't stay up: the old version is back, and what
+services wrote meanwhile is kept. A server that was last installed or
+upgraded with v0.0.1-dev.153 or older needs the script below first, once.
+Going back to an older version needs root's permission on the host; the command is printed.
+
+### Upgrade on the host
+
+#### With the script
 ```bash
 # Swaps the binaries, restarts runed, and rolls back if it doesn't stay up.
 # Keeps config and data.
-VER=v0.0.1-dev.152
+VER=v0.0.1-dev.154
 curl -fsSL "https://raw.githubusercontent.com/runestack/rune/$VER/scripts/upgrade-server.sh" \
 | sudo bash -s -- --version "$VER"
 ```
 
 #### Manual binary swap
 ```bash
-VER=v0.0.1-dev.152
+VER=v0.0.1-dev.154
 ARCH=$(uname -m); case "$ARCH" in x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) echo "Unsupported arch"; exit 1 ;; esac
 
 sudo systemctl stop runed
 curl -L -o /tmp/rune.tgz "https://github.com/runestack/rune/releases/download/$VER/rune_linux_${ARCH}.tar.gz"
 sudo tar --no-same-owner -C /usr/local/bin -xzf /tmp/rune.tgz rune runed  # root owns the files
+sync  # or a power cut could leave them empty
 sudo systemctl start runed
 ```
 
@@ -243,8 +270,8 @@ rune stop api
 ```
 
 To go back to an older version, cast it again. From v0.0.1-dev.153 you can also use
-`rune release rollback <name>`; see what it would do first with `--dry-run`. Don't use it on
-older versions: it can delete services ([#468](https://github.com/runestack/rune/issues/468)).
+`rune release rollback <name>`; see what it would do first with `--dry-run`.
+From v0.0.1-dev.154, `rune release cancel <name>` stops a cast that is still in progress.
 
 ### Validation and Quality
 

@@ -250,7 +250,7 @@ func TestResolveCastSource_OnlyHTTPSURLs(t *testing.T) {
 func TestRollbackSaysURLSecretsAreNotStored(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
 	defer srv.Close()
-	_, err := reproducibleSource(types.ReleaseSource{Type: types.RunesetSourceTypeRemoteArchive, Location: srv.URL}, &castOptions{})
+	_, err := fetchSource(types.ReleaseSource{Type: types.RunesetSourceTypeRemoteArchive, Location: srv.URL}, &castOptions{})
 	require.ErrorContains(t, err, "401")
 	require.ErrorContains(t, err, "aren't stored with the release")
 }

@@ -20,12 +20,22 @@ func MakeVersionKey(resourceType types.ResourceType, namespace, name, version st
 	return []byte(fmt.Sprintf("%s-versions/%s/%s/%s", resourceType, namespace, name, version))
 }
 
+// IsAllNamespaces reports whether ns addresses every namespace rather than one
+// named namespace. "", "all" and "*" are all spellings of "every namespace".
+// MakePrefix and the authorizer share this one definition so a list scan and
+// the access check that guards it can never disagree about what "all" means —
+// if they did, a grant pinned to a literal "all" could authorize a scan that
+// returns every namespace.
+func IsAllNamespaces(ns string) bool {
+	return ns == "" || ns == "all" || ns == "*"
+}
+
 // MakePrefix creates a prefix for listing resources by type and namespace.
 // An empty namespace, "all" and "*" list every namespace, which callers such
 // as ListAll rely on. A named namespace ends in the separator, so "prod" does
 // not also match "production".
 func MakePrefix(resourceType types.ResourceType, namespace string) []byte {
-	if namespace == "" || namespace == "all" || namespace == "*" {
+	if IsAllNamespaces(namespace) {
 		return []byte(fmt.Sprintf("%s/", resourceType))
 	}
 

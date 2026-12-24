@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/orderedlog"
 	"github.com/runestack/rune/pkg/types"
 )
@@ -91,6 +92,12 @@ type Allocator struct {
 	mu     sync.RWMutex
 	state  types.ClusterNetwork
 	loaded bool
+
+	// proposeMu is held from an op's applier to the copy of its result into
+	// state. The applier runs before the commit, which can still fail, so it
+	// leaves the result in applied. Lock it after pendingMu and before mu.
+	proposeMu sync.Mutex
+	applied   types.ClusterNetwork
 
 	// Pending releases waiting for the cooldown window to elapse.
 	// service ID -> release-time. The release goroutine flushes them via Propose,
@@ -184,7 +191,7 @@ func (a *Allocator) Bootstrap(ctx context.Context) error {
 		}
 	}
 
-	if _, err := a.olog.Propose(ctx, &bootstrapOp{CIDR: desired}); err != nil {
+	if err := a.propose(ctx, &bootstrapOp{CIDR: desired}); err != nil {
 		return fmt.Errorf("vip: propose bootstrap: %w", err)
 	}
 	a.log.Info("ClusterNetwork bootstrapped", log.Str("cidr", desired))
@@ -211,7 +218,7 @@ func (a *Allocator) Allocate(ctx context.Context, serviceID string) (net.IP, err
 		return net.ParseIP(existing), nil
 	}
 
-	if _, err := a.olog.Propose(ctx, &allocateOp{ServiceID: serviceID}); err != nil {
+	if err := a.propose(ctx, &allocateOp{ServiceID: serviceID}); err != nil {
 		return nil, err
 	}
 	a.mu.RLock()
@@ -326,14 +333,37 @@ func (a *Allocator) flushReady(now time.Time) {
 		if now.Before(t) {
 			continue
 		}
-		if _, err := a.olog.Propose(a.ctx, &releaseOp{ServiceID: serviceID}); err != nil {
-			a.log.Warn("vip: release propose failed; will retry",
-				log.Str("service_id", serviceID), log.Err(err))
-			// Left in pending, so the next tick tries again.
+		if err := a.propose(a.ctx, &releaseOp{ServiceID: serviceID}); err != nil {
+			// Left in pending, so the next tick tries again. The store itself
+			// logs that the disk is full.
+			if !errors.Is(err, store.ErrDiskSpace) {
+				a.log.Warn("vip: release propose failed; will retry",
+					log.Str("service_id", serviceID), log.Err(err))
+			}
 			continue
 		}
 		delete(a.pending, serviceID)
 	}
+}
+
+// propose commits op, and only then updates state.
+func (a *Allocator) propose(ctx context.Context, op orderedlog.Op) error {
+	// Wait for space before the lock, and refuse under it: a proposal that
+	// waits must not hold up the others.
+	if w, ok := a.olog.(interface{ AwaitWrite(context.Context) error }); ok {
+		if err := w.AwaitWrite(ctx); err != nil {
+			return err
+		}
+	}
+	a.proposeMu.Lock()
+	defer a.proposeMu.Unlock()
+	if _, err := a.olog.Propose(store.RefuseWhenFull(ctx), op); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.state = a.applied
+	a.mu.Unlock()
+	return nil
 }
 
 // --- appliers --------------------------------------------------------
@@ -383,9 +413,7 @@ func (a *Allocator) applyBootstrap(tx orderedlog.Txn, op orderedlog.Op) ([]order
 		// Already bootstrapped with same CIDR -> idempotent no-op,
 		// but still hydrate the in-memory mirror so subsequent calls
 		// (Allocate, Status) see the persisted state.
-		a.mu.Lock()
-		a.state = cur
-		a.mu.Unlock()
+		a.applied = cur
 		return nil, nil
 	}
 	cur.CIDR = bo.CIDR
@@ -395,9 +423,7 @@ func (a *Allocator) applyBootstrap(tx orderedlog.Txn, op orderedlog.Op) ([]order
 	if err != nil {
 		return nil, err
 	}
-	a.mu.Lock()
-	a.state = cur
-	a.mu.Unlock()
+	a.applied = cur
 	return muts, nil
 }
 
@@ -415,6 +441,7 @@ func (a *Allocator) applyAllocate(tx orderedlog.Txn, op orderedlog.Op) ([]ordere
 	}
 	if _, ok := cur.AllocatedVIPs[ao.ServiceID]; ok {
 		// Idempotent: re-allocation for the same service is a no-op.
+		a.applied = cur
 		return nil, nil
 	}
 
@@ -429,9 +456,7 @@ func (a *Allocator) applyAllocate(tx orderedlog.Txn, op orderedlog.Op) ([]ordere
 	if err != nil {
 		return nil, err
 	}
-	a.mu.Lock()
-	a.state = cur
-	a.mu.Unlock()
+	a.applied = cur
 	return muts, nil
 }
 
@@ -444,6 +469,7 @@ func (a *Allocator) applyRelease(tx orderedlog.Txn, op orderedlog.Op) ([]ordered
 	ip, ok := cur.AllocatedVIPs[ro.ServiceID]
 	if !ok {
 		// Already released. Idempotent no-op.
+		a.applied = cur
 		return nil, nil
 	}
 	delete(cur.AllocatedVIPs, ro.ServiceID)
@@ -453,9 +479,7 @@ func (a *Allocator) applyRelease(tx orderedlog.Txn, op orderedlog.Op) ([]ordered
 	if err != nil {
 		return nil, err
 	}
-	a.mu.Lock()
-	a.state = cur
-	a.mu.Unlock()
+	a.applied = cur
 	return muts, nil
 }
 

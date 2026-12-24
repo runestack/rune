@@ -42,6 +42,8 @@ type EmbeddedConfig struct {
 	Dir string
 	// MaxDiskBytes caps WAL disk usage (drop-oldest); 0 uses the embedded default.
 	MaxDiskBytes int64
+	// CheckWrite, if set, is asked before every write to Dir.
+	CheckWrite func() error
 }
 
 // LokiConfig mirrors loki.Config so callers can configure the Loki backend
@@ -94,6 +96,7 @@ func Open(b Backend, opts Options) (observe.LogStore, error) {
 			MaxRecords:   opts.Embedded.MaxRecords,
 			Dir:          opts.Embedded.Dir,
 			MaxDiskBytes: opts.Embedded.MaxDiskBytes,
+			CheckWrite:   opts.Embedded.CheckWrite,
 			Logger:       opts.Logger,
 		}), nil
 	case BackendLoki:

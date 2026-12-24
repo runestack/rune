@@ -27,7 +27,7 @@ func TestParseStack(t *testing.T) {
 		{"/mnt/with space", []Dev{{8, 64}}},
 	}
 	for _, c := range cases {
-		got, err := parseStack(strings.NewReader(table), c.path)
+		got, err := parseStack(strings.NewReader(table), c.path, noBtrfs)
 		require.NoError(t, err, c.path)
 		assert.Equal(t, c.want, got, c.path)
 	}
@@ -38,24 +38,56 @@ func TestParseStack_OrderFromParents(t *testing.T) {
 	reordered := `51 40 8:32 / /m rw - ext4 /dev/sdc rw
 40 22 8:16 / /m rw - ext4 /dev/sdb rw
 `
-	got, err := parseStack(strings.NewReader(reordered), "/m")
+	got, err := parseStack(strings.NewReader(reordered), "/m", noBtrfs)
 	require.NoError(t, err)
 	assert.Equal(t, []Dev{{8, 16}, {8, 32}}, got)
 }
 
 func TestParseStack_Malformed(t *testing.T) {
-	_, err := parseStack(strings.NewReader("garbage\n"), "/m")
+	_, err := parseStack(strings.NewReader("garbage\n"), "/m", noBtrfs)
 	assert.Error(t, err)
 }
 
 func TestParseMountPoints(t *testing.T) {
-	got, err := parseMountPoints(strings.NewReader(table+"70 22 8:16 / /var/lib/rune/mounts/prod/data2 rw - ext4 /dev/sdb rw\n"), Dev{8, 16})
+	got, err := parseMountPoints(strings.NewReader(table+"70 22 8:16 / /var/lib/rune/mounts/prod/data2 rw - ext4 /dev/sdb rw\n"), Dev{8, 16}, noBtrfs)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"/var/lib/rune/mounts/data", "/var/lib/rune/mounts/prod/data2"}, got)
 
-	got, err = parseMountPoints(strings.NewReader(table), Dev{9, 9})
+	got, err = parseMountPoints(strings.NewReader(table), Dev{9, 9}, noBtrfs)
 	require.NoError(t, err)
 	assert.Empty(t, got)
+}
+
+func noBtrfs(string) (Dev, []Dev) { return Dev{}, nil }
+
+// A btrfs mount shows an anonymous device number; it counts as the device it
+// was mounted from, and as any other device of its file system.
+func TestParseMountPoints_Btrfs(t *testing.T) {
+	btrfs := "80 1 0:45 / /srv rw,relatime shared:9 - btrfs /dev/vdc rw,space_cache=v2\n" +
+		"81 1 0:46 / /other rw - btrfs /dev/vdd rw\n" +
+		"82 1 0:47 / /gone rw - btrfs /dev/disk/by-id/removed rw\n"
+	devs := func(source string) (Dev, []Dev) {
+		switch source {
+		case "/dev/vdc":
+			return Dev{252, 32}, []Dev{{252, 32}, {252, 48}}
+		case "/dev/vdd":
+			return Dev{252, 64}, []Dev{{252, 64}}
+		}
+		return Dev{}, nil
+	}
+	got, err := parseMountPoints(strings.NewReader(table+btrfs), Dev{252, 48}, devs)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/srv"}, got, "a second device of the file system")
+	got, err = parseMountPoints(strings.NewReader(table+btrfs), Dev{8, 16}, devs)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/var/lib/rune/mounts/data"}, got)
+
+	stack, err := parseStack(strings.NewReader(table+btrfs), "/srv", devs)
+	require.NoError(t, err)
+	assert.Equal(t, []Dev{{252, 32}}, stack, "the device it was mounted from, as MountedAt compares")
+	stack, err = parseStack(strings.NewReader(table+btrfs), "/gone", devs)
+	require.NoError(t, err)
+	assert.Equal(t, []Dev{{0, 47}}, stack, "a source that is no device keeps the number shown")
 }
 
 func TestTopIs(t *testing.T) {

@@ -18,6 +18,8 @@ import (
 type RestartReason string
 
 const (
+	// RestartReasonManual is no longer given; records stored by older
+	// releases may still carry it.
 	RestartReasonManual             RestartReason = "manual"
 	RestartReasonHealthCheckFailure RestartReason = "health-check-failure"
 	RestartReasonUpdate             RestartReason = "update"
@@ -68,6 +70,10 @@ type Controller struct {
 	// log indefinitely for a cluster that isn't changing.
 	publishedMu   sync.Mutex
 	lastPublished map[string]string
+
+	// localInstancesTurn lets one caller at a time publish this node's
+	// instance table. A channel, so that waiting for it ends with the context.
+	localInstancesTurn chan struct{}
 
 	teardowns teardowns
 
@@ -164,11 +170,12 @@ func NewController(store store.Store, runnerManager manager.IRunnerManager, logg
 	secretRepo := repos.NewSecretRepo(store)
 	configRepo := repos.NewConfigRepo(store)
 	c := &Controller{
-		store:         store,
-		runnerManager: runnerManager,
-		logger:        logger.WithComponent("instance-controller"),
-		env:           newEnvResolver(secretRepo, configRepo),
-		lastPublished: map[string]string{},
+		store:              store,
+		runnerManager:      runnerManager,
+		logger:             logger.WithComponent("instance-controller"),
+		env:                newEnvResolver(secretRepo, configRepo),
+		lastPublished:      map[string]string{},
+		localInstancesTurn: make(chan struct{}, 1),
 	}
 	// The binder reads mountResolver and nodeID through the controller at
 	// each use — never captured — because both arrive when the

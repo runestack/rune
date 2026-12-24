@@ -2,6 +2,8 @@
 package client
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -50,6 +52,14 @@ func (c *SnapshotClient) CreateSnapshot(s *types.Snapshot, ensureNamespace bool)
 func (c *SnapshotClient) GetSnapshot(namespace, name string) (*types.Snapshot, error) {
 	ctx, cancel := c.client.Context()
 	defer cancel()
+	resp, err := c.getSnapshot(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	return ProtoToSnapshot(resp.Snapshot), nil
+}
+
+func (c *SnapshotClient) getSnapshot(ctx context.Context, namespace, name string) (*generated.SnapshotResponse, error) {
 	resp, err := c.svc.GetSnapshot(ctx, &generated.GetSnapshotRequest{Name: name, Namespace: namespace})
 	if err != nil {
 		st, ok := status.FromError(err)
@@ -61,13 +71,32 @@ func (c *SnapshotClient) GetSnapshot(namespace, name string) (*types.Snapshot, e
 	if resp.Status != nil && resp.Status.Code != int32(codes.OK) {
 		return nil, fmt.Errorf("API error: %s", resp.Status.Message)
 	}
-	return ProtoToSnapshot(resp.Snapshot), nil
+	return resp, nil
 }
 
 func (c *SnapshotClient) DeleteSnapshot(namespace, name string) error {
 	ctx, cancel := c.client.Context()
 	defer cancel()
-	resp, err := c.svc.DeleteSnapshot(ctx, &generated.DeleteSnapshotRequest{Name: name, Namespace: namespace})
+	return c.deleteSnapshot(ctx, &generated.DeleteSnapshotRequest{Name: name, Namespace: namespace})
+}
+
+// AbandonSnapshot deletes only the record of a snapshot, and returns what it was.
+func (c *SnapshotClient) AbandonSnapshot(namespace, name string) (*types.Snapshot, error) {
+	ctx, cancel := c.client.Context()
+	defer cancel()
+	got, err := c.getSnapshot(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	if !got.CanAbandonStorage {
+		return nil, errors.New("nothing was deleted: this server is too old to delete only the record of a snapshot")
+	}
+	req := &generated.DeleteSnapshotRequest{Name: name, Namespace: namespace, AbandonStorage: true}
+	return ProtoToSnapshot(got.Snapshot), c.deleteSnapshot(ctx, req)
+}
+
+func (c *SnapshotClient) deleteSnapshot(ctx context.Context, req *generated.DeleteSnapshotRequest) error {
+	resp, err := c.svc.DeleteSnapshot(ctx, req)
 	if err != nil {
 		return convertGRPCError("delete snapshot", err)
 	}

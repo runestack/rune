@@ -149,7 +149,7 @@ func (c *FakeController) ListInstances(ctx context.Context, namespace string) ([
 }
 
 func (c *FakeController) ListRunningInstances(ctx context.Context, namespace string) ([]*types.Instance, error) {
-	instances, err := c.CollectRunningInstances(ctx)
+	instances, _, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list running instances: %w", err)
 	}
@@ -394,14 +394,19 @@ func (c *FakeController) SetMountResolver(_ MountResolver) {}
 // SetEventLog is a no-op on the fake.
 func (c *FakeController) SetEventLog(_ events.EventLog) {}
 
-func (c *FakeController) CollectRunningInstances(ctx context.Context) (map[string]*RunningInstance, error) {
+// MarkStoppedWhileDown finds nothing on the fake.
+func (c *FakeController) MarkStoppedWhileDown(context.Context, time.Time) ([]*types.Service, bool, error) {
+	return nil, true, nil
+}
+
+func (c *FakeController) CollectRunningInstances(ctx context.Context) (map[string]*RunningInstance, []types.RunnerType, error) {
 	instances := make(map[string]*RunningInstance)
 	for id, instance := range c.instances {
 		instances[id] = &RunningInstance{
 			Instance: instance,
 		}
 	}
-	return instances, nil
+	return instances, nil, nil
 }
 
 // GetInstanceLogs records a call to get instance logs
@@ -517,6 +522,11 @@ func (c *FakeController) RestartInstance(ctx context.Context, instance *types.In
 
 // TryDeleteInstance is DeleteInstance: the fake has no containers to keep.
 func (c *FakeController) TryDeleteInstance(ctx context.Context, instance *types.Instance) error {
+	return c.DeleteInstance(ctx, instance)
+}
+
+// RetireInstance is DeleteInstance, as with TryDeleteInstance.
+func (c *FakeController) RetireInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error {
 	return c.DeleteInstance(ctx, instance)
 }
 

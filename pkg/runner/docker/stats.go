@@ -20,6 +20,10 @@ var _ runner.StatsProvider = (*DockerRunner)(nil)
 // burst of RPCs costs one daemon round-trip per container.
 const statsResultTTL = 2 * time.Second
 
+// statsSampleMaxAge is the oldest sample a read computes CPU against. An
+// older one would give the average over the whole pause, not current use.
+const statsSampleMaxAge = 10 * time.Minute
+
 // statSample is the cached previous CPU counter pair for one container,
 // plus the last computed usage so TTL hits can return it unchanged.
 type statSample struct {
@@ -63,6 +67,9 @@ func (r *DockerRunner) InstanceStats(ctx context.Context, instance *types.Instan
 	r.stats.mu.Lock()
 	prev, havePrev := r.stats.m[id]
 	r.stats.mu.Unlock()
+	if havePrev && time.Since(prev.taken) > statsSampleMaxAge {
+		havePrev = false
+	}
 
 	if havePrev && time.Since(prev.taken) < statsResultTTL && prev.lastUsage != nil {
 		u := *prev.lastUsage
@@ -95,10 +102,9 @@ func (r *DockerRunner) InstanceStats(ctx context.Context, instance *types.Instan
 		taken:     time.Now(),
 		lastUsage: usage,
 	}
-	// Opportunistic GC: drop entries not refreshed in 10 minutes so the
-	// cache doesn't grow with dead container IDs.
+	// Too old to use, so only taking up memory, e.g. for containers gone.
 	for k, s := range r.stats.m {
-		if time.Since(s.taken) > 10*time.Minute {
+		if time.Since(s.taken) > statsSampleMaxAge {
 			delete(r.stats.m, k)
 		}
 	}

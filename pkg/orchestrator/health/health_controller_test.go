@@ -576,15 +576,13 @@ func TestRestartAfterHealthCheckFailure(t *testing.T) {
 	// rather than sleeping a fixed duration so the test tolerates scheduling
 	// delays under load.
 	//
-	// Verify the new tombstone+replace flow fired: the original instance
-	// was Stopped (preserved as tombstone) and *some* replacement was
-	// Started. The replacement has a fresh UUID, so we check by count
-	// rather than by ID equality.
+	// The replacement is the reconciler's to create.
 	require.Eventually(t, func() bool {
-		return slices.Contains(testRunner.GetStoppedInstances(), instance.ID) &&
-			len(testRunner.GetStartedInstances()) > 0
-	}, 10*time.Second, 100*time.Millisecond,
-		"original instance should be stopped and a replacement started")
+		stored, err := testStore.GetInstanceByID(ctx, "default", instance.ID)
+		return err == nil && stored.Status == types.InstanceStatusFailed
+	}, 10*time.Second, 100*time.Millisecond)
+	assert.Contains(t, testRunner.GetStoppedInstances(), instance.ID)
+	assert.Empty(t, testRunner.GetStartedInstances())
 }
 
 // TestNoHealthCheckService tests adding an instance with no health check configured
