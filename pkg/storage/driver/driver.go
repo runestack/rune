@@ -102,7 +102,8 @@ type Driver interface {
 }
 
 // SnapshotCleaner is implemented by a driver whose failed or interrupted
-// snapshots can leave something behind that no handle leads to.
+// snapshots can leave something behind that no handle leads to. Callers find it
+// with As.
 type SnapshotCleaner interface {
 	// DeleteFailedSnapshot removes unfinished work on snap, which has no handle.
 	// It leaves a finished snapshot of that name, which is another one, and
@@ -327,6 +328,7 @@ var (
 )
 
 // DiskDescriber is optional, for drivers whose disks are at a cloud provider.
+// Callers find it with As.
 type DiskDescriber interface {
 	// DescribeDisk says how a person finds the disk of opctx.Volume at the
 	// provider. The text is shown to users, so opctx.Parameters has references
@@ -336,8 +338,8 @@ type DiskDescriber interface {
 
 // UsageReporter is an OPTIONAL capability: drivers that can measure a
 // volume's live on-disk usage implement it (the local directory drivers
-// do, via a bounded directory walk). The API read path type-asserts for
-// it and leaves usage at zero/unknown for drivers without it — cloud
+// do, via a bounded directory walk). The API read path looks for it with
+// As and leaves usage at zero/unknown for drivers without it — cloud
 // block drivers would need a node-local statfs, which requires agent
 // support and is future work.
 //

@@ -63,7 +63,7 @@ func (s *VolumeService) enrichVolumesUsage(ctx context.Context, vols []*types.Vo
 		if err != nil {
 			continue
 		}
-		ur, ok := d.(driver.UsageReporter)
+		ur, ok := driver.As[driver.UsageReporter](d)
 		if !ok {
 			// Driver can't measure usage; still surface the declared
 			// capacity so the UI can show size without a percent.

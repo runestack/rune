@@ -128,6 +128,14 @@ func TestSnapshot_ReplacesWhatItCannotDelete(t *testing.T) {
 	require.NoError(t, os.Chmod(f.path(".unfinished", "nightly", "old", "stuck"), 0o700))
 }
 
+// as returns d as the optional interface T, which it has to have.
+func as[T any](t *testing.T, d driver.Driver) T {
+	t.Helper()
+	v, ok := driver.As[T](d)
+	require.True(t, ok)
+	return v
+}
+
 func TestCleanUpSnapshots(t *testing.T) {
 	for name, tc := range map[string]struct {
 		there, want []string
@@ -144,7 +152,7 @@ func TestCleanUpSnapshots(t *testing.T) {
 			for _, file := range tc.there {
 				f.write(t, f.path(file), "x")
 			}
-			require.NoError(t, f.d.(driver.SnapshotCleaner).CleanUpSnapshots(context.Background()))
+			require.NoError(t, as[driver.SnapshotCleaner](t, f.d).CleanUpSnapshots(context.Background()))
 			assertFiles(t, f.path("nightly"), tc.want...)
 			left := []string{"other"}
 			if tc.want != nil {
@@ -159,7 +167,7 @@ func TestCleanUpSnapshots(t *testing.T) {
 
 func TestCleanUpSnapshots_WithoutAny(t *testing.T) {
 	d, _ := newManagedDriver(t)
-	require.NoError(t, d.(driver.SnapshotCleaner).CleanUpSnapshots(context.Background()))
+	require.NoError(t, as[driver.SnapshotCleaner](t, d).CleanUpSnapshots(context.Background()))
 }
 
 // What is under the name is another snapshot: a failed one leaves nothing there.
@@ -167,7 +175,7 @@ func TestDeleteFailedSnapshot(t *testing.T) {
 	f := newSnapshotFixture(t)
 	remove := func(snap *types.Snapshot) string {
 		t.Helper()
-		other, err := f.d.(driver.SnapshotCleaner).DeleteFailedSnapshot(context.Background(), snap)
+		other, err := as[driver.SnapshotCleaner](t, f.d).DeleteFailedSnapshot(context.Background(), snap)
 		require.NoError(t, err)
 		return other
 	}

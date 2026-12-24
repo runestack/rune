@@ -109,6 +109,29 @@ func (r *renderedRelease) lint() error {
 	return nil
 }
 
+// hostPathWarnings returns, sorted, what types.HostPathWarning says about the
+// rendered volumes and claim templates.
+func (r *renderedRelease) hostPathWarnings() []string {
+	var warns []string
+	add := func(name string, params map[string]string) {
+		if w := types.HostPathWarning(params); w != "" {
+			warns = append(warns, name+": "+w)
+		}
+	}
+	for _, v := range r.payloads.volumes {
+		add(v.Name, v.Parameters)
+	}
+	for _, s := range r.payloads.services {
+		for _, v := range s.Volumes {
+			if v.ClaimTemplate != nil {
+				add(s.Name+"/"+v.Name, v.ClaimTemplate.Parameters)
+			}
+		}
+	}
+	sort.Strings(warns)
+	return warns
+}
+
 // updateWarnings returns the advisory update findings for the rendered
 // services, sorted so repeated casts print the same order. These never fail a
 // cast — they exist because `rune lint` is opt-in and nobody runs it before a
@@ -120,7 +143,7 @@ func (r *renderedRelease) updateWarnings(stored func(namespace, name string) (*t
 	}
 	sort.Strings(keys)
 
-	var warns []string
+	warns := r.hostPathWarnings()
 	for _, k := range keys {
 		s := r.payloads.services[k]
 		if s == nil {
