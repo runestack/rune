@@ -71,7 +71,8 @@ func webRelease(detach bool) (release.ReleaseSpec, Payloads) {
 		}}
 }
 
-const busyPattern = `^another cast of default/app is in progress \(revision 1, started \d+s ago\); retry when it finishes$`
+const busyPattern = `^another cast of default/app is in progress \(revision 1, started \d+s ago\); retry when it finishes, ` +
+	"or stop it with `rune release cancel app -n default --revision 1`$"
 
 func TestCast_ASecondCastOfTheReleaseIsBusy(t *testing.T) {
 	c, o := newBlockingController(t, true)

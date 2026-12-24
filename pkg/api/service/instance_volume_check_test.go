@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -205,4 +206,22 @@ func TestStartInstance_RefusesWhileAWriterIsStillBinding(t *testing.T) {
 	svc, r := startFixture(t, "n1", "default/api-1",
 		mountingData("id-0", "api-0", "n1", types.InstanceStatusPending, false), toStart(types.InstanceStatusStopped, false))
 	wantRefused(t, startID1(svc), r, "is in use by instance default/api-0 (Pending)")
+}
+
+func TestStartInstance_HidesSecretsInTheError(t *testing.T) {
+	in := types.Instance{ID: "id-1", Name: "api-1", ServiceName: "api", NodeID: "n1", Status: types.InstanceStatusStopped,
+		Environment: map[string]string{"PW": "hunter2-env", "PLAIN": "visible-value", "RUNE_INSTANCE_ID": "id-1-long"},
+		Metadata:    &types.InstanceMetadata{SecretMounts: []types.ResolvedSecretMount{{Name: "m", Data: map[string]string{"pw": "hunter2-file"}}}}}
+	svc, r := startFixture(t, "n1", "", in)
+	if err := svc.store.Create(context.Background(), types.ResourceTypeService, "default", "api", &types.Service{
+		ID: "api", Name: "api", Namespace: "default", StatusMessage: "before: hunter2-env",
+		Env: map[string]string{"PW": "{{secret:s/pw}}", "PLAIN": "visible-value"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.ErrorToReturn = errors.New("id-1-long: PW=hunter2-env hunter2-file visible-value")
+	const want = "id-1-long: PW=*** *** visible-value"
+	if err := startID1(svc); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("got %v, want it to contain %q", err, want)
+	}
 }

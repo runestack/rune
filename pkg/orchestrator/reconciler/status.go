@@ -4,7 +4,9 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
@@ -13,8 +15,9 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
-// updateServiceStatus updates a service's status based on its instances
-func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Service) error {
+// updateServiceStatus updates a service's status based on its instances. undone
+// is why the pass couldn't do all that was asked for, nil if it could.
+func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Service, undone error) error {
 	// Don't change the status if service is already marked as deleted
 	if service.Status == types.ServiceStatusDeleted {
 		return nil
@@ -26,118 +29,107 @@ func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Ser
 		return fmt.Errorf("failed to get latest instances for status update: %w", err)
 	}
 
-	var newStatus types.ServiceStatus
-	var newReason, newMessage string
+	// No instances yet
+	to := serviceState{Status: types.ServiceStatusPending}
 	var upd *types.UpdateStatus
 	var stalled bool
-
-	if len(instanceData.Instances) == 0 {
-		// No instances yet
-		newStatus = types.ServiceStatusPending
-	} else {
-		// Count instances in each state
-		pending := 0
-		running := 0
-		failed := 0
-
-		// Track the worst instance so we can roll its StatusMessage up
-		// to the service. Failed wins over Pending wins over Running.
-		// First failed instance encountered is enough — operators get
-		// one concrete sentence to act on.
-		var worstFailed, worstPending *types.Instance
-
-		for i := range instanceData.Instances {
-			instance := &instanceData.Instances[i]
-			switch instance.Status {
-			case types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusStarting:
-				pending++
-				if worstPending == nil {
-					worstPending = instance
-				}
-			case types.InstanceStatusRunning:
-				running++
-			case types.InstanceStatusFailed, types.InstanceStatusExited, types.InstanceStatusUnknown, types.InstanceStatusStalled:
-				// Stalled is the PR2 terminal "create retries
-				// exhausted, operator must act" state. Roll it up as
-				// Failed so `rune get services` doesn't show
-				// misleading Pending for a slot that will never
-				// self-recover.
-				failed++
-				if worstFailed == nil {
-					worstFailed = instance
-				}
-			}
-		}
-
-		r.logger.Debug("Instance status counts",
-			log.Str("service", service.Name),
-			log.Int("pending", pending),
-			log.Int("running", running),
-			log.Int("failed", failed),
-			log.Int("total", len(instanceData.Instances)))
-
+	if len(instanceData.Instances) > 0 {
 		// Update progress + stall detection (RUNE-042 §8.2/§7.3). nil means
 		// no update is in flight.
 		upd, stalled = r.computeUpdateStatus(ctx, service, instanceData)
+		to = rollUpStatus(service, instanceData.Instances, upd, stalled)
+	}
+	if undone == nil && instanceData.Unclear {
+		undone = cannotTell(service)
+	}
+	if undone != nil {
+		to = undoneState(service, undone, instanceData.Instances, to)
+	}
+	return r.saveServiceStatus(ctx, service, to, upd, stalled, undone == nil)
+}
 
-		// Determine overall service status.
-		//
-		// Stopping wins over Running/Deploying/Pending whenever the desired
-		// scale is below the current instance count — the reconciler is
-		// actively tearing instances down. Without this, `rune stop` and the
-		// drain phase of `rune restart` show "Running" the whole time the
-		// old instance is still around, which reads as a contradiction next
-		// to the desired scale of 0.
-		//
-		// Failed still wins over Stopping: an instance that's failing to
-		// terminate cleanly is more important to surface than the fact that
-		// we're trying to terminate it.
-		//
-		// Two of these rules break under an update and are guarded (RUNE-042
-		// §8.2):
-		//
-		//   - An update legitimately runs at Scale+extra instances, so the
-		//     count-exceeds-scale test would report the whole update as
-		//     "Stopping" — wrong, and alarming next to a healthy deploy.
-		//   - One replacement failing to start must not flip a service whose
-		//     old instances are all serving. While an update is in flight a
-		//     failed instance keeps the service Deploying/Updating until the
-		//     stall deadline, and only then becomes Failed/UpdateStalled.
-		//     A failed instance with NO update in flight keeps the old
-		//     behaviour exactly.
-		updating := upd != nil
-		switch {
-		case failed > 0 && (!updating || stalled):
-			newStatus = types.ServiceStatusFailed
-			if stalled {
-				newReason = types.ServiceReasonUpdateStalled
-				newMessage = stalledMessage(upd)
-			} else if worstFailed != nil {
-				newReason = types.DeriveServiceReason(worstFailed.Status, worstFailed.StatusMessage)
-				newMessage = worstFailed.StatusMessage
+// serviceState is what a service's status tells.
+type serviceState struct {
+	Status          types.ServiceStatus
+	Reason, Message string
+}
+
+// rollUpStatus works out the status of a service that has instances, with the
+// reason and message for it. upd is its update in flight, nil for none.
+//
+// Stopping wins over Running/Deploying/Pending whenever the desired
+// scale is below the current instance count — the reconciler is
+// actively tearing instances down. Without this, `rune stop` and the
+// drain phase of `rune restart` show "Running" the whole time the
+// old instance is still around, which reads as a contradiction next
+// to the desired scale of 0.
+//
+// Failed still wins over Stopping: an instance that's failing to
+// terminate cleanly is more important to surface than the fact that
+// we're trying to terminate it.
+//
+// Two of these rules break under an update and are guarded (RUNE-042
+// §8.2):
+//
+//   - An update legitimately runs at Scale+extra instances, so the
+//     count-exceeds-scale test would report the whole update as
+//     "Stopping" — wrong, and alarming next to a healthy deploy.
+//   - One replacement failing to start must not flip a service whose
+//     old instances are all serving. While an update is in flight a
+//     failed instance keeps the service Deploying/Updating until the
+//     stall deadline, and only then becomes Failed/UpdateStalled.
+//     A failed instance with NO update in flight keeps the old
+//     behaviour exactly.
+func rollUpStatus(service *types.Service, instances []types.Instance, upd *types.UpdateStatus, stalled bool) serviceState {
+	running, worstFailed, worstPending := countByStatus(instances)
+	updating := upd != nil
+	switch {
+	case stalled:
+		return serviceState{types.ServiceStatusFailed, types.ServiceReasonUpdateStalled, stalledMessage(upd)}
+	case worstFailed != nil && !updating:
+		return serviceState{types.ServiceStatusFailed,
+			types.DeriveServiceReason(worstFailed.Status, worstFailed.StatusMessage), worstFailed.StatusMessage}
+	case updating:
+		return serviceState{types.ServiceStatusDeploying, types.ServiceReasonUpdating, upd.Message}
+	case service.Scale < len(instances):
+		return serviceState{Status: types.ServiceStatusStopping}
+	case worstPending != nil:
+		return serviceState{Status: types.ServiceStatusDeploying, Message: worstPending.StatusMessage}
+	case running == len(instances):
+		return serviceState{Status: types.ServiceStatusRunning}
+	}
+	return serviceState{Status: types.ServiceStatusPending}
+}
+
+// countByStatus also returns the first failed and the first pending instance,
+// whose message becomes the service's: operators get one concrete sentence to
+// act on.
+func countByStatus(instances []types.Instance) (running int, worstFailed, worstPending *types.Instance) {
+	for i := range instances {
+		instance := &instances[i]
+		switch instance.Status {
+		case types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusStarting:
+			if worstPending == nil {
+				worstPending = instance
 			}
-		case stalled:
-			newStatus = types.ServiceStatusFailed
-			newReason = types.ServiceReasonUpdateStalled
-			newMessage = stalledMessage(upd)
-		case updating:
-			newStatus = types.ServiceStatusDeploying
-			newReason = types.ServiceReasonUpdating
-			newMessage = upd.Message
-		case service.Scale < len(instanceData.Instances):
-			newStatus = types.ServiceStatusStopping
-		case pending > 0:
-			newStatus = types.ServiceStatusDeploying
-			if worstPending != nil && worstPending.StatusMessage != "" {
-				newMessage = worstPending.StatusMessage
+		case types.InstanceStatusRunning:
+			running++
+		case types.InstanceStatusFailed, types.InstanceStatusExited, types.InstanceStatusUnknown, types.InstanceStatusStalled:
+			// Stalled is the terminal "create retries exhausted, operator
+			// must act" state. Roll it up as Failed so `rune get services`
+			// doesn't show misleading Pending for a slot that will never
+			// self-recover.
+			if worstFailed == nil {
+				worstFailed = instance
 			}
-		case running == len(instanceData.Instances):
-			newStatus = types.ServiceStatusRunning
-		default:
-			newStatus = types.ServiceStatusPending
 		}
 	}
+	return running, worstFailed, worstPending
+}
 
+// saveServiceStatus writes only the status, and only if it changes something.
+// done tells whether the service has all that was asked for.
+func (r *Reconciler) saveServiceStatus(ctx context.Context, service *types.Service, to serviceState, upd *types.UpdateStatus, stalled, done bool) error {
 	// The generation we just reconciled. Recording it in ObservedGeneration is
 	// how the service controller later recognises a status-only update and skips
 	// a redundant reconcile (RFC #129 Phase 2). Capture the snapshot generation,
@@ -146,91 +138,119 @@ func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Ser
 	reconciledGen := int64(0)
 	if service.Metadata != nil {
 		reconciledGen = service.Metadata.Generation
+		if !done {
+			reconciledGen = service.Metadata.ObservedGeneration
+		}
 	}
 
-	statusChanged := service.Status != newStatus ||
-		service.StatusReason != newReason ||
-		service.StatusMessage != newMessage ||
+	statusChanged := service.Status != to.Status ||
+		service.StatusReason != to.Reason ||
+		service.StatusMessage != to.Message ||
 		updateStatusChanged(service.Update, upd)
 	// Even when the status text is unchanged, we must advance ObservedGeneration
 	// so a scale-up that leaves the service "Running" (e.g. `rune restart`'s
 	// scale-back-up) doesn't look unreconciled forever and reconcile-loop.
 	genNeedsObserve := service.Metadata == nil || service.Metadata.ObservedGeneration != reconciledGen
 
-	if statusChanged || genNeedsObserve {
-		if statusChanged {
-			r.logger.Info("Updating service status",
-				log.Str("service", service.Name),
-				log.Str("from", string(service.Status)),
-				log.Str("to", string(newStatus)),
-				log.Str("reason", newReason),
-				// Without this the planner's actual sentence ("waiting for
-				// replacements to become ready") never reached the log, and a
-				// held update was undiagnosable from logs alone.
-				log.Str("detail", newMessage))
-		}
-
-		// Apply ONLY the status fields (+ ObservedGeneration), atomically, on the
-		// freshly-read service. updateServiceStatus runs at the end of a reconcile
-		// cycle on a `service` snapshot taken at the top; a concurrent scale write
-		// (e.g. `rune restart`'s 0→1 leg via the scaling controller) can land in
-		// between. UpdateFunc's CAS guarantees this write never clobbers that
-		// Scale (the "restart goes 1→0 and hangs" bug) (RFC #129).
-		var fresh types.Service
-		err := r.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
-			// Don't resurrect a service that was deleted out from under us.
-			if fresh.Status == types.ServiceStatusDeleted {
-				return store.ErrSkipUpdate
-			}
-			if fresh.Metadata == nil {
-				fresh.Metadata = &types.ServiceMetadata{}
-			}
-			// Skip only if BOTH the status and the observed generation already
-			// match — otherwise another writer beat us but we still owe the
-			// ObservedGeneration bump (or vice versa).
-			statusMatches := fresh.Status == newStatus &&
-				fresh.StatusReason == newReason &&
-				fresh.StatusMessage == newMessage &&
-				!updateStatusChanged(fresh.Update, upd)
-			if statusMatches && fresh.Metadata.ObservedGeneration == reconciledGen {
-				return store.ErrSkipUpdate
-			}
-			fresh.Status = newStatus
-			fresh.StatusReason = newReason
-			fresh.StatusMessage = newMessage
-			// Update rides this same CAS write. A separate write would
-			// reintroduce exactly the clobber-a-concurrent-scale race RFC #129
-			// closed. nil clears it — an update that has converged leaves no
-			// stale block behind, because Verify and the CLI spinner both key
-			// off the transition back to Running.
-			fresh.Update = upd
-			fresh.Metadata.ObservedGeneration = reconciledGen
-			return nil
-		}, store.WithReconciler())
-		if err != nil {
-			return fmt.Errorf("failed to update service status: %w", err)
-		}
-		r.emitUpdateTransitions(ctx, service, service.Update, upd, stalled)
-
-		// Reflect the persisted fields on the caller's copy for consistency.
-		// Clone Metadata rather than writing through it: the pointer may be
-		// shared with watch-event consumers and other store readers
-		// (TestStore's copies are shallow; Badger round-trips, but the
-		// discipline holds either way) — an in-place write would race with
-		// their reads. The top-level status fields are our own struct copy.
-		service.Status = newStatus
-		service.StatusReason = newReason
-		service.StatusMessage = newMessage
-		service.Update = upd
-		md := types.ServiceMetadata{}
-		if service.Metadata != nil {
-			md = *service.Metadata
-		}
-		md.ObservedGeneration = reconciledGen
-		service.Metadata = &md
+	if !statusChanged && !genNeedsObserve {
+		return nil
+	}
+	if statusChanged {
+		r.logger.Info("Updating service status",
+			log.Str("service", service.Name),
+			log.Str("from", string(service.Status)),
+			log.Str("to", string(to.Status)),
+			log.Str("reason", to.Reason),
+			// Without this the planner's actual sentence ("waiting for
+			// replacements to become ready") never reached the log, and a
+			// held update was undiagnosable from logs alone.
+			log.Str("detail", to.Message))
 	}
 
+	// Apply ONLY the status fields (+ ObservedGeneration), atomically, on the
+	// freshly-read service. updateServiceStatus runs at the end of a reconcile
+	// cycle on a `service` snapshot taken at the top; a concurrent scale write
+	// (e.g. `rune restart`'s 0→1 leg via the scaling controller) can land in
+	// between. UpdateFunc's CAS guarantees this write never clobbers that
+	// Scale (the "restart goes 1→0 and hangs" bug) (RFC #129).
+	var fresh types.Service
+	err := r.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
+		// Don't resurrect a service that was deleted out from under us.
+		if fresh.Status == types.ServiceStatusDeleted {
+			return store.ErrSkipUpdate
+		}
+		if fresh.Metadata == nil {
+			fresh.Metadata = &types.ServiceMetadata{}
+		}
+		// Skip only if BOTH the status and the observed generation already
+		// match — otherwise another writer beat us but we still owe the
+		// ObservedGeneration bump (or vice versa).
+		statusMatches := fresh.Status == to.Status &&
+			fresh.StatusReason == to.Reason &&
+			fresh.StatusMessage == to.Message &&
+			!updateStatusChanged(fresh.Update, upd)
+		if statusMatches && fresh.Metadata.ObservedGeneration == reconciledGen {
+			return store.ErrSkipUpdate
+		}
+		fresh.Status = to.Status
+		fresh.StatusReason = to.Reason
+		fresh.StatusMessage = to.Message
+		// Update rides this same CAS write. A separate write would
+		// reintroduce exactly the clobber-a-concurrent-scale race RFC #129
+		// closed. nil clears it — an update that has converged leaves no
+		// stale block behind, because Verify and the CLI spinner both key
+		// off the transition back to Running.
+		fresh.Update = upd
+		fresh.Metadata.ObservedGeneration = reconciledGen
+		return nil
+	}, store.WithReconciler())
+	if err != nil {
+		return fmt.Errorf("failed to update service status: %w", err)
+	}
+	r.emitUpdateTransitions(ctx, service, service.Update, upd, stalled)
+
+	// Reflect the persisted fields on the caller's copy for consistency.
+	// Clone Metadata rather than writing through it: the pointer may be
+	// shared with watch-event consumers and other store readers
+	// (TestStore's copies are shallow; Badger round-trips, but the
+	// discipline holds either way) — an in-place write would race with
+	// their reads. The top-level status fields are our own struct copy.
+	service.Status = to.Status
+	service.StatusReason = to.Reason
+	service.StatusMessage = to.Message
+	service.Update = upd
+	md := types.ServiceMetadata{}
+	if service.Metadata != nil {
+		md = *service.Metadata
+	}
+	md.ObservedGeneration = reconciledGen
+	service.Metadata = &md
 	return nil
+}
+
+// undoneState keeps a service from reading as done while something that was
+// asked for is not, and says why.
+func undoneState(service *types.Service, undone error, instances []types.Instance, s serviceState) serviceState {
+	if s.Status == types.ServiceStatusRunning &&
+		(len(instances) < service.Scale || service.Metadata == nil ||
+			service.Metadata.ObservedGeneration != service.Metadata.Generation || anyOutdated(service, instances)) {
+		s.Status = types.ServiceStatusDeploying
+	}
+	if s.Status == types.ServiceStatusFailed || (s.Message != "" && undone != cannotTell(service)) {
+		return s
+	}
+	why := undoneError("the last attempt to start or stop its instances failed; trying again")
+	errors.As(undone, &why)
+	s.Reason, s.Message = types.ServiceReasonUnknown, string(why)
+	return s
+}
+
+// anyOutdated goes by the records alone. An update is observed when it starts,
+// and casting the same version again clears its progress.
+func anyOutdated(service *types.Service, instances []types.Instance) bool {
+	return slices.ContainsFunc(instances, func(inst types.Instance) bool {
+		return inst.Metadata != nil && inst.Metadata.ServiceGeneration < service.Metadata.TemplateGeneration
+	})
 }
 
 // computeUpdateStatus derives the in-flight update block for a service, and
@@ -256,12 +276,21 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 		TemplateGeneration: templateGen,
 		Desired:            service.Scale,
 	}
+	views := make([]instanceView, 0, len(instanceData.Instances))
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
-		verdict := r.instanceController.ClassifyInstance(ctx, inst, service)
-		v := newInstanceView(inst, verdict.Class, params.MinReady, now)
+		class := r.classify(ctx, service, inst, instanceData).Class
+		if class == instancectl.CompatUnknown && service.Scale > 0 {
+			// Nothing was learned about the update, so it is where it was.
+			return service.Update, service.Update != nil && service.StatusReason == types.ServiceReasonUpdateStalled
+		}
+		if class == instancectl.CompatStale {
+			class = instancectl.CompatOK // replacing it is not an update
+		}
+		v := newInstanceView(inst, class, params.MinReady, now)
+		views = append(views, v)
 
-		if verdict.Class == instancectl.CompatOutdated && !v.Terminating {
+		if class == instancectl.CompatOutdated && !v.Terminating {
 			// Mirror the planner, which excludes Terminating instances from
 			// liveOutdated. Counting one here without the planner being able
 			// to retire it means Outdated can never reach zero: the update
@@ -271,7 +300,7 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 			// (runed killed mid-teardown) is reaped by reapStuckTerminating
 			// instead.
 			next.Outdated++
-		} else if verdict.Class == instancectl.CompatOK {
+		} else if class == instancectl.CompatOK {
 			// "Updated" counts instances at the current template. A repaired
 			// instance lands there too — CreateInstance stamps the current
 			// TemplateGeneration — so converging through crash-replacements
@@ -311,12 +340,18 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 		}
 	}
 	next.CarryPeaksFrom(prev)
+	if service.StatusReason == types.ServiceReasonUnknown && service.StatusMessage == cannotTell(service).Error() {
+		next.LastProgressAt = now // nothing could move until this pass
+	}
 
 	// A dependency gate freezes instance creation entirely, so the stall
 	// clock would expire on a service that is behaving correctly.
 	if len(service.Dependencies) > 0 {
 		if ready, err := r.dependenciesReady(ctx, service); err == nil && !ready {
-			next.LastProgressAt = now
+			// Not on every pass, as each write makes the service reconcile again.
+			if now.Sub(next.LastProgressAt) > params.StallDeadline/2 {
+				next.LastProgressAt = now
+			}
 			next.Message = "blocked on dependency"
 			return next, false
 		}
@@ -326,12 +361,6 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 	// for replacements to become ready", "retiring 1 instance(s)"), so reuse
 	// it rather than inventing a second vocabulary.
 	if next.Message == "" {
-		views := make([]instanceView, 0, len(instanceData.Instances))
-		for i := range instanceData.Instances {
-			inst := &instanceData.Instances[i]
-			verdict := r.instanceController.ClassifyInstance(ctx, inst, service)
-			views = append(views, newInstanceView(inst, verdict.Class, params.MinReady, now))
-		}
 		plan := planUpdate(updateInput{Scale: service.Scale, Params: params, Instances: views, Now: now})
 		next.Message = plan.Reason
 	}

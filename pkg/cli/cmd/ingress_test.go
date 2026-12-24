@@ -65,6 +65,33 @@ func TestProjectIngressRow_TLSMode(t *testing.T) {
 	}
 }
 
+func TestIngressOutput_ShowsNamesNotIDs(t *testing.T) {
+	const id = "5ea62148-9e5c-43f2-ad37-e107a8bb3357"
+	row, ok := projectIngressRow(&types.Service{
+		ID: id, Name: "api", Namespace: "prod", Expose: &types.ServiceExpose{Host: "shop.example.com"},
+	})
+	if !ok {
+		t.Fatal("expected exposed row")
+	}
+	for output, ids := range map[string]int{"table": 0, "json": 1, "yaml": 1} {
+		var list, detail bytes.Buffer
+		if err := writeIngressRows(&list, []ingressRow{row}, output); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeIngressDetail(&detail, row, output); err != nil {
+			t.Fatal(err)
+		}
+		for _, out := range []string{list.String(), detail.String()} {
+			if !strings.Contains(out, "api") || strings.Count(out, id) != ids {
+				t.Errorf("%s: want the name, and the ID %d times:\n%s", output, ids, out)
+			}
+		}
+	}
+	if row.Service != "api" || row.ServiceID != id {
+		t.Errorf("row: %+v", row)
+	}
+}
+
 func TestCollectIngressRows_FiltersAndSorts(t *testing.T) {
 	in := []*types.Service{
 		{ID: "z", Namespace: "prod", Expose: &types.ServiceExpose{Host: "z.example.com"}},

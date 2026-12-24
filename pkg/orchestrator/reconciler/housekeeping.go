@@ -5,11 +5,14 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -39,6 +42,9 @@ const (
 // AFTER its instances and owned volumes are gone, so a store-orphan instance
 // (or a leaked claimTemplate volume) can no longer exist by construction.
 func (r *Reconciler) runHousekeeping(ctx context.Context) {
+	if store.DiskGuardOf(r.store).CheckWrite() != nil {
+		return // see syncService
+	}
 	r.logger.Debug("Starting housekeeping sweep")
 
 	var services []types.Service
@@ -69,27 +75,60 @@ func (r *Reconciler) runHousekeeping(ctx context.Context) {
 	r.logger.Debug("Housekeeping sweep completed")
 }
 
-func (r *Reconciler) cleanUpOrphanedInstances(ctx context.Context, orphanedInstances []*types.Instance) error {
-	for _, instance := range orphanedInstances {
-		if instance != nil {
-			r.logger.Info("Cleaning up orphaned instance",
-				log.Str("instance", instance.ID),
-				log.Str("service", instance.ServiceID))
-			if err := r.instanceController.DeleteInstance(ctx, instance); err != nil {
-				r.logger.Error("Failed to clean up orphaned instance",
-					log.Str("instance", instance.ID),
-					log.Err(err))
-				return err
-			}
+// orphanCleanupLimit is how many leftover containers are stopped at a time.
+// Each takes its service's drain window plus the time to stop. Meanwhile, a
+// service that can't run beside its leftover is down.
+const orphanCleanupLimit = 8
 
+func (r *Reconciler) cleanUpOrphanedInstances(ctx context.Context, orphanedInstances []*types.Instance) error {
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	slots := make(chan struct{}, orphanCleanupLimit)
+	for _, instance := range orphanedInstances {
+		if instance == nil {
+			continue
 		}
+		slots <- struct{}{}
+		if ctx.Err() != nil {
+			break // runed is stopping, and the next start finds the rest
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := r.cleanUpOrphanedInstance(ctx, instance); err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				errs = append(errs, err) // the others can still go
+			}
+		})
 	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (r *Reconciler) cleanUpOrphanedInstance(ctx context.Context, instance *types.Instance) error {
+	r.logger.Info("Cleaning up orphaned instance",
+		log.Str("instance", instance.ID),
+		log.Str("service", instance.ServiceID))
+	if err := r.instanceController.DeleteInstance(ctx, instance); err != nil {
+		r.logger.Error("Failed to clean up orphaned instance",
+			log.Str("instance", instance.ID),
+			log.Err(err))
+		return err
+	}
+	// Its replacement may have been waiting for it.
+	r.Enqueue(instance.Namespace, instance.ServiceName)
 	return nil
 }
 
 // runGarbageCollection removes instances that have been marked as deleted
 // after a specified retention period has passed
 func (r *Reconciler) runGarbageCollection(ctx context.Context) error {
+	if store.DiskGuardOf(r.store).CheckWrite() != nil {
+		return nil // see syncService
+	}
 	r.logger.Debug("Running garbage collection")
 
 	// Get all instances
@@ -225,31 +264,25 @@ func (r *Reconciler) gcFailedInstances(ctx context.Context, instances []types.In
 // from every candidate list, so it can be neither retired nor replaced, and
 // the service runs permanently below scale.
 //
-// Re-entering DeleteInstance is idempotent (it tolerates an already-stopped or
+// Tearing down again is idempotent (it tolerates an already-stopped or
 // already-absent container), so the repair is simply to finish the teardown.
-func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData) {
-	// Generous: the drain plus the runner stop timeout plus slack. Anything
-	// older than this is not a teardown in flight, it is an abandoned one.
-	deadline := service.DrainWindow() + 30*time.Second
-	now := time.Now()
-
+func (r *Reconciler) reapStuckTerminating(ctx context.Context, service *types.Service, instanceData *ServiceInstanceData, keepIfRunning bool) {
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
 		if inst.Status != types.InstanceStatusTerminating {
 			continue
 		}
-		stuckFor := now.Sub(inst.UpdatedAt)
-		if stuckFor < deadline {
-			continue // a teardown genuinely in progress
+		abandoned, err := r.instanceController.FinishTeardown(ctx, inst, keepIfRunning)
+		if err != nil {
+			r.logger.Error("Failed to finish an abandoned teardown",
+				log.Str("service", service.Name), log.Str("instance", inst.Name), log.Err(err))
 		}
-		r.logger.Warn("Re-driving instance stranded in Terminating",
-			log.Str("service", service.Name),
-			log.Str("instance", inst.Name),
-			log.Duration("stuck_for", stuckFor))
-		r.healthController.RemoveInstance(inst.ID)
-		if err := r.instanceController.DeleteInstance(ctx, inst); err != nil {
-			r.logger.Error("Failed to re-drive stranded instance",
-				log.Str("instance", inst.ID), log.Err(err))
+		if abandoned && err == nil {
+			r.logger.Warn("Finished an abandoned teardown",
+				log.Str("service", service.Name), log.Str("instance", inst.Name))
+		}
+		if abandoned && inst.Status == types.InstanceStatusDeleted {
+			r.healthController.RemoveInstance(inst.ID)
 		}
 	}
 }

@@ -5,6 +5,8 @@ package docker
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
@@ -12,9 +14,11 @@ import (
 	"sync"
 
 	imageTypes "github.com/docker/docker/api/types/image"
+	registryTypes "github.com/docker/docker/api/types/registry"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/runner/docker/registryauth"
 	runetypes "github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 )
 
 // registryAuthResolver owns the runner-side registry-auth POLICY —
@@ -114,7 +118,7 @@ func (r *DockerRunner) pullImage(ctx context.Context, image string, policy strin
 	// Pull the image
 	reader, err := r.client.ImagePull(ctx, image, imageTypes.PullOptions{RegistryAuth: registryAuth})
 	if err != nil {
-		return r.auth.annotatePullError(image, registryAuth != "", err)
+		return r.auth.annotatePullError(image, registryAuth != "", hideLogin(err, registryAuth))
 	}
 	defer reader.Close()
 
@@ -122,9 +126,24 @@ func (r *DockerRunner) pullImage(ctx context.Context, image string, policy strin
 	// auth rejections) surface here rather than from ImagePull itself, because
 	// the daemon streams them back as part of the pull output.
 	if _, err = io.Copy(io.Discard, reader); err != nil {
-		return r.auth.annotatePullError(image, registryAuth != "", err)
+		return r.auth.annotatePullError(image, registryAuth != "", hideLogin(err, registryAuth))
 	}
 	return nil
+}
+
+// hideLogin removes the login sent with a pull from its error, in case the
+// registry or the daemon repeats it. The user name stays, as it helps to find
+// the login that was refused.
+func hideLogin(err error, registryAuth string) error {
+	if err == nil || registryAuth == "" {
+		return err
+	}
+	secrets := []string{registryAuth}
+	var login registryTypes.AuthConfig
+	if decoded, decodeErr := base64.StdEncoding.DecodeString(registryAuth); decodeErr == nil && json.Unmarshal(decoded, &login) == nil {
+		secrets = append(secrets, login.Password, login.Auth, login.IdentityToken, login.RegistryToken)
+	}
+	return utils.HideValues(err, secrets, "")
 }
 
 // annotatePullError enriches an authentication rejection with the context an

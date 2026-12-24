@@ -406,6 +406,9 @@ func (s *ServiceClient) ScaleServiceWithRequest(req *generated.ScaleServiceReque
 // with errors.Is: other failures can carry "not found" in their text.
 var ErrNotFound = errors.New("not found")
 
+// ErrPermissionDenied is wrapped by every error for a server PermissionDenied answer.
+var ErrPermissionDenied = errors.New("permission denied")
+
 // convertGRPCError converts a gRPC error to a more user-friendly error message.
 func convertGRPCError(operation string, err error) error {
 	statusErr, ok := status.FromError(err)
@@ -424,7 +427,7 @@ func convertGRPCError(operation string, err error) error {
 	case codes.FailedPrecondition:
 		return fmt.Errorf("failed precondition: %s", statusErr.Message())
 	case codes.PermissionDenied:
-		return fmt.Errorf("permission denied: %s", statusErr.Message())
+		return fmt.Errorf("%w: %s", ErrPermissionDenied, statusErr.Message())
 	case codes.Unauthenticated:
 		return fmt.Errorf("unauthenticated: %s", statusErr.Message())
 	case codes.ResourceExhausted:
@@ -589,7 +592,9 @@ func (s *ServiceClient) ListInstances(req *generated.ListInstancesRequest) (*gen
 
 // WatchScaling observes the scaling progress of a service and returns a channel of status updates.
 // The caller should close the cancel function when done watching to prevent resource leaks.
-func (s *ServiceClient) WatchScaling(namespace, name string, targetScale int) (<-chan *generated.ScalingStatusResponse, context.CancelFunc, error) {
+// operationID, from the scale request's response, lets the server say when the
+// request will not complete; empty, the watch only follows the scale.
+func (s *ServiceClient) WatchScaling(namespace, name string, targetScale int, operationID string) (<-chan *generated.ScalingStatusResponse, context.CancelFunc, error) {
 	s.logger.Debug("Watching scaling for service",
 		log.Str("name", name),
 		log.Str("namespace", namespace),
@@ -600,6 +605,7 @@ func (s *ServiceClient) WatchScaling(namespace, name string, targetScale int) (<
 		ServiceName: name,
 		Namespace:   namespace,
 		TargetScale: utils.ToInt32NonNegative(targetScale),
+		OperationId: operationID,
 	}
 
 	// Create a context with cancel

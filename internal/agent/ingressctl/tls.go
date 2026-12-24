@@ -11,6 +11,7 @@ import (
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/networking/acme"
+	"github.com/runestack/rune/pkg/networking/ingress"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
@@ -160,9 +161,12 @@ func (c *Controller) groupByHost(svcs []*types.Service) []*hostTLS {
 		if !wantsACME && !wantsManual {
 			continue
 		}
-		h := byHost[s.Expose.Host]
+		// As the router and the cert loader spell it, or two spellings of one
+		// host would get an owner each and take turns writing its cert.
+		host := ingress.NormalizeHost(s.Expose.Host)
+		h := byHost[host]
 		if h == nil {
-			h = &hostTLS{host: s.Expose.Host}
+			h = &hostTLS{host: host}
 			byHost[h.host] = h
 			hosts = append(hosts, h)
 		}
@@ -206,7 +210,7 @@ func usesManualTLS(s *types.Service) bool {
 func (c *Controller) syncHost(ctx context.Context, h *hostTLS, pairs map[pairKey]manualPair) {
 	var sources []*manualSource
 	for _, svc := range h.manual {
-		if src := c.readManual(ctx, svc); src != nil {
+		if src := c.readManual(ctx, h.host, svc); src != nil {
 			sources = append(sources, src)
 			if !src.unread {
 				pairs[pairKey{h.host, src.source}] = src.pair
@@ -362,7 +366,7 @@ func (c *Controller) forgetACME(match func(acme.Request) bool) {
 	}
 }
 
-// readManual reads the Secret referenced by Expose.TLS.Secret, or returns
+// readManual reads the Secret that s names for host, or returns
 // nil if the reference is not one to a secret.
 //
 // Expose.TLS.Secret accepts the three canonical resource-ref shapes
@@ -371,8 +375,7 @@ func (c *Controller) forgetACME(match func(acme.Request) bool) {
 //
 // Until a missing secret appears the ingress route is still applied, so HTTP
 // works; TLS handshakes surface "no cert for host".
-func (c *Controller) readManual(ctx context.Context, s *types.Service) *manualSource {
-	host := s.Expose.Host
+func (c *Controller) readManual(ctx context.Context, host string, s *types.Service) *manualSource {
 	ref, refErr := types.ParseResourceRefWithDefaults(s.Expose.TLS.Secret, types.ResourceTypeSecret, s.Namespace)
 	if refErr != nil {
 		c.warnManualOnce(host, "ref-parse", "manual TLS: secret ref parse failed",

@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/runestack/rune/pkg/storage/driver/blockfs"
 	"github.com/runestack/rune/pkg/storage/driver/mountsync"
 	"github.com/runestack/rune/pkg/storage/mountinfo"
 )
@@ -21,6 +22,9 @@ func (execMounter) Mount(_ context.Context, dev, target, fsType string, readOnly
 	}
 	if mounted {
 		return nil
+	}
+	if err := blockfs.CheckUnused(dev); err != nil {
+		return fmt.Errorf("hcloudvolume: %w", err)
 	}
 	var flags uintptr
 	if readOnly {

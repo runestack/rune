@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/runestack/rune/pkg/systemd"
+	"github.com/runestack/rune/pkg/upgrade"
 )
 
 // runPrintSystemd handles `runed print-systemd`. Renders the canonical
@@ -85,15 +87,21 @@ Example:
 // flag set (the `var (...)` block in main.go) doesn't need to know
 // these helper modes exist.
 func dispatchSubcommand() (handled bool, exitCode int) {
+	// Under this name the binary is root's copy, and only applies upgrades. It
+	// must never fall through and start a server.
+	if filepath.Base(os.Args[0]) == filepath.Base(upgrade.ApplierPath) {
+		return true, runApplyUpgrade(os.Args[1:], os.Stderr)
+	}
 	if len(os.Args) < 2 {
 		return false, 0
 	}
 	switch os.Args[1] {
 	case "print-systemd":
 		return true, runPrintSystemd(os.Args[2:], os.Stdout, os.Stderr)
+	case "install-upgrader":
+		return true, runInstallUpgrader(os.Args[2:], os.Stderr)
 	default:
-		// Falls through to the daemon path; flag.Parse will reject
-		// unknown things in its own way.
+		// Falls through to the daemon path.
 		return false, 0
 	}
 }

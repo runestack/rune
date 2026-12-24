@@ -50,6 +50,14 @@ type Secret struct {
 	// this secret. Distinct from user data; used for GC and drift detection.
 	// See _docs/plugins/RUNESET_STATEFUL_RELEASES.md.
 	OwnedBy *OwnedBy `json:"ownedBy,omitempty" yaml:"ownedBy,omitempty"`
+
+	// Unreadable marks an in-memory, metadata-only placeholder for a stored
+	// record the current master key cannot decrypt: its plaintext fields (name,
+	// owner, version) are real but Data is absent. It is transient (never
+	// stored) and exists so list/display can show the record while every write
+	// path refuses it — writing one back would overwrite the real ciphertext
+	// with empty data.
+	Unreadable bool `json:"-" yaml:"-"`
 }
 
 // StoredSecret is the persisted encrypted form of a Secret

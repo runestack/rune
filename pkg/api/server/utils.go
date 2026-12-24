@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/runestack/rune/pkg/api/generated"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -143,6 +144,8 @@ func methodToAction(method string) (string, string) {
 	// re-apply write; DeleteRelease is the uninstall.
 	case strings.HasPrefix(method, "/rune.api.ReleaseService/Cast"):
 		return "releases", "create"
+	case strings.HasPrefix(method, "/rune.api.ReleaseService/CancelRelease"):
+		return "releases", "create" // the controller checks the rest, as for a cast
 	case strings.HasPrefix(method, "/rune.api.ReleaseService/Plan"):
 		return "releases", "get"
 	case strings.HasPrefix(method, "/rune.api.ReleaseService/ListReleases"):
@@ -183,6 +186,22 @@ func methodToAction(method string) (string, string) {
 		return "*", "get"
 	case strings.HasPrefix(method, "/rune.api.AuthService/WhoAmI"):
 		return "auth", "get"
+	case strings.HasPrefix(method, "/rune.api.AdminService/UpgradeServer"):
+		// Deliberately NOT ("admin","*"): resource "admin" carries the
+		// localhost-only gate (adminUnaryInterceptor), and a remote
+		// operator upgrading without SSH is the point of the feature —
+		// the alternative, auth.allow_remote_admin, would open the entire
+		// admin surface to the network to enable one RPC.
+		//
+		// "server" rather than "system": "system" is already the built-in
+		// namespace name, and a policy author writing rules should not
+		// have to hold two meanings for one word. Of the shipped builtins
+		// only root and admin (both *:*) grant it, but the authorizer
+		// matches any rule naming the resource, so a custom policy can
+		// grant it too. Must never be added to publicMethodSuffixes;
+		// TestUpgradeServerRBAC pins this case and its methodToResource
+		// twin in sync.
+		return "server", "upgrade"
 	case strings.HasPrefix(method, "/rune.api.AdminService/"):
 		return "admin", "*"
 	default:
@@ -193,6 +212,10 @@ func methodToAction(method string) (string, string) {
 // methodToResource maps a gRPC method to a resource
 func methodToResource(method string) string {
 	switch {
+	case strings.HasPrefix(method, "/rune.api.AdminService/UpgradeServer"):
+		// Must stay in sync with methodToAction's case above — resource
+		// "admin" would re-arm the localhost-only gate.
+		return "server"
 	case strings.HasPrefix(method, "/rune.api.AdminService/"):
 		return "admin"
 	default:
@@ -202,6 +225,19 @@ func methodToResource(method string) string {
 
 // extractNamespace best-effort extracts a Namespace string field from request
 func extractNamespace(req interface{}) string {
+	// Only service- and instance-health answers are limited to a namespace;
+	// node, runner, store, gpu, api-server, warnings and the default (api-server)
+	// report the whole server and ignore the namespace. Returning "" for those
+	// makes the RBAC check demand a server-wide grant, so a right to one
+	// namespace can't read them whichever namespace the request names.
+	if r, ok := req.(*generated.GetHealthRequest); ok {
+		switch r.GetComponentType() {
+		case "service", "instance":
+			return r.GetNamespace()
+		default:
+			return ""
+		}
+	}
 	rv := reflect.ValueOf(req)
 	if rv.Kind() == reflect.Ptr {
 		rv = rv.Elem()

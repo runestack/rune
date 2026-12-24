@@ -217,10 +217,18 @@ func TestWatch_NoLostOrReorderedUnderConcurrency(t *testing.T) {
 		w := w
 		go func() {
 			results[w] = make([]uint64, 0, total)
-			for ev := range ch {
-				results[w] = append(results[w], ev.Seq)
-				if len(results[w]) == total {
-					doneAll <- struct{}{}
+			for {
+				for ev := range ch {
+					results[w] = append(results[w], ev.Seq)
+					if len(results[w]) == total {
+						doneAll <- struct{}{}
+						return
+					}
+				}
+				// On a loaded machine a watcher can fall behind and be
+				// dropped. It resumes where it left off, as clients do.
+				var err error
+				if ch, err = be.Watch(ctx, uint64(len(results[w]))); err != nil {
 					return
 				}
 			}
@@ -446,3 +454,122 @@ func TestPropose_BoundedLatency(t *testing.T) {
 
 // silence unused import / atomic warnings on platforms that strip them.
 var _ = atomic.LoadUint64
+
+// A watcher that falls behind is dropped, and its context ends some time
+// later. Both close its channel.
+func TestWatch_DroppedThenCancelled(t *testing.T) {
+	be, _ := newTestBackend(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := be.Watch(ctx, 0)
+	require.NoError(t, err)
+	for range be.opts.WatchBuffer + 1 {
+		_, err := be.Propose(context.Background(), &putOp{Key: "k", Value: "v"})
+		require.NoError(t, err)
+	}
+	for range ch {
+	}
+	cancel()
+	require.NoError(t, be.Close()) // waits for the watch's goroutine
+}
+
+// publish can still hold a subscription that was closed meanwhile.
+func TestSubscription_SendAfterClose(t *testing.T) {
+	s := &subscription{ch: make(chan Event, 1)}
+	s.close()
+	require.NotPanics(t, func() { s.deliver(Event{Seq: 1}) })
+	require.NotPanics(t, s.close)
+}
+
+// The same two, and a send, in every order the scheduler finds.
+func TestSubscription_SendAndCloseTogether(t *testing.T) {
+	for range 2000 {
+		s := &subscription{ch: make(chan Event, 1)}
+		var wg sync.WaitGroup
+		for _, f := range []func(){s.close, s.close, func() { s.deliver(Event{Seq: 1}) }} {
+			wg.Add(1)
+			go func() { defer wg.Done(); f() }()
+		}
+		wg.Wait()
+	}
+}
+
+// With more history than the buffer holds, the watch ends instead of going
+// live with a hole in it, and resuming gets every event.
+func TestWatch_LongHistoryHasNoGap(t *testing.T) {
+	be, _ := newTestBackend(t)
+	total := uint64(be.opts.WatchBuffer*2 + 10)
+	propose := func() {
+		_, err := be.Propose(context.Background(), &putOp{Key: "k", Value: "v"})
+		require.NoError(t, err)
+	}
+	for range total {
+		propose()
+	}
+	last := uint64(0)
+	for last < total {
+		ch, err := be.Watch(t.Context(), last)
+		require.NoError(t, err)
+		// Make room first: a watch that went live after filling its buffer
+		// would take this event and show the hole.
+		ev, ok := <-ch
+		require.True(t, ok)
+		require.Equal(t, last+1, ev.Seq)
+		last = ev.Seq
+		propose()
+		total++
+		for last < total {
+			ev, ok := <-ch
+			if !ok {
+				break
+			}
+			require.Equal(t, last+1, ev.Seq)
+			last = ev.Seq
+		}
+	}
+}
+
+// Pruning deletes first and moves minSeq last. A watch in between must not
+// start at whatever event is left.
+func TestWatch_ErrCompactedDuringPrune(t *testing.T) {
+	for name, left := range map[string]uint64{"more left than the buffer holds": 10, "none left": 100} {
+		t.Run(name, func(t *testing.T) {
+			be, db := newTestBackend(t)
+			for range 100 {
+				_, err := be.Propose(context.Background(), &putOp{Key: "k", Value: "v"})
+				require.NoError(t, err)
+			}
+			require.NoError(t, db.Update(func(txn *badger.Txn) error {
+				for seq := uint64(1); seq <= left; seq++ {
+					if err := txn.Delete(eventKey(seq)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+			_, err := be.Watch(t.Context(), 3)
+			require.ErrorIs(t, err, ErrCompacted)
+		})
+	}
+}
+
+// Dropping a watcher ends its goroutine, however long its context lives.
+func TestWatch_DroppedWatcherIsReleased(t *testing.T) {
+	be, _ := newTestBackend(t)
+	_, err := be.Watch(t.Context(), 0)
+	require.NoError(t, err)
+	var sub *subscription
+	be.subsMu.Lock()
+	for s := range be.subs {
+		sub = s
+	}
+	be.subsMu.Unlock()
+	released := make(chan struct{})
+	cancel := sub.cancel
+	sub.cancel = sync.OnceFunc(func() { cancel(); close(released) })
+	be.removeSub(sub)
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not released")
+	}
+}

@@ -30,6 +30,8 @@ const (
 	ServiceStatus_SERVICE_STATUS_RUNNING     ServiceStatus = 2 // Service is running
 	ServiceStatus_SERVICE_STATUS_UPDATING    ServiceStatus = 3 // Service is being updated
 	ServiceStatus_SERVICE_STATUS_FAILED      ServiceStatus = 4 // Service failed to deploy or run
+	ServiceStatus_SERVICE_STATUS_STOPPING    ServiceStatus = 5 // Service has more instances than its scale
+	ServiceStatus_SERVICE_STATUS_DELETING    ServiceStatus = 6 // Service is being deleted
 )
 
 // Enum value maps for ServiceStatus.
@@ -40,6 +42,8 @@ var (
 		2: "SERVICE_STATUS_RUNNING",
 		3: "SERVICE_STATUS_UPDATING",
 		4: "SERVICE_STATUS_FAILED",
+		5: "SERVICE_STATUS_STOPPING",
+		6: "SERVICE_STATUS_DELETING",
 	}
 	ServiceStatus_value = map[string]int32{
 		"SERVICE_STATUS_UNSPECIFIED": 0,
@@ -47,6 +51,8 @@ var (
 		"SERVICE_STATUS_RUNNING":     2,
 		"SERVICE_STATUS_UPDATING":    3,
 		"SERVICE_STATUS_FAILED":      4,
+		"SERVICE_STATUS_STOPPING":    5,
+		"SERVICE_STATUS_DELETING":    6,
 	}
 )
 
@@ -231,8 +237,11 @@ type Service struct {
 	// NetworkPolicy is the service-to-service ingress/egress allow policy
 	// declared in the service spec.
 	NetworkPolicy *ServiceNetworkPolicy `protobuf:"bytes,32,opt,name=network_policy,json=networkPolicy,proto3" json:"network_policy,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// The service has an expose block, but no node has the edge role to serve
+	// it. Read-only on the wire.
+	ExposeUnserved bool `protobuf:"varint,37,opt,name=expose_unserved,json=exposeUnserved,proto3" json:"expose_unserved,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Service) Reset() {
@@ -515,6 +524,13 @@ func (x *Service) GetNetworkPolicy() *ServiceNetworkPolicy {
 		return x.NetworkPolicy
 	}
 	return nil
+}
+
+func (x *Service) GetExposeUnserved() bool {
+	if x != nil {
+		return x.ExposeUnserved
+	}
+	return false
 }
 
 // ServiceDiscovery is persisted cluster discovery state for a service.
@@ -2168,9 +2184,11 @@ type ServiceResponse struct {
 	// The service, if successful
 	Service *Service `protobuf:"bytes,1,opt,name=service,proto3" json:"service,omitempty"`
 	// Status message
-	Status        *Status `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Status *Status `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// ID of the scaling operation a scale request created, to pass to WatchScaling
+	ScalingOperationId string `protobuf:"bytes,3,opt,name=scaling_operation_id,json=scalingOperationId,proto3" json:"scaling_operation_id,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ServiceResponse) Reset() {
@@ -2215,6 +2233,13 @@ func (x *ServiceResponse) GetStatus() *Status {
 		return x.Status
 	}
 	return nil
+}
+
+func (x *ServiceResponse) GetScalingOperationId() string {
+	if x != nil {
+		return x.ScalingOperationId
+	}
+	return ""
 }
 
 // GetServiceRequest requests a specific service.
@@ -3577,7 +3602,10 @@ type WatchScalingRequest struct {
 	// Namespace of the service (optional, default: "default")
 	Namespace string `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	// Target scale to watch for (optional, if not specified, just watch current scaling operation)
-	TargetScale   int32 `protobuf:"varint,3,opt,name=target_scale,json=targetScale,proto3" json:"target_scale,omitempty"`
+	TargetScale int32 `protobuf:"varint,3,opt,name=target_scale,json=targetScale,proto3" json:"target_scale,omitempty"`
+	// Scaling operation to follow (optional). The watch ends with an error if a
+	// later request supersedes it or it fails.
+	OperationId   string `protobuf:"bytes,4,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3631,6 +3659,13 @@ func (x *WatchScalingRequest) GetTargetScale() int32 {
 		return x.TargetScale
 	}
 	return 0
+}
+
+func (x *WatchScalingRequest) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
 }
 
 // ScalingStatusResponse returns the current scaling status.
@@ -3867,7 +3902,7 @@ var File_pkg_api_proto_service_proto protoreflect.FileDescriptor
 
 const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\n" +
-	"\x1bpkg/api/proto/service.proto\x12\brune.api\x1a\x1apkg/api/proto/common.proto\x1a\x1cpkg/api/proto/instance.proto\"\xf4\r\n" +
+	"\x1bpkg/api/proto/service.proto\x12\brune.api\x1a\x1apkg/api/proto/common.proto\x1a\x1cpkg/api/proto/instance.proto\"\x9d\x0e\n" +
 	"\aService\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
@@ -3907,7 +3942,8 @@ const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\tinstances\x18\x1d \x03(\v2\x12.rune.api.InstanceR\tinstances\x128\n" +
 	"\tdiscovery\x18\x1e \x01(\v2\x1a.rune.api.ServiceDiscoveryR\tdiscovery\x12>\n" +
 	"\fingress_cert\x18\x1f \x01(\v2\x1b.rune.api.IngressCertStatusR\vingressCert\x12E\n" +
-	"\x0enetwork_policy\x18  \x01(\v2\x1e.rune.api.ServiceNetworkPolicyR\rnetworkPolicy\x1a9\n" +
+	"\x0enetwork_policy\x18  \x01(\v2\x1e.rune.api.ServiceNetworkPolicyR\rnetworkPolicy\x12'\n" +
+	"\x0fexpose_unserved\x18% \x01(\bR\x0eexposeUnserved\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a6\n" +
@@ -4064,10 +4100,11 @@ const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\x14CreateServiceRequest\x12+\n" +
 	"\aservice\x18\x01 \x01(\v2\x11.rune.api.ServiceR\aservice\x12%\n" +
 	"\x0edeployment_tag\x18\x02 \x01(\tR\rdeploymentTag\x12)\n" +
-	"\x10ensure_namespace\x18\x03 \x01(\bR\x0fensureNamespace\"h\n" +
+	"\x10ensure_namespace\x18\x03 \x01(\bR\x0fensureNamespace\"\x9a\x01\n" +
 	"\x0fServiceResponse\x12+\n" +
 	"\aservice\x18\x01 \x01(\v2\x11.rune.api.ServiceR\aservice\x12(\n" +
-	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\"E\n" +
+	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x120\n" +
+	"\x14scaling_operation_id\x18\x03 \x01(\tR\x12scalingOperationId\"E\n" +
 	"\x11GetServiceRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"\x99\x03\n" +
@@ -4192,11 +4229,12 @@ const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\"_\n" +
 	"\x16RestartServiceResponse\x12/\n" +
 	"\x13template_generation\x18\x01 \x01(\x03R\x12templateGeneration\x12\x14\n" +
-	"\x05scale\x18\x02 \x01(\x05R\x05scale\"y\n" +
+	"\x05scale\x18\x02 \x01(\x05R\x05scale\"\x9c\x01\n" +
 	"\x13WatchScalingRequest\x12!\n" +
 	"\fservice_name\x18\x01 \x01(\tR\vserviceName\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12!\n" +
-	"\ftarget_scale\x18\x03 \x01(\x05R\vtargetScale\"\xc3\x03\n" +
+	"\ftarget_scale\x18\x03 \x01(\x05R\vtargetScale\x12!\n" +
+	"\foperation_id\x18\x04 \x01(\tR\voperationId\"\xc3\x03\n" +
 	"\x15ScalingStatusResponse\x12#\n" +
 	"\rcurrent_scale\x18\x01 \x01(\x05R\fcurrentScale\x12!\n" +
 	"\ftarget_scale\x18\x02 \x01(\x05R\vtargetScale\x12+\n" +
@@ -4214,13 +4252,15 @@ const file_pkg_api_proto_service_proto_rawDesc = "" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x18\n" +
 	"\amessage\x18\x04 \x01(\tR\amessage\x12#\n" +
-	"\rrestart_count\x18\x05 \x01(\x05R\frestartCount*\x9f\x01\n" +
+	"\rrestart_count\x18\x05 \x01(\x05R\frestartCount*\xd9\x01\n" +
 	"\rServiceStatus\x12\x1e\n" +
 	"\x1aSERVICE_STATUS_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16SERVICE_STATUS_PENDING\x10\x01\x12\x1a\n" +
 	"\x16SERVICE_STATUS_RUNNING\x10\x02\x12\x1b\n" +
 	"\x17SERVICE_STATUS_UPDATING\x10\x03\x12\x19\n" +
-	"\x15SERVICE_STATUS_FAILED\x10\x04*a\n" +
+	"\x15SERVICE_STATUS_FAILED\x10\x04\x12\x1b\n" +
+	"\x17SERVICE_STATUS_STOPPING\x10\x05\x12\x1b\n" +
+	"\x17SERVICE_STATUS_DELETING\x10\x06*a\n" +
 	"\vScalingMode\x12\x1c\n" +
 	"\x18SCALING_MODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16SCALING_MODE_IMMEDIATE\x10\x01\x12\x18\n" +

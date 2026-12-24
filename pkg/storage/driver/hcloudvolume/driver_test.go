@@ -405,17 +405,24 @@ func TestProvision_AdoptsExisting(t *testing.T) {
 	defer ts.Close()
 	d, _ := newTestDriver(t, ts)
 	opctx := nbg1OpCtx(mkVolume("data"))
-	req := driver.ProvisionRequest{SizeBytes: 10 * 1_000_000_000}
+	found := 0
+	req := driver.ProvisionRequest{SizeBytes: 10 * 1_000_000_000, FoundExisting: func() { found++ }}
 
 	first, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("first Provision: %v", err)
+	}
+	if found != 0 {
+		t.Fatal("the first one makes it")
 	}
 	// Second Provision of the same Rune volume must adopt the existing
 	// Hetzner volume and return the same handle, not create a duplicate.
 	second, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("second Provision (adopt): %v", err)
+	}
+	if found != 1 {
+		t.Fatalf("existing storage reported %d times, want once", found)
 	}
 	if second != first {
 		t.Fatalf("adopt returned %q, want existing %q", second, first)
@@ -727,5 +734,33 @@ func TestParseHandle(t *testing.T) {
 	id, err := parseHandle(driver.VolumeHandle("12345"))
 	if err != nil || id != 12345 {
 		t.Fatalf("parseHandle(12345) = %d, %v", id, err)
+	}
+}
+
+// runed can stop after the provider has made the disk, but before it answered.
+func TestProvision_FindsTheDiskOfAnAttemptThatWasCutOff(t *testing.T) {
+	fake := newFakeHC(t)
+	lost := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && !lost {
+			lost = true
+			fake.handle(httptest.NewRecorder(), r)
+			panic(http.ErrAbortHandler)
+		}
+		fake.handle(w, r)
+	}))
+	defer ts.Close()
+	d, _ := newTestDriver(t, ts)
+	opctx := nbg1OpCtx(mkVolume("data"))
+	if _, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 10 * 1_000_000_000}); err == nil {
+		t.Fatal("the answer was lost, so the first attempt has to fail")
+	}
+	found := false
+	handle, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 10 * 1_000_000_000, FoundExisting: func() { found = true }})
+	if err != nil || handle == "" || !found {
+		t.Fatalf("second attempt: handle %q, found %v: %v", handle, found, err)
+	}
+	if n := len(fake.volumes); n != 1 {
+		t.Fatalf("%d disks, want 1", n)
 	}
 }

@@ -830,6 +830,11 @@ func (s *Subsystem) bringUp(ctx context.Context, vol *types.Volume, id string) e
 		}
 		return err
 	}
+	if host := s.hostDisk(dev); len(host) > 0 {
+		// Mounting it for services would hand them the host's own files.
+		return fmt.Errorf("agent.volumes: %s: its disk %s is mounted at %s, which holds the host's or runed's own files; refusing to mount it for services",
+			vol.String(), dev, strings.Join(host, ", "))
+	}
 	got, err := drv.Mount(ctx, opctx, driver.MountOpts{
 		Handle:   handle,
 		Node:     driver.NodeID(s.cfg.NodeID),
@@ -1052,6 +1057,19 @@ func (s *Subsystem) stillMounted(dev driver.DevicePath) []string {
 		return nil
 	}
 	return where
+}
+
+// hostDisk returns the paths dev is mounted at that hold the mount root: the
+// host's root, or the disk runed keeps its own data on. A wrong device path
+// would otherwise mount that disk for services.
+func (s *Subsystem) hostDisk(dev driver.DevicePath) []string {
+	var host []string
+	for _, p := range s.stillMounted(dev) {
+		if rel, err := filepath.Rel(p, s.cfg.MountRoot); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			host = append(host, p)
+		}
+	}
+	return host
 }
 
 // unmountBlocked says why unmounting path could take down another disk's

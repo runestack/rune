@@ -91,7 +91,13 @@ func (c *Client) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		before := c.lastSeq
 		err := c.runOnce(ctx)
+		if c.lastSeq > before {
+			// A long history arrives over several streams, each one ended by
+			// the server; only back off from one that gets nowhere.
+			backoff = c.opts.InitialBackoff
+		}
 		switch {
 		case err == nil:
 			// Server-initiated graceful close (e.g. SHUTTING_DOWN);

@@ -485,27 +485,7 @@ func (i *InstanceClient) protoToInstance(proto *generated.Instance) (*types.Inst
 		}
 	}
 
-	// Convert status
-	switch proto.Status {
-	case generated.InstanceStatus_INSTANCE_STATUS_PENDING:
-		instance.Status = types.InstanceStatusPending
-	case generated.InstanceStatus_INSTANCE_STATUS_CREATED:
-		instance.Status = types.InstanceStatusCreated
-	case generated.InstanceStatus_INSTANCE_STATUS_STARTING:
-		instance.Status = types.InstanceStatusStarting
-	case generated.InstanceStatus_INSTANCE_STATUS_RUNNING:
-		instance.Status = types.InstanceStatusRunning
-	case generated.InstanceStatus_INSTANCE_STATUS_STOPPED:
-		instance.Status = types.InstanceStatusStopped
-	case generated.InstanceStatus_INSTANCE_STATUS_FAILED:
-		instance.Status = types.InstanceStatusFailed
-	case generated.InstanceStatus_INSTANCE_STATUS_EXITED:
-		instance.Status = types.InstanceStatusExited
-	case generated.InstanceStatus_INSTANCE_STATUS_DELETED:
-		instance.Status = types.InstanceStatusDeleted
-	default:
-		instance.Status = types.InstanceStatusPending // Default to pending if unspecified
-	}
+	instance.Status = InstanceStatusFromProto(proto.Status)
 
 	// Convert resources
 	if proto.Resources != nil {

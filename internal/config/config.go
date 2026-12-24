@@ -285,10 +285,15 @@ type Config struct {
 	Server  Server `yaml:"server"`
 	UI      UI     `yaml:"ui"`
 	DataDir string `yaml:"data_dir"`
-	Docker  Docker `yaml:"docker"`
-	Auth    Auth   `yaml:"auth"`
-	Log     Log    `yaml:"log"`
-	Secret  struct {
+	// MinFreeDiskMB is the free space on DataDir's disk below which runed
+	// refuses to create or change things. Below half of it, it writes
+	// nothing at all. 0 turns the check off; unset means
+	// store.DefaultMinFreeDiskMB.
+	MinFreeDiskMB *int   `yaml:"min_free_disk_mb"`
+	Docker        Docker `yaml:"docker"`
+	Auth          Auth   `yaml:"auth"`
+	Log           Log    `yaml:"log"`
+	Secret        struct {
 		Encryption SecretEncryption `yaml:"encryption"`
 		Limits     store.Limits     `yaml:"limits"`
 	} `yaml:"secret"`
@@ -394,10 +399,11 @@ func (c *Config) KEKOptions() *crypto.KEKOptions {
 		Source:   crypto.KEKSource(c.Secret.Encryption.KEK.Source),
 		FilePath: c.Secret.Encryption.KEK.File,
 		EnvVar:   "RUNE_MASTER_KEY",
-		// Generate on first run if using file source and the file is missing,
-		// or when Source is explicitly set to "generated".
-		GenerateIfMissing: c.Secret.Encryption.KEK.Source == "generated" ||
-			(c.Secret.Encryption.KEK.Source == "file" && c.Secret.Encryption.KEK.File != ""),
+		// Never generate lazily on first use. Startup decides the key once (and
+		// generates one only for an empty store), then hands it to every repo;
+		// a repo that re-read the file and minted a new key after it went missing
+		// at runtime would strand the secrets already written under the old one.
+		GenerateIfMissing: false,
 	}
 }
 

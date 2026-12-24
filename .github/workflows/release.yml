@@ -55,6 +55,15 @@ jobs:
           # `make ui` step rewrites the tracked placeholder dist/index.html,
           # which would otherwise make `git describe --dirty` stamp "-dirty".
           make build-all VERSION="${{ github.ref_name }}"
+          # `rune upgrade` reads the installed version from what Go records in
+          # the binary; flags such as -trimpath would drop it. The installers
+          # search for the marker to tell that a release has `rune upgrade`.
+          marker=$(sed -n 's/.*\(rune-upgrade-applier-[0-9a-f]*\).*/\1/p' scripts/install-server.sh)
+          test -n "$marker"
+          for arch in amd64 arm64; do
+            go version -m "bin/linux_$arch/runed" | grep -qF "pkg/version.Version=${{ github.ref_name }} "
+            grep -qF "$marker" "bin/linux_$arch/runed"
+          done
           
           # Create dist directories and copy binaries
           mkdir -p dist/linux_amd64 dist/linux_arm64 dist/darwin_amd64 dist/darwin_arm64
@@ -74,17 +83,30 @@ jobs:
           find dist -type f -executable
       - name: Archive artifacts
         run: |
+          # root owns the archive entries.
+          owner="--owner=0 --group=0 --numeric-owner"
+
           # Full server packages (rune + runed)
-          cd dist/linux_amd64 && tar -czf ../rune_linux_amd64.tar.gz rune runed && cd -
-          cd dist/linux_arm64 && tar -czf ../rune_linux_arm64.tar.gz rune runed && cd -
+          cd dist/linux_amd64 && tar $owner -czf ../rune_linux_amd64.tar.gz rune runed && cd -
+          cd dist/linux_arm64 && tar $owner -czf ../rune_linux_arm64.tar.gz rune runed && cd -
           
           # CLI-only packages (just rune binary)
-          cd dist/linux_amd64 && tar -czf ../rune-cli_linux_amd64.tar.gz rune && cd -
-          cd dist/linux_arm64 && tar -czf ../rune-cli_linux_arm64.tar.gz rune && cd -
-          cd dist/darwin_amd64 && tar -czf ../rune-cli_darwin_amd64.tar.gz rune && cd -
-          cd dist/darwin_arm64 && tar -czf ../rune-cli_darwin_arm64.tar.gz rune && cd -
+          cd dist/linux_amd64 && tar $owner -czf ../rune-cli_linux_amd64.tar.gz rune && cd -
+          cd dist/linux_arm64 && tar $owner -czf ../rune-cli_linux_arm64.tar.gz rune && cd -
+          cd dist/darwin_amd64 && tar $owner -czf ../rune-cli_darwin_amd64.tar.gz rune && cd -
+          cd dist/darwin_arm64 && tar $owner -czf ../rune-cli_darwin_arm64.tar.gz rune && cd -
           
           sha256sum dist/*.tar.gz > dist/checksums.txt
+      - name: Check that root owns every file in the archives
+        run: |
+          for a in rune_linux_{amd64,arm64} rune-cli_{linux,darwin}_{amd64,arm64}; do
+            files=$(tar -tvzf "dist/$a.tar.gz")
+            if [ -z "$files" ] || awk '$2 != "0/0" { bad = 1 } END { exit !bad }' <<< "$files"; then
+              echo "::error::$a.tar.gz is empty or has a file not owned by 0/0"
+              echo "$files"
+              exit 1
+            fi
+          done
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

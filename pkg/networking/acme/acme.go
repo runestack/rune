@@ -553,9 +553,9 @@ func (o *Orchestrator) Forget(req Request) {
 }
 
 // Replace stores a cert that was not issued here for host. The caller must
-// have forgotten host's requests, or one could write over it. The cert last issued for host is kept for a
-// later request, unless it is no longer the one stored: the operator deleted
-// or replaced it, so it must not come back.
+// have forgotten host's requests, or one could write over it. The cert last
+// issued for host is kept for a later request, unless it is no longer the one
+// stored: the operator deleted or replaced it, so it must not come back.
 func (o *Orchestrator) Replace(ctx context.Context, host string, cert, key []byte) error {
 	o.mu.Lock()
 	c := o.issued[host]

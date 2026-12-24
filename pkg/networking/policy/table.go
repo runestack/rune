@@ -122,6 +122,18 @@ func (t *LocalInstancesTable) PeerInfoFor(ip net.IP) PeerInfo {
 	return pi
 }
 
+// HasService reports whether any instance in the table belongs to svc.
+func (t *LocalInstancesTable) HasService(svc types.NamespacedName) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, id := range t.flat {
+		if id.Namespace == svc.Namespace && id.Service == svc.Name {
+			return true
+		}
+	}
+	return false
+}
+
 // Size returns the total number of entries across all nodes. For
 // metrics.
 func (t *LocalInstancesTable) Size() int {

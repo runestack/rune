@@ -109,6 +109,8 @@ type manualTLS struct {
 	secrets *repos.SecretRepo
 	certs   *writeCountingCerts
 	loader  *ingress.CertLoader
+	router  *ingress.Router
+	cas     *ingress.ClientCARegistry
 	logs    *warnLog
 	orch    *acmesvc.Orchestrator // nil unless started with an issuer
 	retry   time.Duration         // ACME's retry delay, 20ms if unset
@@ -135,6 +137,8 @@ func openManualTLS(t *testing.T, svcs ...*types.Service) *manualTLS {
 		st:      st,
 		secrets: repos.NewSecretRepo(st, kek, limits),
 		certs:   &writeCountingCerts{CertStore: acmesvc.NewBadgerCertStore(bs, kek, limits)},
+		router:  ingress.NewRouter(),
+		cas:     ingress.NewClientCARegistry(),
 		logs:    &warnLog{},
 	}
 	h.loader = ingress.NewCertLoader(h.certs)
@@ -153,7 +157,7 @@ func (h *manualTLS) start(iss acmesvc.Issuer) (stop func()) {
 	logger := log.NewLogger(log.WithOutput(h.logs))
 	var wg sync.WaitGroup
 	cfg := ingressctl.Config{
-		Router: ingress.NewRouter(), Store: h.st, Secrets: h.secrets, Certs: shim,
+		Router: h.router, Store: h.st, Secrets: h.secrets, Certs: shim, ClientCAs: h.cas,
 		Logger: logger, ReconcilePeriod: 5 * time.Millisecond,
 	}
 	if iss != nil {
