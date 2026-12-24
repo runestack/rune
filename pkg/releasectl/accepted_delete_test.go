@@ -3,12 +3,14 @@ package releasectl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator"
 	"github.com/runestack/rune/pkg/orchestrator/wiring"
+	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/types"
@@ -135,5 +137,92 @@ func TestPrune_AnUninstallCountsAsAskingForTheDelete(t *testing.T) {
 		svc, err := c.orch.GetService(ctx, "default", "web")
 		require.NoError(t, err)
 		require.Equal(t, uninstall, svc.Metadata.DeletionRequested)
+	}
+}
+
+// prunedWithDataLoss is a service whose volume data a prune deletes, and the
+// context a cancelled cast's rollback runs under.
+func prunedWithDataLoss(t *testing.T, gone bool) (context.Context, *opsOrchestrator, *applier, types.OwnerRef) {
+	t.Helper()
+	c, _ := newTestController(t)
+	o := &opsOrchestrator{FakeOrchestrator: c.orch.(*orchestrator.FakeOrchestrator)}
+	c.orch = o
+	o.TombstoneOnDelete(!gone)
+	cancelled, cancel := context.WithCancelCause(context.Background())
+	cancel(release.ErrCancelled)
+	ctx := context.WithoutCancel(cancelled)
+	require.NoError(t, c.classes.Create(ctx, &types.StorageClass{Name: "disk", Driver: "local"}))
+	svc := stateService("STABLE-ID", "nginx:1", 1)
+	svc.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{
+		StorageClassName: "disk", Size: "1Gi", ReclaimPolicy: types.ReclaimPolicyDelete}}}
+	require.NoError(t, o.CreateService(ctx, svc))
+	require.NoError(t, c.volumes.Create(ctx, &types.Volume{Name: "data-web-0", Namespace: "default", StorageClassName: "disk",
+		Size: "1Gi", ReclaimPolicy: types.ReclaimPolicyDelete, OwnerService: "default/web", Handle: "/vols/web"}))
+	ref := svcRef("default", "web")
+	a := &applier{c: c, stamp: appStamp}
+	require.NoError(t, a.Prune(ctx, ref))
+	return ctx, o, a, ref
+}
+
+// operatorDeletes has an operator delete web: while its teardown runs, or as
+// the operation left once it is gone says.
+func operatorDeletes(ctx context.Context, t *testing.T, o *opsOrchestrator, gone bool) {
+	t.Helper()
+	if gone {
+		o.ops = []*types.DeletionOperation{{ServiceName: "web", ServiceID: "STABLE-ID", Requested: true}}
+		return
+	}
+	resp, err := o.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "web"})
+	require.NoError(t, err)
+	require.True(t, resp.AlreadyDeleting)
+}
+
+// A pruned service whose volume data would be lost, rolled back by a cancelled
+// cast: an operator's delete stands without an error, whatever the teardown
+// has reached; without one, only a teardown that has deleted no volume yet is
+// lifted, and otherwise the rollback says why not.
+func TestRevert_AnOperatorsDeleteWithDataLoss(t *testing.T) {
+	onInstances := []types.FinalizerType{types.FinalizerTypeInstanceCleanup, types.FinalizerTypeVolumeCleanup}
+	onVolumes := []types.FinalizerType{types.FinalizerTypeVolumeCleanup}
+	for _, tc := range []struct {
+		name     string
+		teardown []types.FinalizerType
+		deleting bool
+		gone     bool
+		refused  string
+	}{
+		{name: "on instances", teardown: onInstances},
+		{name: "on volumes", teardown: onVolumes, deleting: true, refused: "reclaimPolicy: delete"},
+		{name: "gone", gone: true, refused: "reclaimPolicy: delete"},
+	} {
+		for _, operatorToo := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, operator %v", tc.name, operatorToo), func(t *testing.T) {
+				ctx, o, a, ref := prunedWithDataLoss(t, tc.gone)
+				if operatorToo {
+					operatorDeletes(ctx, t, o, tc.gone)
+				}
+				if !tc.gone {
+					require.NoError(t, o.UpdateServiceFunc(ctx, "default", "web", func(s *types.Service) error {
+						s.Metadata.Finalizers, s.Metadata.DeletingVolumes = tc.teardown, tc.deleting
+						return nil
+					}))
+				}
+
+				err := a.Revert(ctx, ref)
+				after, getErr := o.GetService(ctx, "default", "web")
+				live := getErr == nil && after.Metadata.DeletionTimestamp == nil && !after.Metadata.DeletingVolumes
+				switch {
+				case operatorToo:
+					require.NoError(t, err)
+					require.False(t, live, "the rollback undid an accepted delete")
+				case tc.refused != "":
+					require.ErrorContains(t, err, tc.refused)
+					require.False(t, live)
+				default:
+					require.NoError(t, err)
+					require.True(t, live)
+				}
+			})
+		}
 	}
 }
