@@ -21,11 +21,10 @@ import (
 // download.
 const upgradeTarget = "v0.0.1-dev.147"
 
-// TestUpgradeServer_RefusedWithoutUnits covers the refusal a harness runed
-// can really reach: it never runs under systemd, so on linux staging stops at
-// units-missing, and off linux the stager is not wired at all. The no-systemd
-// and upgrade-in-progress refusals need a systemd host and are covered by the
-// rune-cloud upgrade drill.
+// TestUpgradeServer_RefusedWithoutUnits covers the refusals a harness runed can
+// reach. On linux they depend on the host: under systemd the units are missing,
+// and in most containers there is no systemd. Off linux the stager is not wired
+// at all. upgrade-in-progress needs the units installed.
 func TestUpgradeServer_RefusedWithoutUnits(t *testing.T) {
 	if _, err := os.Stat("/etc/systemd/system/" + upgrade.UpgradePathUnit); err == nil {
 		t.Skip("this host has the applier units installed; units-missing is unreachable")
@@ -48,8 +47,12 @@ func TestUpgradeServer_RefusedWithoutUnits(t *testing.T) {
 	if st.Code() != codes.FailedPrecondition {
 		t.Fatalf("want FailedPrecondition, got %v", err)
 	}
-	if r := upgrade.PreconditionReason(st.Message()); r != upgrade.ReasonUnitsMissing {
-		t.Fatalf("want reason %q, got %q (%s)", upgrade.ReasonUnitsMissing, r, st.Message())
+	reason, explained := upgrade.ReasonUnitsMissing, []string{"upgrade helper isn't set up", "upgrade-server.sh"}
+	if _, err := os.Stat("/run/systemd/system"); err != nil {
+		reason, explained = upgrade.ReasonNoSystemd, []string{"isn't running under systemd"}
+	}
+	if r := upgrade.PreconditionReason(st.Message()); r != reason {
+		t.Fatalf("want reason %q, got %q (%s)", reason, r, st.Message())
 	}
 	if _, err := os.Stat(upgrade.StagingDir(ctx.Server.DataDir)); err == nil {
 		t.Fatal("a refused upgrade left a staging dir behind")
@@ -58,12 +61,14 @@ func TestUpgradeServer_RefusedWithoutUnits(t *testing.T) {
 	// --server keeps the CLI from replacing its own binary.
 	res := ctx.CLI.Run(t, "upgrade", upgradeTarget, "--server", "-y")
 	if res.Succeeded() {
-		t.Fatalf("--server upgrade against a host without units should fail:\n%s", res)
+		t.Fatalf("--server upgrade against a host that can't do it should fail:\n%s", res)
 	}
 	if res.Contains("fetching checksums.txt") {
 		t.Skipf("could not reach the release on GitHub:\n%s", res)
 	}
-	if !res.Contains("upgrade helper isn't set up") || !res.Contains("upgrade-server.sh") {
-		t.Fatalf("want the units-missing explanation and the one-liner remedy, got:\n%s", res)
+	for _, want := range explained {
+		if !res.Contains(want) {
+			t.Fatalf("want %q in the explanation, got:\n%s", want, res)
+		}
 	}
 }
