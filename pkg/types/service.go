@@ -252,6 +252,10 @@ type ServiceMetadata struct {
 	// separate recovery path.
 	DeletionTimestamp *time.Time `json:"deletionTimestamp,omitempty" yaml:"deletionTimestamp,omitempty"`
 
+	// DeletionRequested means someone other than a cast asked for this
+	// deletion, so a cast's rollback must not undo it.
+	DeletionRequested bool `json:"deletionRequested,omitempty" yaml:"deletionRequested,omitempty"`
+
 	// Finalizers are the ordered cleanup steps that must complete before the
 	// service record may be removed. Populated when DeletionTimestamp is set
 	// (instance-cleanup, then, iff the service has claimTemplate volumes,

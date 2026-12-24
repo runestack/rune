@@ -541,6 +541,8 @@ type applier struct {
 	// op is the Operation this cast or uninstall stamped on the release
 	// record. Empty skips the holder check.
 	op string
+	// uninstall is set when this removes a release, which nothing rolls back.
+	uninstall bool
 	// started is when the cast began. A teardown that started later is an
 	// operator's delete racing the cast, which the cast must not undo.
 	started time.Time
@@ -997,9 +999,9 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 		// TODO: honor grace period / finalizers via DeletionRequest options.
 		var resp *types.DeletionResponse
 		resp, err = a.c.orch.DeleteService(ctx, &types.DeletionRequest{
-			Namespace: ref.Namespace,
-			Name:      ref.Name,
-
+			Namespace:   ref.Namespace,
+			Name:        ref.Name,
+			ByCast:      !a.uninstall,
 			KeepVolumes: a.keepVolumes,
 			Precondition: func(cur *types.Service) error {
 				var owner *types.OwnedBy
@@ -1048,6 +1050,18 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 		return outcomeGone, nil
 	}
 	return outcomeDeleted, err
+}
+
+// deletionRequested reports whether someone other than a cast asked for the
+// deletion that removed this service.
+func (a *applier) deletionRequested(ctx context.Context, ref types.OwnerRef, serviceID string) (bool, error) {
+	ops, err := a.c.orch.ListDeletionOperations(ctx, ref.Namespace)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, fmt.Errorf("check who deleted %s: %w", ref.Key(), err)
+	}
+	return slices.ContainsFunc(ops, func(op *types.DeletionOperation) bool {
+		return op.Requested && op.ServiceName == ref.Name && op.ServiceID == serviceID
+	}), nil
 }
 
 func (a *applier) noteApplied(ref types.OwnerRef, generation, templateGeneration int64) {
@@ -1203,10 +1217,11 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			if err := a.stillOurs(ref, owner); err != nil {
 				return err
 			}
-			// Someone else is deleting it. A rollback must not undo that, and
-			// must not write over it either: a status other than Deleted has
-			// the dataplane register the service again.
-			if !pi.Pruned && cur.Metadata != nil && cur.Metadata.DeletionTimestamp != nil {
+			// Someone else is deleting it, or asked to after this release did.
+			// A rollback must not undo that, and must not write over it either:
+			// a status other than Deleted has the dataplane register the
+			// service again.
+			if cur.Metadata != nil && cur.Metadata.DeletionTimestamp != nil && (!pi.Pruned || cur.Metadata.DeletionRequested) {
 				return errBeingDeleted
 			}
 			// The teardown records that before it deletes the first volume.
@@ -1248,6 +1263,9 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		// running, stamped with the generation it reached.
 		if !pi.Pruned {
 			return nil
+		}
+		if requested, err := a.deletionRequested(ctx, ref, pi.Service.ID); err != nil || requested {
+			return err
 		}
 		if pi.DataLoss != "" {
 			return errNotRestored(ref, pi.DataLoss)

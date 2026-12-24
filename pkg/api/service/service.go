@@ -480,6 +480,7 @@ func carryStoredState(stored, next *types.Service, readID string, identity *type
 	// Observed state is the server's too; a client's copy of it is ignored.
 	next.Instances = stored.Instances
 	next.Update = stored.Update
+	next.IngressCert = stored.IngressCert
 	next.Status, next.StatusReason, next.StatusMessage = stored.Status, stored.StatusReason, stored.StatusMessage
 
 	// Cast/update payloads never carry VIP; merge operator discovery
@@ -497,7 +498,7 @@ func carryStoredState(stored, next *types.Service, readID string, identity *type
 // stampUpdate moves next's counters past stored's if the update changed
 // anything, or if force asks for it.
 //
-// Two hashes, two counters (RUNE-042 §5.6):
+// Two hashes drive two counters:
 //   - the FULL hash drives Generation — "the desired state changed, go
 //     reconcile", which includes scale and the update knobs;
 //   - the TEMPLATE hash drives TemplateGeneration — "what a container
