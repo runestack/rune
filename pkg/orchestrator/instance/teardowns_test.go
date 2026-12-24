@@ -61,8 +61,9 @@ func (r *stoppingRunner) Stop(ctx context.Context, inst *types.Instance, timeout
 	return r.TestRunner.Stop(ctx, inst, timeout)
 }
 
-// A health check can fail while the container is being stopped. A restart would
-// then create a replacement that nobody asked for, on the same volume.
+// A health check can fail while the container is being stopped. A restart
+// would then stop it a second time and mark it Failed, and a reconcile before
+// the teardown's own write would create a replacement that nobody asked for.
 func TestRestartInstance_LeavesARunningTeardownAlone(t *testing.T) {
 	for name, teardown := range map[string]func(*Controller, context.Context, *types.Instance) error{
 		"stop":       (*Controller).StopInstance,
@@ -76,8 +77,7 @@ func TestRestartInstance_LeavesARunningTeardownAlone(t *testing.T) {
 			mgr.SetDockerRunner(sr)
 			mgr.SetProcessRunner(sr)
 			c.runnerManager = mgr
-			noDrain := 0
-			require.NoError(t, st.CreateService(ctx, &types.Service{ID: "db", Name: "db", Namespace: "default", Image: "x", Scale: 1, DrainSeconds: &noDrain}))
+			require.NoError(t, st.CreateService(ctx, &types.Service{ID: "db", Name: "db", Namespace: "default", Image: "x", Scale: 1}))
 			inst := &types.Instance{ID: "a", Name: "db-0", Namespace: "default", ServiceID: "db", ServiceName: "db",
 				Runner: types.RunnerTypeDocker, Status: types.InstanceStatusRunning, ContainerID: "c"}
 			require.NoError(t, st.CreateInstance(ctx, inst))
@@ -87,10 +87,14 @@ func TestRestartInstance_LeavesARunningTeardownAlone(t *testing.T) {
 				stopped = true
 				failing := *inst
 				require.NoError(t, c.RestartInstance(ctx, &failing, RestartReasonHealthCheckFailure))
+				got, err := st.GetInstanceByID(ctx, "default", "a")
+				require.NoError(t, err)
+				assert.NotEqual(t, types.InstanceStatusFailed, got.Status, "marked for a replacement")
+				assert.Empty(t, got.FailureReason)
 			}
 			require.NoError(t, teardown(c, ctx, inst))
 			assert.True(t, stopped)
-			assert.Empty(t, sr.CreatedInstances)
+			assert.Equal(t, []string{"a"}, sr.GetStoppedInstances(), "stopped once")
 		})
 	}
 }
