@@ -5,11 +5,14 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -39,6 +42,9 @@ const (
 // AFTER its instances and owned volumes are gone, so a store-orphan instance
 // (or a leaked claimTemplate volume) can no longer exist by construction.
 func (r *Reconciler) runHousekeeping(ctx context.Context) {
+	if store.DiskGuardOf(r.store).CheckWrite() != nil {
+		return // see syncService
+	}
 	r.logger.Debug("Starting housekeeping sweep")
 
 	var services []types.Service
@@ -69,27 +75,60 @@ func (r *Reconciler) runHousekeeping(ctx context.Context) {
 	r.logger.Debug("Housekeeping sweep completed")
 }
 
-func (r *Reconciler) cleanUpOrphanedInstances(ctx context.Context, orphanedInstances []*types.Instance) error {
-	for _, instance := range orphanedInstances {
-		if instance != nil {
-			r.logger.Info("Cleaning up orphaned instance",
-				log.Str("instance", instance.ID),
-				log.Str("service", instance.ServiceID))
-			if err := r.instanceController.DeleteInstance(ctx, instance); err != nil {
-				r.logger.Error("Failed to clean up orphaned instance",
-					log.Str("instance", instance.ID),
-					log.Err(err))
-				return err
-			}
+// orphanCleanupLimit is how many leftover containers are stopped at a time.
+// Each takes its service's drain window plus the time to stop. Meanwhile, a
+// service that can't run beside its leftover is down.
+const orphanCleanupLimit = 8
 
+func (r *Reconciler) cleanUpOrphanedInstances(ctx context.Context, orphanedInstances []*types.Instance) error {
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	slots := make(chan struct{}, orphanCleanupLimit)
+	for _, instance := range orphanedInstances {
+		if instance == nil {
+			continue
 		}
+		slots <- struct{}{}
+		if ctx.Err() != nil {
+			break // runed is stopping, and the next start finds the rest
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := r.cleanUpOrphanedInstance(ctx, instance); err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				errs = append(errs, err) // the others can still go
+			}
+		})
 	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (r *Reconciler) cleanUpOrphanedInstance(ctx context.Context, instance *types.Instance) error {
+	r.logger.Info("Cleaning up orphaned instance",
+		log.Str("instance", instance.ID),
+		log.Str("service", instance.ServiceID))
+	if err := r.instanceController.DeleteInstance(ctx, instance); err != nil {
+		r.logger.Error("Failed to clean up orphaned instance",
+			log.Str("instance", instance.ID),
+			log.Err(err))
+		return err
+	}
+	// Its replacement may have been waiting for it.
+	r.Enqueue(instance.Namespace, instance.ServiceName)
 	return nil
 }
 
 // runGarbageCollection removes instances that have been marked as deleted
 // after a specified retention period has passed
 func (r *Reconciler) runGarbageCollection(ctx context.Context) error {
+	if store.DiskGuardOf(r.store).CheckWrite() != nil {
+		return nil // see syncService
+	}
 	r.logger.Debug("Running garbage collection")
 
 	// Get all instances

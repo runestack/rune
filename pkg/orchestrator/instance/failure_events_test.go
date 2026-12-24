@@ -8,22 +8,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/runestack/rune/pkg/events"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/types"
 )
-
-// seenEvents keeps what is emitted. Only Emit is used.
-type seenEvents struct {
-	events.EventLog
-	all []types.Event
-}
-
-func (s *seenEvents) Emit(_ context.Context, e types.Event) error {
-	s.all = append(s.all, e)
-	return nil
-}
 
 type endedRunner struct {
 	*runner.TestRunner

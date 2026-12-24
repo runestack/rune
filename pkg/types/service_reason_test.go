@@ -81,3 +81,16 @@ func TestDeriveServiceReason(t *testing.T) {
 		})
 	}
 }
+
+func TestInReasonPhrase(t *testing.T) {
+	for _, text := range []string{"schedule", "Unauthorized", "not found", "image not", "configmap"} {
+		if !InReasonPhrase(text) {
+			t.Errorf("%q is part of a phrase", text)
+		}
+	}
+	for _, text := range []string{"hunter2-value", "unauthorized-pw", "schedule1"} {
+		if InReasonPhrase(text) {
+			t.Errorf("%q isn't part of a phrase", text)
+		}
+	}
+}

@@ -14,6 +14,8 @@ enum ServiceStatus {
   SERVICE_STATUS_RUNNING = 2;     // Service is running
   SERVICE_STATUS_UPDATING = 3;    // Service is being updated
   SERVICE_STATUS_FAILED = 4;      // Service failed to deploy or run
+  SERVICE_STATUS_STOPPING = 5;    // Service has more instances than its scale
+  SERVICE_STATUS_DELETING = 6;    // Service is being deleted
 }
 
 // Service represents a deployable application or workload.
@@ -151,6 +153,10 @@ message Service {
   // NetworkPolicy is the service-to-service ingress/egress allow policy
   // declared in the service spec.
   ServiceNetworkPolicy network_policy = 32;
+
+  // The service has an expose block, but no node has the edge role to serve
+  // it. Read-only on the wire.
+  bool expose_unserved = 37;
 }
 
 // ServiceDiscovery is persisted cluster discovery state for a service.
@@ -451,6 +457,9 @@ message ServiceResponse {
   
   // Status message
   Status status = 2;
+
+  // ID of the scaling operation a scale request created, to pass to WatchScaling
+  string scaling_operation_id = 3;
 }
 
 // GetServiceRequest requests a specific service.
@@ -706,6 +715,10 @@ message WatchScalingRequest {
   
   // Target scale to watch for (optional, if not specified, just watch current scaling operation)
   int32 target_scale = 3;
+
+  // Scaling operation to follow (optional). The watch ends with an error if a
+  // later request supersedes it or it fails.
+  string operation_id = 4;
 }
 
 // ScalingStatusResponse returns the current scaling status.

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -306,19 +307,52 @@ func (s *ExecService) sendConnectionStatus(stream generated.ExecService_StreamEx
 func (s *ExecService) runExecSession(stream generated.ExecService_StreamExecServer, execStream types.ExecStream) error {
 	ctx := stream.Context()
 
+	// stdout, stderr and the exit code are sent from different goroutines.
+	sender := &lockedSender{ExecService_StreamExecServer: stream}
+	defer sender.end()
+	stream = sender
+
 	// Set up channels for coordination
 	doneCh := make(chan error, 1)
 	errorCh := make(chan error, 2)
+	stderrDone := make(chan struct{})
 
 	// Start I/O handlers
-	s.startIOHandlers(stream, execStream, doneCh, errorCh, ctx)
+	s.startIOHandlers(stream, execStream, doneCh, errorCh, stderrDone, ctx)
 
 	// Wait for completion
-	return s.waitForCompletion(doneCh, errorCh, ctx, stream, execStream)
+	return s.waitForCompletion(doneCh, errorCh, stderrDone, ctx, stream, execStream)
+}
+
+// lockedSender lets several goroutines send on one stream, which gRPC
+// doesn't allow by itself. Once the session has returned it refuses: a
+// handler may still hold output it read, and gRPC allows no Send after the
+// call has ended.
+type lockedSender struct {
+	generated.ExecService_StreamExecServer
+	mu    sync.Mutex
+	ended bool
+}
+
+var errSessionEnded = errors.New("exec session has ended")
+
+func (l *lockedSender) Send(resp *generated.ExecResponse) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ended {
+		return errSessionEnded
+	}
+	return l.ExecService_StreamExecServer.Send(resp)
+}
+
+func (l *lockedSender) end() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ended = true
 }
 
 // startIOHandlers starts the stdin and stdout handlers
-func (s *ExecService) startIOHandlers(stream generated.ExecService_StreamExecServer, execStream types.ExecStream, doneCh chan<- error, errorCh chan<- error, ctx context.Context) {
+func (s *ExecService) startIOHandlers(stream generated.ExecService_StreamExecServer, execStream types.ExecStream, doneCh chan<- error, errorCh chan<- error, stderrDone chan<- struct{}, ctx context.Context) {
 	// Start stdin handler
 	go s.handleStdin(stream, execStream, doneCh, errorCh, ctx)
 
@@ -326,18 +360,31 @@ func (s *ExecService) startIOHandlers(stream generated.ExecService_StreamExecSer
 	go s.handleStdout(stream, execStream, errorCh, ctx)
 
 	// Start stderr handler (best-effort)
-	go s.handleStderr(stream, execStream.Stderr(), ctx)
+	go func() {
+		defer close(stderrDone)
+		s.handleStderr(stream, execStream.Stderr(), ctx)
+	}()
 }
 
 // handleStdin processes stdin requests from the client
 func (s *ExecService) handleStdin(stream generated.ExecService_StreamExecServer, execStream types.ExecStream, doneCh chan<- error, errorCh chan<- error, ctx context.Context) {
+	inputEnded := false
 	defer func() {
-		doneCh <- nil
+		if !inputEnded {
+			doneCh <- nil
+		}
 	}()
 
 	for {
 		req, err := stream.Recv()
 		if err == io.EOF {
+			// The client has sent all its input. The process gets to see
+			// that, and the session goes on until its output ends: a
+			// command such as `wc -c` only answers then.
+			inputEnded = true
+			if err := execStream.CloseStdin(); err != nil && !isBenignStreamError(err) {
+				s.logger.Warn("Failed to close exec stdin", log.Err(err))
+			}
 			return
 		}
 		if err != nil {
@@ -452,6 +499,9 @@ func (s *ExecService) handleStdout(stream generated.ExecService_StreamExecServer
 					s.logger.Debug("Exec stdout stream closed by client", log.Err(err))
 					return
 				}
+				if errors.Is(err, errSessionEnded) {
+					return // nobody reads errorCh any more
+				}
 				s.logger.Warn("Failed to send stdout", log.Err(err))
 				errorCh <- fmt.Errorf("failed to send stdout: %w", err)
 				return
@@ -471,7 +521,9 @@ func (s *ExecService) handleStderr(stream generated.ExecService_StreamExecServer
 		n, err := r.Read(buf)
 		if n > 0 {
 			if err := stream.Send(&generated.ExecResponse{Response: &generated.ExecResponse_Stderr{Stderr: buf[:n]}}); err != nil {
-				s.logger.Warn("Failed to send stderr", log.Err(err))
+				if !errors.Is(err, errSessionEnded) {
+					s.logger.Warn("Failed to send stderr", log.Err(err))
+				}
 				return
 			}
 		}
@@ -492,33 +544,59 @@ func (s *ExecService) handleStderr(stream generated.ExecService_StreamExecServer
 }
 
 // waitForCompletion waits for the exec session to complete
-func (s *ExecService) waitForCompletion(doneCh <-chan error, errorCh <-chan error, ctx context.Context, stream generated.ExecService_StreamExecServer, execStream types.ExecStream) error {
+func (s *ExecService) waitForCompletion(doneCh <-chan error, errorCh <-chan error, stderrDone <-chan struct{}, ctx context.Context, stream generated.ExecService_StreamExecServer, execStream types.ExecStream) error {
 	var finalErr error
+	stdoutEnded := false
 	select {
 	case err := <-errorCh:
-		finalErr = err
+		// Only the stdout handler sends nil, once its output has ended.
+		finalErr, stdoutEnded = err, err == nil
 	case <-doneCh:
-		// stdin closed; stdout may still be draining
+		// The client went away without ending its input.
 	case <-ctx.Done():
 	}
 
-	// Allow stdout/stderr handlers to flush best-effort output before we
-	// send the exit code. Without this, a fast stdout EOF can race ahead
-	// of stderr and drop the stderr frame on the client.
-	select {
-	case err := <-errorCh:
-		if finalErr == nil {
-			finalErr = err
-		}
-	case <-doneCh:
-	case <-time.After(500 * time.Millisecond):
-	case <-ctx.Done():
+	// A session that failed doesn't wait for the rest of stderr.
+	if stdoutEnded {
+		finalErr = s.waitForStderr(errorCh, stderrDone, ctx)
 	}
 
 	// Get and send exit code
 	s.sendExitCode(stream, execStream)
 
 	return finalErr
+}
+
+// stderrWait bounds how long the exit code waits for stderr once stdout
+// has ended. Docker ends stderr with stdout. The process runtime may read
+// it for up to 30 s after the command, when something the command left
+// running still writes, and then adds a note if it cut output off. The
+// wait outlasts that as long as stdout doesn't end before the command and
+// the client keeps up.
+const stderrWait = 40 * time.Second
+
+// waitForStderr waits until stderr has been sent: the exit code ends the
+// call, and what comes after it is lost. It returns a stdin or stdout error
+// that arrives meanwhile.
+func (s *ExecService) waitForStderr(errorCh <-chan error, stderrDone <-chan struct{}, ctx context.Context) error {
+	timer := time.NewTimer(stderrWait)
+	defer timer.Stop()
+	var firstErr error
+	for {
+		select {
+		case <-stderrDone:
+			return firstErr
+		case err := <-errorCh:
+			if firstErr == nil {
+				firstErr = err
+			}
+		case <-timer.C:
+			s.logger.Warn("Exec stderr not finished; sending the exit code without the rest")
+			return firstErr
+		case <-ctx.Done():
+			return firstErr
+		}
+	}
 }
 
 // sendExitCode retrieves and sends the exit code to the client

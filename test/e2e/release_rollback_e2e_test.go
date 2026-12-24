@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/runestack/rune/test/e2e/harness"
 )
@@ -63,13 +64,18 @@ func rollbackPackage(t *testing.T, path, ver string, extra ...string) string {
 			t.Fatal(err)
 		}
 	}
+	packRuneset(t, root, path)
+	return path
+}
+
+func packRuneset(t *testing.T, root, path string) {
+	t.Helper()
 	cmd := exec.Command("tar", "-czf", path, "-C", root, "runeset.yaml", "casts")
 	// macOS tar adds ._ files otherwise.
 	cmd.Env = append(os.Environ(), "COPYFILE_DISABLE=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("tar: %v: %s", err, out)
 	}
-	return path
 }
 
 type rollbackCase struct {
@@ -140,6 +146,7 @@ func TestReleaseRollback(t *testing.T) {
 		"reinstall": rollbackAfterDelete,
 		"purged":    rollbackIgnoresPurgedHistory,
 		"failed":    rollbackAfterFailedCast,
+		"cancelled": rollbackAsCancelSays,
 		"by-hand":   rollbackAfterCastingOldAgain,
 		"secrets":   rollbackSaysWhatSecretsGet,
 		"meanwhile": rollbackAppliesOnlyTheShownPlan,
@@ -198,6 +205,38 @@ func rollbackAfterFailedAtomic(c rollbackCase) {
 	c.live("two")
 }
 
+// The command that a cancel prints works as it is.
+func rollbackAsCancelSays(c rollbackCase) {
+	never := `service:
+  name: "{{ context:releaseName }}-never"
+  image: busybox:1.36
+  command: sh
+  args: ["-c", "sleep 3600"]
+  scale: 1
+  health:
+    readiness:
+      type: tcp
+      port: 9999
+      intervalSeconds: 5
+`
+	c.cast(c.pkg("one", "one"))
+	c.cast(c.pkg("two", "two"))
+	bad := c.pkg("bad", "bad", never)
+	for _, to := range []string{"2", "4"} { // 4 is the first rollback
+		c.cast(bad, "--detach")
+		out := c.cli.MustRun(c.T, "release", "cancel", c.release).Stdout
+		_, hint, _ := strings.Cut(out, "go back with `rune ")
+		command, _, found := strings.Cut(hint, "`")
+		if !found || !strings.HasSuffix(command, "--to "+to) {
+			c.Fatalf("the cancel doesn't say how to go back to revision %s:\n%s", to, out)
+		}
+		if res := c.cli.RunAtPrompt(c.T, "Only 'yes'", func() {}, "yes", strings.Fields(command)...); res.ExitCode != 0 {
+			c.Fatalf("%s failed: %s", command, res)
+		}
+		c.live("two")
+	}
+}
+
 func rollbackAsksBeforePruning(c rollbackCase) {
 	c.cast(c.pkg("one", "one", "configmap:\n  name: mode\n  data:\n    - key: mode\n      value: \"{{ context:mode }}\"\n"))
 	c.cast(c.pkg("two", "two", rollbackDB))
@@ -217,8 +256,15 @@ func rollbackAsksBeforePruning(c rollbackCase) {
 
 	c.rollback("--yes")
 	c.live("one")
-	if res := c.cli.Run(c.T, "get", "service", c.release+"-db"); res.ExitCode == 0 {
-		c.Errorf("%s-db is still there:\n%s", c.release, res.Stdout)
+	// The rollback only starts the deletion of a service.
+	for end := time.Now().Add(harness.DefaultConvergeTimeout); ; time.Sleep(100 * time.Millisecond) {
+		res := c.cli.Run(c.T, "get", "service", c.release+"-db")
+		if res.ExitCode != 0 && res.Contains("not found") {
+			break
+		}
+		if time.Now().After(end) {
+			c.Fatalf("%s-db is still there: %s", c.release, res)
+		}
 	}
 }
 

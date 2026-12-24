@@ -146,3 +146,33 @@ func TestWAL_DiskSizeCapDropsOldestSegments(t *testing.T) {
 		t.Fatalf("WAL disk usage %d exceeds cap+segment (%d)", total, maxTotal+maxSeg)
 	}
 }
+
+func TestStore_KeepsLogsInMemoryWhileItMayNotWrite(t *testing.T) {
+	dir := t.TempDir()
+	full := true
+	s := New(Config{Dir: dir, Retention: -1, CheckWrite: func() error {
+		if full {
+			return os.ErrPermission
+		}
+		return nil
+	}})
+	write := func(line string) {
+		if err := s.Write(context.Background(), []observe.LogRecord{{Timestamp: time.Now(), Service: "api", Line: line}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("refused")
+	full = false
+	write("written")
+	if s.Len() != 2 {
+		t.Fatalf("want both in memory, got %d", s.Len())
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = New(Config{Dir: dir, Retention: -1})
+	defer s.Close()
+	if rows := queryAll(t, s, "api"); len(rows) != 1 {
+		t.Fatalf("want only the second on disk, got %d", len(rows))
+	}
+}

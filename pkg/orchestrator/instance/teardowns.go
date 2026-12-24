@@ -81,5 +81,9 @@ func (c *Controller) FinishTeardown(ctx context.Context, instance *types.Instanc
 	if current.Status != types.InstanceStatusTerminating {
 		return false, nil
 	}
-	return true, c.deleteInstance(ctx, instance, keepIfRunning)
+	mode := deleteAnyway
+	if keepIfRunning {
+		mode = leaveTerminating
+	}
+	return true, c.deleteInstance(ctx, instance, mode)
 }

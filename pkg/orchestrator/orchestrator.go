@@ -75,9 +75,7 @@ type Orchestrator interface {
 	// Lifecycle operations
 	GetInstanceByID(ctx context.Context, namespace, instanceID string) (*types.Instance, error)
 	RestartService(ctx context.Context, namespace, serviceName string) (templateGeneration int64, scale int, err error)
-	RestartInstance(ctx context.Context, namespace, instanceID string) error
 	StopService(ctx context.Context, namespace, serviceName string) error
-	StopInstance(ctx context.Context, namespace, instanceID string) error
 
 	// Deletion operations
 	GetDeletionStatus(ctx context.Context, namespace, name string) (*types.DeletionOperation, error)
@@ -93,6 +91,7 @@ type Orchestrator interface {
 	// Scaling operations
 	CreateScalingOperation(ctx context.Context, service *types.Service, params types.ScalingOperationParams) error
 	GetActiveScalingOperation(ctx context.Context, namespace, serviceName string) (*types.ScalingOperation, error)
+	GetScalingOperation(ctx context.Context, namespace, id string) (*types.ScalingOperation, error)
 
 	// BindsVolumes reports whether instance creates bind the volumes they
 	// mount to this node, which they do when Start was given a node ID.
@@ -115,8 +114,6 @@ type instanceOps interface {
 	Exec(ctx context.Context, instance *types.Instance, options types.ExecOptions) (types.ExecStream, error)
 	ExecDebug(ctx context.Context, instance *types.Instance, options types.ExecOptions) (types.ExecStream, error)
 	Dial(ctx context.Context, instance *types.Instance, port uint32) (net.Conn, error)
-	RestartInstance(ctx context.Context, instance *types.Instance, reason instancectl.RestartReason) error
-	StopInstance(ctx context.Context, instance *types.Instance) error
 	SetEndpointPublisher(publisher wiring.EndpointPublisher, nodeID string)
 	BindsVolumes() bool
 	SetMountResolver(resolver wiring.MountResolver)
@@ -690,33 +687,16 @@ func (o *orchestrator) GetInstanceByID(ctx context.Context, namespace, instanceI
 }
 
 func (o *orchestrator) RestartService(ctx context.Context, namespace, serviceName string) (int64, int, error) {
-	return o.serviceController.RestartService(ctx, namespace, serviceName)
-}
-
-func (o *orchestrator) RestartInstance(ctx context.Context, namespace, instanceID string) error {
-	// Get the instance from store
-	instance, err := o.store.GetInstanceByID(ctx, namespace, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to get instance: %w", err)
+	// A stop not yet applied would land after the restart and leave the
+	// service stopped; the restart is the later request.
+	if err := o.scalingController.CancelPendingStops(ctx, namespace, serviceName); err != nil {
+		return 0, 0, fmt.Errorf("failed to cancel a pending stop: %w", err)
 	}
-
-	// Delegate to instance controller for restart
-	return o.instanceController.RestartInstance(ctx, instance, instancectl.RestartReasonManual)
+	return o.serviceController.RestartService(ctx, namespace, serviceName)
 }
 
 func (o *orchestrator) StopService(ctx context.Context, namespace, serviceName string) error {
 	return o.serviceController.StopService(ctx, namespace, serviceName)
-}
-
-func (o *orchestrator) StopInstance(ctx context.Context, namespace, instanceID string) error {
-	// Get the instance from store
-	instance, err := o.store.GetInstanceByID(ctx, namespace, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to get instance: %w", err)
-	}
-
-	// Delegate to instance controller for stop
-	return o.instanceController.StopInstance(ctx, instance)
 }
 
 // Deletion operations
@@ -757,6 +737,14 @@ func (o *orchestrator) ListRunningInstances(ctx context.Context, namespace strin
 
 func (o *orchestrator) CreateScalingOperation(ctx context.Context, service *types.Service, params types.ScalingOperationParams) error {
 	return o.scalingController.CreateScalingOperation(ctx, service, params)
+}
+
+func (o *orchestrator) GetScalingOperation(ctx context.Context, namespace, id string) (*types.ScalingOperation, error) {
+	var op types.ScalingOperation
+	if err := o.store.Get(ctx, types.ResourceTypeScalingOperation, namespace, id, &op); err != nil {
+		return nil, err
+	}
+	return &op, nil
 }
 
 func (o *orchestrator) GetActiveScalingOperation(ctx context.Context, namespace, serviceName string) (*types.ScalingOperation, error) {

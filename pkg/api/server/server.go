@@ -38,6 +38,12 @@ type APIServer struct {
 	options *Options
 	logger  log.Logger
 
+	// allowRemoteAdmin is read from viper once at construction and never again:
+	// the admin interceptor runs on every admin request, and reading viper there
+	// races the admin registry RPCs' viper.Set/WriteConfig (a concurrent map read
+	// and write). A restart is required to change it anyway.
+	allowRemoteAdmin bool
+
 	// Core services
 	namespaceService    *service.NamespaceService
 	serviceService      *service.ServiceService
@@ -122,12 +128,13 @@ func New(opts ...Option) (*APIServer, error) {
 
 	// Initialize the basic server with options
 	server := &APIServer{
-		options:       options,
-		logger:        logger,
-		store:         options.Store,
-		orchestrator:  options.Orchestrator,
-		shutdownCh:    make(chan struct{}),
-		runnerManager: runnerManager,
+		options:          options,
+		logger:           logger,
+		store:            options.Store,
+		orchestrator:     options.Orchestrator,
+		shutdownCh:       make(chan struct{}),
+		runnerManager:    runnerManager,
+		allowRemoteAdmin: viper.GetBool("auth.allow_remote_admin"),
 	}
 
 	return server, nil
@@ -148,15 +155,9 @@ func (s *APIServer) Prepare() error {
 
 	s.logger.Info("Starting Rune Server")
 
-	// Seed built-in namespaces (idempotent)
-	if err := SeedBuiltinNamespaces(context.Background(), s.store); err != nil {
-		s.logger.Error("Failed to seed builtin namespaces", log.Err(err))
-		return err
-	}
-
-	// Seed built-in policies (idempotent)
-	if err := SeedBuiltinPolicies(context.Background(), s.store); err != nil {
-		s.logger.Error("Failed to seed builtin policies", log.Err(err))
+	// Seed the built-ins (idempotent) and warn about any legacy "all"-named
+	// policy or namespace.
+	if err := seedAndWarn(context.Background(), s.store, s.logger); err != nil {
 		return err
 	}
 
@@ -231,6 +232,11 @@ func (s *APIServer) Prepare() error {
 	}
 	s.portForwardService = service.NewPortForwardService(s.logger, s.orchestrator, controlPlaneAddr)
 	s.healthService = service.NewHealthService(s.store, s.runnerManager, s.logger)
+	s.healthService.AddWarnings(store.DiskGuardOf(s.store).Warnings)
+	s.healthService.AddWarnings(s.store.GetOpts().KEKGate.Warnings)
+	for _, source := range s.options.Warnings {
+		s.healthService.AddWarnings(source)
+	}
 	s.secretService = service.NewSecretService(s.store, s.logger)
 	s.configService = service.NewConfigmapService(s.store, s.logger)
 	// RUNE-201: construct the shared refresh manager before AuthService so the
@@ -254,7 +260,7 @@ func (s *APIServer) Prepare() error {
 	// Stateful runeset releases (RUNESET_STATEFUL_RELEASES.md). The controller
 	// needs the live orchestrator (constructed just above) + store + logger, so
 	// it's wired here alongside the other services rather than in main.go.
-	s.releaseService = newReleaseService(s.orchestrator, s.store, s.volumeService, admissionGate, s.logger)
+	s.releaseService = newReleaseService(s.orchestrator, s.store, s.volumeService, admissionGate, s.options.preservesLocalVolumes(), s.logger)
 
 	// Native observability (RuneSight). A nil ObserveStore means the
 	// runefile [observability] block was absent or disabled; the service
@@ -279,9 +285,15 @@ func (s *APIServer) Prepare() error {
 		s.observeService.SetAlerting(alertRules, alertChannels, s.alerter)
 	}
 
+	if s.options.UpgradeStager != nil {
+		s.adminService.SetUpgradeStager(s.options.UpgradeStager)
+	}
 	if s.options.NetworkStatusProvider != nil {
 		s.adminService.SetNetworkStatusProvider(s.options.NetworkStatusProvider)
 	}
+	s.serviceService.SetNoIngress(s.options.NoIngress)
+	s.releaseService.SetNoIngress(s.options.NoIngress)
+	s.describeService.SetNoIngress(s.options.NoIngress)
 	if s.options.VIPAllocator != nil {
 		s.serviceService.SetVIPAllocator(s.options.VIPAllocator)
 	}
@@ -337,13 +349,14 @@ func (s *APIServer) Start(node wiring.Node) error {
 // newReleaseService wires the release controller's hooks. A dropped hook
 // fails no cast, it just stops checking, so the wiring lives here, where a
 // test reaches it.
-func newReleaseService(orch orchestrator.Orchestrator, st store.Store, volumes *service.VolumeService, gate *authz.Gate, logger log.Logger) *service.ReleaseService {
+func newReleaseService(orch orchestrator.Orchestrator, st store.Store, volumes *service.VolumeService, gate *authz.Gate, preserveLocalVolumes bool, logger log.Logger) *service.ReleaseService {
 	c := releasectl.NewController(orch, st, logger)
 	// Admit the whole release up front (see Controller.SetAdmission): the
 	// orchestrator gate alone would deny mid-apply, and on --detach it
 	// would deny inside a background goroutine.
 	c.SetAdmission(gate)
 	c.SetVolumeValidator(volumes.ValidateVolume)
+	c.SetPreserveLocalVolumes(preserveLocalVolumes)
 	return service.NewReleaseService(c, st, logger)
 }
 
@@ -375,6 +388,7 @@ func (s *APIServer) startGRPCServer() error {
 		s.authUnaryInterceptor(),
 		s.adminUnaryInterceptor(),
 		s.rbacUnaryInterceptor(),
+		s.diskUnaryInterceptor(),
 		grpc_recovery.UnaryServerInterceptor(),
 		grpc_validator.UnaryServerInterceptor(),
 	)))
@@ -555,7 +569,7 @@ func (s *APIServer) adminUnaryInterceptor() grpc.UnaryServerInterceptor {
 			return handler(ctx, req)
 		}
 		resource := methodToResource(info.FullMethod)
-		if resource == "admin" && !viper.GetBool("auth.allow_remote_admin") {
+		if resource == "admin" && !s.allowRemoteAdmin {
 			// If remote admin is allowed, skip the local admin check
 			if p, ok := peerFromContext(ctx); ok {
 				if !isLocalhost(p) {
@@ -601,6 +615,16 @@ func (s *APIServer) rbacStreamInterceptor() grpc.StreamServerInterceptor {
 // interceptor and the orchestrator's admission gate resolve verbs identically.
 func (s *APIServer) evaluatePolicies(ctx context.Context, subjectID, resource, verb, namespace string) (bool, error) {
 	return authz.NewStoreAuthorizer(s.store).Authorize(ctx, subjectID, resource, verb, namespace)
+}
+
+// SetReady forwards the startup-complete signal to the health service so
+// GetServerVersion can report it. Upgrade verification keys on this, not on
+// the version string alone: the control plane answers before the node
+// phase runs.
+func (s *APIServer) SetReady(v bool) {
+	if s.healthService != nil {
+		s.healthService.SetReady(v)
+	}
 }
 
 // Stop stops the API server gracefully.

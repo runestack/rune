@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -37,10 +39,48 @@ type HealthService struct {
 	runners RunnerHealthReporter
 	logger  log.Logger
 
+	ready atomic.Bool
+
 	// Optional cached capacity (single-node MVP)
 	capacityCPU float64
 	capacityMem int64
 	hasCapacity bool
+
+	warnings []func() []types.Warning
+}
+
+// AddWarnings adds a source for the "warnings" component type. It is called on
+// every request, so it should report what is already known. Not safe once the
+// server is running.
+func (s *HealthService) AddWarnings(source func() []types.Warning) {
+	s.warnings = append(s.warnings, source)
+}
+
+// askForWarnings keeps a source that panics from hiding what the others report.
+func (s *HealthService) askForWarnings(source func() []types.Warning) (warnings []types.Warning) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("Could not collect some warnings", log.Any("panic", r), log.Str("stack", string(debug.Stack())))
+			warnings = []types.Warning{{Code: "warnings-incomplete", Message: "some warnings could not be collected", Action: "see runed's log, and report this as a bug"}}
+		}
+	}()
+	return source()
+}
+
+func (s *HealthService) getWarnings() *generated.GetHealthResponse {
+	resp := &generated.GetHealthResponse{Status: &generated.Status{Code: int32(codes.OK), Message: "warnings"}}
+	for _, source := range s.warnings {
+		for _, w := range s.askForWarnings(source) {
+			st := generated.HealthStatus_HEALTH_STATUS_DEGRADED
+			if w.Error {
+				st = generated.HealthStatus_HEALTH_STATUS_UNHEALTHY
+			}
+			resp.Warnings = append(resp.Warnings, &generated.HealthWarning{
+				Code: w.Code, Status: st, Message: w.Message, Action: w.Action,
+			})
+		}
+	}
+	return resp
 }
 
 // NewHealthService creates a new HealthService. runners may be nil (the
@@ -258,6 +298,8 @@ func (s *HealthService) GetHealth(ctx context.Context, req *generated.GetHealthR
 		return s.getStoreHealth(ctx, req)
 	case "gpu":
 		return s.getGPUHealth(ctx, req)
+	case "warnings":
+		return s.getWarnings(), nil
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unknown component type: %s", req.ComponentType)
 	}
@@ -323,6 +365,7 @@ func (s *HealthService) getStoreHealth(ctx context.Context, _ *generated.GetHeal
 // binary. Intentionally cheap and unauthenticated so `rune version` can
 // report it before the user has logged in.
 func (s *HealthService) GetServerVersion(_ context.Context, _ *generated.GetServerVersionRequest) (*generated.GetServerVersionResponse, error) {
+	ready := s.ready.Load()
 	return &generated.GetServerVersionResponse{
 		Version:   version.Version,
 		Commit:    version.Commit,
@@ -330,8 +373,18 @@ func (s *HealthService) GetServerVersion(_ context.Context, _ *generated.GetServ
 		GoVersion: runtime.Version(),
 		Os:        runtime.GOOS,
 		Arch:      runtime.GOARCH,
+		Ready:     &ready,
 	}, nil
 }
+
+// SetReady marks startup complete through the node phase. The control
+// plane serves before the dataplane/volumes/ingress start, so upgrade
+// verification (and anything else equating "answers" with "healthy") needs
+// this bit, not just a version match. It must stay an in-memory atomic —
+// GetServerVersion is public on every transport because it is free to
+// serve, and a probe here would hand unauthenticated callers a
+// store-hammering primitive.
+func (s *HealthService) SetReady(v bool) { s.ready.Store(v) }
 
 // getServiceHealth retrieves health for a service or services.
 func (s *HealthService) getServiceHealth(ctx context.Context, req *generated.GetHealthRequest) (*generated.GetHealthResponse, error) {
@@ -414,6 +467,22 @@ func (s *HealthService) getServiceHealth(ctx context.Context, req *generated.Get
 	}, nil
 }
 
+// instanceHealth maps an instance's status to its health.
+func instanceHealth(st types.InstanceStatus) (generated.HealthStatus, string) {
+	switch st {
+	case types.InstanceStatusRunning:
+		return generated.HealthStatus_HEALTH_STATUS_HEALTHY, "Instance running"
+	case types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusInitializing,
+		types.InstanceStatusStarting, types.InstanceStatusTerminating:
+		return generated.HealthStatus_HEALTH_STATUS_DEGRADED, string(st)
+	case types.InstanceStatusStopped, types.InstanceStatusExited, types.InstanceStatusFailed,
+		types.InstanceStatusDeleted, types.InstanceStatusStalled:
+		return generated.HealthStatus_HEALTH_STATUS_UNHEALTHY, string(st)
+	default:
+		return generated.HealthStatus_HEALTH_STATUS_UNKNOWN, string(st)
+	}
+}
+
 // getInstanceHealth retrieves health for an instance or instances.
 func (s *HealthService) getInstanceHealth(ctx context.Context, req *generated.GetHealthRequest) (*generated.GetHealthResponse, error) {
 	namespace := req.Namespace
@@ -423,20 +492,6 @@ func (s *HealthService) getInstanceHealth(ctx context.Context, req *generated.Ge
 
 	var components []*generated.ComponentHealth
 
-	// Helper to map instance status to health
-	mapStatus := func(st types.InstanceStatus) (generated.HealthStatus, string) {
-		switch st {
-		case types.InstanceStatusRunning:
-			return generated.HealthStatus_HEALTH_STATUS_HEALTHY, "Instance running"
-		case types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusStarting:
-			return generated.HealthStatus_HEALTH_STATUS_DEGRADED, string(st)
-		case types.InstanceStatusStopped, types.InstanceStatusExited, types.InstanceStatusFailed, types.InstanceStatusDeleted:
-			return generated.HealthStatus_HEALTH_STATUS_UNHEALTHY, string(st)
-		default:
-			return generated.HealthStatus_HEALTH_STATUS_UNKNOWN, string(st)
-		}
-	}
-
 	if req.Name != "" {
 		// Treat name as instance ID for retrieval
 		inst, err := s.store.GetInstanceByID(ctx, namespace, req.Name)
@@ -444,7 +499,7 @@ func (s *HealthService) getInstanceHealth(ctx context.Context, req *generated.Ge
 			s.logger.Error("Failed to get instance", log.Err(err), log.Str("id", req.Name), log.Str("namespace", namespace))
 			return nil, status.Errorf(codes.NotFound, "instance not found: %s", req.Name)
 		}
-		hs, msg := mapStatus(inst.Status)
+		hs, msg := instanceHealth(inst.Status)
 		comp := &generated.ComponentHealth{
 			ComponentType: "instance",
 			Id:            inst.ID,
@@ -475,7 +530,7 @@ func (s *HealthService) getInstanceHealth(ctx context.Context, req *generated.Ge
 			return nil, status.Errorf(codes.Internal, "failed to list instances: %v", err)
 		}
 		for _, inst := range instances {
-			hs, msg := mapStatus(inst.Status)
+			hs, msg := instanceHealth(inst.Status)
 			comp := &generated.ComponentHealth{
 				ComponentType: "instance",
 				Id:            inst.ID,

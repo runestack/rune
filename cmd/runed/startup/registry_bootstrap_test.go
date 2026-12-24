@@ -7,6 +7,8 @@ import (
 
 	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/runner/docker/registryauth"
+	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
@@ -44,6 +46,33 @@ func TestProcessRegistryAuth_FromSecretString(t *testing.T) {
 	assert.Equal(t, "basic", auth["type"])
 	assert.Equal(t, "testuser", auth["user"])
 	assert.Equal(t, "testpass", auth["pass"])
+}
+
+// When an entry carries both fromSecret and an inline credential, the secret
+// wins; the inline value is ignored (and a warning is logged). This guards the
+// precedence, not the log line itself.
+func TestProcessRegistryAuth_FromSecretWithInline_PrefersSecret(t *testing.T) {
+	secRepo := repos.NewSecretRepo(newRegistryTestStore(t))
+	logger := log.NewLogger(log.WithLevel(log.InfoLevel))
+	auth := make(map[string]any)
+
+	registry := config.DockerRegistryConfig{
+		Name:     "both",
+		Registry: "reg.example.com",
+		Auth: config.DockerRegistryAuth{
+			FromSecret: "the-secret",
+			Bootstrap:  true,
+			Data:       map[string]string{"user": "secret-user", "pass": "secret-pass"},
+			// Inline credential that should be ignored in favor of the secret.
+			Username: "inline-user",
+			Password: "inline-pass",
+		},
+	}
+
+	require.NoError(t, processRegistryAuth(registry, secRepo, logger, auth))
+	assert.Equal(t, "secret-user", auth["user"])
+	assert.Equal(t, "secret-pass", auth["pass"])
+	assert.NotContains(t, auth, "username", "inline credential must not be used")
 }
 
 func TestProcessRegistryAuth_FromSecretMap(t *testing.T) {
@@ -348,12 +377,12 @@ func TestBootstrapAndResolveRegistryAuth_Integration(t *testing.T) {
 	err := bootstrapAndResolveRegistryAuth(cfg, testStore, logger)
 	require.NoError(t, err)
 
-	// Verify viper was populated
-	registries := viper.Get("docker.registries")
-	require.NotNil(t, registries)
+	// Resolved credentials go to the in-memory holder, never viper, so the
+	// runefile an admin WriteConfig rewrites holds only what the operator wrote.
+	assert.False(t, viper.IsSet("docker.registries"),
+		"bootstrap must not write resolved creds into viper")
 
-	// Verify both registries are present
-	regs, ok := registries.([]map[string]any)
+	regs, ok := manager.GetResolvedRegistries()
 	require.True(t, ok)
 	assert.Len(t, regs, 2)
 
@@ -373,6 +402,62 @@ func TestBootstrapAndResolveRegistryAuth_Integration(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "token", auth1["type"])
 	assert.Equal(t, "secret-token", auth1["tok"])
+}
+
+// TestBootstrapAndResolve_PullsEachResultingKind is the restart-and-pull check
+// for every kind an admin update can leave an entry in: boot a runefile holding
+// one of each, resolve through the real startup path, and drive each resolved
+// entry's provider. Credential-bearing kinds (inline basic/token, fromSecret,
+// bootstrap seed) must produce a non-empty auth; the keyless cloud kinds and a
+// `none` entry must at least build a provider (a live cloud pull is an e2e
+// concern). This is the unit-level stand-in for the per-kind live pulls.
+func TestBootstrapAndResolve_PullsEachResultingKind(t *testing.T) {
+	ts := newRegistryTestStore(t)
+	secRepo := repos.NewSecretRepo(ts)
+	require.NoError(t, secRepo.Create(context.Background(), &types.Secret{
+		Name: "fs", Namespace: "system", Type: "static", Data: map[string]string{"username": "u", "password": "p"},
+	}))
+	require.NoError(t, secRepo.Create(context.Background(), &types.Secret{
+		Name: "empty", Namespace: "system", Type: "static", Data: map[string]string{"note": "x"},
+	}))
+
+	cfg := &config.Config{Docker: config.Docker{Registries: []config.DockerRegistryConfig{
+		{Name: "basic", Registry: "basic.example.com", Auth: config.DockerRegistryAuth{Type: "basic", Username: "u", Password: "p"}},
+		{Name: "token", Registry: "token.example.com", Auth: config.DockerRegistryAuth{Type: "token", Token: "tok"}},
+		{Name: "fromsecret", Registry: "fs.example.com", Auth: config.DockerRegistryAuth{Type: "basic", FromSecret: "fs"}},
+		{Name: "bootstrap", Registry: "boot.example.com", Auth: config.DockerRegistryAuth{FromSecret: "made", Bootstrap: true, Data: map[string]string{"token": "seedtok"}}},
+		{Name: "ecr", Registry: "123.dkr.ecr.us-east-1.amazonaws.com", Auth: config.DockerRegistryAuth{Type: "ecr", Region: "us-east-1", FromSecret: "empty"}},
+		{Name: "gcp", Registry: "europe-west1-docker.pkg.dev", Auth: config.DockerRegistryAuth{Type: "gcp", FromSecret: "empty"}},
+		{Name: "none", Registry: "none.example.com", Auth: config.DockerRegistryAuth{Type: "none"}},
+	}}}
+
+	require.NoError(t, bootstrapAndResolveRegistryAuth(cfg, ts, log.NewLogger()))
+	regs, ok := manager.GetResolvedRegistries()
+	require.True(t, ok)
+	require.Len(t, regs, 7, "every entry must survive resolve and reach the puller")
+
+	ctx := context.Background()
+	wantCred := map[string]bool{"basic": true, "token": true, "fromsecret": true, "bootstrap": true}
+	for _, r := range regs {
+		name := asStringTest(r["name"])
+		providers := registryauth.BuildProviders(ctx, []map[string]any{r})
+		require.Lenf(t, providers, 1, "%s: no provider built", name)
+		if t2, _ := r["auth"].(map[string]any); t2 != nil {
+			if kind := asStringTest(t2["type"]); kind == "ecr" || kind == "gcp" {
+				continue // a live cloud pull is an e2e concern
+			}
+		}
+		cred, err := providers[0].Resolve(ctx, asStringTest(r["registry"]), "")
+		require.NoErrorf(t, err, "%s: resolve", name)
+		if wantCred[name] {
+			require.NotEmptyf(t, cred, "%s: expected a resolved credential for a pull", name)
+		}
+	}
+}
+
+func asStringTest(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 func TestBootstrapAndResolveRegistryAuth_FromSecretBasic(t *testing.T) {
@@ -409,16 +494,11 @@ func TestBootstrapAndResolveRegistryAuth_FromSecretBasic(t *testing.T) {
 		t.Fatalf("bootstrap: %v", err)
 	}
 
-	// Verify viper received normalized registries
-	if !viper.IsSet("docker.registries") {
-		t.Fatalf("docker.registries not set in viper")
-	}
-	var regs []map[string]any
-	if err := viper.UnmarshalKey("docker.registries", &regs); err != nil {
-		t.Fatalf("unmarshal registries: %v", err)
-	}
-	if len(regs) != 1 {
-		t.Fatalf("expected 1 registry, got %d", len(regs))
+	// Resolved creds go to the holder, not viper.
+	assert.False(t, viper.IsSet("docker.registries"))
+	regs, ok := manager.GetResolvedRegistries()
+	if !ok || len(regs) != 1 {
+		t.Fatalf("expected 1 resolved registry, got %d (set=%v)", len(regs), ok)
 	}
 	auth, _ := regs[0]["auth"].(map[string]any)
 	if auth["type"] != "basic" || auth["username"] != "user1" || auth["password"] != "pass1" {
@@ -469,12 +549,9 @@ func TestBootstrapAndResolveRegistryAuth_BootstrapSecretFromEnv(t *testing.T) {
 		t.Fatalf("secret data mismatch: %#v", s.Data)
 	}
 
-	var regs []map[string]any
-	if err := viper.UnmarshalKey("docker.registries", &regs); err != nil {
-		t.Fatalf("unmarshal registries: %v", err)
-	}
-	if len(regs) != 1 {
-		t.Fatalf("expected 1 registry, got %d", len(regs))
+	regs, ok := manager.GetResolvedRegistries()
+	if !ok || len(regs) != 1 {
+		t.Fatalf("expected 1 resolved registry, got %d (set=%v)", len(regs), ok)
 	}
 	auth, _ := regs[0]["auth"].(map[string]any)
 	if auth["type"] != "basic" || auth["username"] != "envuser" || auth["password"] != "envpass" {
@@ -507,9 +584,9 @@ func TestBootstrapAndResolveRegistryAuth_DockerConfigJSON(t *testing.T) {
 	if err := bootstrapAndResolveRegistryAuth(cfg, ts, logger); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
-	var regs []map[string]any
-	if err := viper.UnmarshalKey("docker.registries", &regs); err != nil {
-		t.Fatalf("unmarshal registries: %v", err)
+	regs, ok := manager.GetResolvedRegistries()
+	if !ok || len(regs) == 0 {
+		t.Fatalf("expected resolved registries, got %d (set=%v)", len(regs), ok)
 	}
 	auth, _ := regs[0]["auth"].(map[string]any)
 	if auth["type"] != "dockerconfigjson" || auth["dockerconfigjson"] == "" {
@@ -517,16 +594,63 @@ func TestBootstrapAndResolveRegistryAuth_DockerConfigJSON(t *testing.T) {
 	}
 }
 
+// A registry whose secret is missing is skipped, not fatal: bootstrap returns
+// no error, the good registry is present, the bad one is absent (not served
+// unresolved), and the holder stays authoritative so getDockerConfig never
+// falls back to viper.
+func TestBootstrapAndResolveRegistryAuth_SkipsUnresolvable(t *testing.T) {
+	ts := newRegistryTestStore(t)
+	secRepo := repos.NewSecretRepo(ts)
+	require.NoError(t, secRepo.Create(context.Background(), &types.Secret{
+		Namespace: "system", Name: "good", Type: "static",
+		Data: map[string]string{"username": "u", "password": "p"},
+	}))
+
+	cfg := config.Default()
+	cfg.Docker.Registries = []config.DockerRegistryConfig{
+		{Name: "good", Registry: "good.example.com", Auth: config.DockerRegistryAuth{FromSecret: "good"}},
+		{Name: "bad", Registry: "bad.example.com", Auth: config.DockerRegistryAuth{FromSecret: "does-not-exist"}},
+	}
+
+	require.NoError(t, bootstrapAndResolveRegistryAuth(cfg, ts, log.NewLogger()))
+
+	regs, ok := manager.GetResolvedRegistries()
+	require.True(t, ok, "holder must be set so the puller does not fall back to viper")
+	require.Len(t, regs, 1)
+	assert.Equal(t, "good", regs[0]["name"])
+	assert.False(t, viper.IsSet("docker.registries"))
+}
+
+// A node with registries all of which fail to resolve must still set the holder
+// to a non-nil (empty) slice, so the puller gets no credentials rather than
+// silently falling back to viper's unresolved entries.
+func TestBootstrapAndResolveRegistryAuth_AllUnresolvable_HolderSetEmpty(t *testing.T) {
+	ts := newRegistryTestStore(t)
+	cfg := config.Default()
+	cfg.Docker.Registries = []config.DockerRegistryConfig{
+		{Name: "bad", Registry: "bad.example.com", Auth: config.DockerRegistryAuth{FromSecret: "missing"}},
+	}
+	require.NoError(t, bootstrapAndResolveRegistryAuth(cfg, ts, log.NewLogger()))
+	regs, ok := manager.GetResolvedRegistries()
+	require.True(t, ok, "holder must be set even when every registry is skipped")
+	assert.Empty(t, regs)
+}
+
 // newRegistryTestStore builds the store every test in this file needs: a
 // TestStore whose options carry a KEK and the secret limits, because
 // repos.NewSecretRepo reads both off the store via GetOpts.
 //
-// It also resets viper, which bootstrapAndResolveRegistryAuth writes into.
-// That global is why these tests cannot run in parallel.
+// It also resets viper and the resolved-registries holder that
+// bootstrapAndResolveRegistryAuth now writes into. Those globals are why these
+// tests cannot run in parallel.
 func newRegistryTestStore(t *testing.T) *store.TestStore {
 	t.Helper()
 	viper.Reset()
-	t.Cleanup(viper.Reset)
+	manager.SetResolvedRegistries(nil)
+	t.Cleanup(func() {
+		viper.Reset()
+		manager.SetResolvedRegistries(nil)
+	})
 
 	ts := store.NewTestStoreWithOptions(store.StoreOptions{
 		KEKBytes:     []byte("0123456789abcdef0123456789abcdef"), // 32 bytes

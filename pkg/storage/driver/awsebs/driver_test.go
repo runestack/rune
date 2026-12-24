@@ -3,6 +3,7 @@ package awsebs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -89,18 +90,38 @@ func (f *fakeEC2) getVolume(ctx context.Context, id string) (*ebsVolume, error) 
 	return cloneVol(v), nil
 }
 
-func (f *fakeEC2) volumeByTag(ctx context.Context, key, value string) (*ebsVolume, error) {
+func (f *fakeEC2) volumeByTags(ctx context.Context, filters map[string]string) (*ebsVolume, error) {
 	if err := f.requireRegion(ctx); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	var matches []*ebsVolume
 	for id, tags := range f.tags {
-		if tags[key] == value {
-			return cloneVol(f.volumes[id]), nil
+		match := true
+		for k, v := range filters {
+			if tags[k] != v {
+				match = false
+				break
+			}
 		}
+		if !match {
+			continue
+		}
+		switch f.volumes[id].State {
+		case "deleting", "deleted", "error":
+			continue
+		}
+		matches = append(matches, cloneVol(f.volumes[id]))
 	}
-	return nil, errNotFound
+	switch len(matches) {
+	case 0:
+		return nil, errNotFound
+	case 1:
+		return matches[0], nil
+	default:
+		return nil, fmt.Errorf("%w: %d volumes carry the same tags", errAmbiguousMatch, len(matches))
+	}
 }
 
 func (f *fakeEC2) deleteVolume(ctx context.Context, id string) error {
@@ -391,14 +412,21 @@ func TestProvision_AdoptsExisting(t *testing.T) {
 	fake := newFakeEC2()
 	d, _ := newTestDriver(fake)
 	opctx := euw2OpCtx(mkVolume("data"))
-	req := driver.ProvisionRequest{SizeBytes: 5 << 30}
+	found := 0
+	req := driver.ProvisionRequest{SizeBytes: 5 << 30, FoundExisting: func() { found++ }}
 	first, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("first Provision: %v", err)
 	}
+	if found != 0 {
+		t.Fatal("the first one makes it")
+	}
 	second, err := d.Provision(context.Background(), opctx, req)
 	if err != nil {
 		t.Fatalf("second Provision (adopt): %v", err)
+	}
+	if found != 1 {
+		t.Fatalf("existing storage reported %d times, want once", found)
 	}
 	if second != first {
 		t.Fatalf("adopt returned %q, want existing %q", second, first)
@@ -407,6 +435,93 @@ func TestProvision_AdoptsExisting(t *testing.T) {
 	defer fake.mu.Unlock()
 	if len(fake.volumes) != 1 {
 		t.Fatalf("expected 1 volume after adopt, got %d", len(fake.volumes))
+	}
+}
+
+// Two namespaces can hold a volume with the same bare id. The namespace tag is
+// matched alongside the id, so provisioning in one namespace provisions its own
+// volume rather than adopting one tagged for another.
+func TestProvision_MatchesNamespaceAndID(t *testing.T) {
+	fake := newFakeEC2()
+	d, _ := newTestDriver(fake)
+	req := driver.ProvisionRequest{SizeBytes: 5 << 30}
+
+	prod := &runetypes.Volume{ID: "data", Name: "data", Namespace: "prod", Size: "5Gi", AccessMode: runetypes.AccessModeRWO}
+	staging := &runetypes.Volume{ID: "data", Name: "data", Namespace: "staging", Size: "5Gi", AccessMode: runetypes.AccessModeRWO}
+
+	prodHandle, err := d.Provision(context.Background(), euw2OpCtx(prod), req)
+	if err != nil {
+		t.Fatalf("provision prod: %v", err)
+	}
+	stagingHandle, err := d.Provision(context.Background(), euw2OpCtx(staging), req)
+	if err != nil {
+		t.Fatalf("provision staging: %v", err)
+	}
+	if stagingHandle == prodHandle {
+		t.Fatalf("same id in two namespaces resolved to one volume (%q); namespace must be part of the match", stagingHandle)
+	}
+	// Re-provisioning staging adopts its own, not prod's (do this before taking
+	// fake.mu — Provision locks it internally).
+	again, err := d.Provision(context.Background(), euw2OpCtx(staging), req)
+	if err != nil {
+		t.Fatalf("re-provision staging: %v", err)
+	}
+	if again != stagingHandle {
+		t.Fatalf("staging re-adopt returned %q, want its own %q", again, stagingHandle)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.volumes) != 2 {
+		t.Fatalf("expected 2 distinct volumes, got %d", len(fake.volumes))
+	}
+}
+
+// If two volumes carry the identical id+namespace tags — e.g. a retried create
+// left a duplicate — adopt must refuse rather than pick one of them, and the
+// recovery command must name the volume by its Name, not its id: a volume made
+// outside a claim template has a UUID id, which would name no volume.
+func TestProvision_RefusesAmbiguousTagMatch(t *testing.T) {
+	fake := newFakeEC2()
+	d, _ := newTestDriver(fake)
+	// id is a UUID distinct from the name, as `rune create volume`, a cast file,
+	// or a snapshot restore produce.
+	vol := &runetypes.Volume{ID: "b1c2-uuid", Name: "data", Namespace: "prod", Size: "5Gi", AccessMode: runetypes.AccessModeRWO}
+	tags := map[string]string{tagRuneVolumeID: "b1c2-uuid", tagRuneNS: "prod"}
+	fake.volumes["vol-a"] = &ebsVolume{ID: "vol-a", SizeGiB: 5, State: "available"}
+	fake.tags["vol-a"] = tags
+	fake.volumes["vol-b"] = &ebsVolume{ID: "vol-b", SizeGiB: 5, State: "available"}
+	fake.tags["vol-b"] = tags
+
+	_, err := d.Provision(context.Background(), euw2OpCtx(vol), driver.ProvisionRequest{SizeBytes: 5 << 30})
+	if err == nil {
+		t.Fatal("expected Provision to refuse an ambiguous tag match, got nil")
+	}
+	if !strings.Contains(err.Error(), "retry-provision data -n prod") {
+		t.Fatalf("error must name the volume by Name in the recovery command, got %q", err.Error())
+	}
+	if strings.Contains(err.Error(), "retry-provision b1c2-uuid") {
+		t.Fatalf("recovery command must not use the UUID id as the name, got %q", err.Error())
+	}
+}
+
+// A failed or deleting volume with matching tags is ignored, so adopt reuses the
+// healthy one rather than a dead duplicate.
+func TestProvision_SkipsDeadDuplicate(t *testing.T) {
+	fake := newFakeEC2()
+	d, _ := newTestDriver(fake)
+	vol := &runetypes.Volume{ID: "data", Name: "data", Namespace: "prod", Size: "5Gi", AccessMode: runetypes.AccessModeRWO}
+	tags := map[string]string{tagRuneVolumeID: "data", tagRuneNS: "prod"}
+	fake.volumes["vol-bad"] = &ebsVolume{ID: "vol-bad", SizeGiB: 5, State: "error"}
+	fake.tags["vol-bad"] = tags
+	fake.volumes["vol-ok"] = &ebsVolume{ID: "vol-ok", SizeGiB: 5, State: "available"}
+	fake.tags["vol-ok"] = tags
+
+	h, err := d.Provision(context.Background(), euw2OpCtx(vol), driver.ProvisionRequest{SizeBytes: 5 << 30})
+	if err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	if string(h) != "vol-ok" {
+		t.Fatalf("adopted %q, want vol-ok (the errored duplicate must be skipped)", h)
 	}
 }
 
@@ -576,6 +691,11 @@ func TestSnapshotAndRestore(t *testing.T) {
 	if restored == handle {
 		t.Fatal("restored handle should differ from source")
 	}
+	tags := fake.tags[string(restored)]
+	want := "an EBS volume with the tags rune.io/volume-id=" + tags["rune.io/volume-id"] + " and rune.io/namespace=" + tags["rune.io/namespace"] + " in eu-west-2a"
+	if got := d.DescribeDisk(restoreOpCtx); got != want || tags["rune.io/volume-id"] == "" {
+		t.Fatalf("DescribeDisk: %q, want %q", got, want)
+	}
 }
 
 func TestDeleteSnapshot_Idempotent(t *testing.T) {
@@ -672,5 +792,33 @@ func TestEBSDevicePath(t *testing.T) {
 	want := "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0a1b2c3d"
 	if got != want {
 		t.Fatalf("ebsDevicePath = %q, want %q", got, want)
+	}
+}
+
+type lostAnswer struct{ *fakeEC2 }
+
+func (f lostAnswer) createVolume(ctx context.Context, in createVolumeIn) (*ebsVolume, error) {
+	if _, err := f.fakeEC2.createVolume(ctx, in); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("connection lost")
+}
+
+// runed can stop after the provider has made the disk, but before it answered.
+func TestProvision_FindsTheDiskOfAnAttemptThatWasCutOff(t *testing.T) {
+	fake := newFakeEC2()
+	d, _ := newTestDriver(fake)
+	d.client = lostAnswer{fake}
+	opctx := euw2OpCtx(mkVolume("data"))
+	if _, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 5 << 30}); err == nil {
+		t.Fatal("the answer was lost, so the first attempt has to fail")
+	}
+	found := false
+	handle, err := d.Provision(context.Background(), opctx, driver.ProvisionRequest{SizeBytes: 5 << 30, FoundExisting: func() { found = true }})
+	if err != nil || handle == "" || !found {
+		t.Fatalf("second attempt: handle %q, found %v: %v", handle, found, err)
+	}
+	if n := len(fake.volumes); n != 1 {
+		t.Fatalf("%d disks, want 1", n)
 	}
 }

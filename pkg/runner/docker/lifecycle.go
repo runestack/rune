@@ -5,6 +5,7 @@
 package docker
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -153,16 +154,14 @@ func (r *DockerRunner) Start(ctx context.Context, instance *runetypes.Instance) 
 
 // Stop stops a running container.
 func (r *DockerRunner) Stop(ctx context.Context, instance *runetypes.Instance, timeout time.Duration) error {
-	containerID, err := r.getContainerID(ctx, instance)
-	if err != nil {
-		return fmt.Errorf("failed to get container ID: %w", err)
-	}
-
 	// Convert timeout to seconds
 	timeoutSeconds := int(timeout.Seconds())
 
 	// Stop the container
-	if err := r.client.ContainerStop(ctx, containerID, container.StopOptions{Timeout: &timeoutSeconds}); err != nil {
+	containerID, err := r.onContainer(ctx, instance, func(id string) error {
+		return r.client.ContainerStop(ctx, id, container.StopOptions{Timeout: &timeoutSeconds})
+	})
+	if err != nil {
 		return fmt.Errorf("failed to stop container: %w", err)
 	}
 
@@ -175,17 +174,15 @@ func (r *DockerRunner) Stop(ctx context.Context, instance *runetypes.Instance, t
 
 // Remove removes a container.
 func (r *DockerRunner) Remove(ctx context.Context, instance *runetypes.Instance, force bool) error {
-	containerID, err := r.getContainerID(ctx, instance)
-	if err != nil {
-		return fmt.Errorf("failed to get container ID: %w", err)
-	}
-
 	// Remove the container
 	options := container.RemoveOptions{
 		Force: force,
 	}
 
-	if err := r.client.ContainerRemove(ctx, containerID, options); err != nil {
+	containerID, err := r.onContainer(ctx, instance, func(id string) error {
+		return r.client.ContainerRemove(ctx, id, options)
+	})
+	if err != nil {
 		return fmt.Errorf("failed to remove container: %w", err)
 	}
 	r.forgetDNS(containerID)
@@ -311,7 +308,7 @@ func (r *DockerRunner) List(ctx context.Context, namespace string) ([]*runetypes
 		if instanceID == "" {
 			r.logger.Warn("Found container without instance ID",
 				log.Str("container_id", c.ID),
-				log.Str("container_name", c.Names[0]))
+				log.Str("container_name", containerName(c)))
 			continue
 		}
 
@@ -325,7 +322,7 @@ func (r *DockerRunner) List(ctx context.Context, namespace string) ([]*runetypes
 		instance := &runetypes.Instance{
 			ID:          instanceID,
 			ContainerID: c.ID,
-			Name:        c.Names[0][1:], // Remove leading slash from container name
+			Name:        cmp.Or(containerName(c), instanceID),
 			Namespace:   c.Labels["rune.namespace"],
 			ServiceID:   c.Labels["rune.service.id"],
 			ServiceName: c.Labels["rune.service.name"],
@@ -344,6 +341,9 @@ func (r *DockerRunner) List(ctx context.Context, namespace string) ([]*runetypes
 			} else {
 				instance.Status = runetypes.InstanceStatusStopped
 			}
+		case "dead", "removing":
+			// Its process has ended. Docker can fail to remove it for good.
+			instance.Status = runetypes.InstanceStatusStopped
 		case "created":
 			instance.Status = runetypes.InstanceStatusPending
 		default:
@@ -354,6 +354,15 @@ func (r *DockerRunner) List(ctx context.Context, namespace string) ([]*runetypes
 	}
 
 	return instances, nil
+}
+
+// containerName is empty for a container that lost its name, as one can when
+// Docker is killed.
+func containerName(c container.Summary) string {
+	if len(c.Names) == 0 {
+		return ""
+	}
+	return strings.TrimPrefix(c.Names[0], "/")
 }
 
 // getContainerID gets the container ID for an instance.
@@ -369,6 +378,29 @@ func (r *DockerRunner) getContainerID(ctx context.Context, instance *runetypes.I
 		return instance.ContainerID, nil
 	}
 	return r.lookupContainerByInstanceLabel(ctx, instance)
+}
+
+// onContainer calls do with the ID of the instance's container, and returns the
+// ID. An error that satisfies errdefs.IsNotFound means that the instance has no
+// container: callers then let another one use its volumes, so a stale
+// ContainerID isn't enough to say that.
+func (r *DockerRunner) onContainer(ctx context.Context, instance *runetypes.Instance, do func(id string) error) (string, error) {
+	id, err := r.getContainerID(ctx, instance)
+	if err != nil {
+		return "", fmt.Errorf("failed to get container ID: %w", err)
+	}
+	if err = do(id); !errdefs.IsNotFound(err) {
+		return id, err
+	}
+	// Docker can also list a container that it then doesn't find.
+	live, lerr := r.lookupContainerByInstanceLabel(ctx, instance)
+	if lerr != nil {
+		return "", fmt.Errorf("container %s is gone: %w", id, lerr)
+	}
+	if live == id {
+		return id, err
+	}
+	return live, do(live)
 }
 
 // lookupContainerByInstanceLabel resolves an instance's container through

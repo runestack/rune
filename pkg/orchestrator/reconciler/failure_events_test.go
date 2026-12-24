@@ -108,7 +108,7 @@ func TestReconcile_RecordsWhyAnInstanceIsReplaced(t *testing.T) {
 		"only its init step ended": {setup: func(r *exitRunner, _ *types.Service, inst *types.Instance) {
 			r.codes["api-1"], inst.ContainerEverCreatedAt, inst.Status = 0, nil, types.InstanceStatusInitializing
 		}},
-		"runner can't tell": {setup: func(r *exitRunner, _ *types.Service, _ *types.Instance) { r.errs["api-1"] = errors.New("daemon down") }},
+		"runner can't tell": {setup: func(r *exitRunner, _ *types.Service, _ *types.Instance) { r.errs["api-1"] = errors.New("daemon down") }, keeps: true},
 		"crashed on the old template, as excess": {setup: func(r *exitRunner, svc *types.Service, inst *types.Instance) {
 			r.codes["api-1"] = 3
 			inst.CreatedAt = inst.CreatedAt.Add(-time.Hour)

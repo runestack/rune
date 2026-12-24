@@ -25,43 +25,52 @@ const (
 type InstanceStatus int32
 
 const (
-	InstanceStatus_INSTANCE_STATUS_UNSPECIFIED InstanceStatus = 0
-	InstanceStatus_INSTANCE_STATUS_PENDING     InstanceStatus = 1 // Instance is being created
-	InstanceStatus_INSTANCE_STATUS_CREATED     InstanceStatus = 2 // Instance is created but not started
-	InstanceStatus_INSTANCE_STATUS_STARTING    InstanceStatus = 3 // Instance is starting
-	InstanceStatus_INSTANCE_STATUS_RUNNING     InstanceStatus = 4 // Instance is running
-	InstanceStatus_INSTANCE_STATUS_STOPPING    InstanceStatus = 5 // Instance is stopping
-	InstanceStatus_INSTANCE_STATUS_STOPPED     InstanceStatus = 6 // Instance has stopped
-	InstanceStatus_INSTANCE_STATUS_FAILED      InstanceStatus = 7 // Instance failed to start or crashed
-	InstanceStatus_INSTANCE_STATUS_EXITED      InstanceStatus = 8 // Instance exited
-	InstanceStatus_INSTANCE_STATUS_DELETED     InstanceStatus = 9 // Instance is deleted
+	InstanceStatus_INSTANCE_STATUS_UNSPECIFIED  InstanceStatus = 0
+	InstanceStatus_INSTANCE_STATUS_PENDING      InstanceStatus = 1  // Instance is being created
+	InstanceStatus_INSTANCE_STATUS_CREATED      InstanceStatus = 2  // Instance is created but not started
+	InstanceStatus_INSTANCE_STATUS_STARTING     InstanceStatus = 3  // Instance is starting
+	InstanceStatus_INSTANCE_STATUS_RUNNING      InstanceStatus = 4  // Instance is running
+	InstanceStatus_INSTANCE_STATUS_STOPPING     InstanceStatus = 5  // Instance is stopping
+	InstanceStatus_INSTANCE_STATUS_STOPPED      InstanceStatus = 6  // Instance has stopped
+	InstanceStatus_INSTANCE_STATUS_FAILED       InstanceStatus = 7  // Instance failed to start or crashed
+	InstanceStatus_INSTANCE_STATUS_EXITED       InstanceStatus = 8  // Instance exited
+	InstanceStatus_INSTANCE_STATUS_DELETED      InstanceStatus = 9  // Instance is deleted
+	InstanceStatus_INSTANCE_STATUS_TERMINATING  InstanceStatus = 10 // Instance is being torn down
+	InstanceStatus_INSTANCE_STATUS_STALLED      InstanceStatus = 11 // Create keeps failing; waits for `rune restart`
+	InstanceStatus_INSTANCE_STATUS_INITIALIZING InstanceStatus = 12 // Instance is running its init steps
 )
 
 // Enum value maps for InstanceStatus.
 var (
 	InstanceStatus_name = map[int32]string{
-		0: "INSTANCE_STATUS_UNSPECIFIED",
-		1: "INSTANCE_STATUS_PENDING",
-		2: "INSTANCE_STATUS_CREATED",
-		3: "INSTANCE_STATUS_STARTING",
-		4: "INSTANCE_STATUS_RUNNING",
-		5: "INSTANCE_STATUS_STOPPING",
-		6: "INSTANCE_STATUS_STOPPED",
-		7: "INSTANCE_STATUS_FAILED",
-		8: "INSTANCE_STATUS_EXITED",
-		9: "INSTANCE_STATUS_DELETED",
+		0:  "INSTANCE_STATUS_UNSPECIFIED",
+		1:  "INSTANCE_STATUS_PENDING",
+		2:  "INSTANCE_STATUS_CREATED",
+		3:  "INSTANCE_STATUS_STARTING",
+		4:  "INSTANCE_STATUS_RUNNING",
+		5:  "INSTANCE_STATUS_STOPPING",
+		6:  "INSTANCE_STATUS_STOPPED",
+		7:  "INSTANCE_STATUS_FAILED",
+		8:  "INSTANCE_STATUS_EXITED",
+		9:  "INSTANCE_STATUS_DELETED",
+		10: "INSTANCE_STATUS_TERMINATING",
+		11: "INSTANCE_STATUS_STALLED",
+		12: "INSTANCE_STATUS_INITIALIZING",
 	}
 	InstanceStatus_value = map[string]int32{
-		"INSTANCE_STATUS_UNSPECIFIED": 0,
-		"INSTANCE_STATUS_PENDING":     1,
-		"INSTANCE_STATUS_CREATED":     2,
-		"INSTANCE_STATUS_STARTING":    3,
-		"INSTANCE_STATUS_RUNNING":     4,
-		"INSTANCE_STATUS_STOPPING":    5,
-		"INSTANCE_STATUS_STOPPED":     6,
-		"INSTANCE_STATUS_FAILED":      7,
-		"INSTANCE_STATUS_EXITED":      8,
-		"INSTANCE_STATUS_DELETED":     9,
+		"INSTANCE_STATUS_UNSPECIFIED":  0,
+		"INSTANCE_STATUS_PENDING":      1,
+		"INSTANCE_STATUS_CREATED":      2,
+		"INSTANCE_STATUS_STARTING":     3,
+		"INSTANCE_STATUS_RUNNING":      4,
+		"INSTANCE_STATUS_STOPPING":     5,
+		"INSTANCE_STATUS_STOPPED":      6,
+		"INSTANCE_STATUS_FAILED":       7,
+		"INSTANCE_STATUS_EXITED":       8,
+		"INSTANCE_STATUS_DELETED":      9,
+		"INSTANCE_STATUS_TERMINATING":  10,
+		"INSTANCE_STATUS_STALLED":      11,
+		"INSTANCE_STATUS_INITIALIZING": 12,
 	}
 )
 
@@ -1285,7 +1294,7 @@ const file_pkg_api_proto_instance_proto_rawDesc = "" +
 	"\binstance\x18\x01 \x01(\v2\x12.rune.api.InstanceR\binstance\x122\n" +
 	"\n" +
 	"event_type\x18\x02 \x01(\x0e2\x13.rune.api.EventTypeR\teventType\x12(\n" +
-	"\x06status\x18\x03 \x01(\v2\x10.rune.api.StatusR\x06status*\xb6\x02\n" +
+	"\x06status\x18\x03 \x01(\v2\x10.rune.api.StatusR\x06status*\x96\x03\n" +
 	"\x0eInstanceStatus\x12\x1f\n" +
 	"\x1bINSTANCE_STATUS_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17INSTANCE_STATUS_PENDING\x10\x01\x12\x1b\n" +
@@ -1296,7 +1305,11 @@ const file_pkg_api_proto_instance_proto_rawDesc = "" +
 	"\x17INSTANCE_STATUS_STOPPED\x10\x06\x12\x1a\n" +
 	"\x16INSTANCE_STATUS_FAILED\x10\a\x12\x1a\n" +
 	"\x16INSTANCE_STATUS_EXITED\x10\b\x12\x1b\n" +
-	"\x17INSTANCE_STATUS_DELETED\x10\t2\xee\x03\n" +
+	"\x17INSTANCE_STATUS_DELETED\x10\t\x12\x1f\n" +
+	"\x1bINSTANCE_STATUS_TERMINATING\x10\n" +
+	"\x12\x1b\n" +
+	"\x17INSTANCE_STATUS_STALLED\x10\v\x12 \n" +
+	"\x1cINSTANCE_STATUS_INITIALIZING\x10\f2\xee\x03\n" +
 	"\x0fInstanceService\x12G\n" +
 	"\vGetInstance\x12\x1c.rune.api.GetInstanceRequest\x1a\x1a.rune.api.InstanceResponse\x12P\n" +
 	"\rListInstances\x12\x1e.rune.api.ListInstancesRequest\x1a\x1f.rune.api.ListInstancesResponse\x12L\n" +

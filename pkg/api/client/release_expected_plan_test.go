@@ -19,10 +19,19 @@ func TestSpecToProto_ReturnsTheShownPlan(t *testing.T) {
 				Ref:    &generated.OwnerRef{ResourceType: "service", Namespace: "prod", Name: "web"},
 				Action: generated.Action(n),
 				Owner:  "prod/other",
+
+				EndsKeep: []*generated.OwnerRef{{ResourceType: "volume", Namespace: "prod", Name: "data-web-0"}},
 			})
 		}
 	}
 	got := specToProto(release.ReleaseSpec{Expected: protoToPlan(shown).Expected()}).ExpectedPlan
 	require.True(t, proto.Equal(shown, got), "sent %v\nwant %v", got, shown)
 	require.Nil(t, specToProto(release.ReleaseSpec{}).ExpectedPlan)
+	require.False(t, specToProto(release.ReleaseSpec{}).EndKeep)
+	require.True(t, specToProto(release.ReleaseSpec{EndKeep: true}).EndKeep)
+
+	require.False(t, specToProto(release.ReleaseSpec{FileNamespaces: true}).Move)
+	require.False(t, specToProto(release.ReleaseSpec{Move: true}).FileNamespaces)
+	both := specToProto(release.ReleaseSpec{Move: true, FileNamespaces: true})
+	require.True(t, both.Move && both.FileNamespaces)
 }

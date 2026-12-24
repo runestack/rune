@@ -100,41 +100,56 @@ func getDockerConfig() *docker.DockerConfig {
 		config.DisableAmbientRegistryAuth = viper.GetBool("docker.disable_ambient_registry_auth")
 	}
 
-	// Load registry auth entries from viper if present
-	if viper.IsSet("docker.registries") {
+	// Resolved registry credentials come from startup's in-memory holder, not
+	// viper, so resolved secrets never reach the plaintext runefile via an
+	// admin WriteConfig. Nodes without registry bootstrap (and tests) fall
+	// back to viper's docker.registries.
+	if regs, ok := GetResolvedRegistries(); ok {
+		for _, r := range regs {
+			rc := buildRegistryConfig(r)
+			config.Registries = append(config.Registries, rc)
+		}
+	} else if viper.IsSet("docker.registries") {
 		var regs []map[string]any
 		if err := viper.UnmarshalKey("docker.registries", &regs); err == nil {
 			for _, r := range regs {
-				rc := docker.RegistryConfig{}
-				if name, ok := r["name"].(string); ok {
-					rc.Name = name
-				}
-				if reg, ok := r["registry"].(string); ok {
-					rc.Registry = reg
-				}
-				if authRaw, ok := r["auth"].(map[string]any); ok {
-					if t, ok := authRaw["type"].(string); ok {
-						rc.Auth.Type = t
-					}
-					if u, ok := authRaw["username"].(string); ok {
-						rc.Auth.Username = u
-					}
-					if p, ok := authRaw["password"].(string); ok {
-						rc.Auth.Password = p
-					}
-					if tk, ok := authRaw["token"].(string); ok {
-						rc.Auth.Token = tk
-					}
-					if rg, ok := authRaw["region"].(string); ok {
-						rc.Auth.Region = rg
-					}
-				}
-				config.Registries = append(config.Registries, rc)
+				config.Registries = append(config.Registries, buildRegistryConfig(r))
 			}
 		}
 	}
 
 	return config
+}
+
+// buildRegistryConfig extracts the fields the image puller consumes from one
+// registry entry. Only these five auth fields reach the pull path; richer
+// keys an entry may carry are not used here.
+func buildRegistryConfig(r map[string]any) docker.RegistryConfig {
+	rc := docker.RegistryConfig{}
+	if name, ok := r["name"].(string); ok {
+		rc.Name = name
+	}
+	if reg, ok := r["registry"].(string); ok {
+		rc.Registry = reg
+	}
+	if authRaw, ok := r["auth"].(map[string]any); ok {
+		if t, ok := authRaw["type"].(string); ok {
+			rc.Auth.Type = t
+		}
+		if u, ok := authRaw["username"].(string); ok {
+			rc.Auth.Username = u
+		}
+		if p, ok := authRaw["password"].(string); ok {
+			rc.Auth.Password = p
+		}
+		if tk, ok := authRaw["token"].(string); ok {
+			rc.Auth.Token = tk
+		}
+		if rg, ok := authRaw["region"].(string); ok {
+			rc.Auth.Region = rg
+		}
+	}
+	return rc
 }
 
 // Initialize initializes all runners

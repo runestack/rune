@@ -12,6 +12,7 @@ import (
 
 	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 )
 
 // envResolver owns environment preparation and {{...}} template
@@ -39,47 +40,33 @@ func (c *Controller) interpolateEnv(ctx context.Context, value, defaultNamespace
 
 // prepareEnvVars prepares environment variables for an instance
 func (r *envResolver) prepareEnvVars(ctx context.Context, service *types.Service, instance *types.Instance) (map[string]string, error) {
-	envVars := make(map[string]string)
+	envVars, _, err := r.resolveEnvVars(ctx, service, instance)
+	return envVars, err
+}
+
+// resolveEnvVars is prepareEnvVars that also returns the secret values it used.
+func (r *envResolver) resolveEnvVars(ctx context.Context, service *types.Service, instance *types.Instance) (envVars map[string]string, secrets []string, err error) {
+	envVars = make(map[string]string)
 
 	// 1) Import from envFrom sources in order
-	for _, src := range service.EnvFrom {
-		var data map[string]string
-		if src.SecretName != "" {
-			sec, err := r.secretRepo.Get(ctx, src.Namespace, src.SecretName)
-			if err != nil {
-				return nil, fmt.Errorf("envFrom secret %s.%s: %w", src.Namespace, src.SecretName, err)
-			}
-			data = sec.Data
-		} else if src.ConfigmapName != "" {
-			cfg, err := r.configRepo.Get(ctx, src.Namespace, src.ConfigmapName)
-			if err != nil {
-				return nil, fmt.Errorf("envFrom configmap %s.%s: %w", src.Namespace, src.ConfigmapName, err)
-			}
-			data = cfg.Data
-		}
-		if data == nil {
-			continue
-		}
-		for k, v := range data {
-			key := k
-			if src.Prefix != "" {
-				key = src.Prefix + key
-			}
-			if !isValidEnvKey(key) {
-				return nil, fmt.Errorf("invalid environment variable name from envFrom: %s", key)
-			}
-			envVars[key] = v
-		}
+	secrets, err = r.importEnvFrom(ctx, service.EnvFrom, envVars)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// 2) Add service-defined environment variables with interpolation (override imported)
 	for _, key := range slices.Sorted(maps.Keys(service.Env)) { // the first error is always the same one
 		value := service.Env[key]
-		resolved, err := r.interpolateEnv(ctx, value, service.Namespace)
+		resolved, used, err := r.interpolate(ctx, value, service.Namespace)
+		secrets = append(secrets, used...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to interpolate env %s: %w", key, err)
+			return nil, nil, fmt.Errorf("failed to interpolate env %s: %w", types.QuoteEnvName(key), err)
 		}
 		envVars[key] = resolved
+		// A short one is only recognized as a whole value, not inside a URL.
+		if slices.ContainsFunc(used, func(v string) bool { return !utils.HiddenAnywhere(v) }) {
+			secrets = append(secrets, resolved)
+		}
 	}
 
 	// Add built-in environment variables
@@ -106,7 +93,40 @@ func (r *envResolver) prepareEnvVars(ctx context.Context, service *types.Service
 		}
 	}
 
-	return envVars, nil
+	return envVars, secrets, nil
+}
+
+// importEnvFrom adds the keys of sources to envVars, in order, and returns the
+// secret values among them.
+func (r *envResolver) importEnvFrom(ctx context.Context, sources []types.EnvFromSource, envVars map[string]string) (secrets []string, err error) {
+	for _, src := range sources {
+		var data map[string]string
+		if src.SecretName != "" {
+			sec, err := r.secretRepo.Get(ctx, src.Namespace, src.SecretName)
+			if err != nil {
+				return nil, fmt.Errorf("envFrom secret %s.%s: %w", src.Namespace, src.SecretName, err)
+			}
+			data = sec.Data
+			secrets = slices.AppendSeq(secrets, maps.Values(data))
+		} else if src.ConfigmapName != "" {
+			cfg, err := r.configRepo.Get(ctx, src.Namespace, src.ConfigmapName)
+			if err != nil {
+				return nil, fmt.Errorf("envFrom configmap %s.%s: %w", src.Namespace, src.ConfigmapName, err)
+			}
+			data = cfg.Data
+		}
+		for k, v := range data {
+			key := k
+			if src.Prefix != "" {
+				key = src.Prefix + key
+			}
+			if !isValidEnvKey(key) {
+				return nil, fmt.Errorf("invalid environment variable name from envFrom: %s", types.QuoteEnvName(key))
+			}
+			envVars[key] = v
+		}
+	}
+	return secrets, nil
 }
 
 // isValidEnvKey checks if key matches ^[A-Z_][A-Z0-9_]*$
@@ -130,14 +150,20 @@ func isValidEnvKey(key string) bool {
 
 // interpolateEnv resolves template variables in the format {{type:reference}} using the controller's repos
 func (r *envResolver) interpolateEnv(ctx context.Context, value, defaultNamespace string) (string, error) {
+	resolved, _, err := r.interpolate(ctx, value, defaultNamespace)
+	return resolved, err
+}
+
+// interpolate is interpolateEnv that also returns the secret values it used.
+func (r *envResolver) interpolate(ctx context.Context, value, defaultNamespace string) (result string, secrets []string, err error) {
 	// Check if the value contains template syntax
 	if !strings.Contains(value, "{{") || !strings.Contains(value, "}}") {
 		// No template syntax, return as-is
-		return value, nil
+		return value, nil, nil
 	}
 
 	// Find all template variables and replace them
-	result := value
+	result = value
 	start := 0
 	for {
 		openIdx := strings.Index(result[start:], "{{")
@@ -156,9 +182,12 @@ func (r *envResolver) interpolateEnv(ctx context.Context, value, defaultNamespac
 		templateVar := trimWhitespaces(result[openIdx+2 : closeIdx])
 
 		// Resolve the template variable
-		resolvedValue, err := r.resolveTemplateVariable(ctx, templateVar, defaultNamespace)
+		resolvedValue, kind, err := r.resolveTemplateVariable(ctx, templateVar, defaultNamespace)
 		if err != nil {
-			return "", fmt.Errorf("failed to resolve template variable %s: %w", templateVar, err)
+			return "", nil, fmt.Errorf("failed to resolve template variable %s: %w", templateVar, err)
+		}
+		if kind == types.ResourceTypeSecret {
+			secrets = append(secrets, resolvedValue)
 		}
 
 		// Replace the template variable with the resolved value
@@ -168,31 +197,32 @@ func (r *envResolver) interpolateEnv(ctx context.Context, value, defaultNamespac
 		start = openIdx + len(resolvedValue)
 	}
 
-	return result, nil
+	return result, secrets, nil
 }
 
 // resolveTemplateVariable parses and resolves a single template variable
-func (r *envResolver) resolveTemplateVariable(ctx context.Context, templateVar, defaultNamespace string) (string, error) {
+func (r *envResolver) resolveTemplateVariable(ctx context.Context, templateVar, defaultNamespace string) (value string, kind types.ResourceType, err error) {
 	// Parse the template variable as a resource reference
 	resourceRef, err := types.ParseResourceRefWithDefaultNamespace(templateVar, defaultNamespace)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse template variable %s: %w", templateVar, err)
+		return "", "", fmt.Errorf("failed to parse template variable %s: %w", templateVar, err)
 	}
 
 	// Fail fast if no key is specified - we need a key to extract a value
 	if !resourceRef.HasKey() {
-		return "", fmt.Errorf("template variable must include a key for interpolation: %s", templateVar)
+		return "", "", fmt.Errorf("template variable must include a key for interpolation: %s", templateVar)
 	}
 
 	// Resolve the resource reference
 	switch resourceRef.Type {
 	case types.ResourceTypeSecret:
-		return r.resolveSecretValue(ctx, resourceRef)
+		value, err = r.resolveSecretValue(ctx, resourceRef)
 	case types.ResourceTypeConfigmap:
-		return r.resolveConfigmapValue(ctx, resourceRef)
+		value, err = r.resolveConfigmapValue(ctx, resourceRef)
 	default:
-		return "", fmt.Errorf("unsupported resource type %s in template variable: %s", resourceRef.Type, templateVar)
+		return "", "", fmt.Errorf("unsupported resource type %s in template variable: %s", resourceRef.Type, templateVar)
 	}
+	return value, resourceRef.Type, err
 }
 
 // resolveSecretValue fetches and extracts a value from a secret

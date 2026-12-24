@@ -10,18 +10,29 @@ import (
 	"syscall"
 
 	"github.com/vishvananda/netlink"
+
+	"github.com/runestack/rune/pkg/networking/vip"
 )
 
 // localVIPHost adds/removes service VIP /32 addresses on loopback so
 // production-mode proxy listeners can bind and receive traffic from
 // containers via the docker bridge gateway.
 type localVIPHost struct {
+	serviceRange *net.IPNet
+
 	mu   sync.Mutex
 	refs map[string]int // VIP string -> refcount
 }
 
-func newLocalVIPHost() *localVIPHost {
-	return &localVIPHost{refs: make(map[string]int)}
+func newLocalVIPHost(serviceRange *net.IPNet) *localVIPHost {
+	return &localVIPHost{serviceRange: serviceRange, refs: make(map[string]int)}
+}
+
+func (h *localVIPHost) holdRange() error {
+	if h.serviceRange == nil {
+		return nil
+	}
+	return vip.HoldRange(h.serviceRange)
 }
 
 func (h *localVIPHost) add(ip net.IP) error {
@@ -52,6 +63,8 @@ func (h *localVIPHost) remove(ip net.IP) {
 	n := h.refs[key]
 	if n <= 1 {
 		delete(h.refs, key)
+		// Reloading the node's network settings can have removed the rules.
+		_ = h.holdRange()
 		_ = removeLoopbackVIP(ip)
 		return
 	}

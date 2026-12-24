@@ -49,6 +49,9 @@ type instanceView struct {
 	// "serving" means to the budget.
 	Available bool
 
+	// AvailableAt is set only while a ready instance is in its minimum-ready window.
+	AvailableAt time.Time
+
 	// Terminating is an instance already being torn down. It still occupies
 	// capacity (so it counts toward the total) but serves nobody and must not
 	// be selected for retirement twice. Teardown is synchronous inside a
@@ -100,8 +103,13 @@ func newInstanceView(inst *types.Instance, class instancectl.CompatClass, minRea
 	if inst.ReadyChangedAt != nil && (since == nil || inst.ReadyChangedAt.After(*since)) {
 		since = inst.ReadyChangedAt
 	}
+	var availableAt time.Time
 	if ready && minReady > 0 && since != nil {
-		available = now.Sub(*since) >= minReady
+		deadline := since.Add(minReady)
+		available = !now.Before(deadline)
+		if !available {
+			availableAt = deadline
+		}
 	}
 	return instanceView{
 		Instance:    inst,
@@ -110,6 +118,7 @@ func newInstanceView(inst *types.Instance, class instancectl.CompatClass, minRea
 		Running:     running,
 		Ready:       ready,
 		Available:   available,
+		AvailableAt: availableAt,
 		Terminating: inst.Status == types.InstanceStatusTerminating,
 	}
 }

@@ -846,25 +846,27 @@ func (r *ProcessRunner) writeSecretFiles(mount types.ResolvedSecretMount) ([]str
 	if err := os.MkdirAll(mount.MountPath, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create directory %s: %w", mount.MountPath, err)
 	}
+	// Open it as a root so a projection key/path with ".." or a symlink cannot
+	// write outside the mount dir — the backstop for stored (unvalidated) services.
+	root, err := os.OpenRoot(mount.MountPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open secret mount dir %s: %w", mount.MountPath, err)
+	}
+	defer root.Close()
 
 	var created []string
 	// Helper to write a single key->path
 	write := func(key, relPath, value string) error {
-		dest := filepath.Join(mount.MountPath, relPath)
-		// Ensure parent dirs
-		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-			return fmt.Errorf("failed to create parent dirs for %s: %w", dest, err)
-		}
 		// Decode base64 if value appears to be base64-encoded (e.g., PEMs)
 		data := []byte(value)
 		if decoded, ok := decodeIfBase64(value); ok {
 			data = decoded
 		}
-		// Write with 0400
-		if err := os.WriteFile(dest, data, 0400); err != nil {
-			return fmt.Errorf("failed to write secret file %s: %w", dest, err)
+		clean, err := writeConfinedUnder(root, relPath, data, 0o400, 0o755)
+		if err != nil {
+			return fmt.Errorf("secret mount %q: cannot project key %q to %q inside the mount: %w", mount.Name, key, relPath, err)
 		}
-		created = append(created, dest)
+		created = append(created, filepath.Join(mount.MountPath, clean))
 		return nil
 	}
 
@@ -899,6 +901,28 @@ func (r *ProcessRunner) writeSecretFiles(mount types.ResolvedSecretMount) ([]str
 		}
 	}
 	return created, nil
+}
+
+// writeConfinedUnder writes one projected mount file under root (the mount dir),
+// creating parents the same way, and refuses any relPath that would leave the
+// directory (a ".." segment or a symlink). Returns the cleaned relative path.
+func writeConfinedUnder(root *os.Root, relPath string, data []byte, fileMode, dirMode os.FileMode) (string, error) {
+	// Drop a leading slash first (treated as relative to the mount dir on earlier
+	// releases; os.Root needs a relative path). A ".." that leaves the dir, or a
+	// value that is the dir itself, is still refused.
+	clean := filepath.Clean(strings.TrimLeft(relPath, "/\\"))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%q is not inside the mount directory", relPath)
+	}
+	if dir := filepath.Dir(clean); dir != "." {
+		if err := root.MkdirAll(dir, dirMode); err != nil {
+			return "", err
+		}
+	}
+	if err := root.WriteFile(clean, data, fileMode); err != nil {
+		return "", err
+	}
+	return clean, nil
 }
 
 // decodeIfBase64 attempts to decode s as standard base64 if it looks like base64 content.
@@ -944,17 +968,19 @@ func (r *ProcessRunner) writeConfigFiles(mount types.ResolvedConfigmapMount) ([]
 	if err := os.MkdirAll(mount.MountPath, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create directory %s: %w", mount.MountPath, err)
 	}
+	root, err := os.OpenRoot(mount.MountPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open config mount dir %s: %w", mount.MountPath, err)
+	}
+	defer root.Close()
 
 	var created []string
 	write := func(key, relPath, value string) error {
-		dest := filepath.Join(mount.MountPath, relPath)
-		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-			return fmt.Errorf("failed to create parent dirs for %s: %w", dest, err)
+		clean, err := writeConfinedUnder(root, relPath, []byte(value), 0o644, 0o755)
+		if err != nil {
+			return fmt.Errorf("config mount %q: cannot project key %q to %q inside the mount: %w", mount.Name, key, relPath, err)
 		}
-		if err := os.WriteFile(dest, []byte(value), 0o644); err != nil {
-			return fmt.Errorf("failed to write config file %s: %w", dest, err)
-		}
-		created = append(created, dest)
+		created = append(created, filepath.Join(mount.MountPath, clean))
 		return nil
 	}
 

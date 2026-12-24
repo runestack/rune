@@ -49,6 +49,12 @@ func selectEndpoint(healthy []types.Endpoint, pref string, localNodeID string) (
 	}
 }
 
+// Pick chooses a healthy endpoint of serviceID, as the service's VIP would.
+func (c *Cache) Pick(serviceID, pref, localNodeID string) (types.Endpoint, bool) {
+	healthy, _ := c.Healthy(serviceID)
+	return selectEndpoint(healthy, pref, localNodeID)
+}
+
 func filterLocal(eps []types.Endpoint, nodeID string) []types.Endpoint {
 	if nodeID == "" {
 		return nil

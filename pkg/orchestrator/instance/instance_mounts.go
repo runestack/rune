@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/store"
@@ -286,15 +285,6 @@ func (b *mountBinder) resolveVolumeMount(ctx context.Context, service *types.Ser
 		return types.ResolvedVolumeMount{}, fmt.Errorf("volume %s/%s has no mount source", ns, name)
 	}
 
-	// Apply fsUser / fsGroup / fsMode to the mount root, idempotently.
-	// Solves the "fresh ext4 owned by root, container runs as uid N,
-	// EACCES on first write" pattern without an init-step chown. Only
-	// runs when the operator opted in — absent fields are a no-op so
-	// local-host mounts (operator-managed paths) aren't stomped on.
-	if err := applyFSOwnership(source, m.FSUser, m.FSGroup, m.FSMode); err != nil {
-		return types.ResolvedVolumeMount{}, fmt.Errorf("apply fs ownership on %s (volume %s/%s): %w", source, ns, name, err)
-	}
-
 	return types.ResolvedVolumeMount{
 		Name:            m.Name,
 		MountPath:       m.MountPath,
@@ -304,6 +294,28 @@ func (b *mountBinder) resolveVolumeMount(ctx context.Context, service *types.Ser
 		ReadOnly:        m.ReadOnly,
 		SubPath:         m.SubPath,
 	}, nil
+}
+
+// applyVolumeOwnership applies fsUser / fsGroup / fsMode to the mount roots,
+// idempotently. Solves the "fresh ext4 owned by root, container runs as uid N,
+// EACCES on first write" pattern without an init-step chown. Only
+// runs when the operator opted in — absent fields are a no-op so
+// local-host mounts (operator-managed paths) aren't stomped on.
+func applyVolumeOwnership(service *types.Service, instance *types.Instance) error {
+	if instance.Metadata == nil {
+		return nil
+	}
+	for _, m := range service.Volumes {
+		for _, rm := range instance.Metadata.VolumeMounts {
+			if rm.Name != m.Name {
+				continue
+			}
+			if err := applyFSOwnership(rm.Source, m.FSUser, m.FSGroup, m.FSMode); err != nil {
+				return fmt.Errorf("failed to resolve volume mount %q: apply fs ownership on %s (volume %s/%s): %w", m.Name, rm.Source, rm.VolumeNamespace, rm.VolumeName, err)
+			}
+		}
+	}
+	return nil
 }
 
 // volumesMounted reports whether a replacement for the instance would get
@@ -341,13 +353,9 @@ func (b *mountBinder) volumesMounted(ctx context.Context, service *types.Service
 func mountedVolumeRef(service *types.Service, instance *types.Instance, m types.VolumeMount) (ns, name string) {
 	ns = service.Namespace
 	if m.ClaimTemplate != nil {
-		return ns, fmt.Sprintf("%s-%s-%d", m.Name, service.Name, instance.Ordinal)
+		return ns, types.ClaimTemplateVolumeName(m.Name, service.Name, instance.Ordinal)
 	}
-	name = m.Claim.Name
-	if idx := strings.Index(name, "/"); idx > 0 {
-		ns, name = name[:idx], name[idx+1:]
-	}
-	return ns, name
+	return m.Claim.Volume(ns)
 }
 
 // recordIntendedMounts stores, before any of them is bound, the volumes
@@ -564,5 +572,5 @@ func (b *mountBinder) checkVolumeUsers(ctx context.Context, vol types.Volume, in
 // compare-and-set decides between it and this bind; refusing each other
 // instead would leave two such writers both refused on every retry.
 func stillBinding(in types.Instance, vol types.Volume) bool {
-	return in.Status == types.InstanceStatusPending && vol.BoundClaim != types.NS(in.Namespace)+"/"+in.Name
+	return in.Status == types.InstanceStatusPending && beforeMain(&in) && vol.BoundClaim != types.NS(in.Namespace)+"/"+in.Name
 }
