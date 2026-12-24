@@ -212,3 +212,38 @@ func TestReconcile_RecordsARepairAtItsTurn(t *testing.T) {
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Equal(t, []int{1, 2}, before)
 }
+
+// `rune restart` replaces every instance through the reconciler. Their
+// containers still run, so none of them is recorded as failed.
+func TestRestartService_RecordsNothing(t *testing.T) {
+	for _, stateful := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateful=%v", stateful), func(t *testing.T) {
+			ctx, st, rn, r, svc, events := failureFixture(t, stateful)
+			old := map[string]bool{}
+			for _, inst := range liveInstances(t, ctx, st) {
+				old[inst.ID] = true
+			}
+			require.Len(t, old, 3)
+			svc.Metadata.Generation++
+			svc.Metadata.TemplateGeneration = svc.Metadata.Generation // as RestartService does
+			require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+			for range 10 {
+				require.NoError(t, r.reconcileService(ctx, svc))
+				for _, inst := range liveInstances(t, ctx, st) { // the new ones serve
+					if !old[inst.ID] {
+						past := time.Now().Add(-time.Minute)
+						inst.Status, inst.LastTransitionAt = types.InstanceStatusRunning, &past
+						rn.StatusResults[inst.ID] = types.InstanceStatusRunning
+						require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, &inst))
+					}
+				}
+			}
+			for id := range old {
+				inst, err := st.GetInstanceByID(ctx, "default", id)
+				require.NoError(t, err)
+				assert.False(t, inst.CountsTowardScale(), "%s was not replaced", id)
+			}
+			assert.Empty(t, events.failures())
+		})
+	}
+}
