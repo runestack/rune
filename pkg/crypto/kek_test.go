@@ -108,43 +108,17 @@ func TestLoadOrGenerateKEK_ThroughLinks(t *testing.T) {
 		{name: "loop", links: map[string]string{"a": "b", "b": "a"}, path: "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			for _, d := range tc.dirs {
-				if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for link, target := range tc.links {
-				if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
-					t.Fatal(err)
-				}
-			}
+			root := linkTree(t, tc.dirs, tc.links)
 			opts := KEKOptions{Source: KEKSourceFile, FilePath: root + "/" + tc.path, GenerateIfMissing: true}
 			key, err := LoadOrGenerateKEK(opts)
 			if (err == nil) != (tc.want != "") {
 				t.Fatalf("LoadOrGenerateKEK: %v", err)
 			}
-
-			var files []string
-			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				rel, _ := filepath.Rel(root, p)
-				if d.Type().IsRegular() {
-					files = append(files, rel)
-				}
-				if target, ok := tc.links[rel]; ok {
-					if got, _ := os.Readlink(p); got != target {
-						t.Errorf("%s is no longer a link to %s", rel, target)
-					}
-				}
-				return nil
-			})
-			if got := strings.Join(files, " "); got != tc.want {
+			if got := regularFiles(t, root); got != tc.want {
 				t.Errorf("files: %q, want %q", got, tc.want)
 			}
-			if tc.want == "" {
+			checkLinks(t, root, tc.links)
+			if err != nil {
 				return
 			}
 			if got, err := LoadKEK(opts); err != nil || !bytes.Equal(got, key) {
@@ -152,6 +126,47 @@ func TestLoadOrGenerateKEK_ThroughLinks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func linkTree(t *testing.T, dirs []string, links map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range links {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func checkLinks(t *testing.T, root string, links map[string]string) {
+	t.Helper()
+	for link, target := range links {
+		if got, _ := os.Readlink(filepath.Join(root, link)); got != target {
+			t.Errorf("%s is no longer a link to %s", link, target)
+		}
+	}
+}
+
+func regularFiles(t *testing.T, root string) string {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			rel, _ := filepath.Rel(root, p)
+			files = append(files, rel)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(files, " ")
 }
 
 func TestLoadOrGenerateKEK_FileNotFound(t *testing.T) {
