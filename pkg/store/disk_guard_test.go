@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -268,4 +269,39 @@ func TestDiskGuard_WaitingEndsWhenTheStoreCloses(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("still waiting")
 	}
+}
+
+func TestDiskGuard_CheckCopy(t *testing.T) {
+	var none *DiskGuard
+	require.NoError(t, none.CheckCopy(t.TempDir(), testMB))
+
+	realFiles := diskFiles
+	t.Cleanup(func() { diskFiles = realFiles })
+	freeFiles, limited := uint64(20_000), true
+	diskFiles = func(string) (uint64, uint64, bool) { return freeFiles, 1_000_000, limited }
+	free, asked := uint64(600), ""
+	limit := 300
+	for name, tc := range map[string]struct {
+		limit   *int
+		totalMB uint64
+		needMB  uint64
+	}{"default": {nil, 100_000, 512}, "small disk": {nil, 2000, 200}, "set": {&limit, 100_000, 300}} {
+		g := newDiskGuard(t.TempDir(), tc.limit, log.NewLogger())
+		g.space = func(dir string) (uint64, uint64, error) { asked = dir; return free * testMB, tc.totalMB * testMB, nil }
+		free = tc.needMB + 10
+		require.NoError(t, g.CheckCopy("/snapshots", 10*testMB), name)
+		require.Equal(t, "/snapshots", asked, name)
+		err := g.CheckCopy("/snapshots", 10*testMB+1)
+		require.ErrorIs(t, err, ErrDiskSpace, name)
+		require.ErrorContains(t, err, fmt.Sprintf("less than %d MB free on the disk of /snapshots", tc.needMB), name)
+
+		freeFiles = 9_999
+		require.ErrorContains(t, g.CheckCopy("/snapshots", 0), "room for only 9999 more files", name)
+		limited = false
+		require.NoError(t, g.CheckCopy("/snapshots", 0), name)
+		freeFiles, limited = 20_000, true
+	}
+	g := newDiskGuard(t.TempDir(), nil, log.NewLogger())
+	g.space = func(string) (uint64, uint64, error) { return 0, 0, errors.New("unreadable") }
+	require.NoError(t, g.CheckCopy("/snapshots", testMB))
 }

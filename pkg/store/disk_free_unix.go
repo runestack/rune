@@ -36,3 +36,13 @@ func readDiskSpace(path string) (free, total uint64, err error) {
 	size := uint64(st.Bsize) //nolint:gosec,unconvert // the type differs by platform, and a block size is positive
 	return st.Bavail * size, st.Blocks * size, nil
 }
+
+// readDiskFiles returns how many more files the disk that holds path has room
+// for, and how many in all. ok is false if there is no such limit, as with btrfs.
+func readDiskFiles(path string) (free, total uint64, ok bool) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil || st.Files == 0 {
+		return 0, 0, false
+	}
+	return st.Ffree, st.Files, true
+}

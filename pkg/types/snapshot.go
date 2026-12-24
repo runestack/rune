@@ -30,6 +30,11 @@ const (
 // belong to runed's user, and do after a restore.
 const SnapshotReasonOwnersNotKept = "OwnersNotKept"
 
+// SnapshotReasonFilesLeftOut is on a Ready snapshot that may lack data, because
+// the volume changed while it was taken. If owners aren't kept either, the reason
+// is SnapshotReasonOwnersNotKept, and the message says both.
+const SnapshotReasonFilesLeftOut = "FilesLeftOut"
+
 // Snapshot is a namespace-scoped point-in-time copy of a Volume. Stored
 // under snapshots/<ns>/<name> in the local store.
 type Snapshot struct {

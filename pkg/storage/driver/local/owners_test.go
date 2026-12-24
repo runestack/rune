@@ -98,10 +98,10 @@ func TestForeignFiles_OwnersAreNotKept(t *testing.T) {
 func TestForeignOwner_OnlyIfThatIsWhy(t *testing.T) {
 	_, _, handle := foreignVolume(t)
 	for _, why := range []error{syscall.EACCES, syscall.EPERM, syscall.ENOSPC, syscall.EIO} {
-		_, ok := foreignOwner(&os.PathError{Op: "open", Path: string(handle), Err: why})
+		_, ok := foreignOwner(string(handle), &os.PathError{Op: "open", Path: string(handle), Err: why})
 		require.Equal(t, errors.Is(why, os.ErrPermission), ok, why)
 	}
-	_, ok := foreignOwner(&os.PathError{Op: "open", Path: string(handle) + "/gone", Err: syscall.EACCES})
+	_, ok := foreignOwner(string(handle), &os.PathError{Op: "open", Path: string(handle) + "/gone", Err: syscall.EACCES})
 	require.False(t, ok)
 }
 
@@ -134,7 +134,31 @@ func TestOwners_OfASingleFile(t *testing.T) {
 	file := filepath.Join(src, "sub", "file")
 	mustWrite(t, file, 1)
 	require.NoError(t, os.Chown(file, 70, 70))
-	from, err := copyTree(src, filepath.Join(t.TempDir(), "copy"))
+	did, err := copyTree(context.Background(), src, filepath.Join(t.TempDir(), "copy"), nil)
 	require.NoError(t, err)
-	require.Equal(t, owners{0: true, 70: true}, from)
+	require.Equal(t, owners{0: true, 70: true}, did.owners)
+}
+
+func TestOwners_OfAnEmptyVolume(t *testing.T) {
+	did, err := copyTree(context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "copy"), nil)
+	require.NoError(t, err)
+	require.Equal(t, owners{os.Geteuid(): true}, did.owners)
+}
+
+func TestForeignOwner_StaysInTheVolume(t *testing.T) {
+	_, _, handle := foreignVolume(t)
+	dir, outside := string(handle), t.TempDir()
+	mustWrite(t, filepath.Join(outside, "file"), 1)
+	require.NoError(t, os.Symlink(outside, filepath.Join(dir, "link")))
+	mustWrite(t, filepath.Join(dir, "..", "other"), 1)
+	for path, want := range map[string]bool{"base/1": true, "link": true, ".": true, "link/file": false, "../other": false} {
+		for _, p := range []string{path, filepath.Join(dir, path)} {
+			_, ok := foreignOwner(dir, &os.PathError{Op: "open", Path: p, Err: syscall.EACCES})
+			require.Equal(t, want, ok, p)
+		}
+	}
+
+	lock(t, dir)
+	_, ok := foreignOwner(dir, &os.PathError{Op: "open", Path: dir, Err: syscall.EACCES})
+	require.True(t, ok, "runed can't even open the volume")
 }

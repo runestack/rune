@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -17,13 +18,14 @@ var runedUID = os.Geteuid
 const snapshotDocs = "https://docs.runestack.io/cli/snapshot"
 
 // foreignOwner returns the owner of the file or directory that err is about, if
-// err is there because it belongs to another user than runed's.
-func foreignOwner(err error) (uid int, ok bool) {
+// err is there because it belongs to another user than runed's. It has to be dir or
+// something in it; a relative path in err is one in dir.
+func foreignOwner(dir string, err error) (uid int, ok bool) {
 	var pathErr *fs.PathError
 	if !errors.Is(err, fs.ErrPermission) || !errors.As(err, &pathErr) {
 		return 0, false
 	}
-	info, statErr := os.Lstat(pathErr.Path)
+	info, statErr := lstatIn(dir, pathErr.Path)
 	if statErr != nil {
 		return 0, false
 	}
@@ -31,9 +33,29 @@ func foreignOwner(err error) (uid int, ok bool) {
 	return uid, ok && uid != runedUID()
 }
 
+// lstatIn is os.Lstat for dir and what is in it. No link leads it out of dir.
+func lstatIn(dir, name string) (fs.FileInfo, error) {
+	if filepath.IsAbs(name) {
+		rel, err := filepath.Rel(dir, name)
+		if err != nil {
+			return nil, err
+		}
+		name = rel
+	}
+	if name == "." {
+		return os.Lstat(dir) // runed may be unable to open it
+	}
+	tree, err := openTree(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer tree.Close()
+	return tree.Lstat(name)
+}
+
 // snapshotError says what to do if runed can't read the volume's files.
-func snapshotError(volume string, err error) error {
-	uid, ok := foreignOwner(err)
+func snapshotError(volume, dir string, err error) error {
+	uid, ok := foreignOwner(dir, err)
 	if !ok {
 		return err
 	}
@@ -46,7 +68,7 @@ func snapshotError(volume string, err error) error {
 // there is none.
 func deleteError(opctx driver.OpContext, dir string, err error) error {
 	why, there := "", "there is a volume with this name"
-	if uid, ok := foreignOwner(err); ok {
+	if uid, ok := foreignOwner(dir, err); ok {
 		why = fmt.Sprintf(" runed can't delete them, as they belong to another user (uid %d).", uid)
 	}
 	if v := opctx.Volume; v != nil {

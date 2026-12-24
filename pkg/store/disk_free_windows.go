@@ -7,3 +7,5 @@ func readDiskSpace(string) (free, total uint64, err error) {
 }
 
 func allocated(string) uint64 { return 0 }
+
+func readDiskFiles(string) (free, total uint64, ok bool) { return 0, 0, false }

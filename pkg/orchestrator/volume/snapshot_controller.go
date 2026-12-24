@@ -268,6 +268,11 @@ func (c *snapshotController) create(ctx context.Context, snap *types.Snapshot) e
 		Handle:   driver.VolumeHandle(src.Handle),
 		Snapshot: snap,
 		Note:     func(r, m string) { reason, message = r, m },
+		LeftOut: func(files int) {
+			c.logger.Warn("Snapshot leaves out pipes, sockets and devices",
+				log.Str("namespace", snap.Namespace), log.Str("name", snap.Name), log.Int("files", files))
+		},
+		CheckDisk: store.DiskGuardOf(c.store).CheckCopy,
 	})
 	if err != nil {
 		return c.markFailed(ctx, snap, "SnapshotFailed", err.Error())

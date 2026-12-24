@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -37,7 +38,7 @@ func TestRestoreTree_NoticesThatTheSnapshotIsGone(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(snapshot, strconv.Itoa(i)), nil, 0o600))
 	}
 	done := make(chan error, 1)
-	go func() { done <- restoreTree(snapshot, volume, "") }()
+	go func() { done <- restoreTree(context.Background(), snapshot, volume, "", nil) }()
 	require.Eventually(t, func() bool {
 		_, err := os.Lstat(filepath.Join(root, "volumes", restoresDir, "data", "data", "0"))
 		return err == nil
@@ -48,6 +49,10 @@ func TestRestoreTree_NoticesThatTheSnapshotIsGone(t *testing.T) {
 }
 
 func TestIfKept(t *testing.T) {
+	take := func(volume, snapshot string) error {
+		_, err := snapshotTree(context.Background(), volume, snapshot, nil, flush)
+		return err
+	}
 	failed := errors.New("copy failed")
 	for name, tc := range map[string]struct {
 		meanwhile func(snapshot, volume string) error
@@ -56,20 +61,17 @@ func TestIfKept(t *testing.T) {
 		"kept":        {func(string, string) error { return nil }, ""},
 		"copy failed": {func(string, string) error { return failed }, failed.Error()},
 		"deleted":     {func(snapshot, _ string) error { return deleteSnapshotTree(snapshot) }, "deleted during the restore"},
-		"replaced":    {func(snapshot, volume string) error { _, err := snapshotTree(volume, snapshot, flush); return err }, "deleted during the restore"},
+		"replaced":    {func(snapshot, volume string) error { return take(volume, snapshot) }, "deleted during the restore"},
 		"taken again": {func(snapshot, volume string) error {
-			err := deleteSnapshotTree(snapshot)
-			_, again := snapshotTree(volume, snapshot, flush)
-			return errors.Join(err, again)
+			return errors.Join(deleteSnapshotTree(snapshot), take(volume, snapshot))
 		}, "deleted during the restore"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			snapshot, volume := filepath.Join(root, "ns", "nightly"), filepath.Join(root, "volume")
 			require.NoError(t, os.MkdirAll(volume, 0o750))
-			_, err := snapshotTree(volume, snapshot, flush)
-			require.NoError(t, err)
-			err = ifKept(snapshot, func() error { return tc.meanwhile(snapshot, volume) })
+			require.NoError(t, take(volume, snapshot))
+			err := ifKept(snapshot, func() error { return tc.meanwhile(snapshot, volume) })
 			if tc.want == "" {
 				require.NoError(t, err)
 			} else {
@@ -92,7 +94,7 @@ func TestSnapshotTree_LastFlushFails(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(snapshot, "old"), nil, 0o600))
 			}
 			failed := errors.New("no")
-			_, err := snapshotTree(volume, snapshot, func(dir string) error {
+			_, err := snapshotTree(context.Background(), volume, snapshot, nil, func(dir string) error {
 				if dir == filepath.Dir(snapshot) {
 					return failed
 				}
