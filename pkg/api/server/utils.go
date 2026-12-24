@@ -33,6 +33,17 @@ func methodToAction(method string) (string, string) {
 		// changing the spec. Reusing the verb keeps existing tokens working.
 		return "services", "scale"
 
+	// The resource is "*", not "namespaces": a token that `rune admin service
+	// create -n X -p cast` limits to X has a rule for "namespaces" without that
+	// limit, and would see every namespace. Creating and deleting are left to the
+	// default, full rights, because readwrite would otherwise gain them.
+	case method == "/rune.api.NamespaceService/GetNamespace":
+		return "*", "get"
+	case method == "/rune.api.NamespaceService/ListNamespaces":
+		return "*", "list"
+	case method == "/rune.api.NamespaceService/WatchNamespaces":
+		return "*", "watch"
+
 	case strings.HasPrefix(method, "/rune.api.InstanceService/Get"):
 		return "instances", "get"
 	case strings.HasPrefix(method, "/rune.api.InstanceService/List"):
