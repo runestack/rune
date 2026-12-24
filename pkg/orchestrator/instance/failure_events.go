@@ -18,6 +18,9 @@ const (
 	eventInstanceCrashed   = "InstanceCrashed"
 	eventInstanceLost      = "InstanceLost"
 	eventHealthCheckFailed = "HealthCheckFailed"
+	// Every container ends in a reboot, and a crash while runed was down
+	// looks the same; neither should read as a crash.
+	eventStoppedWhileDown = "InstanceStoppedWhileDown"
 )
 
 const exitCodeTimeout = 3 * time.Second
@@ -75,12 +78,27 @@ func (c *Controller) recordExit(ctx context.Context, instance *types.Instance) b
 		return false
 	case !ended:
 		return false
-	case code < 0:
-		c.emit(types.EventLevelError, instance, eventInstanceCrashed, fmt.Sprintf("its %s exited", what))
 	default:
-		exitCode := int32(code) //nolint:gosec // the OS gives 8 bits, or 32 on Windows
-		c.emitEvent(types.Event{Level: types.EventLevelError, Reason: eventInstanceCrashed,
-			Message: fmt.Sprintf("its %s exited with code %d", what, code), ExitCode: &exitCode}, instance)
+		c.emitEnded(instance, what, code)
 	}
 	return true
+}
+
+func (c *Controller) emitEnded(instance *types.Instance, what string, code int) {
+	ev := types.Event{Level: types.EventLevelError, Reason: eventInstanceCrashed,
+		Message: fmt.Sprintf("its %s exited", what)}
+	if StoppedWhileDown(instance) {
+		ev.Level, ev.Reason = types.EventLevelWarn, eventStoppedWhileDown
+		ev.Message = fmt.Sprintf("its %s stopped while runed was not running", what)
+	}
+	if code >= 0 {
+		exitCode := int32(code) //nolint:gosec // the OS gives 8 bits, or 32 on Windows
+		ev.ExitCode = &exitCode
+		if ev.Reason == eventInstanceCrashed {
+			ev.Message += fmt.Sprintf(" with code %d", code)
+		} else {
+			ev.Message += fmt.Sprintf(" (exit code %d)", code)
+		}
+	}
+	c.emitEvent(ev, instance)
 }

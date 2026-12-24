@@ -54,6 +54,22 @@ func (r *exitRunner) Stop(ctx context.Context, inst *types.Instance, d time.Dura
 	return r.TestRunner.Stop(ctx, inst, d)
 }
 
+// List shows ended containers as Docker does, and none for one that is gone.
+func (r *exitRunner) List(ctx context.Context, ns string) ([]*types.Instance, error) {
+	all, err := r.TestRunner.List(ctx, ns)
+	var out []*types.Instance
+	for _, inst := range all {
+		if r.errs[inst.ID] != nil {
+			continue
+		}
+		if status, err := r.Status(ctx, inst); err == nil && status != types.InstanceStatusRunning {
+			inst.Status = status
+		}
+		out = append(out, inst)
+	}
+	return out, err
+}
+
 func (r *exitRunner) Remove(ctx context.Context, inst *types.Instance, force bool) error {
 	if r.onRemove != nil {
 		r.onRemove()
@@ -82,7 +98,7 @@ func (l *recordingEventLog) failures() (out []types.Event) {
 	defer l.mu.Unlock()
 	for _, e := range l.events {
 		switch e.Reason {
-		case "InstanceCrashed", "InstanceLost", "HealthCheckFailed":
+		case "InstanceCrashed", "InstanceLost", "HealthCheckFailed", "InstanceStoppedWhileDown":
 			out = append(out, e)
 		}
 	}
@@ -244,6 +260,110 @@ func TestRestartService_RecordsNothing(t *testing.T) {
 				assert.False(t, inst.CountsTowardScale(), "%s was not replaced", id)
 			}
 			assert.Empty(t, events.failures())
+		})
+	}
+}
+
+// What ended while runed was down is told apart from a crash, since a reboot
+// ends every container. What ends once runed runs again is a crash.
+func TestReconcile_RecordsWhatStoppedWhileDown(t *testing.T) {
+	code := func(c int32) *int32 { return &c }
+	for name, tc := range map[string]downCase{
+		"a reboot": {down: map[string]int{"api-0": 143, "api-1": 0, "api-2": 137},
+			want: map[string]string{"api-0": "InstanceStoppedWhileDown", "api-1": "InstanceStoppedWhileDown", "api-2": "InstanceStoppedWhileDown"},
+			exit: map[string]*int32{"api-0": code(143), "api-1": code(0), "api-2": code(137)}},
+		"a crash while down": {down: map[string]int{"api-1": 3}, gone: "api-2",
+			want: map[string]string{"api-1": "InstanceStoppedWhileDown", "api-2": "InstanceLost"},
+			exit: map[string]*int32{"api-1": code(3)}},
+		"a crash right after the start": {after: map[string]int{"api-1": 3},
+			want: map[string]string{"api-1": "InstanceCrashed"}, exit: map[string]*int32{"api-1": code(3)}},
+	} {
+		for _, stateful := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stateful=%v", name, stateful), func(t *testing.T) { tc.run(t, stateful) })
+		}
+	}
+}
+
+type downCase struct {
+	down, after map[string]int // exit codes before and after runed starts
+	gone        string         // removed while runed was down
+	want        map[string]string
+	exit        map[string]*int32
+}
+
+func (tc downCase) run(t *testing.T, stateful bool) {
+	ctx, _, rn, r, svc, events := failureFixture(t, stateful)
+	for id, c := range tc.down {
+		rn.codes[id] = c
+	}
+	if tc.gone != "" {
+		rn.errs[tc.gone] = errdefs.ErrNotFound
+	}
+	_, told, err := r.instanceController.MarkStoppedWhileDown(ctx, time.Now())
+	require.NoError(t, err)
+	require.True(t, told)
+	for id, c := range tc.after {
+		rn.codes[id] = c
+	}
+	for range 3 {
+		require.NoError(t, r.reconcileService(ctx, svc))
+	}
+	got, exit := map[string]string{}, map[string]*int32{}
+	for _, e := range events.failures() {
+		require.NotContains(t, got, e.UID, "one event per instance")
+		got[e.UID], exit[e.UID] = e.Reason, e.ExitCode
+		want := types.EventLevelWarn
+		if e.Reason == "InstanceCrashed" {
+			want = types.EventLevelError
+		}
+		assert.Equal(t, want, e.Level, e.Reason)
+	}
+	assert.Equal(t, tc.want, got)
+	for id, c := range tc.exit {
+		assert.Equal(t, c, exit[id], id)
+	}
+}
+
+// The mark lasts only until the instance is written again: a replacement, or
+// the same record once it runs, crashing later is a crash.
+func TestReconcile_StoppedWhileDownDoesNotStick(t *testing.T) {
+	for _, stateful := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateful=%v", stateful), func(t *testing.T) {
+			ctx, st, rn, r, svc, events := failureFixture(t, stateful)
+			rn.codes["api-0"], rn.codes["api-1"] = 143, 143
+			_, _, err := r.instanceController.MarkStoppedWhileDown(ctx, time.Now())
+			require.NoError(t, err)
+			for _, id := range []string{"api-0", "api-1"} {
+				marked, err := st.GetInstanceByID(ctx, "default", id)
+				require.NoError(t, err)
+				require.True(t, instancectl.StoppedWhileDown(marked), id)
+			}
+			// api-0 runs again in place before any reconcile; its record keeps the reason.
+			again, err := st.GetInstanceByID(ctx, "default", "api-0")
+			require.NoError(t, err)
+			again.Status = types.InstanceStatusRunning
+			require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", again.ID, again))
+			delete(rn.codes, "api-0")
+			for range 3 {
+				require.NoError(t, r.reconcileService(ctx, svc))
+			}
+			require.Len(t, events.failures(), 1)
+
+			// Everything left serves, then each crashes.
+			for _, inst := range liveInstances(t, ctx, st) {
+				past := time.Now().Add(-time.Minute)
+				inst.Status, inst.LastTransitionAt = types.InstanceStatusRunning, &past
+				require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", inst.ID, &inst))
+				rn.codes[inst.ID] = 3
+			}
+			for range 3 {
+				require.NoError(t, r.reconcileService(ctx, svc))
+			}
+			got := events.failures()
+			require.Len(t, got, 4)
+			for _, e := range got[1:] {
+				assert.Equal(t, "InstanceCrashed", e.Reason, e.UID)
+			}
 		})
 	}
 }
