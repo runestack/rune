@@ -686,7 +686,7 @@ while read -r signal status when command args; do
 done <<'EOF'
 HUP 129 downloading curl *checksums.txt*
 INT 130 writing sync *
-PIPE 141 swapping mv *.runed.new*
+HUP 129 swapping mv *.runed.new*
 TERM 143 refreshing mv *.service.new*
 INT 130 starting journalctl *--sync*
 HUP 129 waiting sleep *
