@@ -8,6 +8,8 @@ We love your input! We want to make contributing to Rune as easy and transparent
 - Proposing new features
 - Becoming a maintainer
 
+**Found a security problem?** Please don't open an issue. Report it privately, as described in [SECURITY.md](SECURITY.md).
+
 ## Development Process
 
 We use GitHub to host code, to track issues and feature requests, as well as accept pull requests.
