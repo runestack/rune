@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -221,7 +223,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	instance.Runner = serviceRunner.Type()
 
 	// Build environment variables and interpolate secret:/config: values
-	envVars, err := c.prepareEnvVars(ctx, service, instance)
+	envVars, secrets, err := c.env.resolveEnvVars(ctx, service, instance)
 	if err != nil {
 		wrapped := fmt.Errorf("failed to prepare environment variables: %w", err)
 		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
@@ -240,6 +242,11 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
+
+	for _, mount := range instance.Metadata.SecretMounts {
+		secrets = slices.AppendSeq(secrets, maps.Values(mount.Data))
+	}
+	serviceRunner = secretHidingRunner{serviceRunner, secrets, service}
 
 	// Store original image for future compatibility checks
 	if service.Image != "" {

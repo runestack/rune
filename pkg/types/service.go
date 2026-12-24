@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -575,6 +576,37 @@ const (
 	GPUReasonInventoryUnknown = "GpuInventoryUnknown"
 )
 
+// What DeriveServiceReason looks for, in lower case.
+var (
+	imagePhrases = []string{"pull access denied", "manifest unknown", "image not found", "no such image",
+		"imagepullbackoff", "errimagepull", "pull failed"}
+	memoryPhrases  = []string{"oomkilled", "out of memory"}
+	healthPhrases  = []string{"probe", "health check"}
+	placePhrases   = []string{"no node", "no capacity", "schedule"}
+	configPhrases  = []string{"secret", "configmap", "config map", "env"}
+	missingPhrases = []string{"not found", "unresolvable"}
+	restartPhrases = []string{"crashloop", "restart"}
+)
+
+const unauthorizedPhrase = "unauthorized"
+
+// An image pull's error is checked for these, to add a hint about the login.
+var loginPhrases = []string{"authentication required", "forbidden"}
+
+func containsAny(text string, phrases []string) bool {
+	return slices.ContainsFunc(phrases, func(p string) bool { return strings.Contains(text, p) })
+}
+
+// InReasonPhrase reports whether text is a phrase that DeriveServiceReason or the
+// check for a refused registry login looks for, or a part of one. A message
+// without it could get another reason.
+func InReasonPhrase(text string) bool {
+	text = strings.ToLower(text)
+	return slices.ContainsFunc(slices.Concat(imagePhrases, memoryPhrases, healthPhrases, placePhrases, configPhrases,
+		missingPhrases, restartPhrases, []string{unauthorizedPhrase}, loginPhrases),
+		func(p string) bool { return strings.Contains(p, text) })
+}
+
 // DeriveServiceReason inspects an instance's status and message and
 // returns a short, stable Service.StatusReason slug. Used by the
 // reconciler to roll up an unhealthy instance into a service-level
@@ -582,30 +614,20 @@ const (
 func DeriveServiceReason(status InstanceStatus, message string) string {
 	m := strings.ToLower(message)
 	switch {
-	case strings.Contains(m, "pull access denied"),
-		strings.Contains(m, "manifest unknown"),
-		strings.Contains(m, "image not found"),
-		strings.Contains(m, "no such image"),
-		strings.Contains(m, "imagepullbackoff"),
-		strings.Contains(m, "errimagepull"),
-		strings.Contains(m, "pull failed"),
-		strings.Contains(m, "unauthorized") && strings.Contains(m, "image"):
+	case containsAny(m, imagePhrases),
+		strings.Contains(m, unauthorizedPhrase) && strings.Contains(m, "image"):
 		return ServiceReasonImageUnreachable
-	case strings.Contains(m, "oomkilled"),
-		strings.Contains(m, "out of memory"),
-		oomTokenRe.MatchString(m):
+	case containsAny(m, memoryPhrases), oomTokenRe.MatchString(m):
 		return ServiceReasonOutOfMemory
-	case strings.Contains(m, "probe"), strings.Contains(m, "health check"):
+	case containsAny(m, healthPhrases):
 		return ServiceReasonUnhealthy
-	case strings.Contains(m, "no node"), strings.Contains(m, "no capacity"),
-		strings.Contains(m, "schedule"):
+	case containsAny(m, placePhrases):
 		return ServiceReasonUnplaceable
-	case strings.Contains(m, "secret"), strings.Contains(m, "configmap"),
-		strings.Contains(m, "config map"), strings.Contains(m, "env"):
-		if strings.Contains(m, "not found") || strings.Contains(m, "unresolvable") {
+	case containsAny(m, configPhrases):
+		if containsAny(m, missingPhrases) {
 			return ServiceReasonConfigMissing
 		}
-	case strings.Contains(m, "crashloop"), strings.Contains(m, "restart"):
+	case containsAny(m, restartPhrases):
 		return ServiceReasonRestarting
 	}
 	switch status {
