@@ -117,9 +117,12 @@ func generateAndPersistKEK(path string) ([]byte, error) {
 		return nil, err
 	}
 	b64 := base64.StdEncoding.EncodeToString(key)
-	// Ensure directory exists
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, fmt.Errorf("failed to create dir for kek: %w", err)
+	// Ensure directory exists. Not filepath.Dir: it turns link/.. into the
+	// directory that holds the link.
+	if dir, _ := filepath.Split(path); dir != "" {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to create dir for kek: %w", err)
+		}
 	}
 	if err := writeKeyFile(path, b64); err != nil {
 		return nil, fmt.Errorf("failed to write kek file: %w", err)
@@ -129,14 +132,11 @@ func generateAndPersistKEK(path string) ([]byte, error) {
 
 // writeKeyFile returns once a power cut can't take the key away any more:
 // whatever is encrypted with it would be lost too. Until then there is no file
-// at path, since runed doesn't start with an empty or partial one.
+// at path, since an empty or partial one would block all secrets.
 func writeKeyFile(path, b64 string) (err error) {
-	// Through a link to a file that doesn't exist yet, not over the link.
-	if target, err := os.Readlink(path); err == nil {
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
-		}
-		path = target
+	path, err = followLinks(path)
+	if err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".kek-*") // 0600
 	if err != nil {
@@ -198,4 +198,31 @@ func trimSpaceBytes(b []byte) []byte {
 		end--
 	}
 	return b[start:end]
+}
+
+// followLinks returns where a file created at path ends up, so that links are
+// kept, and nothing is written elsewhere if one leads to a disk that isn't
+// mounted. Each directory is resolved before a target is joined to it, because
+// .. means the parent of the real directory, not of the link.
+func followLinks(path string) (string, error) {
+	for range 40 { // as many as Linux follows
+		dir, name := filepath.Split(path)
+		if dir == "" {
+			dir = "."
+		}
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(dir, name)
+		target, err := os.Readlink(path)
+		if err != nil { // not a link, or nothing there yet
+			return path, nil
+		}
+		if !filepath.IsAbs(target) {
+			target = dir + string(filepath.Separator) + target
+		}
+		path = target
+	}
+	return "", fmt.Errorf("too many links: %s", path)
 }
