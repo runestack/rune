@@ -39,10 +39,10 @@ OLD_PID=""
 STARTED=false  # the restart has begun
 RUNED_UP=false # the new one is up; from here on nothing is rolled back
 RUNEFILE=""
-# The checksums of the files a run puts in place. It removes them when it is done
-# or has rolled back. So if they are there, a run was killed, the power cut, or a
-# rollback failed: the installed files may not work, and mustn't be backed up over
-# the ones before.
+# The checksums of the files a run puts in place, and the word rollback once it
+# is putting the old ones back. It removes this when it is done or has rolled back.
+# So if it is there, a run was killed, the power cut, or a rollback failed: the
+# installed files may not work, and mustn't be backed up over the ones before.
 UNFINISHED=/var/lib/rune-upgrade/unfinished
 KEEP_OLD_BACKUP=false
 
@@ -133,24 +133,28 @@ cleanup() {
   elif [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -s "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
     [ -s "$BACKUP_RUNE" ] || BACKUP_RUNE=""
-    # runed last: if this is cut short, the installed runed is still the new one,
-    # which tells check_backups to go on from the same backups.
     rm -f "$UNIT_PATH.new" "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
-    if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ] && ! cmp -s "$BACKUP_UNIT" "$UNIT_PATH"; then
-      # If it can't be copied or synced, the backup itself.
-      if replace_unit "$BACKUP_UNIT" || mv -f "$BACKUP_UNIT" "$UNIT_PATH"; then
-        log "Restored previous systemd unit from $BACKUP_UNIT"
-      else
-        failed=1
+    # runed is replaced first. If it wasn't, nothing was, and after a write error
+    # the backups may be damaged.
+    if [ "$KEEP_OLD_BACKUP" = true ] || unfinished "$BIN_DIR/runed"; then
+      # Until all of it is back, check_backups keeps these backups, whichever
+      # runed is installed then, and even if it works.
+      (note_unfinished rollback "$(checksum "$BIN_DIR/runed")" "$(checksum "$BACKUP_RUNED")")
+      if [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ] && unfinished "$UNIT_PATH" && ! cmp -s "$BACKUP_UNIT" "$UNIT_PATH"; then
+        # If it can't be copied or synced, the backup itself.
+        if replace_unit "$BACKUP_UNIT" || mv -f "$BACKUP_UNIT" "$UNIT_PATH"; then
+          log "Restored previous systemd unit from $BACKUP_UNIT"
+        else
+          failed=1
+        fi
+        systemctl daemon-reload || true
       fi
-      systemctl daemon-reload || true
+      for bak in ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED"; do
+        name=${bak##*/.}; name=${name%.bak}
+        cmp -s "$bak" "$BIN_DIR/$name" && continue
+        replace_binaries "$bak" || { to_disk; mv -f "$bak" "$BIN_DIR/$name"; } || failed=1
+      done
     fi
-    for bak in ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED"; do
-      name=${bak##*/.}; name=${name%.bak}
-      # What wasn't replaced stays: after a write error, the backup may be damaged.
-      cmp -s "$bak" "$BIN_DIR/$name" && continue
-      replace_binaries "$bak" || { to_disk; mv -f "$bak" "$BIN_DIR/$name"; } || failed=1
-    done
     if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
     to_disk || true
     pid=$(runed_pid)
@@ -486,16 +490,20 @@ unfinished() { [ -s "$1" ] && [ -s "$UNFINISHED" ] && grep -qx "$(checksum "$1")
 # back to, rather than what is installed.
 check_backups() {
   local running="/proc/$OLD_PID/exe" installed="$BIN_DIR/runed" bak="$BIN_DIR/.runed.bak"
+  local why="was cut short, and the version it installed isn't up"
   if ! unfinished "$installed"; then
     rm -f "$UNFINISHED" # something else was installed since
+  elif grep -qx rollback "$UNFINISHED"; then
+    why="failed, and wasn't rolled back completely"
   elif cmp -s "$running" "$installed"; then
     log "An earlier upgrade was cut short. Waiting up to 60s to see whether the version it installed works"
     if wait_for_runed; then rm -f "$UNFINISHED"; fi
   fi
-  [ -s "$bak" ] || return 0
+  # A rollback may have used up one of the backups, and still need the others.
+  [ -s "$bak" ] || grep -qsx rollback "$UNFINISHED" || return 0
   if [ -e "$UNFINISHED" ]; then
     KEEP_OLD_BACKUP=true
-    log "An earlier upgrade was cut short, and the version it installed isn't up. Keeping the backup of the version before it"
+    log "An earlier upgrade $why. Keeping the backup of the version before it"
     if unfinished "$UNIT_PATH" && [ -s "$UNIT_PATH.bak" ]; then BACKUP_UNIT=$UNIT_PATH.bak UNIT_REFRESHED=true; fi
   elif cmp -s "$running" "$bak" && ! cmp -s "$running" "$installed"; then
     KEEP_OLD_BACKUP=true
@@ -523,8 +531,8 @@ backup_binaries() {
 
 swap_binaries() {
   # One after the other, so for a moment the two versions differ. That's fine:
-  # neither binary needs the other to start. runed first, and last in a rollback:
-  # while it is the new one, check_backups keeps the backups.
+  # neither binary needs the other to start. runed first: while it is the old
+  # one, there is nothing to roll back.
   note_unfinished "$(checksum "$TMP_DIR/runed")" "$(checksum "$TMP_DIR/rune")"
   replace_binaries "$TMP_DIR/runed" "$TMP_DIR/rune" || die "could not write rune and runed to $BIN_DIR"
   log "Installed new binaries to $BIN_DIR"
@@ -626,6 +634,7 @@ start_service() {
 
 verify() {
   if [ "$SKIP_RESTART" = true ]; then
+    RUNED_UP=true # as far as this script goes
     rm -f "$UNFINISHED"
     return
   fi
@@ -689,7 +698,6 @@ main() {
   warn_if_unit_missing_ambient
   start_service
   verify
-  RUNED_UP=true # also with --skip-restart
   install_upgrader "$BIN_DIR/runed"
   to_disk # before the backups go
   cleanup_backups

@@ -668,19 +668,23 @@ synced "upgrade-server.sh, rolling back" \
 
 echo "--- a write error stops both scripts before they change anything"
 mkdir "$work/eio"
-printf '#!/bin/sh\n[ "$1" != -f ] || { echo "sync: error syncing: Input/output error" >&2; exit 1; }\nexec /usr/bin/sync "$@"\n' > "$work/eio/sync"
+# The backups don't reach the disk either.
+cat > "$work/eio/sync" <<EOF
+#!/bin/sh
+[ "\$1" = -f ] || exec /usr/bin/sync "\$@"
+for b in "$dest/.rune.bak" "$dest/.runed.bak"; do [ ! -e "\$b" ] || echo damaged > "\$b"; done
+echo "sync: error syncing: Input/output error" >&2; exit 1
+EOF
 chmod +x "$work/eio/sync"; old_build; before=$(pid); inodes=$(stat -c %i "$dest"/rune{,d})
 for s in install-server.sh upgrade-server.sh; do
   PATH=$work/eio:$PATH run $s
   check "$s exits non-zero" test "$rc" -ne 0
   check "$s shows it" said "ERROR: could not write everything to the disk: $dest"
   check "$s left the old files in place" is_old
-  # Not even replaced by their backups, which may not have reached the disk.
   check "$s didn't touch them" test "$(stat -c %i "$dest"/rune{,d})" = "$inodes"
   check "$s left nothing beside them" no_leftovers
   check "$s didn't stop runed" test "$(pid)" = "$before"
 done
-check "and the backups are still there" test -s "$dest/.rune.bak" -a -s "$dest/.runed.bak"
 
 echo "--- upgrade-server.sh leaves runed alone if there is no room for its backup"
 old_build; mkdir "$work/full"
@@ -763,21 +767,35 @@ for after in "is still running" "was replaced by the new one, which crashes"; do
   check "the old files are back" is_old
   check "the old build runs" stays_up
 done
+# "on" marks that the script is about to restart runed; what moves files after that is the rollback.
 mkdir "$work/half"
-for file in runed.service rune runed; do
-  cat > "$work/half/mv" <<EOF # kills the script right after the rollback has put back a file
-#!/bin/sh
-/usr/bin/mv "\$@" || exit
-case "\$*" in *"/$file") if [ -e "$work/half/on" ]; then kill -KILL \$PPID; fi ;; esac
-EOF
-  # The rollback begins once the new runed has crashed.
-  printf '#!/bin/sh\ntouch "%s"\nexec "%s" "$@"\n' "$work/half/on" "$(command -v journalctl)" > "$work/half/journalctl"
-  chmod +x "$work/half"/{mv,journalctl}; rm -f "$work/half/on"
-  old_build; use=$broken_unit PATH=$work/half:$PATH run upgrade-server.sh --refresh-unit
-  check "killed in a rollback, after $file: it was" test "$rc" -eq 137
+printf '#!/bin/sh\ntouch "%s"\nexec "%s" "$@"\n' "$work/half/on" "$(command -v journalctl)" > "$work/half/journalctl"
+half() { # half <what the fake mv does with the file $f in a rollback> <what the fake sleep does>
+  rm -f "$work/half"/{on,mv,sleep}
+  printf '#!/bin/sh\n[ ! -e %s ] || { for f in "$@"; do :; done; f=${f##*/}; %s; }\nexec /usr/bin/mv "$@"\n' "$work/half/on" "$1" > "$work/half/mv"
+  [ -z "$2" ] || printf '#!/bin/sh\n%s\n' "$2" > "$work/half/sleep"
+  chmod +x "$work/half"/*
+  PATH=$work/half:$PATH run upgrade-server.sh --refresh-unit
+}
+for v2 in crashes works; do
+  for file in runed.service rune runed; do
+    name="the new version $v2, and the rollback was killed after $file"
+    old_build; kill="[ \$f != $file ] || { /usr/bin/mv \"\$@\"; kill -KILL \$PPID; exit; }"
+    if [ "$v2" = crashes ]; then use=$broken_unit half "$kill" ""
+    else half "$kill" '/usr/bin/sleep 3; kill -TERM $PPID'; fi # as if it took too long
+    check "$name: it was" test "$rc" -eq 137
+    use=$broken_unit run upgrade-server.sh
+    check "$name: the next one fails too" test "$rc" -ne 0
+    check "the old files are back" is_old
+    check "the old build runs" stays_up
+  done
+done
+for file in runed.service rune; do
+  old_build; use=$broken_unit half "[ \$f != $file ] || exit 1" ""
+  check "the rollback couldn't put $file back: says so" said "The rollback failed"
+  check "but put runed back" cmp -s "$dest/runed" "$work/old/runed"
   use=$broken_unit run upgrade-server.sh
-  check "killed in a rollback, after $file: exits non-zero" test "$rc" -ne 0
-  check "the old files are back" is_old
+  check "the next one puts all of it back" is_old
   check "the old build runs" stays_up
 done
 interrupt KILL journalctl "*--sync*"; systemctl restart runed; use=$broken_unit run upgrade-server.sh
