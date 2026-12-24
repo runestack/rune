@@ -41,7 +41,7 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, service *types.Servi
 		// has to be known before the record is removed.
 		requested := service.Metadata != nil && service.Metadata.DeletionRequested
 		if requested {
-			if err := r.updateDeletionOps(ctx, service, func(op *types.DeletionOperation) { op.Requested = true }); err != nil {
+			if err := r.recordRequested(ctx, service); err != nil {
 				return fmt.Errorf("failed to record who asked for the deletion of %s/%s: %w", ns, name, err)
 			}
 		}

@@ -67,6 +67,40 @@ func (r *Reconciler) updateDeletionOp(ctx context.Context, op *types.DeletionOpe
 	})
 }
 
+// recordRequested marks the service's operations as asked for by someone
+// besides a cast. With none to mark, as when storing the cast's own failed,
+// it creates one: once the record is gone nothing else tells a rollback.
+func (r *Reconciler) recordRequested(ctx context.Context, service *types.Service) error {
+	ops, err := r.UnfinishedDeletionOps(ctx, service)
+	if err != nil {
+		return err
+	}
+	if len(ops) == 0 {
+		now := time.Now()
+		op := &types.DeletionOperation{
+			ID:          fmt.Sprintf("delete-%s-%s-%d", service.Namespace, service.Name, now.UnixNano()),
+			Namespace:   service.Namespace,
+			ServiceName: service.Name,
+			ServiceID:   service.ID,
+			StartTime:   now,
+			Status:      types.DeletionOperationStatusRunningFinalizers,
+			Requested:   true,
+		}
+		return r.store.Create(ctx, types.ResourceTypeDeletionOperation, op.Namespace, op.ID, op)
+	}
+	var errs []error
+	for i := range ops {
+		errs = append(errs, r.updateDeletionOp(ctx, &ops[i], func(op *types.DeletionOperation) {
+			op.Requested = true
+			// An older server's has none, and a rollback matches on it.
+			if op.ServiceID == "" {
+				op.ServiceID = service.ID
+			}
+		}))
+	}
+	return errors.Join(errs...)
+}
+
 func (r *Reconciler) setDeletionOpStatus(ctx context.Context, service *types.Service, status types.DeletionOperationStatus) {
 	if err := r.updateDeletionOps(ctx, service, func(op *types.DeletionOperation) { op.Status = status }); err != nil {
 		r.logger.Debug("Failed to update deletion operations", log.Err(err))

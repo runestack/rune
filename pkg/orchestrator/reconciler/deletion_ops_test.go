@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -192,4 +193,73 @@ func TestDeletionOps_AFullDiskHoldsNothingUp(t *testing.T) {
 		t.Fatal("Start waited for space")
 	}
 	r.Stop()
+}
+
+// Who asked must be on record before the record goes, so a failure to write
+// it keeps the record for another try.
+func TestDeletionOps_KeepsTheRecordUntilTheRequestIsRecorded(t *testing.T) {
+	ctx := context.Background()
+	st := &refuseOps{TestStore: setupStore(t)}
+	svc := tombstonedService("default", "web", 0, false)
+	svc.Metadata.DeletionRequested = true
+	require.NoError(t, st.CreateService(ctx, svc))
+	putOp(t, st, types.DeletionOperation{ID: "op", ServiceID: "web"})
+	st.refuse = true
+	r := reconcilerOver(st)
+	require.Error(t, r.reconcileDeletion(ctx, svc))
+	require.NoError(t, st.Get(ctx, types.ResourceTypeService, "default", "web", &types.Service{}))
+
+	st.refuse = false
+	require.NoError(t, r.reconcileDeletion(ctx, svc))
+	op := getOp(t, st, "op")
+	require.True(t, op.Requested)
+	require.Equal(t, types.DeletionOperationStatusCompleted, op.Status)
+}
+
+// refuseOps fails deletion operation writes while refuse is set.
+type refuseOps struct {
+	*store.TestStore
+	refuse bool
+}
+
+func (s *refuseOps) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, name string, target interface{}, mutate func() error, opts ...store.UpdateOption) error {
+	if rt == types.ResourceTypeDeletionOperation && s.refuse {
+		return errors.New("store unavailable")
+	}
+	return s.TestStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
+}
+
+// An operation left open for an earlier service of the same name is not this
+// one's.
+func TestDeletionOps_OnlyThisServicesOperations(t *testing.T) {
+	ctx := context.Background()
+	st := setupStore(t)
+	putOp(t, st, types.DeletionOperation{ID: "this", ServiceID: "web"})
+	putOp(t, st, types.DeletionOperation{ID: "older-server", ServiceID: ""})
+	putOp(t, st, types.DeletionOperation{ID: "earlier", ServiceID: "former"})
+	putOp(t, st, types.DeletionOperation{ID: "done", ServiceID: "web", Status: types.DeletionOperationStatusCompleted})
+	putOp(t, st, types.DeletionOperation{ID: "other-name", ServiceID: "web", ServiceName: "api"})
+	ops, err := reconcilerOver(st).UnfinishedDeletionOps(ctx, tombstonedService("default", "web", 0, false))
+	require.NoError(t, err)
+	var ids []string
+	for _, op := range ops {
+		ids = append(ids, op.ID)
+	}
+	require.ElementsMatch(t, []string{"this", "older-server"}, ids)
+}
+
+// A rollback matches the operation by the service's ID, which an older
+// server's lacks.
+func TestDeletionOps_AnOlderOperationGetsTheServiceID(t *testing.T) {
+	ctx := context.Background()
+	st := setupStore(t)
+	svc := tombstonedService("default", "web", 0, false)
+	svc.Metadata.DeletionRequested = true
+	require.NoError(t, st.CreateService(ctx, svc))
+	putOp(t, st, types.DeletionOperation{ID: "op"})
+	r := reconcilerOver(st)
+	require.NoError(t, r.reconcileDeletion(ctx, svc))
+	op := getOp(t, st, "op")
+	require.True(t, op.Requested)
+	require.Equal(t, svc.ID, op.ServiceID)
 }

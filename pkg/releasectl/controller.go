@@ -1052,6 +1052,12 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 	return outcomeDeleted, err
 }
 
+// logLeftDeleted says what the cast's "rolled back" leaves out.
+func (a *applier) logLeftDeleted(ref types.OwnerRef) {
+	a.c.log.Info("Rollback leaves the service deleted: its delete was not this cast's alone",
+		log.Str("service", ref.Name), log.Str("namespace", ref.Namespace))
+}
+
 // deletionRequested reports whether someone other than a cast asked for the
 // deletion that removed this service.
 func (a *applier) deletionRequested(ctx context.Context, ref types.OwnerRef, serviceID string) (bool, error) {
@@ -1251,7 +1257,11 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			*cur = *next
 			return nil
 		})
-		if err == nil || errors.Is(err, errBeingDeleted) {
+		if errors.Is(err, errBeingDeleted) {
+			a.logLeftDeleted(ref)
+			return nil
+		}
+		if err == nil {
 			return nil
 		}
 		if !errors.Is(err, orchestrator.ErrServiceNotFound) {
@@ -1265,6 +1275,9 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 			return nil
 		}
 		if requested, err := a.deletionRequested(ctx, ref, pi.Service.ID); err != nil || requested {
+			if requested {
+				a.logLeftDeleted(ref)
+			}
 			return err
 		}
 		if pi.DataLoss != "" {
