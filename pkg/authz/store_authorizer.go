@@ -62,8 +62,19 @@ func (a *StoreAuthorizer) Authorize(ctx context.Context, subjectID, resource, ve
 			if !verbAllowed {
 				continue
 			}
-			// Namespace check: empty or "*" on the rule allows any.
-			if rule.Namespace == "" || rule.Namespace == "*" || rule.Namespace == namespace {
+			// Namespace check. A rule scoped to "" or "*" is server-wide and
+			// grants any request. A request that addresses every namespace
+			// ("", "all" or "*" — the store lists across all of them) is
+			// granted ONLY by such a server-wide rule, never by one pinned to a
+			// literal namespace: otherwise a grant an operator meant to limit to
+			// a namespace named "all" would open every namespace, since the
+			// store treats "all" as a wildcard (store.MakePrefix). A
+			// literal-scoped rule matches only an exact, single-namespace
+			// request for that same name.
+			if rule.Namespace == "" || rule.Namespace == "*" {
+				return true, nil
+			}
+			if !store.IsAllNamespaces(namespace) && rule.Namespace == namespace {
 				return true, nil
 			}
 		}

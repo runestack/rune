@@ -6,6 +6,8 @@ import (
 
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 )
 
 // (The splitRestartBudget tests were removed with the two-phase restart flow:
@@ -41,4 +43,13 @@ func TestScalingDetachError_NoProblemsStillReadable(t *testing.T) {
 	msg := err.Error()
 	assert.True(t, strings.HasPrefix(msg, "timeout"))
 	assert.NotContains(t, msg, "Problem instances")
+}
+
+func TestScalingStatusError(t *testing.T) {
+	require.NoError(t, scalingStatusError(nil))
+	require.NoError(t, scalingStatusError(&generated.Status{Code: int32(codes.OK)}))
+
+	stopped := "scaling web to 0 stopped: superseded by a restart"
+	require.EqualError(t, scalingStatusError(&generated.Status{Code: int32(codes.Aborted), Message: stopped}), stopped)
+	require.EqualError(t, scalingStatusError(&generated.Status{Code: int32(codes.Internal), Message: "boom"}), "scaling error: boom")
 }

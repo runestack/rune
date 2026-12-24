@@ -18,6 +18,9 @@ enum InstanceStatus {
   INSTANCE_STATUS_FAILED = 7;       // Instance failed to start or crashed
   INSTANCE_STATUS_EXITED = 8;       // Instance exited
   INSTANCE_STATUS_DELETED = 9;      // Instance is deleted
+  INSTANCE_STATUS_TERMINATING = 10; // Instance is being torn down
+  INSTANCE_STATUS_STALLED = 11;     // Create keeps failing; waits for `rune restart`
+  INSTANCE_STATUS_INITIALIZING = 12; // Instance is running its init steps
 }
 
 // Instance represents a running copy of a service.

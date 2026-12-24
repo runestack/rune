@@ -1,6 +1,15 @@
 package types
 
-import "time"
+import (
+	"slices"
+	"time"
+)
+
+// SecretKeyUnusableNote is the phrase a plan note carries when a secret deletion
+// would be refused because the master key is unusable. The server embeds it in
+// the note; the CLI matches on it to refuse the cast client-side before applying
+// anything. Both sides share this constant so the recognition can't drift.
+const SecretKeyUnusableNote = "the secret master key is unusable"
 
 // Release is the stateful record of what a `rune cast` installed. It is the
 // source of truth for a runeset deployment: which resources it owns, the
@@ -57,8 +66,17 @@ type Release struct {
 	// baseline for drift detection.
 	RenderedDigest string `json:"renderedDigest,omitempty" yaml:"renderedDigest,omitempty"`
 
+	// RollbackOf is the revision this one restored, or 0 if it isn't a rollback.
+	RollbackOf int `json:"rollbackOf,omitempty" yaml:"rollbackOf,omitempty"`
+
 	// Owns is the authoritative set of resources this revision owns.
 	Owns []OwnerRef `json:"owns,omitempty" yaml:"owns,omitempty"`
+
+	// PendingPrune is what an unfinished cast still had to remove. It stays on
+	// record until a later cast or uninstall does, as nothing else remembers
+	// that it belongs to the release. Separate from Owns because a rollback
+	// deploys what Owns lists.
+	PendingPrune []OwnerRef `json:"pendingPrune,omitempty" yaml:"pendingPrune,omitempty"`
 
 	// References records shared/cluster-scoped resources this release depends on
 	// but does NOT own (and will never delete) — e.g. a pre-existing StorageClass
@@ -67,6 +85,15 @@ type Release struct {
 
 	CreatedAt time.Time `json:"createdAt" yaml:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt" yaml:"updatedAt"`
+}
+
+// Cleanup is everything the release has to remove once it no longer wants it:
+// what it owns, and what an earlier cast didn't get to prune.
+func (r *Release) Cleanup() []OwnerRef {
+	if r == nil {
+		return nil
+	}
+	return slices.Concat(r.Owns, r.PendingPrune)
 }
 
 // ReleaseStatus is the lifecycle state of a Release.

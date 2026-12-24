@@ -67,6 +67,12 @@ message Release {
   // RevealReleaseValues at all, so rolling back a values-free release does not
   // require releases:reveal.
   bool has_values = 14;
+  // rollback_of is the revision this one restored, or 0 if it isn't a rollback.
+  // Without it the next rollback would return to the version this one left.
+  int32 rollback_of = 15;
+  // pending_prune is what an unfinished cast still had to remove. The next cast
+  // or uninstall does.
+  repeated OwnerRef pending_prune = 16;
 }
 
 // Resource payloads carried by a Cast, keyed by OwnerRef.Key()
@@ -94,6 +100,32 @@ message ReleaseSpec {
   bool detach = 9;                 // create/update-only async completion (C3)
   RenderedPayloads payloads = 10;  // populated for Cast; ignored by Plan
   bool atomic = 11;                // roll back this revision's changes on failure (D3)
+  int32 rollback_of = 12;          // the revision this cast restores, if it is a rollback
+  // The plan the caller was shown. If set and the server's own plan differs,
+  // Cast changes nothing and returns ABORTED. Ignored by Plan.
+  Plan expected_plan = 13;
+  // The volumes each service mounts, so that Plan can say which of them were
+  // kept, and which the cast must not delete. Ignored by Cast.
+  repeated ServiceMounts mounts = 14;
+  // Agrees that the cast ends the mark of volumes that someone chose to keep.
+  // An expected_plan agrees to those that it lists. With neither, Cast refuses.
+  bool end_keep = 15;
+  // Agrees that resources move to another namespace, which deletes the old ones.
+  // Without it, Cast refuses a plan that does that.
+  bool move = 16;
+  // The resources are in the namespaces that the files name. Clients that don't
+  // set this put everything in the release's namespace.
+  bool file_namespaces = 17;
+}
+
+message ServiceMounts {
+  OwnerRef service = 1;
+  // Those it claims by name.
+  repeated OwnerRef volumes = 2;
+  // Those that its replicas have from a claimTemplate.
+  repeated OwnerRef made = 3;
+  // Reclaim policies of its claimTemplates, by mount.
+  map<string, string> templates = 4;
 }
 
 // Action mirrors release.Action — the reconcile verb for a single resource.
@@ -115,6 +147,10 @@ message PlannedChange {
   // Caveats about the change, e.g. parts of a service update that running
   // instances only pick up when they are next replaced.
   repeated string notes = 4;
+  string owner = 5; // the release an adopted resource belongs to now, if any
+  // Volumes that someone chose to keep, and that this change takes into use. Once
+  // the cast is deployed, their reclaim policy applies, so clients ask first.
+  repeated OwnerRef ends_keep = 6;
 }
 
 // Plan is the full set of changes a cast revision would make, in apply order.
@@ -123,6 +159,8 @@ message Plan {
   string namespace = 2;
   repeated PlannedChange changes = 3;
   bool applyable = 4; // false if any change carries a conflict_reason
+  int32 revision = 5; // the release's revision this was planned against, 0 if it has none
+  string created_at = 6; // when that release was created; a purged one starts over at revision 1
 }
 
 message CastRequest {
@@ -141,9 +179,26 @@ message PlanRequest {
   ReleaseSpec spec = 1;
 }
 
+message CancelReleaseRequest {
+  string name = 1;
+  string namespace = 2;
+  // Cancel only this revision. 0 is whichever is in progress.
+  int32 revision = 3;
+}
+
+message CancelReleaseResponse {
+  int32 revision = 1;
+  // The cast was atomic, and all of its changes were undone.
+  bool rolled_back = 2;
+  // It had changed nothing yet, not even the release.
+  bool unrecorded = 3;
+}
+
 message PlanResponse {
   Plan plan = 1;
   Status status = 2;
+  // No node has the edge role, so nothing serves the addresses in expose.
+  bool no_ingress = 3;
 }
 
 message ListReleasesRequest {
@@ -161,11 +216,18 @@ message ListReleasesResponse {
 message GetReleaseRequest {
   string name = 1;
   string namespace = 2;
+  bool strays = 3; // also look for ReleaseResponse.strays
 }
 
 message ReleaseResponse {
   Release release = 1;
   Status status = 2;
+  // GetRelease sets it if this server's DeleteRelease can keep all volumes.
+  // Others destroy those that services made from a claimTemplate.
+  bool can_keep_volumes = 3;
+  // GetRelease lists them if asked: resources that carry this release's name as
+  // their owner, but that no cast or delete of it will touch.
+  repeated OwnerRef strays = 4;
 }
 
 message HistoryRequest {
@@ -184,10 +246,28 @@ message HistoryResponse {
 message DeleteReleaseRequest {
   string name = 1;
   string namespace = 2;
-  // keep_volumes overrides reclaim to retain volume data on uninstall.
+  // keep_volumes keeps all volumes of the release, whatever their reclaim
+  // policy, until a cast that uses them is deployed or they are deleted by name.
   bool keep_volumes = 3;
   // purge removes the tombstone record entirely instead of soft-marking it.
   bool purge = 4;
+}
+
+// The first three fields are those of Status, which older clients expect.
+message DeleteReleaseResponse {
+  int32 code = 1;
+  string message = 2;
+  repeated string details = 3;
+  // The release's volumes that stay, because this request or an earlier one
+  // kept them.
+  repeated KeptVolume kept_volumes = 4;
+}
+
+message KeptVolume {
+  string namespace = 1;
+  string name = 2;
+  string since = 3;
+  string size = 4;
 }
 
 // RevealReleaseValuesRequest fetches the merged value set for one revision.
@@ -228,11 +308,14 @@ service ReleaseService {
   // History returns the revision log of a release.
   rpc History(HistoryRequest) returns (HistoryResponse);
   // DeleteRelease uninstalls a release (soft by default; --purge to forget).
-  rpc DeleteRelease(DeleteReleaseRequest) returns (Status);
+  rpc DeleteRelease(DeleteReleaseRequest) returns (DeleteReleaseResponse);
   // Rollback rolls a release forward to a prior revision. Currently
   // Unimplemented: it requires re-rendering historical source, which lands
   // with the cast PR.
   rpc Rollback(RollbackReleaseRequest) returns (ReleaseResponse);
+  // CancelRelease stops the cast of a release that is in progress, and returns
+  // once it has recorded itself failed, and rolled back if it was atomic.
+  rpc CancelRelease(CancelReleaseRequest) returns (CancelReleaseResponse);
 
   // RevealReleaseValues returns a revision's merged value set. Gated on
   // releases:reveal, which no builtin policy below admin grants — values can

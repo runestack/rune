@@ -8,6 +8,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ const (
 	ResultBreach                // stale reuse past grace → grant revoked (theft)
 	ResultInvalid               // unknown/expired/non-refresh secret
 	ResultError                 // internal error
+	ResultNoSpace               // the disk is full; the secret stays valid
 )
 
 // Out carries the credentials handed back to the caller.
@@ -88,6 +90,7 @@ func New(st store.Store, logger log.Logger) *Manager {
 func (m *Manager) Rotate(ctx context.Context, secret string) (Out, Result) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	ctx = store.SmallWrites(ctx)
 
 	repo := repos.NewTokenRepo(m.store)
 	now := m.now()
@@ -96,13 +99,11 @@ func (m *Manager) Rotate(ctx context.Context, secret string) (Out, Result) {
 	if grant, err := repo.FindRefreshGrant(ctx, secret); err == nil {
 		access, accessExp, err := m.issueAccess(ctx, repo, grant.SubjectID, grant.SubjectType)
 		if err != nil {
-			m.logger.Error("refresh: issue access token", log.Err(err))
-			return Out{}, ResultError
+			return Out{}, m.failed("refresh: issue access token", err)
 		}
 		newRefresh, err := repo.RotateGrantSecret(ctx, grant, m.RefreshTTL)
 		if err != nil {
-			m.logger.Error("refresh: rotate grant secret", log.Err(err))
-			return Out{}, ResultError
+			return Out{}, m.failed("refresh: rotate grant secret", err)
 		}
 		out := Out{Access: access, Refresh: newRefresh, AccessExp: accessExp}
 		m.grace[repos.HashSecret(strings.TrimSpace(secret))] = graceEntry{out: out, graceExp: now.Add(m.GraceWindow)}
@@ -131,6 +132,14 @@ func (m *Manager) Rotate(ctx context.Context, secret string) (Out, Result) {
 
 	// 4. Unknown / expired / non-refresh secret.
 	return Out{}, ResultInvalid
+}
+
+func (m *Manager) failed(what string, err error) Result {
+	if errors.Is(err, store.ErrDiskSpace) {
+		return ResultNoSpace // the store logs that the disk is full
+	}
+	m.logger.Error(what, log.Err(err))
+	return ResultError
 }
 
 func (m *Manager) issueAccess(ctx context.Context, repo *repos.TokenRepo, subjectID, subjectType string) (string, *time.Time, error) {

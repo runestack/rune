@@ -15,6 +15,23 @@ import (
 // error text.
 var ErrNotFound = errors.New("not found")
 
+// ErrUndecryptable marks a secret that is stored but cannot be decrypted with
+// the current master key — so a caller can tell "exists but wrong key" apart
+// from "does not exist" and report it as such rather than as a plain not-found.
+var ErrUndecryptable = errors.New("secret cannot be decrypted with the current master key")
+
+// ErrKeyUnusable marks every secret read and write refused because runed decided
+// at startup that the configured master key is unusable (absent or wrong while
+// secrets exist, or unreadable). The wrapped text names where the key is expected
+// and that runed must be restarted once it is restored.
+var ErrKeyUnusable = errors.New("secret master key is unavailable")
+
+// ErrUnreadableWriteback refuses writing back a metadata-only placeholder (a
+// types.Secret with Unreadable set) for a record the key couldn't decrypt.
+// Writing it would replace the real ciphertext with empty data — a readable but
+// empty secret that silently loses the original. It backstops every write path.
+var ErrUnreadableWriteback = errors.New("refusing to write back a secret that could not be read with the current master key")
+
 type BaseRepo[T any] struct {
 	core         store.Store
 	resourceType types.ResourceType

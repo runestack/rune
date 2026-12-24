@@ -163,6 +163,10 @@ func (r *DockerRunner) initStepToContainerConfig(instance *runetypes.Instance, s
 	for k, v := range step.Env {
 		env[k] = v
 	}
+	envList, err := formatEnvVars(env)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Kubernetes semantics: step.Command → Entrypoint (replacing the
 	// image's ENTRYPOINT), step.Args → Cmd. Without the explicit
@@ -174,7 +178,7 @@ func (r *DockerRunner) initStepToContainerConfig(instance *runetypes.Instance, s
 		Image:      step.Image,
 		Entrypoint: []string{step.Command},
 		Cmd:        append([]string(nil), step.Args...),
-		Env:        formatEnvVars(env),
+		Env:        envList,
 		Labels: map[string]string{
 			"rune.managed":      "true",
 			"rune.kind":         "init-step",

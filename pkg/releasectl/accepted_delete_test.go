@@ -8,6 +8,7 @@ import (
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/orchestrator"
+	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/types"
@@ -108,7 +109,7 @@ func TestRevert_AfterARealTeardown(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			require.NoError(t, o.Start(ctx))
+			require.NoError(t, o.Start(ctx, wiring.Node{ID: "n"}))
 			defer func() { _ = o.Stop() }()
 			gone := func() bool {
 				_, err := o.GetService(ctx, "default", "web")

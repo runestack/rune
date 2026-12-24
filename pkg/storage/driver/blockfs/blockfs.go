@@ -120,18 +120,35 @@ func EnsureFormatted(ctx context.Context, driver, dev, fsType string) error {
 	if fsType == "" {
 		return fmt.Errorf("%s: EnsureFormatted called with empty fsType", driver)
 	}
-	empty, err := isEmpty(ctx, dev)
+	// A mounted device has a filesystem; whether it may be mounted here too is
+	// for the driver's mount to decide.
+	mounted, err := mountedOrHeldFunc(dev)
 	if err != nil {
 		return fmt.Errorf("%s: not formatting %s: %w", driver, dev, err)
 	}
-	if !empty {
+	if mounted {
 		return nil
 	}
-	if err := mkfsFunc(ctx, dev, fsType); err != nil {
-		return fmt.Errorf("%s: %w", driver, err)
-	}
-	return nil
+	return withDeviceFunc(dev, func() error {
+		empty, err := isEmpty(ctx, dev)
+		if err != nil {
+			return fmt.Errorf("%s: not formatting %s: %w", driver, dev, err)
+		}
+		if !empty {
+			return nil
+		}
+		if err := mkfsFunc(ctx, dev, fsType); err != nil {
+			return fmt.Errorf("%s: %w", driver, err)
+		}
+		return nil
+	})
 }
+
+// withDeviceFunc and mountedOrHeldFunc reach the device node; replaced in tests.
+var (
+	withDeviceFunc    = withDevice
+	mountedOrHeldFunc = mountedOrHeld
+)
 
 // isEmpty reports whether dev has no filesystem and no partition table.
 // It errs on any answer short of a clean "nothing found".

@@ -343,6 +343,9 @@ func loadContextConfig() (*ContextConfig, error) {
 	if err := yaml.Unmarshal(data, &config); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
+	if config.Contexts == nil { // an empty file, or "contexts:" without a value
+		config.Contexts = make(map[string]Context)
+	}
 
 	return &config, nil
 }
@@ -363,6 +366,14 @@ func saveContextConfig(config *ContextConfig) error {
 
 	if err := os.WriteFile(configPath, data, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
+	}
+
+	// WriteFile only sets the mode when it creates the file; an existing config
+	// (or a mounted one) keeps its old, possibly looser, mode. Tighten it to 0600
+	// when it's a regular file we own. Best effort: a mount we can't chmod, or a
+	// non-regular file, is left as-is rather than failing the save.
+	if fi, err := os.Stat(configPath); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm() != 0600 {
+		_ = os.Chmod(configPath, 0600)
 	}
 
 	return nil

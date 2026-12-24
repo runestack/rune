@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -682,7 +683,7 @@ func (sc *serviceController) DeleteService(ctx context.Context, request *types.D
 
 	// Handle dry run deletion
 	if request.DryRun {
-		return sc.handleDryRunDeletion(ctx, service, request, sc.determineFinalizerTypes(service))
+		return sc.handleDryRunDeletion(ctx, service, request, sc.determineFinalizerTypes(service, request.KeepVolumes))
 	}
 
 	// Handle real deletion
@@ -947,19 +948,8 @@ func (sc *serviceController) getServiceForDeletion(ctx context.Context, request 
 }
 
 // determineFinalizerTypes determines which finalizers are needed for this service
-func (sc *serviceController) determineFinalizerTypes(service *types.Service) []types.FinalizerType {
-	finalizers := []types.FinalizerType{
-		types.FinalizerTypeInstanceCleanup,
-	}
-	// Volume cleanup is only relevant when the service auto-provisioned
-	// per-replica volumes via a claimTemplate. Bare Claim references are
-	// to operator-owned volumes and are intentionally not reclaimed on
-	// service deletion.
-	if serviceHasClaimTemplate(service) {
-		finalizers = append(finalizers, types.FinalizerTypeVolumeCleanup)
-	}
-	finalizers = append(finalizers, types.FinalizerTypeServiceDeregister)
-	return finalizers
+func (sc *serviceController) determineFinalizerTypes(service *types.Service, keepVolumes bool) []types.FinalizerType {
+	return append(deletionFinalizerList(service, keepVolumes), types.FinalizerTypeServiceDeregister)
 }
 
 // serviceHasClaimTemplate reports whether the service declares any
@@ -998,7 +988,7 @@ func (sc *serviceController) handleDryRunDeletion(ctx context.Context, service *
 		DeletionID: "dry-run",
 		Status:     "dry_run",
 		Finalizers: finalizers,
-		Warnings:   warnings,
+		Warnings:   append(warnings, sc.keptVolumesWarning(ctx, service)...),
 	}, nil
 }
 
@@ -1050,7 +1040,7 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		// ServiceDeregister is NOT a finalizer — record removal is the
 		// terminal transition when the list empties, which is what makes the
 		// record provably outlive cleanup.
-		fresh.Metadata.Finalizers = deletionFinalizerList(&fresh)
+		fresh.Metadata.Finalizers = deletionFinalizerList(&fresh, request.KeepVolumes)
 		fresh.Status = types.ServiceStatusDeleted
 		return nil
 	}, store.WithOrchestrator())
@@ -1078,7 +1068,7 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		TotalInstances: fresh.Scale,
 		StartTime:      time.Now(),
 		Status:         types.DeletionOperationStatusDeletingInstances,
-		Finalizers:     sc.createFinalizersFromTypes(sc.determineFinalizerTypes(&fresh)),
+		Finalizers:     sc.createFinalizersFromTypes(sc.determineFinalizerTypes(&fresh, request.KeepVolumes)),
 		Requested:      fresh.Metadata.DeletionRequested,
 	}
 	if err := sc.store.Create(ctx, types.ResourceTypeDeletionOperation, service.Namespace, op.ID, op); err != nil {
@@ -1105,6 +1095,7 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		Status:          "in_progress",
 		Finalizers:      op.Finalizers,
 		AlreadyDeleting: joined,
+		Warnings:        sc.keptVolumesWarning(ctx, service),
 	}, nil
 }
 
@@ -1195,31 +1186,55 @@ func (sc *serviceController) abandonFinalizers(ctx context.Context, service *typ
 	return resp, nil
 }
 
-// ownedVolumeNames lists the volume rows the service auto-provisioned that
+// ownedVolumes lists the volume rows the service auto-provisioned that
 // still exist.
-func (sc *serviceController) ownedVolumeNames(ctx context.Context, service *types.Service) []string {
+func (sc *serviceController) ownedVolumes(ctx context.Context, service *types.Service) []types.Volume {
 	var vols []types.Volume
 	if err := sc.store.List(ctx, types.ResourceTypeVolume, service.Namespace, &vols); err != nil {
 		return nil
 	}
 	owner := service.Namespace + "/" + service.Name
+	return slices.DeleteFunc(vols, func(v types.Volume) bool { return !v.MadeBy(owner) })
+}
+
+func (sc *serviceController) ownedVolumeNames(ctx context.Context, service *types.Service) []string {
 	var names []string
-	for i := range vols {
-		if vols[i].OwnerService == owner {
-			names = append(names, vols[i].Name)
-		}
+	for _, v := range sc.ownedVolumes(ctx, service) {
+		names = append(names, v.Name)
 	}
 	return names
 }
 
+// keptVolumesWarning names the service's volumes that its deletion leaves,
+// because they are kept.
+func (sc *serviceController) keptVolumesWarning(ctx context.Context, service *types.Service) []string {
+	var kept []string
+	for _, v := range sc.ownedVolumes(ctx, service) {
+		if v.Kept != nil {
+			kept = append(kept, fmt.Sprintf("%s (%s)", v.Name, v.KeptText()))
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return []string{"these volumes stay: " + strings.Join(kept, ", ") +
+		". 'rune volume delete' deletes one"}
+}
+
 // deletionFinalizerList returns the ordered finalizers the reconciler runs when
-// tearing a service down: instance-cleanup first, then volume-cleanup iff the
-// service auto-provisioned per-replica claimTemplate volumes. ServiceDeregister
+// tearing a service down: instance-cleanup first, then, iff the service
+// auto-provisioned per-replica claimTemplate volumes, volume-cleanup, or
+// volume-release to keep them. Bare Claim references are to operator-owned
+// volumes, which a service deletion never reclaims. ServiceDeregister
 // is intentionally absent — the record is removed as the terminal step once
 // this list empties.
-func deletionFinalizerList(service *types.Service) []types.FinalizerType {
+func deletionFinalizerList(service *types.Service, keepVolumes bool) []types.FinalizerType {
 	fins := []types.FinalizerType{types.FinalizerTypeInstanceCleanup}
-	if serviceHasClaimTemplate(service) {
+	switch {
+	case !serviceHasClaimTemplate(service):
+	case keepVolumes:
+		fins = append(fins, types.FinalizerTypeVolumeRelease)
+	default:
 		fins = append(fins, types.FinalizerTypeVolumeCleanup)
 	}
 	return fins

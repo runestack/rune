@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -28,6 +30,45 @@ type TestStore struct {
 
 	// KEK handling for tests
 	opts StoreOptions
+
+	disk *DiskGuard
+}
+
+// Disk returns the guard set with SetDiskGuard. The store itself refuses
+// nothing.
+func (s *TestStore) Disk() *DiskGuard { return s.disk }
+
+// SetDiskGuard sets the guard that DiskGuardOf returns for s.
+func (s *TestStore) SetDiskGuard(g *DiskGuard) { s.disk = g }
+
+// NewTestDiskGuard returns an active guard that reads the free space, in MB,
+// from freeMB. It refuses additions below 512 MB and all writes below 256.
+func NewTestDiskGuard(freeMB *atomic.Uint64) *DiskGuard {
+	g := &DiskGuard{path: "/data", logger: log.NewTestLogger(), stop: make(chan struct{}),
+		minAdd: 512 << 20, minAll: 256 << 20, warn: 1024 << 20,
+		minFree: func(uint64) uint64 { return 512 << 20 }}
+	g.space = func(string) (uint64, uint64, error) { return freeMB.Load() << 20, 0, nil }
+	g.active.Store(true)
+	return g
+}
+
+// OpenTestBadgerStore opens a store in a temporary directory that refuses
+// writes by the free space, in MB, in freeMB.
+func OpenTestBadgerStore(t interface {
+	TempDir() string
+	Fatal(args ...any)
+	Cleanup(func())
+}, freeMB *atomic.Uint64) *BadgerStore {
+	s := NewBadgerStore(log.NewTestLogger())
+	if err := s.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	s.disk = NewTestDiskGuard(freeMB)
+	t.Cleanup(func() {
+		freeMB.Store(10_000)
+		_ = s.Close()
+	})
+	return s
 }
 
 // NewTestStore creates a new TestStore instance.
@@ -90,6 +131,9 @@ func (s *TestStore) Close() error {
 // GetOpts returns test store options
 func (s *TestStore) GetOpts() StoreOptions { return s.opts }
 
+// SetKEKBytes sets the master key handed to SecretRepos built from this store.
+func (s *TestStore) SetKEKBytes(key []byte) { s.opts.KEKBytes = append([]byte(nil), key...) }
+
 func (s *TestStore) CreateResource(ctx context.Context, resourceType types.ResourceType, resource interface{}) error {
 	// Special case for Namespace resources
 	if resourceType == types.ResourceTypeNamespace {
@@ -113,22 +157,66 @@ func (s *TestStore) CreateResource(ctx context.Context, resourceType types.Resou
 	return s.Create(ctx, resourceType, nn.Namespace, nn.Name, resource)
 }
 
-// deepCopy returns a copy of the resource so stored values don't alias caller
-// memory. For any pointer-to-struct it performs the same shallow value copy
-// the old per-type switch did (`copied := *v`), but generically — every
-// resource type, present and future, gets identical treatment without
-// registration. (Deliberately NOT a JSON round-trip: that would drop
-// unexported and json:"-" fields such as the embedded NamespacedResource.)
+// deepCopy returns a copy of the resource that shares no memory with it, so
+// that neither the caller nor the store can change the other's copy, as with
+// a real store. (Not a JSON round-trip: that would drop unexported and
+// json:"-" fields such as the embedded NamespacedResource.)
 func (s *TestStore) deepCopy(resource interface{}) interface{} {
 	rv := reflect.ValueOf(resource)
 	if rv.Kind() == reflect.Ptr && !rv.IsNil() {
-		out := reflect.New(rv.Elem().Type())
-		out.Elem().Set(rv.Elem())
-		return out.Interface()
+		return copyValue(rv).Interface()
 	}
 	// Non-pointer values (maps, plain structs) are stored as-is, matching the
 	// old default branch.
 	return resource
+}
+
+// copyValue copies v and everything it points to through exported fields,
+// slices, maps and interfaces. Unexported fields are copied as they are.
+func copyValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Slice, reflect.Map, reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+	case reflect.Struct:
+		return copyStruct(v)
+	default:
+		return v
+	}
+	switch v.Kind() {
+	case reflect.Ptr:
+		out := reflect.New(v.Elem().Type())
+		out.Elem().Set(copyValue(v.Elem()))
+		return out
+	case reflect.Slice:
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := 0; i < v.Len(); i++ {
+			out.Index(i).Set(copyValue(v.Index(i)))
+		}
+		return out
+	case reflect.Map:
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for it := v.MapRange(); it.Next(); {
+			out.SetMapIndex(it.Key(), copyValue(it.Value()))
+		}
+		return out
+	default: // interface
+		out := reflect.New(v.Type()).Elem()
+		out.Set(copyValue(v.Elem()))
+		return out
+	}
+}
+
+func copyStruct(v reflect.Value) reflect.Value {
+	out := reflect.New(v.Type()).Elem()
+	out.Set(v)
+	for i := 0; i < v.NumField(); i++ {
+		if f := out.Field(i); f.CanSet() {
+			f.Set(copyValue(v.Field(i)))
+		}
+	}
+	return out
 }
 
 // Create implements the Store interface.
@@ -222,7 +310,7 @@ func (s *TestStore) Get(ctx context.Context, resourceType types.ResourceType, na
 			dv := reflect.ValueOf(data)
 			// stored *T -> target *T  (the `*target = *stored` cases)
 			if dv.Kind() == reflect.Ptr && !dv.IsNil() && dv.Elem().Type() == te.Type() {
-				te.Set(dv.Elem())
+				te.Set(copyValue(dv.Elem()))
 				return nil
 			}
 			// stored T -> target *T  (the value-stored cases, incl. maps)

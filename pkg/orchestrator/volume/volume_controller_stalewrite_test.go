@@ -105,6 +105,20 @@ func TestUpdateStatus_DoesNotResurrectADeletedVolume(t *testing.T) {
 	assert.Error(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got), "the row stays gone")
 }
 
+// Nor does the write land on a new volume with that name.
+func TestUpdateStatus_LeavesAVolumeMadeAgainAlone(t *testing.T) {
+	ctx, ts, c, held := staleWriteSetup(t)
+	again := loadVolume(t, ts, "default", "data")
+	again.CreatedAt = held.CreatedAt.Add(time.Millisecond)
+	require.NoError(t, ts.Delete(ctx, types.ResourceTypeVolume, "default", "data"))
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", again))
+
+	held.Handle = "/old"
+	err := c.updateStatus(ctx, held, types.VolumeStatusAvailable, "", "", withHandle)
+	require.True(t, store.IsNotFoundError(err), "%v", err)
+	require.Equal(t, again, loadVolume(t, ts, "default", "data"))
+}
+
 // restoreDriver restores from a snapshot to a fixed handle.
 type restoreDriver struct{ *retryTestDriver }
 
@@ -123,6 +137,11 @@ func TestVolumeController_RestoreWritesItsHandle(t *testing.T) {
 		Name: "snap1", Namespace: "default", Phase: types.SnapshotPhaseReady, Driver: name, Handle: "s1",
 	}))
 
+	// An init step left something where the snapshot's data now goes.
+	handle := "/restored/" + name
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolumeInit, "", unfinishedInitName(handle), &unfinishedInit{
+		Handle: handle, Initializing: map[string]types.VolumeInit{"default/db": {Dirs: map[string]types.DirInit{".": {}}}}}))
+
 	vol := &types.Volume{
 		ID: "v-restore", Name: "restored", Namespace: "default", StorageClassName: "sc-restore",
 		AccessMode: types.AccessModeRWO, Status: types.VolumeStatusPending, CreatedAt: time.Now().UTC(),
@@ -132,7 +151,10 @@ func TestVolumeController_RestoreWritesItsHandle(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return loadVolume(t, ts, "default", "restored").Status == types.VolumeStatusAvailable
 	}, 3*time.Second, 10*time.Millisecond)
-	assert.Equal(t, "/restored/"+name, loadVolume(t, ts, "default", "restored").Handle)
+	got := loadVolume(t, ts, "default", "restored")
+	assert.Equal(t, handle, got.Handle)
+	assert.Empty(t, got.Initializing)
+	require.Error(t, ts.Get(ctx, types.ResourceTypeVolumeInit, "", unfinishedInitName(handle), &unfinishedInit{}))
 }
 
 // The #336 path end to end: reconcile reads the volume, Provision runs for a

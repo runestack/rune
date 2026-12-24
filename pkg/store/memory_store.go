@@ -12,8 +12,9 @@ import (
 
 // MemoryStore is a simple in-memory implementation of the Store interface for testing.
 type MemoryStore struct {
-	data  map[types.ResourceType]map[string]map[string]interface{}
-	mutex sync.RWMutex
+	data     map[types.ResourceType]map[string]map[string]interface{}
+	mutex    sync.RWMutex
+	kekBytes []byte
 }
 
 // NewMemoryStore creates a new in-memory store.
@@ -35,8 +36,11 @@ func (m *MemoryStore) Close() error {
 	return nil
 }
 
-// GetOpts returns zero-value options for memory store
-func (m *MemoryStore) GetOpts() StoreOptions { return StoreOptions{} }
+// GetOpts returns zero-value options for memory store (plus any KEK set).
+func (m *MemoryStore) GetOpts() StoreOptions { return StoreOptions{KEKBytes: m.kekBytes} }
+
+// SetKEKBytes records the master key handed to SecretRepos built from this store.
+func (m *MemoryStore) SetKEKBytes(key []byte) { m.kekBytes = append([]byte(nil), key...) }
 
 // Get retrieves an object from the memory store.
 func (m *MemoryStore) Get(ctx context.Context, resourceType types.ResourceType, namespace, name string, value interface{}) error {

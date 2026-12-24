@@ -26,8 +26,14 @@ import (
 type instanceView struct {
 	Instance *types.Instance
 
-	// Class is the broken/outdated/OK verdict (Phase 2).
-	Class instancectl.CompatClass
+	// Class is the broken/outdated/OK verdict, and Reason why it is not OK.
+	// The planner decides on Class alone, and never sees a stale instance:
+	// takeStale turns those into OK.
+	Class  instancectl.CompatClass
+	Reason string
+
+	// Started is Running, or still waiting for a first readiness pass.
+	Started bool
 
 	// Running is Status == Running: the instance is in the endpoint set,
 	// whether or not its readiness probe currently lets it take traffic.
@@ -42,6 +48,9 @@ type instanceView struct {
 	// Available is Ready AND held Running for at least MinReady. This is what
 	// "serving" means to the budget.
 	Available bool
+
+	// AvailableAt is set only while a ready instance is in its minimum-ready window.
+	AvailableAt time.Time
 
 	// Terminating is an instance already being torn down. It still occupies
 	// capacity (so it counts toward the total) but serves nobody and must not
@@ -94,15 +103,22 @@ func newInstanceView(inst *types.Instance, class instancectl.CompatClass, minRea
 	if inst.ReadyChangedAt != nil && (since == nil || inst.ReadyChangedAt.After(*since)) {
 		since = inst.ReadyChangedAt
 	}
+	var availableAt time.Time
 	if ready && minReady > 0 && since != nil {
-		available = now.Sub(*since) >= minReady
+		deadline := since.Add(minReady)
+		available = !now.Before(deadline)
+		if !available {
+			availableAt = deadline
+		}
 	}
 	return instanceView{
 		Instance:    inst,
 		Class:       class,
+		Started:     running || inst.Status == types.InstanceStatusStarting,
 		Running:     running,
 		Ready:       ready,
 		Available:   available,
+		AvailableAt: availableAt,
 		Terminating: inst.Status == types.InstanceStatusTerminating,
 	}
 }

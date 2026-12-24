@@ -9,7 +9,7 @@
   "main": "installer-worker.js",
   "compatibility_date": "2026-06-01",
   "routes": [
-    { "pattern": "get.runestack.io", "custom_domain": true },
-    { "pattern": "install.runestack.io", "custom_domain": true }
+    { "pattern": "install.runestack.io", "custom_domain": true },
+    { "pattern": "install-cli.runestack.io", "custom_domain": true }
   ]
 }
