@@ -399,10 +399,11 @@ func (c *Config) KEKOptions() *crypto.KEKOptions {
 		Source:   crypto.KEKSource(c.Secret.Encryption.KEK.Source),
 		FilePath: c.Secret.Encryption.KEK.File,
 		EnvVar:   "RUNE_MASTER_KEY",
-		// Generate on first run if using file source and the file is missing,
-		// or when Source is explicitly set to "generated".
-		GenerateIfMissing: c.Secret.Encryption.KEK.Source == "generated" ||
-			(c.Secret.Encryption.KEK.Source == "file" && c.Secret.Encryption.KEK.File != ""),
+		// Never generate lazily on first use. Startup decides the key once (and
+		// generates one only for an empty store), then hands it to every repo;
+		// a repo that re-read the file and minted a new key after it went missing
+		// at runtime would strand the secrets already written under the old one.
+		GenerateIfMissing: false,
 	}
 }
 

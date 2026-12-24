@@ -66,6 +66,24 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	c.noteKeptPrunes(ctx, plan)
 	noteReturned(plan)
 	spec.NoteMoves(plan)
+	// Show in the dry run that a secret deletion would be refused while the key
+	// is unusable, so the operator sees it before running the cast for real.
+	blocked, err := c.secretPrunesBlocked(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+	if len(blocked) > 0 {
+		note := fmt.Sprintf("would be refused: %s (%s); the cast won't delete this until the key is restored", types.SecretKeyUnusableNote, c.secrets.KeyBlockedReason())
+		blockedSet := make(map[string]bool, len(blocked))
+		for _, k := range blocked {
+			blockedSet[k] = true
+		}
+		for i := range plan.Changes {
+			if plan.Changes[i].Action == release.ActionPrune && blockedSet[plan.Changes[i].Ref.Key()] {
+				plan.Changes[i].Notes = append(plan.Changes[i].Notes, note)
+			}
+		}
+	}
 	return plan, nil
 }
 
@@ -111,6 +129,16 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		prunes = append(prunes, release.PlannedChange{Ref: ref, Action: release.ActionPrune})
 	}
 	if err := c.admission.AdmitReleaseChanges(ctx, prunes); err != nil {
+		return err
+	}
+	// Refuse before touching anything — before keepForUninstall marks any volume —
+	// if this would delete secrets while the master key is unusable. Deletes don't
+	// consult the gate, so without this an uninstall with a missing key would delete
+	// the services and then stop at the first secret (leaving the release half-gone
+	// and volumes already marked kept), and with a wrong key it would delete secrets
+	// the correct key could still have opened. A release with no secrets, or a usable
+	// key (even with one record it can't read), is unaffected.
+	if err := c.refuseSecretPruneWhileKeyBlocked(ctx, prunes, namespace, name); err != nil {
 		return err
 	}
 	kept, err := c.keepForUninstall(ctx, rel, opts)
@@ -188,6 +216,67 @@ func (c *Controller) Uninstall(ctx context.Context, namespace, name string, opts
 		return fmt.Errorf("%w: %s/%s was deleted during uninstall", release.ErrReleaseConflict, namespace, name)
 	}
 	return err
+}
+
+// refuseSecretPruneWhileKeyBlocked refuses, before anything is pruned, an
+// uninstall that would delete a secret this release still owns while the master
+// key is unusable. It checks what is actually in the store, not just the refs in
+// Owns: a secret the operator already deleted by name (the way out the message
+// gives), or one an earlier interrupted uninstall already removed, is gone, so
+// GetOwner reports it absent and it no longer blocks the repeat. A secret now
+// owned by another release — matched on name and namespace, so a same-named
+// release in another namespace never counts — is skipped too. Returns nil when
+// the key is usable or nothing it would prune is a live secret of this release.
+func (c *Controller) refuseSecretPruneWhileKeyBlocked(ctx context.Context, prunes []release.PlannedChange, releaseNamespace, releaseName string) error {
+	reason := c.secrets.KeyBlockedReason()
+	if reason == "" {
+		return nil
+	}
+	var blocked []string
+	for _, p := range prunes {
+		if p.Action != release.ActionPrune || p.Ref.ResourceType != types.ResourceTypeSecret {
+			continue
+		}
+		owner, found, err := c.secrets.GetOwner(ctx, p.Ref.Namespace, p.Ref.Name)
+		if err != nil {
+			return fmt.Errorf("check secret %s before uninstall: %w", p.Ref.Key(), err)
+		}
+		if !found || !owner.IsRelease(releaseName, releaseNamespace) {
+			continue
+		}
+		blocked = append(blocked, p.Ref.Key())
+	}
+	if len(blocked) > 0 {
+		return fmt.Errorf("refusing to uninstall: it would delete secret(s) %s while the secret master key is unusable (%s); restore the key, or delete those secrets by name first, then repeat this command", strings.Join(blocked, ", "), reason)
+	}
+	return nil
+}
+
+// secretPrunesBlocked returns the live, this-release-owned secrets a plan would
+// delete while the master key is unusable, by ref key, or nil when the key is
+// usable or nothing qualifies. Cast and dry-run share it: a cast or rollback
+// that drops a secret would, with a wrong key, delete one the right key could
+// still open, and with a missing key leave the release changed but the secret
+// stranded. So the cast refuses up front and the dry run shows it.
+func (c *Controller) secretPrunesBlocked(ctx context.Context, plan *release.Plan) ([]string, error) {
+	if c.secrets.KeyBlockedReason() == "" {
+		return nil, nil
+	}
+	var blocked []string
+	for _, ch := range plan.Changes {
+		if ch.Action != release.ActionPrune || ch.Ref.ResourceType != types.ResourceTypeSecret {
+			continue
+		}
+		owner, found, err := c.secrets.GetOwner(ctx, ch.Ref.Namespace, ch.Ref.Name)
+		if err != nil {
+			return nil, fmt.Errorf("check secret %s: %w", ch.Ref.Key(), err)
+		}
+		if !found || !owner.IsRelease(plan.Release, plan.Namespace) {
+			continue
+		}
+		blocked = append(blocked, ch.Ref.Key())
+	}
+	return blocked, nil
 }
 
 // keepForUninstall returns the volumes of rel that uninstalling it leaves. With

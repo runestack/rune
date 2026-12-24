@@ -1,6 +1,8 @@
 package store
 
 import (
+	"sync"
+
 	"github.com/runestack/rune/pkg/crypto"
 )
 
@@ -18,6 +20,11 @@ type StoreOptions struct {
 	// KEKBytes is a precomputed KEK for tests
 	KEKBytes []byte
 
+	// KEKGate, when set, carries the startup verdict on the master key and is
+	// shared (by pointer) with every SecretRepo built from this store, so the
+	// refusal is enforced the same way whichever subsystem holds the repo.
+	KEKGate *SecretKeyGate
+
 	// MinFreeDiskMB is the free space below which the store's DiskGuard
 	// refuses new things. 0 turns it off, nil means the default.
 	MinFreeDiskMB *int
@@ -25,6 +32,44 @@ type StoreOptions struct {
 	// Limits for secrets and configs
 	SecretLimits Limits
 	ConfigLimits Limits
+}
+
+// SecretKeyGate carries the startup verdict on the secret master key. Until Set
+// is called it reports usable, so a store with no gate (tests, the startup probe
+// itself) is never blocked. runed decides the verdict once, before any subsystem
+// reads a secret: when the configured key can decrypt at least one stored secret
+// (or there are none), the key is usable; when it decrypts none while secrets
+// exist, or is absent/unreadable with secrets present, it is marked unusable and
+// every secret read and write is refused with reason. Nothing is persisted, so a
+// later correct key is never locked out.
+type SecretKeyGate struct {
+	mu     sync.RWMutex
+	set    bool
+	usable bool
+	reason string
+}
+
+// Set records the startup verdict. Called once, before serving.
+func (g *SecretKeyGate) Set(usable bool, reason string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.set = true
+	g.usable = usable
+	g.reason = reason
+}
+
+// Blocked returns the operator-facing reason when secret operations must be
+// refused, or "" when they may proceed. A nil or undecided gate never blocks.
+func (g *SecretKeyGate) Blocked() string {
+	if g == nil {
+		return ""
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.set && !g.usable {
+		return g.reason
+	}
+	return ""
 }
 
 // Limits defines per-resource limits. The yaml tags are the runefile keys

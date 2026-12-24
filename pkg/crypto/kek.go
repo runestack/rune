@@ -26,6 +26,50 @@ type KEKOptions struct {
 	GenerateIfMissing bool
 }
 
+// ErrKEKMissing reports that no master key is present at the configured source
+// — an absent key file, or an empty env var. It is distinct from a key that is
+// present but unusable (corrupt, wrong length, bad base64), which returns a
+// decode error, so a caller can tell "no key yet" apart from "bad key".
+var ErrKEKMissing = errors.New("master key not present")
+
+// LoadKEK loads the 32-byte master key from the configured source and never
+// generates one. It returns ErrKEKMissing when the source holds no key, so the
+// caller decides whether a new key may be created (only ever for a store with
+// no secrets to strand). A generated source yields a fresh ephemeral key.
+func LoadKEK(opts KEKOptions) ([]byte, error) {
+	switch opts.Source {
+	case KEKSourceFile:
+		if opts.FilePath == "" {
+			return nil, errors.New("kek file path is required")
+		}
+		b64, err := os.ReadFile(opts.FilePath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, ErrKEKMissing
+			}
+			return nil, fmt.Errorf("failed to read kek file: %w", err)
+		}
+		key, err := decodeB64Key(string(trimSpaceBytes(b64)))
+		if err != nil {
+			return nil, fmt.Errorf("invalid kek file: %w", err)
+		}
+		return key, nil
+	case KEKSourceEnv:
+		if opts.EnvVar == "" {
+			return nil, errors.New("kek env var is required")
+		}
+		val := os.Getenv(opts.EnvVar)
+		if val == "" {
+			return nil, ErrKEKMissing
+		}
+		return decodeB64Key(val)
+	case KEKSourceGenerated:
+		return randomKey(32)
+	default:
+		return nil, fmt.Errorf("unknown kek source: %s", opts.Source)
+	}
+}
+
 // LoadOrGenerateKEK loads a 32-byte KEK according to options. File/env values
 // are expected to be base64-encoded 32 bytes. If Source is generated or
 // GenerateIfMissing is true, a new random key will be produced and, if FilePath

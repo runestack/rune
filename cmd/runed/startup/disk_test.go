@@ -24,7 +24,7 @@ import (
 func TestStartup_TurnsTheDiskGuardOn(t *testing.T) {
 	logger := log.NewTestLogger()
 	limit := 1 << 40
-	st, _, err := openStateStore(logger, &config.Config{MinFreeDiskMB: &limit}, t.TempDir())
+	st, _, err := openStateStore(logger, &config.Config{MinFreeDiskMB: &limit}, t.TempDir(), nil)
 	require.NoError(t, err)
 	b := &boot{
 		ctx: t.Context(), logger: logger, identity: agent.Identity{NodeID: "node-a"}, closers: &closerStack{},

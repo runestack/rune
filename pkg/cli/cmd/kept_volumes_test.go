@@ -160,7 +160,7 @@ func TestPlanNotesOnce(t *testing.T) {
 	}
 	var buf bytes.Buffer
 	renderPlanBlock(&buf, "app", "default", 0, change("uses kept volumes"))
-	require.Contains(t, buf.String(), "service/web: uses kept volumes")
+	require.Contains(t, buf.String(), "service default/web: uses kept volumes")
 	after := change("uses kept volumes", "new")
 	require.Equal(t, change("new"), withoutNotes(after, change("uses kept volumes")))
 	require.Equal(t, change("uses kept volumes", "new"), after)

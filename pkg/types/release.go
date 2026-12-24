@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+// SecretKeyUnusableNote is the phrase a plan note carries when a secret deletion
+// would be refused because the master key is unusable. The server embeds it in
+// the note; the CLI matches on it to refuse the cast client-side before applying
+// anything. Both sides share this constant so the recognition can't drift.
+const SecretKeyUnusableNote = "the secret master key is unusable"
+
 // Release is the stateful record of what a `rune cast` installed. It is the
 // source of truth for a runeset deployment: which resources it owns, the
 // revision history, and the merged values used — enabling list, diff,

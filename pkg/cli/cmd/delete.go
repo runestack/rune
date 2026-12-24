@@ -137,6 +137,7 @@ func newDeleteSecretSubCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "default", "Namespace of the secret")
 	cmd.Flags().BoolVar(&opts.ignoreNotFound, "ignore-not-found", false, "Don't error if the secret doesn't exist")
+	cmd.Flags().BoolVarP(&opts.force, "yes", "y", false, "Delete without confirmation, even if the secret can't be read with the current master key")
 	return cmd
 }
 
@@ -999,6 +1000,31 @@ func runDeleteSecret(ctx context.Context, name string, opts *deleteOptions) erro
 	}
 	defer apiClient.Close()
 	sc := client.NewSecretClient(apiClient)
+
+	// A secret the current master key can't read can still be deleted — delete
+	// needs no key — but the delete is permanent, so confirm first unless --yes.
+	if !opts.force {
+		if _, gerr := sc.GetSecret(opts.namespace, name); gerr != nil && isUnreadableSecretErr(gerr) {
+			fmt.Printf("Secret %s/%s cannot be read with the current master key.\n", opts.namespace, name)
+			if isStoreLockedErr(gerr) {
+				// The whole store is locked (no usable key), so "start fresh" advice fits.
+				fmt.Println("Deleting it is permanent. If the key is lost for good, deleting every secret lets runed start fresh on restart: it makes a new key for a file-based source; an env key (RUNE_MASTER_KEY) must be set.")
+			} else {
+				// The server is healthy; only this record was written under a
+				// different key. Deleting every secret is not the remedy.
+				fmt.Println("It was written under a different master key. Deleting it is permanent and cannot be undone.")
+			}
+			ok, aerr := askYesNoSecret(os.Stdin, isInteractive(), "Delete it anyway? (y/N): ")
+			if aerr != nil {
+				return aerr
+			}
+			if !ok {
+				fmt.Println("Nothing was deleted.")
+				return nil
+			}
+		}
+	}
+
 	if err := sc.DeleteSecret(opts.namespace, name); err != nil {
 		if opts.ignores(err) {
 			fmt.Printf("Secret %s/%s not found (ignored)\n", opts.namespace, name)
@@ -1008,6 +1034,42 @@ func runDeleteSecret(ctx context.Context, name string, opts *deleteOptions) erro
 	}
 	fmt.Printf("Secret %s/%s deleted\n", opts.namespace, name)
 	return nil
+}
+
+// isUnreadableSecretErr reports a server error that means the secret exists but
+// the current master key cannot read it (missing or wrong key). The message is
+// the stable signal; the gRPC code (FailedPrecondition) is shared with other
+// preconditions, so we match on the master-key wording the server uses.
+func isUnreadableSecretErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "master key")
+}
+
+// isStoreLockedErr distinguishes a store-wide lock (no usable key at all — the
+// startup gate refused it) from a single record written under a different key
+// on an otherwise-healthy server. The server phrases the single-record case as
+// "the secret exists but cannot be decrypted"; every other master-key message
+// is store-level. Only the store-wide case warrants "start fresh" advice.
+func isStoreLockedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "master key") && !strings.Contains(msg, "the secret exists but cannot be decrypted")
+}
+
+// askYesNoSecret is askYesNo with a hint that fits `rune delete secret`, which
+// has --yes (not --force) to skip the prompt.
+func askYesNoSecret(in io.Reader, terminal bool, question string) (bool, error) {
+	fmt.Print(question)
+	line, err := readLine(in)
+	switch answer := strings.ToLower(strings.TrimSpace(line)); {
+	case answer == "y" || answer == "yes":
+		return true, nil
+	case answer == "n" || answer == "no", terminal && err == nil && answer == "":
+		return false, nil
+	}
+	fmt.Println()
+	return false, errors.New("nothing was deleted, because the question wasn't answered with y or n; pipe in y to confirm, or pass --yes")
 }
 
 // ignores reports an error that --ignore-not-found lets pass: only the

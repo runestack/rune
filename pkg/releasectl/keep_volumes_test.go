@@ -1152,6 +1152,34 @@ func TestPlan_NamesTheVolumesItStopsKeeping(t *testing.T) {
 	require.Equal(t, []string{"data-db-4", "claimed", "data-db-3"}, f.marked(append(all, "data-db-3")...))
 }
 
+// Otherwise the refusal would tell a caller without the rights which secrets the
+// release has, and that the key is unusable.
+func TestCast_ChecksTheRightToEndKeepingBeforeTheKey(t *testing.T) {
+	f := newKeptFixture(t)
+	c, st, gate := newGatedController(t)
+	f.c, f.st = c, st.(*store.TestStore)
+	creds := secretRef("default", "creds")
+	_, _, err := c.Cast(f.ctx, release.ReleaseSpec{Name: "app", Namespace: "default", Resources: []release.DesiredResource{{Ref: creds}}},
+		Payloads{Secrets: map[string]*types.Secret{creds.Key(): {Name: "creds", Namespace: "default", Type: "static", Data: map[string]string{"k": "v"}}}})
+	require.NoError(t, err)
+	f.made("data-db-0", "default/db")
+	_, err = c.volumes.Keep(f.ctx, "default", "data-db-0", false)
+	require.NoError(t, err)
+	gate.Set(false, "the secret master key is missing")
+	f.ctx = authctx.WithSubject(f.ctx, "ci")
+
+	// This cast ends the mark, and deletes the secret.
+	c.SetAdmission(authz.NewGate(volumeRights{verbs: []string{"get"}}))
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.True(t, authz.IsDenied(err), "%v", err)
+	require.ErrorContains(t, err, "this cast uses volumes that are kept")
+
+	c.SetAdmission(authz.NewGate(volumeRights{verbs: []string{"get", "update"}}))
+	_, err = f.cast("app", nil, f.service("db", 1))
+	require.ErrorContains(t, err, "master key is unusable")
+	require.Equal(t, []string{"data-db-0"}, f.marked("data-db-0"))
+}
+
 // An older CLI sends no plan and doesn't ask, and a mark can be set after a plan
 // was shown.
 func TestCast_NeedsConsentToStopKeeping(t *testing.T) {

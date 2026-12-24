@@ -7,6 +7,7 @@ import (
 
 	"github.com/runestack/rune/internal/config"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,7 +53,7 @@ func TestStoredDataIsPrivate(t *testing.T) {
 	require.NoError(t, os.Chmod(dataDir, 0o755)) //nolint:gosec // as the installer leaves it
 	cfg := config.Default()
 
-	st, storeDir, err := openStateStore(log.NewTestLogger(), cfg, dataDir)
+	st, storeDir, err := openStateStore(log.NewTestLogger(), cfg, dataDir, &store.SecretKeyGate{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 	require.Equal(t, os.FileMode(0o700), dirMode(t, storeDir))

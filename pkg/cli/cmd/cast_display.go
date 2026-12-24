@@ -96,6 +96,10 @@ func renderPlanBlock(w io.Writer, releaseName, namespace string, revision int, p
 			fmt.Fprintln(w, "  pass --adopt to take ownership.")
 		}
 	}
+	// Per-change notes (e.g. that a secret prune would be refused while the key
+	// is unusable) belong in the preview too, not only in the applied summary —
+	// otherwise a dry run, the confirm screen and the rollback preview don't show
+	// that the cast will be refused.
 	printPlanNotes(w, plan)
 	return destructive
 }
@@ -130,9 +134,11 @@ func castRefusal(plan *client.Plan, opts *castOptions, releaseName string) error
 		return errors.New("plan has unresolved ownership conflicts; pass --adopt to take ownership")
 	}
 	if !opts.move {
-		return refuseMove(plan, opts.overrideNamespace)
+		if err := refuseMove(plan, opts.overrideNamespace); err != nil {
+			return err
+		}
 	}
-	return nil
+	return refuseKeyBlockedSecretPrune(plan)
 }
 
 // adoptHelps reports whether --adopt resolves any of the conflicts.
@@ -155,7 +161,13 @@ func printPlanNotes(w io.Writer, plan *client.Plan) {
 				fmt.Fprintln(w)
 				printed = true
 			}
-			fmt.Fprintf(w, "  %s %s/%s: %s\n", format.Dim("⚠"), ch.ResourceType, ch.Name, n)
+			// Qualify with the namespace so two same-named resources in different
+			// namespaces (e.g. a "creds" secret in each) don't read alike.
+			ref := ch.ResourceType + "/" + ch.Name
+			if ch.Namespace != "" {
+				ref = ch.ResourceType + " " + ch.Namespace + "/" + ch.Name
+			}
+			fmt.Fprintf(w, "  %s %s: %s\n", format.Dim("⚠"), ref, n)
 		}
 	}
 }

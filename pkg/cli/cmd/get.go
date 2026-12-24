@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 
@@ -561,20 +562,25 @@ func handleSecretGet(cmd *cobra.Command, opts *getOptions, resourceName string) 
 
 	// Otherwise, list secrets based on the namespace flag
 	var secrets []*types.Secret
+	var lockReason string
 	var err error
 
 	if opts.allNamespaces {
 		// List secrets across all namespaces using the asterisk wildcard
-		secrets, err = secretClient.ListSecrets("*", opts.labelSelector, opts.fieldSelector)
+		secrets, lockReason, err = secretClient.ListSecretsWithLockReason("*", opts.labelSelector, opts.fieldSelector)
 		if err != nil {
 			return fmt.Errorf("failed to list secrets across all namespaces: %w", err)
 		}
 	} else {
-		secrets, err = secretClient.ListSecrets(opts.namespace, opts.labelSelector, opts.fieldSelector)
+		secrets, lockReason, err = secretClient.ListSecretsWithLockReason(opts.namespace, opts.labelSelector, opts.fieldSelector)
 		if err != nil {
 			return fmt.Errorf("failed to list secrets: %w", err)
 		}
 	}
+
+	// stdout (table/json/yaml) stays just the resources; the server's own
+	// explanation goes to stderr.
+	printSecretListNote(os.Stderr, lockReason)
 
 	// Apply limit if specified
 	if opts.limit > 0 && len(secrets) > opts.limit {
@@ -582,6 +588,18 @@ func handleSecretGet(cmd *cobra.Command, opts *getOptions, resourceName string) 
 	}
 
 	return outputResource(secrets, opts)
+}
+
+// printSecretListNote surfaces the server's explanation for data it couldn't
+// fully return — a locked key, a wrong key for some records, or damaged records.
+// Those are distinct cases, so the server's message is printed as-is rather than
+// forced into one "locked" wording. Nothing is printed when there's nothing to
+// explain.
+func printSecretListNote(w io.Writer, reason string) {
+	if reason == "" {
+		return
+	}
+	fmt.Fprintf(w, "note: %s\n", reason)
 }
 
 // handleConfigmapGet handles get operations for configs
