@@ -13,6 +13,7 @@ import (
 	"github.com/runestack/rune/pkg/networking/acme"
 	"github.com/runestack/rune/pkg/networking/ingress"
 	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -222,8 +223,11 @@ func (c *Controller) syncHost(ctx context.Context, h *hostTLS, pairs map[pairKey
 	switch {
 	case hold:
 		if len(h.acme) > 0 || len(sources) > 1 {
-			c.warnManualOnce(h.host, "hold", "manual TLS: a secret cannot be read; the host's cert is left as it is, "+
-				"and ACME is not started for it", log.Str("host", h.host), log.Bool("acmeRunning", have.acme))
+			msg := "manual TLS: a secret cannot be read; the host's cert is left as it is"
+			if len(h.acme) > 0 && !have.acme {
+				msg += ", and ACME is not started for it"
+			}
+			c.warnManualOnce(h.host, "hold", msg, log.Str("host", h.host))
 		}
 	case src != nil:
 		if src.owner() != have {
@@ -399,7 +403,9 @@ func (c *Controller) readManual(ctx context.Context, host string, s *types.Servi
 	secret, err := c.cfg.Secrets.Get(ctx, ref.Namespace, ref.Name)
 	if err != nil {
 		c.warnManualOnce(host, "secret-lookup", "manual TLS: secret lookup failed", append(fields, log.Err(err))...)
-		if errors.Is(err, store.ErrNotFound) {
+		// A secret written under another master key stays unreadable until it is
+		// replaced, so waiting for it would leave the host without a cert.
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, repos.ErrUndecryptable) {
 			src.pair = manualPair{err: err}
 		} else {
 			src.pair, src.unread = prev, !known

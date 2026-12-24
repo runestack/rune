@@ -1,6 +1,7 @@
 package startup
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/pem"
@@ -107,6 +108,7 @@ type manualTLS struct {
 	t       *testing.T
 	st      *passCountingStore
 	secrets *repos.SecretRepo
+	gate    *store.SecretKeyGate
 	certs   *writeCountingCerts
 	loader  *ingress.CertLoader
 	router  *ingress.Router
@@ -131,12 +133,14 @@ func openManualTLS(t *testing.T, svcs ...*types.Service) *manualTLS {
 	t.Cleanup(func() { _ = bs.Close() })
 	kek := repos.WithKEKBytes(make([]byte, 32))
 	limits := repos.WithSecretLimits(store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256})
+	gate := &store.SecretKeyGate{}
 	st := &passCountingStore{Store: bs}
 	h := &manualTLS{
 		t:       t,
 		st:      st,
-		secrets: repos.NewSecretRepo(st, kek, limits),
-		certs:   &writeCountingCerts{CertStore: acmesvc.NewBadgerCertStore(bs, kek, limits)},
+		secrets: repos.NewSecretRepo(st, kek, limits, repos.WithKEKGate(gate)),
+		gate:    gate,
+		certs:   &writeCountingCerts{CertStore: acmesvc.NewBadgerCertStore(bs, kek, limits, repos.WithKEKGate(gate))},
 		router:  ingress.NewRouter(),
 		cas:     ingress.NewClientCARegistry(),
 		logs:    &warnLog{},
@@ -195,6 +199,17 @@ func (h *manualTLS) put(name string, cert, key []byte) {
 		return
 	}
 	require.NoError(h.t, h.secrets.Create(ctx, sec))
+}
+
+// putUnderAnotherKey stores a secret that the harness's master key can't open.
+func (h *manualTLS) putUnderAnotherKey(name string, cert, key []byte) {
+	h.t.Helper()
+	other := repos.NewSecretRepo(h.st, repos.WithKEKBytes(bytes.Repeat([]byte{1}, 32)),
+		repos.WithSecretLimits(store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256}))
+	require.NoError(h.t, other.Create(context.Background(), &types.Secret{Name: name, Namespace: "prod", Type: "static",
+		Data: map[string]string{"tls.crt": string(cert), "tls.key": string(key)}}))
+	_, err := h.secrets.Get(context.Background(), "prod", name)
+	require.ErrorIs(h.t, err, repos.ErrUndecryptable)
 }
 
 func (h *manualTLS) add(svc *types.Service) {

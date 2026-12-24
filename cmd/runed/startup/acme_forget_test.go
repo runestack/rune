@@ -246,6 +246,8 @@ func TestACMEForget_AnUnreadableSecretLeavesACMEInCharge(t *testing.T) {
 	_, tracked := h.orch.Status(webRequest(manualHost))
 	assert.True(t, tracked)
 	assert.Empty(t, h.logs.matching("ACME request dropped"))
+	assert.Len(t, h.logs.matching("the host's cert is left as it is"), 1)
+	assert.Empty(t, h.logs.matching("ACME is not started"))
 }
 
 // A manual secret that keeps going bad and coming back costs one issuance,
@@ -483,6 +485,7 @@ func TestManualTLS_AnUnreadableSecretLeavesTheCertAsItIs(t *testing.T) {
 	h.st.failSecret.Store("")
 	h.served(first, "the first one's unreadable since the restart")
 	assert.NotEmpty(t, h.logs.matching("the host's cert is left as it is"))
+	assert.Empty(t, h.logs.matching("ACME is not started"), "no service asks for ACME")
 	h.wait(2)
 
 	h.drop("a-tls")

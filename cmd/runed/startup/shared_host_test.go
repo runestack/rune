@@ -21,6 +21,7 @@ import (
 
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/networking/ingress"
+	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,6 +76,113 @@ func TestSharedHost_ACMEKnowsEverySpelling(t *testing.T) {
 	h.served(issued, "with the spelling changed")
 	assert.EqualValues(t, 1, iss.calls.Load())
 	assert.Empty(t, h.logs.matching("ACME request dropped"))
+}
+
+// A secret that the master key can't open doesn't hold its host: the next
+// source serves it, also after a restart.
+func TestSharedHost_ASecretUnderAnotherKeyDoesNotHoldTheHost(t *testing.T) {
+	issued, issuedKey := selfSigned(t, manualHost, 1)
+	good, goodKey := selfSigned(t, manualHost, 2)
+	a := func() *types.Service { return exposed("a", "/a", manualMode("a-tls")) }
+	b := func() *types.Service { return exposed("b", "/b", manualMode("b-tls")) }
+	web := func() *types.Service { return exposed("web", "/", acmeMode) }
+	for name, tc := range map[string]struct {
+		svcs  []*types.Service
+		later *types.Service // added once ACME serves the host
+		want  []byte
+		calls int32
+	}{
+		"a younger manual service": {svcs: []*types.Service{a(), b()}, want: good},
+		"an ACME service":          {svcs: []*types.Service{a(), web()}, want: issued, calls: 1},
+		"added to an ACME host":    {svcs: []*types.Service{web()}, later: a(), want: issued, calls: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := openManualTLS(t, tc.svcs...)
+			h.putUnderAnotherKey("a-tls", good, goodKey)
+			h.put("b-tls", good, goodKey)
+			iss := &countingIssuer{cert: issued, key: issuedKey}
+			serves := func(msg string) {
+				t.Helper()
+				require.Eventually(t, func() bool { return bytes.Equal(h.serving(), certDER(t, tc.want)) },
+					10*time.Second, time.Millisecond, msg)
+				h.wait(5)
+				h.served(tc.want, msg)
+				_, tracked := h.orch.Status(webRequest(manualHost))
+				assert.Equal(t, tc.calls > 0, tracked, "ACME renews the cert if it is its own: %s", msg)
+			}
+			stop := h.start(iss)
+			serves("at first")
+			if tc.later != nil {
+				h.add(tc.later)
+				serves("with the manual service")
+			}
+			stop()
+			h.start(iss)
+			serves("after a restart")
+			assert.Equal(t, tc.calls, iss.calls.Load())
+		})
+	}
+}
+
+// While the master key itself is unusable, no secret can be read. The host
+// then keeps its cert and ACME doesn't issue; both go on as before once the
+// key is back.
+func TestSharedHost_AnUnusableMasterKeyLeavesTheHostAsItIs(t *testing.T) {
+	issued, issuedKey := selfSigned(t, manualHost, 1)
+	first, firstKey := selfSignedFor(t, manualHost, 2, 7*24*time.Hour) // ACME would renew it
+	second, secondKey := selfSigned(t, manualHost, 3)
+	iss := &countingIssuer{cert: issued, key: issuedKey}
+	h := openManualTLS(t, exposed("a", "/a", manualMode("a-tls")), exposed("b", "/b", manualMode("b-tls")),
+		exposed("web", "/", acmeMode))
+	h.put("a-tls", first, firstKey)
+	h.put("b-tls", second, secondKey)
+	stop := h.start(iss)
+	h.wait(2)
+	h.served(first, "with a usable key")
+	stop()
+	writes := h.certs.writes.Load()
+
+	h.gate.Set(false, "the key is missing")
+	stop = h.start(iss)
+	h.wait(20)
+	_, err := h.secrets.Get(context.Background(), "prod", "a-tls")
+	require.ErrorIs(t, err, repos.ErrKeyUnusable)
+	_, tracked := h.orch.Status(webRequest(manualHost))
+	assert.False(t, tracked, "ACME was started")
+	assert.Equal(t, writes, h.certs.writes.Load())
+	assert.Len(t, h.logs.matching("ACME is not started for it"), 1)
+	stop()
+
+	h.gate.Set(true, "")
+	h.start(iss)
+	h.wait(5)
+	h.served(first, "once the key is back")
+	assert.Zero(t, iss.calls.Load())
+}
+
+// A host that requires a client cert refuses every request while the CA to
+// check it against is missing, whatever its own cert comes from.
+func TestSharedHost_AMissingClientCARefusesEveryRequest(t *testing.T) {
+	cert, key := selfSigned(t, manualHost, 1)
+	_, client := clientCA(t)
+	for name, tlsCfg := range map[string]*types.ExposeServiceTLS{"manual": manualMode("tls"), "ACME": acmeMode} {
+		t.Run(name, func(t *testing.T) {
+			svc := exposed("gate", "/", tlsCfg)
+			svc.Expose.ClientCert = &types.ExposeClientCert{CASecret: "missing"}
+			h := openManualTLS(t, svc, exposed("plain", "/plain", nil))
+			h.put("tls", cert, key)
+			h.start(&countingIssuer{cert: cert, key: key})
+			addr := h.listen()
+			require.Eventually(t, func() bool { status, _ := get(addr, "/", nil); return status != 0 }, 10*time.Second, time.Millisecond)
+			h.wait(1) // the cert is served before the pass has applied the routes
+			for _, path := range []string{"/", "/plain"} {
+				for _, c := range []*tls.Certificate{nil, &client} {
+					status, _ := get(addr, path, c)
+					assert.Equal(t, http.StatusServiceUnavailable, status, "%s, with a client cert: %t", path, c != nil)
+				}
+			}
+		})
+	}
 }
 
 // clientCA returns a CA's cert and a client cert that it signed.
