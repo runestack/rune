@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -324,7 +325,11 @@ func collectStatus(api *client.Client, opts *statusOptions) (*statusReport, erro
 		nsClient := client.NewNamespaceClient(api)
 		nss, err := nsClient.ListNamespaces(nil, nil)
 		if err != nil {
-			return nil, fmt.Errorf("failed to list namespaces: %w", err)
+			err = fmt.Errorf("failed to list namespaces: %w", err)
+			if errors.Is(err, client.ErrPermissionDenied) {
+				err = fmt.Errorf("%w\nTo see one namespace, use `rune status -n <namespace>`", err)
+			}
+			return nil, err
 		}
 		for _, ns := range nss {
 			namespaces = append(namespaces, ns.Name)
