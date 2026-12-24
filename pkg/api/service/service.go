@@ -467,6 +467,9 @@ func carryStoredState(stored, next *types.Service, readID string, identity *type
 	if err := types.CheckReservedLabels(stored.Labels, next.Labels); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := next.ValidateNewEnvNames(stored); err != nil {
+		return status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
+	}
 	next.ID = identity.ID
 
 	// Every metadata field is the server's, including the ones the proto has

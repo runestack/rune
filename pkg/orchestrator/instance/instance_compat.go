@@ -257,7 +257,7 @@ func classifyObserved(instance *types.Instance, service *types.Service, obs inst
 				instanceValue, exists := instance.Environment[key]
 				if !exists || instanceValue != value {
 					return CompatVerdict{CompatOutdated,
-						fmt.Sprintf("environment variable %s changed or missing", key)}
+						fmt.Sprintf("environment variable %s changed or missing", types.QuoteEnvName(key))}
 				}
 			}
 		}

@@ -63,6 +63,11 @@ func NewDockerExecStream(
 	options runner.ExecOptions,
 	logger log.Logger,
 ) (*DockerExecStream, error) {
+	env, err := formatEnvVars(options.Env)
+	if err != nil {
+		return nil, err
+	}
+
 	// Create cancellable context
 	execCtx, cancel := context.WithCancel(ctx)
 
@@ -74,13 +79,7 @@ func NewDockerExecStream(
 		AttachStderr: true,
 		Tty:          options.TTY,
 		Detach:       false,
-	}
-
-	// Add environment variables if provided
-	if len(options.Env) > 0 {
-		for k, v := range options.Env {
-			config.Env = append(config.Env, fmt.Sprintf("%s=%s", k, v))
-		}
+		Env:          env,
 	}
 
 	// Add working directory if provided

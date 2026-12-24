@@ -31,6 +31,14 @@ type CastFile struct {
 	defaultNamespace string `json:"-" yaml:"-"`
 }
 
+// SetRestored marks the services as ones that a rollback brings back, see
+// Service.ValidateRestored.
+func (cf *CastFile) SetRestored() {
+	for i := range cf.Services {
+		cf.Services[i].restored = true
+	}
+}
+
 // ParseCastFile reads and parses a cast file, handling template syntax.
 // defaultNamespace is for resources that don't name one.
 func ParseCastFile(filename string, defaultNamespace string) (*CastFile, error) {

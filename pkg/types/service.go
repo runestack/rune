@@ -893,6 +893,10 @@ func (s *Service) Validate() error {
 		return err
 	}
 
+	if err := validateEnvNames(s.Env, s.InitSteps); err != nil {
+		return err
+	}
+
 	// Init steps (RUNE-121).
 	if err := s.validateInitSteps(); err != nil {
 		return err

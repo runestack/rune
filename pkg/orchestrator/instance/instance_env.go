@@ -66,7 +66,7 @@ func (r *envResolver) prepareEnvVars(ctx context.Context, service *types.Service
 				key = src.Prefix + key
 			}
 			if !isValidEnvKey(key) {
-				return nil, fmt.Errorf("invalid environment variable name from envFrom: %s", key)
+				return nil, fmt.Errorf("invalid environment variable name from envFrom: %s", types.QuoteEnvName(key))
 			}
 			envVars[key] = v
 		}
@@ -77,7 +77,7 @@ func (r *envResolver) prepareEnvVars(ctx context.Context, service *types.Service
 		value := service.Env[key]
 		resolved, err := r.interpolateEnv(ctx, value, service.Namespace)
 		if err != nil {
-			return nil, fmt.Errorf("failed to interpolate env %s: %w", key, err)
+			return nil, fmt.Errorf("failed to interpolate env %s: %w", types.QuoteEnvName(key), err)
 		}
 		envVars[key] = resolved
 	}
