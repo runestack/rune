@@ -11,7 +11,7 @@ import (
 
 // InstanceWatcher defines the interface for watching instances
 type InstanceWatcher interface {
-	WatchInstances(namespace, serviceId, labelSelector, fieldSelector string) (<-chan client.InstanceWatchEvent, error)
+	WatchInstances(ctx context.Context, namespace, serviceId, labelSelector, fieldSelector string) <-chan client.InstanceWatchEvent
 }
 
 // InstanceWatcherAdapter adapts the InstanceWatcher interface to ResourceToWatch
@@ -38,10 +38,7 @@ func (a InstanceWatcherAdapter) Watch(ctx context.Context, namespace, labelSelec
 		}
 	}
 
-	instCh, err := a.WatchInstances(namespace, serviceID, labelSelector, fieldSelector)
-	if err != nil {
-		return nil, err
-	}
+	instCh := a.WatchInstances(ctx, namespace, serviceID, labelSelector, fieldSelector)
 
 	// Create a new channel and adapt the events
 	eventCh := make(chan WatchEvent)
@@ -49,17 +46,10 @@ func (a InstanceWatcherAdapter) Watch(ctx context.Context, namespace, labelSelec
 		defer close(eventCh)
 
 		for event := range instCh {
-			if event.Error != nil {
-				eventCh <- WatchEvent{
-					Error: event.Error,
-				}
-				continue
-			}
-
-			eventCh <- WatchEvent{
-				Resource:  event.Instance,
-				EventType: event.EventType,
-				Error:     nil,
+			select {
+			case eventCh <- WatchEvent{Resource: event.Instance, EventType: event.EventType, Error: event.Error}:
+			case <-ctx.Done():
+				return
 			}
 		}
 	}()

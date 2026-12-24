@@ -164,6 +164,13 @@ func (w *ResourceWatcher) Watch(ctx context.Context, watcher ResourceToWatch) er
 		return fmt.Errorf("failed to watch resources: %w", err)
 	}
 
+	// A timer, not a sleep, so that Ctrl-C and the timeout still work.
+	var reconnect <-chan time.Time
+	reconnectLater := func() {
+		watchCh, reconnect = nil, time.After(w.reconnectDelay)
+		w.reconnectDelay = min(w.reconnectDelay*2, w.maxReconnectDelay)
+	}
+
 	for {
 		select {
 		case <-initialBufferingTimeout.C:
@@ -187,25 +194,17 @@ func (w *ResourceWatcher) Watch(ctx context.Context, watcher ResourceToWatch) er
 			// Mark initial sync as complete after the timer expires
 			w.initialSyncComplete = true
 
+		case <-reconnect:
+			watchCh, err = watcher.Watch(ctx, namespace, w.LabelSelector, fieldSelectorStr)
+			if err != nil {
+				fmt.Printf("\nFailed to reconnect: %v. Retrying in %v...\n", err, w.reconnectDelay)
+				reconnectLater()
+			}
+
 		case event, ok := <-watchCh:
 			if !ok {
-				// Channel closed, try to reconnect
 				fmt.Println("\nWatch connection lost. Reconnecting...")
-				time.Sleep(w.reconnectDelay)
-
-				// Exponential backoff for reconnect attempts
-				w.reconnectDelay = min(w.reconnectDelay*2, w.maxReconnectDelay)
-
-				// Attempt to reestablish watch
-				watchCh, err = watcher.Watch(ctx, namespace, w.LabelSelector, fieldSelectorStr)
-				if err != nil {
-					fmt.Printf("\nFailed to reconnect: %v. Retrying in %v...\n", err, w.reconnectDelay)
-					continue
-				}
-
-				// Reset delay on successful reconnection
-				w.reconnectDelay = 1 * time.Second
-				w.lastUpdateTime = time.Now()
+				reconnectLater()
 				continue
 			}
 
@@ -214,23 +213,8 @@ func (w *ResourceWatcher) Watch(ctx context.Context, watcher ResourceToWatch) er
 				if strings.Contains(event.Error.Error(), "DeadlineExceeded") ||
 					strings.Contains(event.Error.Error(), "context deadline exceeded") ||
 					strings.Contains(event.Error.Error(), "transport is closing") {
-					// Handle timeout by reconnecting
 					fmt.Println("\nWatch connection timed out. Reconnecting...")
-					time.Sleep(w.reconnectDelay)
-
-					// Exponential backoff for reconnect attempts
-					w.reconnectDelay = min(w.reconnectDelay*2, w.maxReconnectDelay)
-
-					// Attempt to reestablish watch
-					watchCh, err = watcher.Watch(ctx, namespace, w.LabelSelector, fieldSelectorStr)
-					if err != nil {
-						fmt.Printf("\nFailed to reconnect: %v. Retrying in %v...\n", err, w.reconnectDelay)
-						continue
-					}
-
-					// Reset delay on successful reconnection
-					w.reconnectDelay = 1 * time.Second
-					w.lastUpdateTime = time.Now()
+					reconnectLater()
 					continue
 				}
 
