@@ -187,7 +187,7 @@ resolve_latest() {
 # the backups upgrade-server.sh keeps beside them.
 place_binaries() {
   local bak
-  replace_binaries "$1/rune" "$1/runed"
+  replace_binaries "$1/rune" "$1/runed" || die "could not write rune and runed to $BIN_DIR"
   for bak in "$BIN_DIR/.rune.bak" "$BIN_DIR/.runed.bak"; do
     if [ -f "$bak" ]; then chown 0:0 "$bak"; chmod 0755 "$bak"; fi
   done
@@ -340,10 +340,19 @@ fetch_release() {
 
 # to_disk makes what this script changed survive a power cut. Only on the file
 # systems it writes to: a plain sync, for a coreutils from before -f, also waits
-# for a network mount that no longer answers.
+# for a network mount that no longer answers, and doesn't report a write error.
 to_disk() {
-  sync -f "$BIN_DIR" /etc/systemd/system "$RUNEFILE" /var/lib/rune 2>/dev/null || sync
+  local path paths=()
+  sync --help 2>/dev/null | grep -e --file-system >/dev/null || { sync; return; }
+  for path in "$BIN_DIR" /etc/systemd/system "$RUNEFILE" /var/lib/rune /var/lib/rune-upgrade; do
+    if [ -e "$path" ]; then paths+=("$path"); fi
+  done
+  sync -f "${paths[@]}" || { log "ERROR: could not write everything to the disk: ${paths[*]}" >&2; return 1; }
 }
+
+# into_place gives $1.new the name $1 once it is on the disk, so a power cut
+# doesn't leave an empty file under that name.
+into_place() { { to_disk && mv -f "$1.new" "$1"; } || { rm -f "$1.new"; return 1; }; }
 
 # replace_binaries puts files named rune and runed, or their .rune.bak and
 # .runed.bak, in place in BIN_DIR. The new files are on the disk before they take
@@ -357,7 +366,13 @@ replace_binaries() {
       return 1
     fi
   done
-  to_disk
+  # Before it is in place: runed may restart at any moment. The caller does it
+  # again, with the warnings, once the unit is final: it depends on that.
+  if [ "${SKIP_CAPS:-}" != true ]; then set_file_caps "$BIN_DIR/.runed.new" >/dev/null 2>&1 || true; fi
+  if ! to_disk; then
+    rm -f "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
+    return 1
+  fi
   for name in $names; do
     mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name" || return 1
   done
@@ -516,6 +531,7 @@ require_runed_up() {
   log "Waiting for runed to come up and stay up"
   if wait_for_runed; then
     RUNED_UP=true # before the message, which fails if nobody reads it any more
+    rm -f /var/lib/rune-upgrade/unfinished # see upgrade-server.sh
     log "✅ runed is running${PORT:+ and listening on gRPC port $PORT}"
     return 0
   fi
@@ -600,7 +616,7 @@ write_runefile() {
 
   RUNEFILE=/etc/rune/runefile.toml
   install -d -m 0755 /etc/rune # runed reads it as the rune user
-  cat > "$RUNEFILE" <<EOF
+  cat > "$RUNEFILE.new" <<EOF || die "could not write $RUNEFILE"
 data_dir = "$DATA_DIR"
 
 [server]
@@ -623,8 +639,9 @@ role = "$role"
 [acme]
 email = "${ACME_EMAIL}"
 EOF
-  chown "$RUNE_USER":"$RUNE_GROUP" "$RUNEFILE" 2>/dev/null || true
-  chmod 0640 "$RUNEFILE"
+  chown "$RUNE_USER":"$RUNE_GROUP" "$RUNEFILE.new" 2>/dev/null || true
+  chmod 0640 "$RUNEFILE.new"
+  into_place "$RUNEFILE"
   log "Wrote $RUNEFILE (role=$role, cluster_cidr=$CLUSTER_CIDR${ACME_EMAIL:+, acme_email=$ACME_EMAIL})"
 }
 
@@ -648,11 +665,12 @@ ours_without_caps() {
 
 install_systemd() {
   local unit=/etc/systemd/system/runed.service
-  if [ -f "$unit" ] && ! ours_without_caps "$unit"; then
+  # Older versions of this script could leave an empty unit after a power cut.
+  if [ -s "$unit" ] && ! ours_without_caps "$unit"; then
     log "Systemd unit exists: $unit"
   else
     log "Installing systemd unit: $unit"
-    cat >"$unit" <<UNIT
+    cat >"$unit.new" <<UNIT || die "could not write $unit"
 [Unit]
 Description=Rune Server
 After=network-online.target docker.service
@@ -689,6 +707,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_ADMIN CAP_CHOWN CAP_FOWNER CA
 [Install]
 WantedBy=multi-user.target
 UNIT
+    into_place "$unit"
   fi
 
   # SupplementaryGroups=docker is baked into the canonical unit

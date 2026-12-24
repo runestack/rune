@@ -272,6 +272,9 @@ for s in install-server.sh upgrade-server.sh; do
   check "$s was interrupted" test "$rc" -eq 137
   check "runed is running" stays_up
 done
+systemctl stop runed; : > /etc/systemd/system/runed.service; run install-server.sh
+check "install-server.sh replaces an empty unit" test "$rc" -eq 0 -a -s /etc/systemd/system/runed.service
+check "runed is running" stays_up
 
 echo "--- install-server.sh uses an existing runefile.yaml"
 wipe; mkdir -p /etc/rune
@@ -380,6 +383,18 @@ check "verified the checksum" said "checksum verified"
 check "installed a working CLI" quiet "$work/cli/rune" --help
 printf old > "$work/cli/rune"; run install-cli.sh --install-dir "$work/cli"
 check "replaces an existing binary" quiet "$work/cli/rune" --help
+
+mkdir "$work/clisync"
+cat > "$work/clisync/sync" <<EOF
+#!/bin/sh
+grep -qx old "$work/cli/rune" && cmp -s "\$1" "$bins/rune" && touch "$work/clisync/ok"
+[ ! -e "$work/clisync/fail" ]
+EOF
+chmod +x "$work/clisync/sync"
+echo old > "$work/cli/rune"; touch "$work/clisync/fail"; PATH=$work/clisync:$PATH run install-cli.sh --install-dir "$work/cli"
+check "syncs the new one before it replaces the old one" test -e "$work/clisync/ok"
+check "a write error: exits non-zero" test "$rc" -ne 0
+check "a write error: keeps the old one, and nothing else" test "$(ls -A "$work/cli") $(cat "$work/cli/rune")" = "rune old"
 
 echo "--- install-cli.sh won't install what it can't verify"
 mv "$rel/checksums.txt" "$work/good"; run install-cli.sh --install-dir "$work/cli2"
@@ -515,15 +530,21 @@ echo "--- upgrade-server.sh --refresh-unit on a unit from before AmbientCapabili
 wipe; run install-server.sh; systemctl stop runed
 sed -i '/Capabilit.*=/d' /etc/systemd/system/runed.service; systemctl daemon-reload
 setcap cap_net_bind_service=+ep /usr/local/bin/runed; systemctl start runed
-run upgrade-server.sh --refresh-unit
+mkdir "$work/nosetcap"; printf '#!/bin/sh\nexit 1\n' > "$work/nosetcap/setcap"; chmod +x "$work/nosetcap/setcap"
+PATH=$work/nosetcap:$PATH run upgrade-server.sh --refresh-unit
 check "exits zero" test "$rc" -eq 0
 check "runed can create service VIPs" has_net_admin
+check "no warning about ports: the new unit grants them" not said "can't use ports below 1024"
 
 echo "--- upgrade-server.sh gives runed a lost file capability back"
 wipe; run install-server.sh; systemctl stop runed
 sed -i '/Capabilit.*=/d' /etc/systemd/system/runed.service; systemctl daemon-reload
+mkdir "$work/capmv"
+printf '#!/bin/sh\ncase "$*" in *.runed.new*) getcap %s/.runed.new > %s/capmv/caps ;; esac\nexec /usr/bin/mv "$@"\n' "$dest" "$work" > "$work/capmv/mv"
+chmod +x "$work/capmv/mv"
 for use in "$version" "$broken"; do # also when it rolls back
-  setcap -r /usr/local/bin/runed 2>/dev/null; run upgrade-server.sh
+  setcap -r /usr/local/bin/runed 2>/dev/null; PATH=$work/capmv:$PATH run upgrade-server.sh
+  check "$use: runed got it before it was in place" grep -q cap_net_bind_service "$work/capmv/caps"
   check "$use: runed has it" quiet sh -c 'getcap /usr/local/bin/runed | grep cap_net_bind_service'
   check "$use: runed stays up" stays_up
 done
@@ -573,9 +594,12 @@ echo "--- a power cut at any moment leaves complete binaries"
 mkdir "$work/sync"; unit=/etc/systemd/system/runed.service
 cat > "$work/sync/sync" <<EOF
 #!/bin/sh
-want="-f $dest /etc/systemd/system $runefile /var/lib/rune"
-if [ -e "$work/sync/old-coreutils" ]; then want=""; [ "\$1" != -f ] || exit 1; fi
+if [ "\$1" = --help ]; then [ -e "$work/sync/old-coreutils" ] || echo "  -f, --file-system"; exit; fi
+runefile=" $runefile"; [ -e "$runefile" ] || runefile=""
+want="-f $dest /etc/systemd/system\$runefile /var/lib/rune /var/lib/rune-upgrade"
+[ ! -e "$work/sync/old-coreutils" ] || want=""
 [ "\$*" = "\$want" ] || echo "called as: sync \$*" >> "$work/sync/log"
+[ ! -e "$runefile" ] || grep -q '^email' "$runefile" || echo "incomplete runefile" >> "$work/sync/log"
 is() {
   if [ ! -e "$dest/\$1" ]; then echo none
   elif cmp -s "$dest/\$1" "$work/new/\$2"; then echo new
@@ -605,10 +629,14 @@ old_build() { # as a host with an older build, running
   install -m 0755 "$work/old"/rune{,d} "$dest/" # a rune that is still exiting couldn't be written to
   echo '# older' >> "$unit"; systemctl daemon-reload; systemctl start runed; sleep 2
 }
+is_old() { cmp -s "$dest/rune" "$work/old/rune" && cmp -s "$dest/runed" "$work/old/runed" && grep -q '^# older' "$unit"; }
+no_leftovers() { [ -z "$(ls -d "$dest"/.rune{,d}.new "$unit.new" 2>/dev/null)" ]; }
 mkdir "$work/new"; cp "$bins"/rune{,d} "$work/new/"
 wipe; PATH=$work/sync:$PATH run install-server.sh
 synced "install-server.sh on a new host" \
+  "none none, backups none none, beside none none, unit none none, down" \
   "none none, backups none none, beside new new, unit none none, down" \
+  "new new, backups none none, beside none none, unit none new, down" \
   "new new, backups none none, beside none none, unit new none, down" \
   "new new, backups none none, beside none none, unit new none, up"
 old_build; touch "$work/sync/old-coreutils"; PATH=$work/sync:$PATH run install-server.sh; rm "$work/sync/old-coreutils"
@@ -633,9 +661,30 @@ synced "upgrade-server.sh, rolling back" \
   "old old, backups old old, beside new new, unit old none, up" \
   "new new, backups old old, beside none none, unit old new, up" \
   "new new, backups old old, beside none none, unit new none, up" \
-  "new new, backups old old, beside old old, unit new none, down" \
-  "old old, backups old old, beside none none, unit new old, down" \
+  "new new, backups old old, beside none none, unit new old, down" \
+  "new new, backups old old, beside old none, unit old none, down" \
+  "old new, backups old old, beside none old, unit old none, down" \
   "old old, backups old old, beside none none, unit old none, down"
+
+echo "--- a write error stops both scripts before they change anything"
+mkdir "$work/eio"
+# The backups don't reach the disk either.
+cat > "$work/eio/sync" <<EOF
+#!/bin/sh
+[ "\$1" = -f ] || exec /usr/bin/sync "\$@"
+for b in "$dest/.rune.bak" "$dest/.runed.bak"; do [ ! -e "\$b" ] || echo damaged > "\$b"; done
+echo "sync: error syncing: Input/output error" >&2; exit 1
+EOF
+chmod +x "$work/eio/sync"; old_build; before=$(pid); inodes=$(stat -c %i "$dest"/rune{,d})
+for s in install-server.sh upgrade-server.sh; do
+  PATH=$work/eio:$PATH run $s
+  check "$s exits non-zero" test "$rc" -ne 0
+  check "$s shows it" said "ERROR: could not write everything to the disk: $dest"
+  check "$s left the old files in place" is_old
+  check "$s didn't touch them" test "$(stat -c %i "$dest"/rune{,d})" = "$inodes"
+  check "$s left nothing beside them" no_leftovers
+  check "$s didn't stop runed" test "$(pid)" = "$before"
+done
 
 echo "--- upgrade-server.sh leaves runed alone if there is no room for its backup"
 old_build; mkdir "$work/full"
@@ -652,9 +701,9 @@ check "and still running" test "$(pid)" = "$before"
 echo "--- upgrade-server.sh rolls back without room for copies, and says so if it can't"
 mkdir "$work/stuck"
 printf '#!/bin/sh\ncase "$*" in *".bak %s/"*.new) exit 1 ;; esac\nexec /usr/bin/install "$@"\n' "$dest" > "$work/stuck/install"
-printf '#!/bin/sh\ncase "$*" in *.runed.new*) exit 1 ;; *.bak*) [ ! -e %s/stuck/all ] || exit 1 ;; esac\nexec /usr/bin/mv "$@"\n' "$work" > "$work/stuck/mv"
+printf '#!/bin/sh\ncase "$*" in *.rune.new*) exit 1 ;; *.bak*) [ ! -e %s/stuck/all ] || exit 1 ;; esac\nexec /usr/bin/mv "$@"\n' "$work" > "$work/stuck/mv"
 chmod +x "$work/stuck"/*; before=$(pid)
-PATH=$work/stuck:$PATH run upgrade-server.sh # fails with the new rune already in place
+PATH=$work/stuck:$PATH run upgrade-server.sh # fails with the new runed already in place
 check "exits non-zero" test "$rc" -ne 0
 check "put the old binaries back" eval 'cmp -s "$work/old/rune" "$dest/rune" && cmp -s "$work/old/runed" "$dest/runed"'
 check "says so" said "Rolled back to previous state"
@@ -667,11 +716,10 @@ echo "--- upgrade-server.sh, interrupted, puts the old version back"
 mkdir "$work/signal"
 interrupt() { # interrupt <signal> <command> <its arguments>: runs it with a signal each time it calls that
   rm -f "$work/signal"/*
-  printf '#!/bin/sh\ncase "$*" in %s) kill -%s $PPID ;; esac\nexec %s "$@"\n' "$3" "$1" "$(command -v "$2")" > "$work/signal/$2"
+  # After KILL, the command would go on, and hold the script's lock.
+  printf '#!/bin/sh\ncase "$*" in %s) kill -%s $PPID; [ %s != KILL ] || exit ;; esac\nexec %s "$@"\n' "$3" "$1" "$1" "$(command -v "$2")" > "$work/signal/$2"
   chmod +x "$work/signal/$2"; PATH=$work/signal:$PATH run upgrade-server.sh --refresh-unit
 }
-is_old() { cmp -s "$dest/rune" "$work/old/rune" && cmp -s "$dest/runed" "$work/old/runed" && grep -q '^# older' "$unit"; }
-no_leftovers() { [ -z "$(ls -d "$dest"/.rune{,d}.new "$unit.new" 2>/dev/null)" ]; }
 while read -r signal status when command args; do
   old_build; before=$(pid)
   interrupt "$signal" "$command" "$args"
@@ -707,6 +755,83 @@ check "the old files are in place" is_old
 check "nothing is left beside them" no_leftovers
 check "says so, and that runed kept running" said "Rolled back to previous state. runed kept running."
 check "it did" test "$(pid)" = "$before"
+
+echo "--- upgrade-server.sh, after a run that was killed, still goes back to the version before it"
+broken_unit=v0.0.1-dev.905
+for after in "is still running" "was replaced by the new one, which crashes"; do
+  old_build; use=$broken_unit interrupt KILL journalctl "*--sync*"
+  check "the killed run left the new files" cmp -s "$dest/runed" "$work/brokenbins/runed"
+  [ "$after" = "is still running" ] || { systemctl restart runed; sleep 3; }
+  use=$broken_unit run upgrade-server.sh --refresh-unit
+  check "the old runed $after: exits non-zero" test "$rc" -ne 0
+  check "the old files are back" is_old
+  check "the old build runs" stays_up
+done
+# "on" marks that the script is about to restart runed; what moves files after that is the rollback.
+mkdir "$work/half"
+printf '#!/bin/sh\ntouch "%s"\nexec "%s" "$@"\n' "$work/half/on" "$(command -v journalctl)" > "$work/half/journalctl"
+half() { # half <what the fake mv does with the file $f in a rollback> <what the fake sleep does>
+  rm -f "$work/half"/{on,mv,sleep}
+  printf '#!/bin/sh\n[ ! -e %s ] || { for f in "$@"; do :; done; f=${f##*/}; %s; }\nexec /usr/bin/mv "$@"\n' "$work/half/on" "$1" > "$work/half/mv"
+  [ -z "$2" ] || printf '#!/bin/sh\n%s\n' "$2" > "$work/half/sleep"
+  chmod +x "$work/half"/*
+  PATH=$work/half:$PATH run upgrade-server.sh --refresh-unit
+}
+for v2 in crashes works; do
+  for file in runed.service rune runed; do
+    name="the new version $v2, and the rollback was killed after $file"
+    old_build; kill="[ \$f != $file ] || { /usr/bin/mv \"\$@\"; kill -KILL \$PPID; exit; }"
+    if [ "$v2" = crashes ]; then use=$broken_unit half "$kill" ""
+    else half "$kill" '/usr/bin/sleep 3; kill -TERM $PPID'; fi # as if it took too long
+    check "$name: it was" test "$rc" -eq 137
+    use=$broken_unit run upgrade-server.sh
+    check "$name: the next one fails too" test "$rc" -ne 0
+    check "the old files are back" is_old
+    check "the old build runs" stays_up
+  done
+done
+for file in runed.service rune; do
+  old_build; use=$broken_unit half "[ \$f != $file ] || exit 1" ""
+  check "the rollback couldn't put $file back: says so" said "The rollback failed"
+  check "but put runed back" cmp -s "$dest/runed" "$work/old/runed"
+  use=$broken_unit run upgrade-server.sh
+  check "the next one puts all of it back" is_old
+  check "the old build runs" stays_up
+done
+interrupt KILL journalctl "*--sync*"; systemctl restart runed; use=$broken_unit run upgrade-server.sh
+check "the new runed was started, and works: goes back to that one" cmp -s "$dest/runed" "$bins/runed"
+check "and it runs" stays_up
+
+echo "--- upgrade-server.sh goes back to the last version, not to an older backup"
+mkdir "$work/next"; cp "$bins"/rune{,d} "$work/next/"; printf y | tee -a "$work/next"/rune{,d} > /dev/null
+next=v0.0.1-dev.906; release "$next" "$work/next"
+old_build; systemctl stop runed; run upgrade-server.sh --skip-restart; systemctl start runed; sleep 2
+systemctl stop runed; use=$next run upgrade-server.sh --skip-restart; systemctl start runed; sleep 2
+systemctl stop runed; use=$broken_unit run upgrade-server.sh
+check "twice with --skip-restart, while runed was stopped" cmp -s "$dest/runed" "$work/next/runed"
+check "it runs" stays_up
+old_build; run upgrade-server.sh --skip-restart; use=$broken_unit run upgrade-server.sh
+check "with --skip-restart, and not restarted: to the one that still ran" cmp -s "$dest/runed" "$work/old/runed"
+check "it runs" stays_up
+old_build; use=$next run upgrade-server.sh --refresh-unit --skip-restart; systemctl restart runed; sleep 2
+cp "$unit" "$work/next/unit"; run install-server.sh; systemctl stop runed; use=$broken_unit run upgrade-server.sh
+check "after install-server.sh: to what that installed" cmp -s "$dest/runed" "$bins/runed"
+check "and the unit stays the new one" cmp -s "$unit" "$work/next/unit"
+check "it runs" stays_up
+
+echo "--- upgrade-server.sh puts everything back even if the disk reports errors"
+old_build
+cat > "$work/eio/sync" <<EOF
+#!/bin/sh
+grep -q '^# older' "$unit" || touch "$work/eio/failing" # from then on
+[ "\$1" != -f ] || [ ! -e "$work/eio/failing" ] || exit 1
+exec /usr/bin/sync "\$@"
+EOF
+PATH=$work/eio:$PATH run upgrade-server.sh --refresh-unit
+check "exits non-zero" test "$rc" -ne 0
+check "it failed after the new unit was in place" said "Installed refreshed unit"
+check "the old files are back" is_old
+check "says so" said "Rolled back to previous state"
 
 echo "--- upgrade-server.sh repairs a host with empty files, and keeps their backups"
 empty() { # as a power cut could leave them
