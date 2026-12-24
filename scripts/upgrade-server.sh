@@ -37,7 +37,7 @@ BACKUP_UNIT=""
 UNIT_REFRESHED=false
 OLD_PID=""
 STARTED=false  # the restart has begun
-VERIFIED=false # the new runed is up; from here on nothing is rolled back
+RUNED_UP=false # the new one is up; from here on nothing is rolled back
 RUNEFILE=""
 
 log() { echo "[upgrade-server] $*"; }
@@ -113,7 +113,7 @@ ensure_root() {
 # Cleanup runs on every exit. On failure (non-zero exit) it also restores
 # the backups so the operator isn't left with a half-upgraded host.
 cleanup() {
-  local rc=$? failed="" pid
+  local rc=$? failed="" pid service
   # A second Ctrl-C must not stop the rollback, nor a terminal that is gone,
   # where every message fails.
   trap '' HUP INT PIPE TERM
@@ -122,7 +122,7 @@ cleanup() {
     rm -rf "$TMP_DIR"
   fi
 
-  if [ $rc -ne 0 ] && [ "$VERIFIED" = true ]; then
+  if [ $rc -ne 0 ] && [ "$RUNED_UP" = true ]; then
     log "⚠️  The new version is in place, but this script didn't finish. Run it again."
   elif [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -s "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
@@ -133,9 +133,9 @@ cleanup() {
       [ -z "$BACKUP_RUNE" ] || mv -f "$BACKUP_RUNE" "$BIN_DIR/rune" || failed=1
     fi
     # Restore the previous unit if --refresh-unit had already swapped
-    # it. Skip if we never got that far. daemon-reload is cheap to call
-    # again even when the unit didn't actually change.
-    if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ]; then
+    # it. Skip if we never got that far.
+    rm -f "$UNIT_PATH.new"
+    if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ] && ! cmp -s "$BACKUP_UNIT" "$UNIT_PATH"; then
       if replace_unit "$BACKUP_UNIT"; then
         log "Restored previous systemd unit from $BACKUP_UNIT"
       else
@@ -145,14 +145,21 @@ cleanup() {
     fi
     if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
     to_disk || true
-    pid=$(runed_pid) # the same as before: the old one never stopped
-    if [ "$pid" != "$OLD_PID" ] || { [ -z "$pid" ] && [ "$STARTED" = true ]; }; then
+    pid=$(runed_pid)
+    service="Check that $SERVICE_NAME is up: systemctl status $SERVICE_NAME --no-pager"
+    if [ -n "$pid" ] && [ "$pid" = "$OLD_PID" ]; then
+      # Unless it is just stopping. Then it starts again from the old files.
+      [ "$STARTED" = true ] || service="$SERVICE_NAME kept running."
+    elif [ -z "$pid$OLD_PID" ] && [ "$STARTED" != true ]; then
+      service="$SERVICE_NAME wasn't running before."
+    else
       systemctl restart "$SERVICE_NAME" || true
     fi
     if [ -n "$failed" ]; then
       log "⚠️  The rollback failed. What is left of the previous version is in: $BACKUP_RUNED${BACKUP_RUNE:+ $BACKUP_RUNE}${BACKUP_UNIT:+ $BACKUP_UNIT}"
+      log "$service"
     else
-      log "Rolled back to previous state."
+      log "Rolled back to previous state. $service"
     fi
   fi
   exit "$rc"
@@ -378,6 +385,7 @@ require_runed_up() {
   PORT=""
   log "Waiting for runed to come up and stay up"
   if wait_for_runed; then
+    RUNED_UP=true # before the message, which fails if nobody reads it any more
     log "✅ runed is running${PORT:+ and listening on gRPC port $PORT}"
     return 0
   fi
@@ -627,7 +635,7 @@ main() {
   warn_if_unit_missing_ambient
   start_service
   verify
-  VERIFIED=true
+  RUNED_UP=true # also with --skip-restart
   install_upgrader "$BIN_DIR/runed"
   to_disk # before the backups go
   cleanup_backups

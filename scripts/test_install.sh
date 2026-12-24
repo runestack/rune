@@ -671,8 +671,8 @@ interrupt() { # interrupt <signal> <command> <its arguments>: runs it with a sig
 }
 is_old() { cmp -s "$dest/rune" "$work/old/rune" && cmp -s "$dest/runed" "$work/old/runed" && grep -q '^# older' "$unit"; }
 no_leftovers() { [ -z "$(ls -d "$dest"/.rune{,d}.new "$unit.new" 2>/dev/null)" ]; }
-old_build; before=$(pid)
 while read -r signal status when command args; do
+  old_build; before=$(pid)
   interrupt "$signal" "$command" "$args"
   check "$signal $when: exits with $status" test "$rc" -eq "$status"
   check "$signal $when: the old files are in place" is_old
@@ -694,6 +694,18 @@ EOF
 interrupt INT rm "*rune-upgrade/work*"
 check "after the new runed is up: keeps it" cmp -s "/proc/$(pid)/exe" "$bins/runed"
 check "and says to run it again" said "this script didn't finish. Run it again."
+old_build; bash "$work/upgrade-server.sh" --version "$version" 2>&1 | sed '/Waiting for runed/q' > /dev/null
+check "nobody reads its output any more once the new runed is up: keeps it" cmp -s "/proc/$(pid)/exe" "$bins/runed"
+
+echo "--- upgrade-server.sh, without room for the new unit, puts the old version back"
+old_build; before=$(pid)
+printf '#!/bin/sh\ncase "$*" in *.service.new) echo half > %s.new; exit 1 ;; esac\nexec /usr/bin/cp "$@"\n' "$unit" > "$work/stuck/cp"
+chmod +x "$work/stuck/cp"; rm "$work/stuck/install" "$work/stuck/mv"; PATH=$work/stuck:$PATH run upgrade-server.sh --refresh-unit
+check "exits non-zero" test "$rc" -ne 0
+check "the old files are in place" is_old
+check "nothing is left beside them" no_leftovers
+check "says so, and that runed kept running" said "Rolled back to previous state. runed kept running."
+check "it did" test "$(pid)" = "$before"
 
 echo "--- upgrade-server.sh repairs a host with empty files, and keeps their backups"
 empty() { # as a power cut could leave them
@@ -716,6 +728,7 @@ check "exits non-zero" test "$rc" -ne 0
 check "shows the build's error" said "ERR this build is broken"
 check "does not claim success" not grep -q 'Upgrade to .* complete' "$out"
 check "put the old build back" test "$(sum /usr/local/bin/runed)" = "$(sum "$bins/runed")"
+check "says to check on runed" said "Rolled back to previous state. Check that runed is up: systemctl status runed --no-pager"
 check "root owned the backups" test -e "$work/backed-up"
 check "root owns what it put back" roots "$dest"/{rune,runed}
 check "runed stays up" stays_up
