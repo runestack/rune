@@ -117,8 +117,12 @@ jobs:
   # The runner is a real systemd host, so the installers run unmodified except
   # for the download URL.
   installers:
-    name: Server installers (systemd)
+    name: Server installers (${{ matrix.part }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [install, upgrade, power-cut, rollback]
     steps:
       - uses: actions/checkout@v4
       - name: Set up Go
@@ -133,7 +137,7 @@ jobs:
           go test -c -o bin/dovolume.test ./pkg/storage/driver/dovolume
           go test -c -o bin/blockfs.test ./pkg/storage/driver/blockfs
       - name: Install, re-install, fail and upgrade
-        run: sudo RUNE_INSTALL_TEST=1 scripts/test_install.sh bin
+        run: sudo RUNE_INSTALL_TEST=1 scripts/test_install.sh bin ${{ matrix.part }}
 
   docker-build:
     name: Docker Build (sanity)
