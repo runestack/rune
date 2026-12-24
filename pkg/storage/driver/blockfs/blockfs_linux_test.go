@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -163,8 +165,7 @@ func TestLinux_MountedBtrfs(t *testing.T) {
 func TestLinux_FormatsAsRunedAndGivesTheDiskBack(t *testing.T) {
 	requireLoop(t)
 	dev, _ := loopImage(t)
-	require.NoError(t, os.Chown(dev, 0, 0))
-	require.NoError(t, os.Chmod(dev, 0o660))
+	ownedAsByUdev(t, dev)
 	var before unix.Stat_t
 	require.NoError(t, unix.Stat(dev, &before))
 
@@ -181,13 +182,27 @@ func TestLinux_FormatsAsRunedAndGivesTheDiskBack(t *testing.T) {
 func TestLinux_RefusalWithoutTakeover(t *testing.T) {
 	requireLoop(t)
 	dev, _ := loopImage(t)
-	require.NoError(t, os.Chown(dev, 0, 65534))
-	require.NoError(t, os.Chmod(dev, 0o660))
-	asRuned(t, "refusal", dev)
+	asRuned(t, "refusal", dev, ownedAsByUdev(t, dev))
 }
 
-// asRuned runs TestLinux_AsRunedHelper as uid and gid 65534 with CAP_CHOWN.
-func asRuned(t *testing.T, what, dev string) {
+// ownedAsByUdev gives dev the owner, group and mode udev gives a disk, and
+// returns the group. A udev event may set them at any moment, so a test that
+// starts from others can see them change.
+func ownedAsByUdev(t *testing.T, dev string) uint32 {
+	t.Helper()
+	gid := 6 // without a disk group, as in some containers, any will do
+	if g, err := user.LookupGroup("disk"); err == nil {
+		gid, err = strconv.Atoi(g.Gid)
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.Chown(dev, 0, gid))
+	require.NoError(t, os.Chmod(dev, 0o660))
+	return uint32(gid)
+}
+
+// asRuned runs TestLinux_AsRunedHelper as uid and gid 65534, also in groups,
+// with CAP_CHOWN.
+func asRuned(t *testing.T, what, dev string, groups ...uint32) {
 	t.Helper()
 	// The test binary sits in a directory only root can enter.
 	self, err := os.Executable()
@@ -203,7 +218,7 @@ func asRuned(t *testing.T, what, dev string) {
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "BLOCKFS_AS_RUNED="+what, "BLOCKFS_AS_RUNED_DEV="+dev)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Credential:  &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}},
+		Credential:  &syscall.Credential{Uid: 65534, Gid: 65534, Groups: groups},
 		AmbientCaps: []uintptr{unix.CAP_CHOWN},
 	}
 	out, err := cmd.CombinedOutput()
