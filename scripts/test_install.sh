@@ -165,6 +165,8 @@ stays_up() { # the same process for longer than RestartSec
   [ "$before" != 0 ] && [ "$(pid)" = "$before" ] && systemctl is-active --quiet runed
 }
 
+mkdir "$work/next"; cp "$bins"/rune{,d} "$work/next/"; printf y | tee -a "$work/next"/rune{,d} > /dev/null
+next=v0.0.1-dev.906; release "$next" "$work/next"
 mkdir "$work/old"; cp "$bins"/rune{,d} "$work/old/"; printf x | tee -a "$work/old"/rune{,d} > /dev/null
 old_build() { # as a host with an older build, running
   wipe; run install-server.sh; systemctl stop runed
@@ -174,11 +176,11 @@ old_build() { # as a host with an older build, running
 is_old() { cmp -s "$dest/rune" "$work/old/rune" && cmp -s "$dest/runed" "$work/old/runed" && grep -q '^# older' "$unit"; }
 no_leftovers() { [ -z "$(ls -d "$dest"/.rune{,d}.new "$unit.new" 2>/dev/null)" ]; }
 mkdir "$work/signal"
-interrupt() { # interrupt <signal> <command> <its arguments>: runs it with a signal each time it calls that
+interrupt() { # interrupt <signal> <command> <its arguments> [option]: runs it with a signal each time it calls that
   rm -f "$work/signal"/*
   # After KILL, the command would go on, and hold the script's lock.
   printf '#!/bin/sh\ncase "$*" in %s) kill -%s $PPID; [ %s != KILL ] || exit ;; esac\nexec %s "$@"\n' "$3" "$1" "$1" "$(command -v "$2")" > "$work/signal/$2"
-  chmod +x "$work/signal/$2"; PATH=$work/signal:$PATH run upgrade-server.sh --refresh-unit
+  chmod +x "$work/signal/$2"; PATH=$work/signal:$PATH run upgrade-server.sh --refresh-unit ${4:-}
 }
 
 if part install; then
@@ -717,6 +719,9 @@ for s in install-server.sh upgrade-server.sh; do
   check "$s left nothing beside them" no_leftovers
   check "$s didn't stop runed" test "$(pid)" = "$before"
 done
+run install-server.sh; PATH=$work/eio:$PATH run upgrade-server.sh
+check "reinstalling the same version: exits non-zero" test "$rc" -ne 0
+check "it left the files in place" eval 'cmp -s "$dest/rune" "$bins/rune" && cmp -s "$dest/runed" "$bins/runed"'
 
 echo "--- upgrade-server.sh leaves runed alone if there is no room for its backup"
 old_build; mkdir "$work/full"
@@ -796,19 +801,22 @@ done
 # "on" marks that the script is about to restart runed; what moves files after that is the rollback.
 mkdir "$work/half"
 printf '#!/bin/sh\ntouch "%s"\nexec "%s" "$@"\n' "$work/half/on" "$(command -v journalctl)" > "$work/half/journalctl"
-half() { # half <what the fake mv does with the file $f in a rollback> <what the fake sleep does>
-  rm -f "$work/half"/{on,mv,sleep}
+half() { # half <what the fake mv does with the file $f in a rollback> <what the fake sleep does> [no room for copies then]
+  rm -f "$work/half"/{on,mv,sleep,install}
   printf '#!/bin/sh\n[ ! -e %s ] || { for f in "$@"; do :; done; f=${f##*/}; %s; }\nexec /usr/bin/mv "$@"\n' "$work/half/on" "$1" > "$work/half/mv"
   [ -z "$2" ] || printf '#!/bin/sh\n%s\n' "$2" > "$work/half/sleep"
+  [ -z "${3:-}" ] || printf '#!/bin/sh\n[ ! -e %s ] || case "$*" in *.new) exit 1 ;; esac\nexec /usr/bin/install "$@"\n' "$work/half/on" > "$work/half/install"
   chmod +x "$work/half"/*
   PATH=$work/half:$PATH run upgrade-server.sh --refresh-unit
 }
+killed_after() { echo "[ \$f != $1 ] || { /usr/bin/mv \"\$@\"; kill -KILL \$PPID; exit; }"; }
+too_slow='/usr/bin/sleep 3; kill -TERM $PPID'
 for v2 in crashes works; do
   for file in runed.service rune runed; do
     name="the new version $v2, and the rollback was killed after $file"
-    old_build; kill="[ \$f != $file ] || { /usr/bin/mv \"\$@\"; kill -KILL \$PPID; exit; }"
-    if [ "$v2" = crashes ]; then use=$broken_unit half "$kill" ""
-    else half "$kill" '/usr/bin/sleep 3; kill -TERM $PPID'; fi # as if it took too long
+    old_build
+    if [ "$v2" = crashes ]; then use=$broken_unit half "$(killed_after $file)" ""
+    else half "$(killed_after $file)" "$too_slow"; fi
     check "$name: it was" test "$rc" -eq 137
     use=$broken_unit run upgrade-server.sh
     check "$name: the next one fails too" test "$rc" -ne 0
@@ -816,23 +824,38 @@ for v2 in crashes works; do
     check "the old build runs" stays_up
   done
 done
-for file in runed.service rune; do
-  old_build; use=$broken_unit half "[ \$f != $file ] || exit 1" ""
-  check "the rollback couldn't put $file back: says so" said "The rollback failed"
+for case in runed.service rune "rune, without room for copies"; do
+  old_build; use=$broken_unit half "[ \$f != ${case%%,*} ] || exit 1" "" "${case#"${case%%,*}"}"
+  check "the rollback couldn't put back $case: says so" said "The rollback failed"
   check "but put runed back" cmp -s "$dest/runed" "$work/old/runed"
   use=$broken_unit run upgrade-server.sh
   check "the next one puts all of it back" is_old
   check "the old build runs" stays_up
 done
-interrupt KILL journalctl "*--sync*"; systemctl restart runed; patience=60 use=$broken_unit run upgrade-server.sh
+for skip in "" --skip-restart; do
+  old_build; half "$(killed_after runed)" "$too_slow"
+  use=$broken_unit interrupt HUP mv "*.runed.new*" $skip
+  check "the next one fails before its restart, $skip: the old files are back" is_old
+  if [ -n "$skip" ]; then
+    check "it says that the new version still runs" said "runed still runs the version that failed"
+    check "it does" cmp -s "/proc/$(pid)/exe" "$bins/runed"
+  else
+    check "the old build runs" stays_up
+    check "and not the new one" cmp -s "/proc/$(pid)/exe" "$work/old/runed"
+  fi
+done
+old_build; half "$(killed_after runed.service)" "$too_slow"; use=$next interrupt KILL rm "*/unfinished"
+check "then another version works, and is killed before it forgets the rollback" cmp -s "/proc/$(pid)/exe" "$work/next/runed"
+patience=60 use=$broken_unit run upgrade-server.sh
+check "goes back to that version" cmp -s "$dest/runed" "$work/next/runed"
+check "and it runs" stays_up
+old_build; interrupt KILL journalctl "*--sync*"; systemctl restart runed; patience=60 use=$broken_unit run upgrade-server.sh
 check "the new runed was started, and works: goes back to that one" cmp -s "$dest/runed" "$bins/runed"
 check "and it runs" stays_up
 fi
 
 if part power-cut; then
 echo "--- upgrade-server.sh goes back to the last version, not to an older backup"
-mkdir "$work/next"; cp "$bins"/rune{,d} "$work/next/"; printf y | tee -a "$work/next"/rune{,d} > /dev/null
-next=v0.0.1-dev.906; release "$next" "$work/next"
 old_build; systemctl stop runed; run upgrade-server.sh --skip-restart; systemctl start runed; sleep 2
 systemctl stop runed; use=$next run upgrade-server.sh --skip-restart; systemctl start runed; sleep 2
 systemctl stop runed; use=$broken_unit run upgrade-server.sh
@@ -872,6 +895,11 @@ check "runed stays up" stays_up
 check "the backups are the old files" eval 'cmp -s "$work/old/rune" "$dest/.rune.bak" && cmp -s "$work/old/runed" "$dest/.runed.bak" && cmp -s "$work/old/unit" "$unit.bak"'
 empty "$dest"/{rune,runed,.rune.bak,.runed.bak}; use=$silent run upgrade-server.sh
 check "doesn't restore an empty backup" test -s "$dest/runed" -a -s "$dest/rune"
+old_build; cp "$work/old/rune" "$dest/.rune.bak"; cp "$work/old/runed" "$dest/.runed.bak"; empty "$dest/rune" "$dest/runed"
+mkdir "$work/noroom"; printf '#!/bin/sh\ncase "$*" in *.new) exit 1 ;; esac\nexec /usr/bin/install "$@"\n' > "$work/noroom/install"
+chmod +x "$work/noroom/install"; PATH=$work/noroom:$PATH run upgrade-server.sh
+check "no room for the new files: exits non-zero" test "$rc" -ne 0
+check "it puts the backups back" eval 'cmp -s "$work/old/rune" "$dest/rune" && cmp -s "$work/old/runed" "$dest/runed"'
 fi
 
 if part upgrade; then

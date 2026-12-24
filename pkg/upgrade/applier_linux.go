@@ -310,6 +310,9 @@ func (a *Applier) conclude(ctx context.Context, p *pending) error {
 		p.Note = joinNotes(p.Note, err.Error())
 	}
 	_ = writeResult("success", p.From, p.To, p.Note)
+	// upgrade-server.sh's note of a run that was cut short. Its backups are older
+	// than the version that works now.
+	_ = os.Remove(filepath.Join(stateDir, "unfinished"))
 	// Before the record: a work directory without one means that nothing was
 	// replaced, and a power cut must not leave that behind.
 	_ = os.RemoveAll(workDir())
