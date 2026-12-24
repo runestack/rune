@@ -140,3 +140,25 @@ func TestDeleteService_ADeleteThatJoinsIgnoresFinishedOperations(t *testing.T) {
 		require.Equal(t, first.DeletionID, again.DeletionID)
 	}
 }
+
+// A delete that joins a teardown with no operation to follow reports what that
+// teardown runs, not what it asked for itself.
+func TestDeleteService_AJoinReportsTheRunningFinalizers(t *testing.T) {
+	ctx, st, controller := setupPreconditionTest(t)
+	var svc types.Service
+	require.NoError(t, st.UpdateFunc(ctx, types.ResourceTypeService, "default", "svc", &svc, func() error {
+		now := time.Now()
+		svc.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{}}}
+		svc.Metadata.DeletionTimestamp = &now
+		svc.Metadata.Finalizers = []types.FinalizerType{types.FinalizerTypeInstanceCleanup, types.FinalizerTypeVolumeCleanup}
+		return nil
+	}))
+	resp, err := controller.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "svc", KeepVolumes: true})
+	require.NoError(t, err)
+	require.True(t, resp.AlreadyDeleting)
+	var got []types.FinalizerType
+	for _, f := range resp.Finalizers {
+		got = append(got, f.Type)
+	}
+	require.Equal(t, []types.FinalizerType{types.FinalizerTypeInstanceCleanup, types.FinalizerTypeVolumeCleanup, types.FinalizerTypeServiceDeregister}, got)
+}

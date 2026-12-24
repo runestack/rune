@@ -1068,8 +1068,10 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		TotalInstances: fresh.Scale,
 		StartTime:      time.Now(),
 		Status:         types.DeletionOperationStatusDeletingInstances,
-		Finalizers:     sc.createFinalizersFromTypes(sc.determineFinalizerTypes(&fresh, request.KeepVolumes)),
-		Requested:      fresh.Metadata.DeletionRequested,
+		// Those of the teardown that runs, which one this delete joined may
+		// have started with other options.
+		Finalizers: sc.createFinalizersFromTypes(append(slices.Clone(fresh.Metadata.Finalizers), types.FinalizerTypeServiceDeregister)),
+		Requested:  fresh.Metadata.DeletionRequested,
 	}
 	if err := sc.store.Create(ctx, types.ResourceTypeDeletionOperation, service.Namespace, op.ID, op); err != nil {
 		sc.logger.Error("Failed to store deletion operation", log.Err(err))

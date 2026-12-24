@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,4 +169,27 @@ func TestDeletionOps_StartSettlesWhatWasLeftOpen(t *testing.T) {
 	require.NoError(t, r.Start(context.Background()))
 	defer r.Stop()
 	require.Equal(t, types.DeletionOperationStatusCompleted, getOp(t, st, "op").Status)
+}
+
+// Settling what an older server left open must not keep runed from starting
+// on a full disk.
+func TestDeletionOps_AFullDiskHoldsNothingUp(t *testing.T) {
+	var free atomic.Uint64
+	free.Store(2000)
+	st := store.OpenTestBadgerStore(t, &free)
+	op := types.DeletionOperation{ID: "op", Namespace: "default", ServiceName: "web", ServiceID: "web",
+		Status: types.DeletionOperationStatusDeletingInstances}
+	require.NoError(t, st.Create(context.Background(), types.ResourceTypeDeletionOperation, "default", op.ID, &op))
+	free.Store(100)
+
+	r := reconcilerOver(st)
+	started := make(chan error, 1)
+	go func() { started <- r.Start(context.Background()) }()
+	select {
+	case err := <-started:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start waited for space")
+	}
+	r.Stop()
 }
