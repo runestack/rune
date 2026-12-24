@@ -741,7 +741,11 @@ func handleTextOutput(ctx context.Context, serviceClient *client.ServiceClient, 
 	}
 
 	// Default behavior: monitor progress in real-time
-	return monitorDeletion(ctx, serviceClient, opts.namespace, resp.DeletionID)
+	err := monitorDeletion(ctx, serviceClient, opts.namespace, resp.DeletionID)
+	if errors.Is(err, client.ErrPermissionDenied) {
+		return acceptedNotFollowed("deletion", err)
+	}
+	return err
 }
 
 // monitorDeletion monitors the deletion progress using service watcher

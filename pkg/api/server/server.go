@@ -25,6 +25,7 @@ import (
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/repos"
+	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/viper"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -599,15 +600,60 @@ func (s *APIServer) rbacStreamInterceptor() grpc.StreamServerInterceptor {
 			return statusPermissionDenied("unauthorized")
 		}
 		resource, verb := methodToAction(info.FullMethod)
-		allowed, err := s.evaluatePolicies(ss.Context(), subjectID, resource, verb, "")
-		if err != nil {
-			return status.Errorf(codes.Internal, "authorization error: %v", err)
+		check := func(namespace string) error {
+			allowed, err := s.evaluatePolicies(ss.Context(), subjectID, resource, verb, namespace)
+			if err != nil {
+				return status.Errorf(codes.Internal, "authorization error: %v", err)
+			}
+			if !allowed {
+				return deniedErr(ai, resource, verb, namespace)
+			}
+			return nil
 		}
-		if !allowed {
-			return deniedErr(ai, resource, verb, "")
+		if checksRequestNamespace(info.FullMethod) {
+			return handler(srv, &namespaceCheckedStream{ServerStream: ss, check: check})
+		}
+		if err := check(""); err != nil {
+			return err
 		}
 		return handler(srv, ss)
 	}
+}
+
+// checksRequestNamespace says whether a right to one namespace is enough for a
+// stream that names it. All other streams need a right to all namespaces.
+func checksRequestNamespace(method string) bool {
+	switch method {
+	case generated.ServiceService_WatchServices_FullMethodName,
+		generated.ServiceService_WatchScaling_FullMethodName:
+		return true
+	}
+	return false
+}
+
+// namespaceCheckedStream checks the caller's right when a request arrives,
+// since a stream's interceptor runs before there is one to read.
+type namespaceCheckedStream struct {
+	grpc.ServerStream
+	check func(namespace string) error
+}
+
+func (s *namespaceCheckedStream) RecvMsg(m interface{}) error {
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	var namespace *string
+	switch req := m.(type) {
+	case *generated.WatchServicesRequest:
+		namespace = &req.Namespace
+	case *generated.WatchScalingRequest:
+		namespace = &req.Namespace
+	default:
+		return status.Errorf(codes.Internal, "authorization error: unexpected request %T", m)
+	}
+	// Set in the request, so that the handler reads the namespace checked here.
+	*namespace = types.NS(*namespace)
+	return s.check(*namespace)
 }
 
 // evaluatePolicies loads the subject's policies and checks if any rule allows
