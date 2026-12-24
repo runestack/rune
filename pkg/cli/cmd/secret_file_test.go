@@ -25,10 +25,14 @@ type tokenServer struct {
 	generated.UnimplementedAuthServiceServer
 	refuse bool
 	calls  int
+	onCall func()
 }
 
 func (s *tokenServer) call() error {
 	s.calls++
+	if s.onCall != nil {
+		s.onCall()
+	}
 	if s.refuse {
 		return status.Error(codes.FailedPrecondition, "refused")
 	}
@@ -168,6 +172,21 @@ func TestSecretFileDiscardKeepsAnotherRunsToken(t *testing.T) {
 		require.NoError(t, other.save("other-token", &bytes.Buffer{}))
 		requireFile(t, path, "other-token")
 	})
+}
+
+func TestTokenIsPrintedIfItsFileIsGone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	srv := startTokenServer(t)
+	srv.onCall = func() { _ = os.Remove(path) }
+
+	var printed bytes.Buffer
+	c := newAdminBootstrapCmd()
+	c.SetArgs([]string{"--out-file", path})
+	c.SilenceUsage, c.SilenceErrors = true, true
+	c.SetOut(&printed)
+	c.SetErr(&printed)
+	require.ErrorContains(t, c.Execute(), "could not be written")
+	require.Contains(t, printed.String(), "new-token\n")
 }
 
 func TestSecretFileIsPrivateEvenIfItExisted(t *testing.T) {

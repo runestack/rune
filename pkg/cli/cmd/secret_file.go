@@ -15,7 +15,9 @@ import (
 // fail while nothing has been issued yet. That matters most for the bootstrap
 // token, which the server never issues twice.
 type secretFile struct {
-	f       *os.File
+	f *os.File
+	// What the path led to when this was opened. On macOS /dev/stdout differs
+	// from the file behind it, so f.Stat() is no substitute.
 	info    fs.FileInfo
 	regular bool
 	created bool
@@ -71,7 +73,9 @@ func (s *secretFile) restrict() (regular bool, err error) {
 	if err != nil || !fi.Mode().IsRegular() {
 		return false, err
 	}
-	s.info = fi
+	if s.info, err = os.Stat(s.f.Name()); err != nil {
+		return false, err
+	}
 	return true, s.f.Chmod(0o600)
 }
 
@@ -96,6 +100,14 @@ func (s *secretFile) write(secret string) error {
 	}
 	if _, err := s.f.WriteString(secret); err != nil {
 		return err
+	}
+	// Another run may have removed the file while it was still empty.
+	if s.regular {
+		if fi, err := os.Stat(s.f.Name()); err != nil {
+			return err
+		} else if !os.SameFile(fi, s.info) {
+			return errors.New("another file has taken its place")
+		}
 	}
 	return s.f.Close()
 }
