@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -926,8 +927,18 @@ func TestStart_Hold(t *testing.T) {
 }
 
 // A file size limit stands in for a full disk: nothing can be written, but files
-// can still be linked.
+// can still be linked. In a process of its own, because the limit also hits the
+// log that `go test` keeps of this one.
 func TestRestore_WithoutSpace(t *testing.T) {
+	const child = "RUNE_TEST_WITHOUT_SPACE"
+	if os.Getenv(child) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestRestore_WithoutSpace$", "-test.v")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS: TestRestore_WithoutSpace") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
 	h := newHost(t)
 	must(t, makeStateDir())
 	p := &pending{To: after, Runed: h.path("bin/runed")}
