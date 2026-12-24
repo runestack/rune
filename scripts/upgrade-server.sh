@@ -35,6 +35,9 @@ BACKUP_RUNE=""
 BACKUP_RUNED=""
 BACKUP_UNIT=""
 UNIT_REFRESHED=false
+OLD_PID=""
+STARTED=false  # the restart has begun
+RUNED_UP=false # the new one is up; from here on nothing is rolled back
 RUNEFILE=""
 
 log() { echo "[upgrade-server] $*"; }
@@ -74,15 +77,16 @@ Behaviour:
   1. Downloads rune_linux_<arch>.tar.gz from the GitHub release and checks
      it against the release's checksums.txt. If it can't be verified, the
      upgrade stops there, with the server still running as it was.
-  2. Stops $SERVICE_NAME and swaps the binaries.
+  2. Swaps the binaries, while $SERVICE_NAME keeps running.
   3. With --refresh-unit: writes \`runed print-unit\` from the NEW
      binary to $UNIT_PATH (backing up the previous unit) and runs
      \`systemctl daemon-reload\` before restart.
   4. Gives runed cap_net_bind_service if its unit doesn't grant it.
-  5. Starts $SERVICE_NAME and waits up to 60s for it to stay up with its
+  5. Restarts $SERVICE_NAME and waits up to 60s for it to stay up with its
      gRPC port listening.
-  6. On verification failure: restores the backup binaries and (if
-     refreshed) the previous unit, then restarts.
+  6. If that fails, or the script is interrupted before: restores the backup
+     binaries and (if refreshed) the previous unit, and restarts
+     $SERVICE_NAME unless the old one is still running.
   7. Sets the host up for 'rune upgrade', if this release has it.
 
 Example:
@@ -109,12 +113,18 @@ ensure_root() {
 # Cleanup runs on every exit. On failure (non-zero exit) it also restores
 # the backups so the operator isn't left with a half-upgraded host.
 cleanup() {
-  local rc=$? failed=""
+  local rc=$? failed="" pid service
+  # A second Ctrl-C must not stop the rollback, nor a terminal that is gone,
+  # where every message fails.
+  trap '' HUP INT PIPE TERM
+  set +e
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
 
-  if [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -s "$BACKUP_RUNED" ]; then
+  if [ $rc -ne 0 ] && [ "$RUNED_UP" = true ]; then
+    log "⚠️  The new version is in place, but this script didn't finish. Run it again."
+  elif [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -s "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
     [ -s "$BACKUP_RUNE" ] || BACKUP_RUNE=""
     if ! replace_binaries ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED"; then
@@ -123,9 +133,9 @@ cleanup() {
       [ -z "$BACKUP_RUNE" ] || mv -f "$BACKUP_RUNE" "$BIN_DIR/rune" || failed=1
     fi
     # Restore the previous unit if --refresh-unit had already swapped
-    # it. Skip if we never got that far. daemon-reload is cheap to call
-    # again even when the unit didn't actually change.
-    if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ]; then
+    # it. Skip if we never got that far.
+    rm -f "$UNIT_PATH.new"
+    if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ] && ! cmp -s "$BACKUP_UNIT" "$UNIT_PATH"; then
       if replace_unit "$BACKUP_UNIT"; then
         log "Restored previous systemd unit from $BACKUP_UNIT"
       else
@@ -135,18 +145,31 @@ cleanup() {
     fi
     if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
     to_disk || true
-    if [ "$SKIP_RESTART" != true ]; then
+    pid=$(runed_pid)
+    service="Check that $SERVICE_NAME is up: systemctl status $SERVICE_NAME --no-pager"
+    if [ -n "$pid" ] && [ "$pid" = "$OLD_PID" ]; then
+      # Unless it is just stopping. Then it starts again from the old files.
+      [ "$STARTED" = true ] || service="$SERVICE_NAME kept running."
+    elif [ -z "$pid$OLD_PID" ] && [ "$STARTED" != true ]; then
+      service="$SERVICE_NAME wasn't running before."
+    else
       systemctl restart "$SERVICE_NAME" || true
     fi
     if [ -n "$failed" ]; then
       log "⚠️  The rollback failed. What is left of the previous version is in: $BACKUP_RUNED${BACKUP_RUNE:+ $BACKUP_RUNE}${BACKUP_UNIT:+ $BACKUP_UNIT}"
+      log "$service"
     else
-      log "Rolled back to previous state; service restart attempted."
+      log "Rolled back to previous state. $service"
     fi
   fi
   exit "$rc"
 }
 trap cleanup EXIT
+# Without these, cleanup sees status 0 after a signal and rolls nothing back.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 
 # >>> runed checks: identical in install-server.sh and
 # upgrade-server.sh, which are each fetched on their own.
@@ -362,6 +385,7 @@ require_runed_up() {
   PORT=""
   log "Waiting for runed to come up and stay up"
   if wait_for_runed; then
+    RUNED_UP=true # before the message, which fails if nobody reads it any more
     log "✅ runed is running${PORT:+ and listening on gRPC port $PORT}"
     return 0
   fi
@@ -444,18 +468,6 @@ backup_binaries() {
   # Only now: cleanup would restore a half-written backup.
   BACKUP_RUNE=$BIN_DIR/.rune.bak BACKUP_RUNED=$BIN_DIR/.runed.bak
   log "Backed up current binaries to $BACKUP_RUNE / $BACKUP_RUNED"
-}
-
-stop_service() {
-  if [ "$SKIP_RESTART" = true ]; then
-    return
-  fi
-  if systemctl is-active --quiet "$SERVICE_NAME"; then
-    log "Stopping $SERVICE_NAME"
-    systemctl stop "$SERVICE_NAME"
-  else
-    log "$SERVICE_NAME is not active; skipping stop"
-  fi
 }
 
 swap_binaries() {
@@ -543,8 +555,8 @@ refresh_unit() {
   fi
 
   chmod 0644 "$new_unit"
+  UNIT_REFRESHED=true # before, or an interrupt in between would keep the new unit
   replace_unit "$new_unit"
-  UNIT_REFRESHED=true
   log "Installed refreshed unit at $UNIT_PATH"
 
   systemctl daemon-reload
@@ -555,7 +567,8 @@ start_service() {
     log "Skipping restart (--skip-restart). Binaries are in place; restart $SERVICE_NAME manually when ready."
     return
   fi
-  log "Starting $SERVICE_NAME"
+  log "Restarting $SERVICE_NAME"
+  STARTED=true
   start_runed
 }
 
@@ -613,8 +626,8 @@ main() {
 
   log "Upgrading Rune server to $RUNE_VERSION"
   download_release
+  OLD_PID=$(runed_pid)
   backup_binaries
-  stop_service
   swap_binaries
   # The unit first: whether runed needs a file capability depends on it.
   refresh_unit
@@ -622,6 +635,7 @@ main() {
   warn_if_unit_missing_ambient
   start_service
   verify
+  RUNED_UP=true # also with --skip-restart
   install_upgrader "$BIN_DIR/runed"
   to_disk # before the backups go
   cleanup_backups

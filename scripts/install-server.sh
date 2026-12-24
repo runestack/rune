@@ -515,6 +515,7 @@ require_runed_up() {
   PORT=""
   log "Waiting for runed to come up and stay up"
   if wait_for_runed; then
+    RUNED_UP=true # before the message, which fails if nobody reads it any more
     log "✅ runed is running${PORT:+ and listening on gRPC port $PORT}"
     return 0
   fi
