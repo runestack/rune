@@ -39,9 +39,10 @@ OLD_PID=""
 STARTED=false  # the restart has begun
 RUNED_UP=false # the new one is up; from here on nothing is rolled back
 RUNEFILE=""
-# The checksums of the files a run puts in place. Every run that ends by itself
-# removes it, so if it is there, a run was killed, or the power cut. Then the
-# installed files may not work, and mustn't be backed up over the ones before.
+# The checksums of the files a run puts in place. It removes them when it is done
+# or has rolled back. So if they are there, a run was killed, the power cut, or a
+# rollback failed: the installed files may not work, and mustn't be backed up over
+# the ones before.
 UNFINISHED=/var/lib/rune-upgrade/unfinished
 KEEP_OLD_BACKUP=false
 
