@@ -129,6 +129,7 @@ cleanup() {
   set +e
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
+    rm -f "$BIN_DIR/.rune.bak.new" "$BIN_DIR/.runed.bak.new" "$UNIT_PATH.bak.new"
   fi
 
   if [ $rc -ne 0 ] && [ "$RUNED_UP" = true ]; then
@@ -525,13 +526,20 @@ backup_binaries() {
   [ -f "$BIN_DIR/runed" ] || die "$BIN_DIR/runed not found — is rune installed on this host?"
   for name in rune runed; do
     bak=$BIN_DIR/.$name.bak
+    rm -f "$bak.new" # of a run that was killed
     # Older versions of this script could leave empty binaries after a power
     # cut. Then the backup from before is the good one.
     if [ -s "$BIN_DIR/$name" ] && ! { [ "$KEEP_OLD_BACKUP" = true ] && [ -s "$bak" ]; }; then
-      install -p -o 0 -g 0 -m 0755 "$BIN_DIR/$name" "$bak"
+      install -p -o 0 -g 0 -m 0755 "$BIN_DIR/$name" "$bak.new"
     elif [ -f "$bak" ]; then
       chown 0:0 "$bak"; chmod 0755 "$bak" # root owns the backups
     fi
+  done
+  # Complete, or not there: a later run may have nothing else to go back to.
+  to_disk || die "could not back up rune and runed in $BIN_DIR"
+  for name in rune runed; do
+    bak=$BIN_DIR/.$name.bak
+    if [ -e "$bak.new" ]; then mv -f "$bak.new" "$bak"; fi
   done
   # Of a version that is backed up already, runed was replaced by an earlier run.
   [ "$KEEP_OLD_BACKUP" = true ] || RUNED_INODE=$(inode "$BIN_DIR/runed")
@@ -620,8 +628,8 @@ refresh_unit() {
 
   if [ -z "$BACKUP_UNIT" ] && [ -s "$UNIT_PATH" ]; then
     UNIT_INODE=$(inode "$UNIT_PATH")
+    { cp -p "$UNIT_PATH" "$UNIT_PATH.bak.new" && into_place "$UNIT_PATH.bak"; } || die "could not back up $UNIT_PATH"
     BACKUP_UNIT="${UNIT_PATH}.bak"
-    cp -p "$UNIT_PATH" "$BACKUP_UNIT"
     log "Backed up current unit to $BACKUP_UNIT"
   fi
 

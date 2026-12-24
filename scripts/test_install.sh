@@ -174,7 +174,7 @@ old_build() { # as a host with an older build, running
   echo '# older' >> "$unit"; systemctl daemon-reload; systemctl start runed; sleep 2
 }
 is_old() { cmp -s "$dest/rune" "$work/old/rune" && cmp -s "$dest/runed" "$work/old/runed" && grep -q '^# older' "$unit"; }
-no_leftovers() { [ -z "$(ls -d "$dest"/.rune{,d}.new "$unit.new" 2>/dev/null)" ]; }
+no_leftovers() { [ -z "$(ls -d "$dest"/.rune{,d}{,.bak}.new "$unit"{,.bak}.new 2>/dev/null)" ]; }
 mkdir "$work/signal"
 interrupt() { # interrupt <signal> <command> <its arguments> [option]: runs it with a signal each time it calls that
   rm -f "$work/signal"/*
@@ -684,15 +684,19 @@ synced "install-server.sh again, with a sync that has no -f" \
   "new new, backups none none, beside none none, unit old none, up"
 old_build; PATH=$work/sync:$PATH run upgrade-server.sh --refresh-unit --no-keep-backup
 synced "upgrade-server.sh" \
+  "old old, backups none none, beside none none, unit old none, up" \
   "old old, backups old old, beside new new, unit old none, up" \
+  "new new, backups old old, beside none none, unit old none, up" \
   "new new, backups old old, beside none none, unit old new, up" \
   "new new, backups old old, beside none none, unit new none, up" \
   "new new, backups old old, beside none none, unit new none, up"
 cp "$work/brokenbins"/rune{,d} "$work/new/"
 old_build; use=$broken_unit PATH=$work/sync:$PATH run upgrade-server.sh --refresh-unit
-systemctl stop runed; sed -i '4,$s/, up$/, down/' "$work/sync/log" # it may be between two crashes
+systemctl stop runed; sed -i '6,$s/, up$/, down/' "$work/sync/log" # it may be between two crashes
 synced "upgrade-server.sh, rolling back" \
+  "old old, backups none none, beside none none, unit old none, up" \
   "old old, backups old old, beside new new, unit old none, up" \
+  "new new, backups old old, beside none none, unit old none, up" \
   "new new, backups old old, beside none none, unit old new, up" \
   "new new, backups old old, beside none none, unit new none, up" \
   "new new, backups old old, beside none none, unit new old, down" \
@@ -702,10 +706,10 @@ synced "upgrade-server.sh, rolling back" \
 
 echo "--- a write error stops both scripts before they change anything"
 mkdir "$work/eio"
-# The backups don't reach the disk either.
+# Once the new files are beside the old ones. The backups don't reach the disk either.
 cat > "$work/eio/sync" <<EOF
 #!/bin/sh
-[ "\$1" = -f ] || exec /usr/bin/sync "\$@"
+[ "\$1" = -f ] && [ -e "$dest/.runed.new" ] || exec /usr/bin/sync "\$@"
 for b in "$dest/.rune.bak" "$dest/.runed.bak"; do [ ! -e "\$b" ] || echo damaged > "\$b"; done
 echo "sync: error syncing: Input/output error" >&2; exit 1
 EOF
@@ -727,7 +731,7 @@ echo "--- upgrade-server.sh leaves runed alone if there is no room for its backu
 old_build; mkdir "$work/full"
 cat > "$work/full/install" <<EOF
 #!/bin/sh
-case "\$*" in *"$dest/.runed.bak") echo half > "$dest/.runed.bak"; exit 1 ;; esac
+case "\$*" in *"$dest/.runed.bak.new") echo half > "$dest/.runed.bak.new"; exit 1 ;; esac
 exec /usr/bin/install "\$@"
 EOF
 chmod +x "$work/full/install"; before=$(pid); PATH=$work/full:$PATH run upgrade-server.sh
@@ -738,7 +742,7 @@ check "and still running" test "$(pid)" = "$before"
 echo "--- upgrade-server.sh rolls back without room for copies, and says so if it can't"
 mkdir "$work/stuck"
 printf '#!/bin/sh\ncase "$*" in *".bak %s/"*.new) exit 1 ;; esac\nexec /usr/bin/install "$@"\n' "$dest" > "$work/stuck/install"
-printf '#!/bin/sh\ncase "$*" in *.rune.new*) exit 1 ;; *.bak*) [ ! -e %s/stuck/all ] || exit 1 ;; esac\nexec /usr/bin/mv "$@"\n' "$work" > "$work/stuck/mv"
+printf '#!/bin/sh\ncase "$*" in *.bak.new*) ;; *.rune.new*) exit 1 ;; *.bak*) [ ! -e %s/stuck/all ] || exit 1 ;; esac\nexec /usr/bin/mv "$@"\n' "$work" > "$work/stuck/mv"
 chmod +x "$work/stuck"/*; before=$(pid)
 PATH=$work/stuck:$PATH run upgrade-server.sh # fails with the new runed already in place
 check "exits non-zero" test "$rc" -ne 0
@@ -765,6 +769,7 @@ while read -r signal status when command args; do
 done <<'EOF'
 HUP 129 downloading curl *checksums.txt*
 INT 130 writing sync *
+INT 130 copying install *.runed.new*
 HUP 129 swapping mv *.runed.new*
 TERM 143 refreshing mv *.service.new*
 INT 130 starting journalctl *--sync*
@@ -832,6 +837,20 @@ for case in runed.service rune "rune, without room for copies"; do
   check "the next one puts all of it back" is_old
   check "the old build runs" stays_up
 done
+mkdir "$work/cut"
+cat > "$work/cut/install" <<EOF # kills the script in the middle of the backup of runed
+#!/bin/sh
+case "\$*" in *"$dest/.runed.bak"*) for f in "\$@"; do :; done; echo half > "\$f"; kill -KILL \$PPID; exit ;; esac
+exec /usr/bin/install "\$@"
+EOF
+chmod +x "$work/cut/install"
+old_build; use=$broken_unit half "[ \$f != rune ] || exit 1" "" "no room" # uses up the backup of runed
+PATH=$work/cut:$PATH run upgrade-server.sh
+check "the next one was killed while it backed up runed again" test "$rc" -eq 137
+echo half > "$dest/.rune.bak.new"; use=$broken_unit run upgrade-server.sh
+check "the one after that puts all of it back" is_old
+check "nothing is left beside them" no_leftovers
+check "the old build runs" stays_up
 for skip in "" --skip-restart; do
   old_build; half "$(killed_after runed)" "$too_slow"
   use=$broken_unit interrupt HUP mv "*.runed.new*" $skip
