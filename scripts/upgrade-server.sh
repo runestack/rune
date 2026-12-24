@@ -39,6 +39,10 @@ OLD_PID=""
 STARTED=false  # the restart has begun
 RUNED_UP=false # the new one is up; from here on nothing is rolled back
 RUNEFILE=""
+# The checksums of files that were put in place and haven't been seen to work.
+# It outlives a run that was killed, so that the next one doesn't take such a
+# file for the previous version and back it up over the real one.
+UNPROVEN=/var/lib/rune-upgrade/unproven
 
 log() { echo "[upgrade-server] $*"; }
 die() { echo "[upgrade-server] ERROR: $*" >&2; exit 1; }
@@ -159,6 +163,7 @@ cleanup() {
       log "⚠️  The rollback failed. What is left of the previous version is in: $BACKUP_RUNED${BACKUP_RUNE:+ $BACKUP_RUNE}${BACKUP_UNIT:+ $BACKUP_UNIT}"
       log "$service"
     else
+      rm -f "$UNPROVEN"
       log "Rolled back to previous state. $service"
     fi
   fi
@@ -210,10 +215,19 @@ fetch_release() {
 
 # to_disk makes what this script changed survive a power cut. Only on the file
 # systems it writes to: a plain sync, for a coreutils from before -f, also waits
-# for a network mount that no longer answers.
+# for a network mount that no longer answers, and doesn't report a write error.
 to_disk() {
-  sync -f "$BIN_DIR" /etc/systemd/system "$RUNEFILE" /var/lib/rune 2>/dev/null || sync
+  local path paths=()
+  sync --help 2>/dev/null | grep -e --file-system >/dev/null || { sync; return; }
+  for path in "$BIN_DIR" /etc/systemd/system "$RUNEFILE" /var/lib/rune /var/lib/rune-upgrade; do
+    if [ -e "$path" ]; then paths+=("$path"); fi
+  done
+  sync -f "${paths[@]}"
 }
+
+# into_place gives $1.new the name $1 once it is on the disk, so a power cut
+# doesn't leave an empty file under that name.
+into_place() { to_disk && mv -f "$1.new" "$1"; }
 
 # replace_binaries puts files named rune and runed, or their .rune.bak and
 # .runed.bak, in place in BIN_DIR. The new files are on the disk before they take
@@ -227,7 +241,12 @@ replace_binaries() {
       return 1
     fi
   done
-  to_disk
+  # Before it is in place: runed may restart at any moment.
+  if [ "${SKIP_CAPS:-}" != true ]; then set_file_caps "$BIN_DIR/.runed.new"; fi
+  if ! to_disk; then
+    rm -f "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
+    return 1
+  fi
   for name in $names; do
     mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name" || return 1
   done
@@ -452,14 +471,28 @@ download_release() {
   log "Fetched and verified ${RUNE_VERSION}"
 }
 
+checksum() { sha256sum < "$1" | cut -c 1-64; }
+unproven() { [ -s "$1" ] && [ -s "$UNPROVEN" ] && grep -qx "$(checksum "$1")" "$UNPROVEN"; }
+
+# check_unproven: after a run that was killed, runed may have been restarted, and
+# work. Then what is installed is worth a backup.
+check_unproven() {
+  if unproven "$BIN_DIR/runed" && cmp -s "/proc/$OLD_PID/exe" "$BIN_DIR/runed" && wait_for_runed; then
+    rm -f "$UNPROVEN"
+  fi
+}
+
 backup_binaries() {
   local name bak
   [ -f "$BIN_DIR/runed" ] || die "$BIN_DIR/runed not found — is rune installed on this host?"
   for name in rune runed; do
     bak=$BIN_DIR/.$name.bak
+    if unproven "$BIN_DIR/$name" && [ -s "$bak" ]; then
+      log "Keeping $bak: an earlier upgrade put $name in place, but didn't finish"
+      chown 0:0 "$bak"; chmod 0755 "$bak"
     # Older versions of this script could leave empty binaries after a power
     # cut. Then the backup from before is the good one.
-    if [ -s "$BIN_DIR/$name" ]; then
+    elif [ -s "$BIN_DIR/$name" ]; then
       install -p -o 0 -g 0 -m 0755 "$BIN_DIR/$name" "$bak"
     elif [ -f "$bak" ]; then
       chown 0:0 "$bak"; chmod 0755 "$bak" # root owns the backups
@@ -467,12 +500,14 @@ backup_binaries() {
   done
   # Only now: cleanup would restore a half-written backup.
   BACKUP_RUNE=$BIN_DIR/.rune.bak BACKUP_RUNED=$BIN_DIR/.runed.bak
+  if unproven "$UNIT_PATH" && [ -s "$UNIT_PATH.bak" ]; then BACKUP_UNIT=$UNIT_PATH.bak UNIT_REFRESHED=true; fi
   log "Backed up current binaries to $BACKUP_RUNE / $BACKUP_RUNED"
 }
 
 swap_binaries() {
   # One after the other, so for a moment the two versions differ. That's fine:
   # neither binary needs the other to start.
+  { checksum "$TMP_DIR/rune"; checksum "$TMP_DIR/runed"; } >> "$UNPROVEN"
   replace_binaries "$TMP_DIR/rune" "$TMP_DIR/runed"
   log "Installed new binaries to $BIN_DIR"
 }
@@ -512,9 +547,7 @@ warn_if_unit_missing_ambient() {
 
 # replace_unit makes $1 the unit file, the way replace_binaries does it: runed
 # doesn't start from an empty unit either.
-replace_unit() {
-  cp -p "$1" "$UNIT_PATH.new" && to_disk && mv -f "$UNIT_PATH.new" "$UNIT_PATH"
-}
+replace_unit() { cp -p "$1" "$UNIT_PATH.new" && into_place "$UNIT_PATH"; }
 
 refresh_unit() {
   if [ "$REFRESH_UNIT" != true ]; then
@@ -548,13 +581,14 @@ refresh_unit() {
     die "--refresh-unit: 'runed print-systemd' failed"
   fi
 
-  if [ -s "$UNIT_PATH" ]; then
+  if [ -z "$BACKUP_UNIT" ] && [ -s "$UNIT_PATH" ]; then
     BACKUP_UNIT="${UNIT_PATH}.bak"
     cp -p "$UNIT_PATH" "$BACKUP_UNIT"
     log "Backed up current unit to $BACKUP_UNIT"
   fi
 
   chmod 0644 "$new_unit"
+  checksum "$new_unit" >> "$UNPROVEN"
   UNIT_REFRESHED=true # before, or an interrupt in between would keep the new unit
   replace_unit "$new_unit"
   log "Installed refreshed unit at $UNIT_PATH"
@@ -578,6 +612,7 @@ verify() {
   fi
 
   require_runed_up
+  rm -f "$UNPROVEN"
 
   # Spot-check the new binary actually got swapped in.
   local installed
@@ -627,11 +662,13 @@ main() {
   log "Upgrading Rune server to $RUNE_VERSION"
   download_release
   OLD_PID=$(runed_pid)
+  check_unproven
   backup_binaries
   swap_binaries
-  # The unit first: whether runed needs a file capability depends on it.
   refresh_unit
-  if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed"; fi
+  if [ "$UNIT_REFRESHED" = true ] && [ "$SKIP_CAPS" != true ]; then
+    set_file_caps "$BIN_DIR/runed" # again: it depends on the unit
+  fi
   warn_if_unit_missing_ambient
   start_service
   verify

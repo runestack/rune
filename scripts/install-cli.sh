@@ -87,6 +87,16 @@ path_hint() {
   esac
 }
 
+# place_binary installs $1 as rune. It is on the disk before it takes over the
+# name, so a power cut doesn't leave an empty rune.
+place_binary() {
+  local new="$INSTALL_DIR/.rune.cli-new"
+  if ! { cp "$1" "$new" && chmod 0755 "$new" && sync "$new" && mv -f "$new" "$INSTALL_DIR/rune"; }; then
+    rm -f "$new"
+    die "could not write $INSTALL_DIR/rune"
+  fi
+}
+
 install_from_release() {
   local arch os asset url tmp have want
   arch=$(arch_normalize)
@@ -108,7 +118,7 @@ install_from_release() {
   log "checksum verified"
 
   tar -C "$tmp" -xzf "$tmp/$asset" rune
-  install -m 0755 "$tmp/rune" "$INSTALL_DIR/rune" 2>/dev/null || { cp "$tmp/rune" "$INSTALL_DIR/rune"; chmod 0755 "$INSTALL_DIR/rune"; }
+  place_binary "$tmp/rune"
   rm -rf "$tmp"
   log "Installed rune CLI ${RUNE_VERSION} to $INSTALL_DIR/rune"
 }
@@ -147,12 +157,7 @@ install_from_source() {
     return 1
   fi
   
-  if [ "$(id -u)" -eq 0 ]; then
-    install -m 0755 "$src/bin/rune" "$INSTALL_DIR/rune"
-  else
-    cp "$src/bin/rune" "$INSTALL_DIR/rune"
-    chmod +x "$INSTALL_DIR/rune"
-  fi
+  place_binary "$src/bin/rune"
   
   rm -rf "$src"
   log "Built and installed rune CLI to $INSTALL_DIR/rune"
