@@ -445,6 +445,16 @@ check "says why" said "is working on this host right now"
 check "left runed running" test "$(pid)" = "$before"
 systemctl stop runed-upgrade.service; rm -r /run/systemd/system/runed-upgrade.service.d; systemctl daemon-reload
 
+echo "--- both scripts leave nothing to resume of an upgrade that was killed"
+result=/run/runed-upgrade/result.json
+for s in upgrade-server.sh install-server.sh; do
+  mkdir -p /var/lib/rune-upgrade/work; echo '{}' > /var/lib/rune-upgrade/pending.json; rm -f "$result"
+  run $s
+  check "$s exits zero" test "$rc" -eq 0
+  systemctl start runed-upgrade-resume.service; cat "$result" > "$out" 2>/dev/null
+  check "$s: the resume reports no failed upgrade" not test -e "$result"
+done
+
 echo "--- upgrade-server.sh to a release without rune upgrade, and back"
 mkdir -p /var/lib/rune-upgrade; echo '{}' > /var/lib/rune-upgrade/pending.json
 use=$older run upgrade-server.sh

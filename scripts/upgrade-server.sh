@@ -388,7 +388,10 @@ lock_out_upgrade() {
 # takes that away again if this release can't do it. Call it once runed is up;
 # a problem here is no reason to fail.
 install_upgrader() {
-  rm -f /var/lib/rune-upgrade/pending.json # of an upgrade that this script replaced
+  # Of an upgrade that this script replaced. work first: alone, it means that
+  # nothing had been replaced yet, and the resume would report that.
+  rm -rf /var/lib/rune-upgrade/work
+  rm -f /var/lib/rune-upgrade/pending.json
   # Searched for, not asked: an older runed takes an argument it doesn't know
   # for none, and starts a second server.
   if grep -qF rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b "$1"; then
