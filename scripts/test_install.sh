@@ -597,9 +597,10 @@ synced() { # synced <name> <state at each sync...>
   cmp -s "$work/sync/want" "$work/sync/log" || diff "$work/sync/want" "$work/sync/log" | sed 's/^/       | /'
   rm -f "$work/sync/log"
 }
+mkdir "$work/old"; cp "$bins"/rune{,d} "$work/old/"; printf x | tee -a "$work/old"/rune{,d} > /dev/null
 old_build() { # as a host with an older build, running
   wipe; run install-server.sh; systemctl stop runed
-  printf x >> "$dest/rune"; printf x >> "$dest/runed"; rm -rf "$work/old"; mkdir "$work/old"; cp "$dest"/rune{,d} "$work/old/"
+  install -m 0755 "$work/old"/rune{,d} "$dest/" # a rune that is still exiting couldn't be written to
   echo '# older' >> "$unit"; systemctl daemon-reload; systemctl start runed; sleep 2
 }
 mkdir "$work/new"; cp "$bins"/rune{,d} "$work/new/"
