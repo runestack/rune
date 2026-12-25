@@ -125,6 +125,75 @@ func TestRevert_AfterARealTeardown(t *testing.T) {
 	}
 }
 
+// An operator who abandons a teardown asked for the delete too, whatever is
+// left to abandon and whether the cast's operation was stored.
+func TestRevert_AfterAnAbandonedTeardown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		left  []types.FinalizerType // what the teardown still had to do
+		noOps bool                  // storing the cast's operation failed
+	}{
+		"nothing left":                    {},
+		"nothing left, no operation":      {noOps: true},
+		"volumes left, no operation":      {left: []types.FinalizerType{types.FinalizerTypeVolumeRelease}, noOps: true},
+		"volumes left, with an operation": {left: []types.FinalizerType{types.FinalizerTypeVolumeRelease}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			c, st := newTestController(t)
+			o, err := orchestrator.NewOrchestrator(orchestrator.OrchestratorOptions{
+				Store: st, Logger: log.NewTestLogger(), RunnerManager: manager.NewTestRunnerManager(runner.NewTestRunner())})
+			require.NoError(t, err)
+			c.orch = o
+			require.NoError(t, o.CreateService(ctx, stateService("STABLE-ID", "nginx:1", 0)))
+			ref := svcRef("default", "web")
+			a := &applier{c: c, stamp: appStamp}
+			require.NoError(t, a.Prune(ctx, ref))
+			var svc types.Service
+			require.NoError(t, st.UpdateFunc(ctx, types.ResourceTypeService, "default", "web", &svc, func() error {
+				svc.Metadata.Finalizers = tc.left
+				return nil
+			}))
+			if tc.noOps {
+				ops, err := o.ListDeletionOperations(ctx, "default")
+				require.NoError(t, err)
+				require.NotEmpty(t, ops)
+				for _, op := range ops {
+					require.NoError(t, st.Delete(ctx, types.ResourceTypeDeletionOperation, "default", op.ID))
+				}
+			}
+			_, err = o.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "web", AbandonFinalizers: true})
+			require.NoError(t, err)
+
+			require.NoError(t, o.Start(ctx, wiring.Node{ID: "n"}))
+			defer func() { _ = o.Stop() }()
+			require.Eventually(t, func() bool {
+				_, err := o.GetService(ctx, "default", "web")
+				return err != nil
+			}, 10*time.Second, 5*time.Millisecond)
+
+			require.NoError(t, a.Revert(ctx, ref))
+			_, err = o.GetService(ctx, "default", "web")
+			require.Error(t, err, "the rollback brought it back")
+		})
+	}
+}
+
+// The same through Uninstall itself.
+func TestUninstall_AsksForTheDelete(t *testing.T) {
+	c, _ := newTestController(t)
+	ctx := context.Background()
+	c.orch.(*orchestrator.FakeOrchestrator).TombstoneOnDelete(true)
+	sref := svcRef("default", "web")
+	spec := release.ReleaseSpec{Name: "app", Namespace: "default", Resources: []release.DesiredResource{{Ref: sref}}}
+	payloads := Payloads{Services: map[string]*types.Service{sref.Key(): {Name: "web", Namespace: "default"}}}
+	_, _, err := c.Cast(ctx, spec, payloads)
+	require.NoError(t, err)
+	require.NoError(t, c.Uninstall(ctx, "default", "app", UninstallOptions{Purge: true}))
+	svc, err := c.orch.GetService(ctx, "default", "web")
+	require.NoError(t, err)
+	require.True(t, svc.Metadata.DeletionRequested)
+}
+
 // Nothing rolls an uninstall back, so its deletes stand like an operator's.
 func TestPrune_AnUninstallCountsAsAskingForTheDelete(t *testing.T) {
 	for _, uninstall := range []bool{false, true} {

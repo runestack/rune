@@ -1136,7 +1136,12 @@ func (sc *serviceController) abandonFinalizers(ctx context.Context, service *typ
 		var fresh types.Service
 		if err := sc.store.UpdateFunc(ctx, types.ResourceTypeService, ns, name, &fresh, func() error {
 			abandoned = nil
-			if checkErr = check(&fresh); checkErr != nil || len(fresh.Metadata.Finalizers) == 0 {
+			if checkErr = check(&fresh); checkErr != nil {
+				return store.ErrSkipUpdate
+			}
+			// With nothing left to abandon the operator still asked for the
+			// delete, and a rollback must not bring the service back.
+			if len(fresh.Metadata.Finalizers) == 0 && fresh.Metadata.DeletionRequested {
 				return store.ErrSkipUpdate
 			}
 			abandoned = fresh.Metadata.Finalizers
@@ -1158,6 +1163,9 @@ func (sc *serviceController) abandonFinalizers(ctx context.Context, service *typ
 	}
 	if len(abandoned) == 0 {
 		resp.Warnings = []string{"no finalizers left to abandon"}
+		if !dryRun {
+			sc.rec.Enqueue(ns, name)
+		}
 		return resp, nil
 	}
 
