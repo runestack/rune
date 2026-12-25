@@ -19,7 +19,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	EventService_ListEvents_FullMethodName = "/rune.api.EventService/ListEvents"
+	EventService_ListEvents_FullMethodName           = "/rune.api.EventService/ListEvents"
+	EventService_ListInstanceFailures_FullMethodName = "/rune.api.EventService/ListInstanceFailures"
 )
 
 // EventServiceClient is the client API for EventService service.
@@ -34,6 +35,11 @@ type EventServiceClient interface {
 	// set) or of the namespace, newest first. With after_seq, it returns the
 	// events after that number instead, oldest first.
 	ListEvents(ctx context.Context, in *ListEventsRequest, opts ...grpc.CallOption) (*ListEventsResponse, error)
+	// ListInstanceFailures returns only the events that say why an instance
+	// couldn't start, crashed or was replaced. Whoever may list the instances of a
+	// namespace may call it, while ListEvents needs the right to read everything.
+	// Newest first; with after_seq, the events after that number, oldest first.
+	ListInstanceFailures(ctx context.Context, in *ListInstanceFailuresRequest, opts ...grpc.CallOption) (*ListInstanceFailuresResponse, error)
 }
 
 type eventServiceClient struct {
@@ -54,6 +60,16 @@ func (c *eventServiceClient) ListEvents(ctx context.Context, in *ListEventsReque
 	return out, nil
 }
 
+func (c *eventServiceClient) ListInstanceFailures(ctx context.Context, in *ListInstanceFailuresRequest, opts ...grpc.CallOption) (*ListInstanceFailuresResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListInstanceFailuresResponse)
+	err := c.cc.Invoke(ctx, EventService_ListInstanceFailures_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // EventServiceServer is the server API for EventService service.
 // All implementations must embed UnimplementedEventServiceServer
 // for forward compatibility.
@@ -66,6 +82,11 @@ type EventServiceServer interface {
 	// set) or of the namespace, newest first. With after_seq, it returns the
 	// events after that number instead, oldest first.
 	ListEvents(context.Context, *ListEventsRequest) (*ListEventsResponse, error)
+	// ListInstanceFailures returns only the events that say why an instance
+	// couldn't start, crashed or was replaced. Whoever may list the instances of a
+	// namespace may call it, while ListEvents needs the right to read everything.
+	// Newest first; with after_seq, the events after that number, oldest first.
+	ListInstanceFailures(context.Context, *ListInstanceFailuresRequest) (*ListInstanceFailuresResponse, error)
 	mustEmbedUnimplementedEventServiceServer()
 }
 
@@ -78,6 +99,9 @@ type UnimplementedEventServiceServer struct{}
 
 func (UnimplementedEventServiceServer) ListEvents(context.Context, *ListEventsRequest) (*ListEventsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListEvents not implemented")
+}
+func (UnimplementedEventServiceServer) ListInstanceFailures(context.Context, *ListInstanceFailuresRequest) (*ListInstanceFailuresResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListInstanceFailures not implemented")
 }
 func (UnimplementedEventServiceServer) mustEmbedUnimplementedEventServiceServer() {}
 func (UnimplementedEventServiceServer) testEmbeddedByValue()                      {}
@@ -118,6 +142,24 @@ func _EventService_ListEvents_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _EventService_ListInstanceFailures_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListInstanceFailuresRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EventServiceServer).ListInstanceFailures(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EventService_ListInstanceFailures_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EventServiceServer).ListInstanceFailures(ctx, req.(*ListInstanceFailuresRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // EventService_ServiceDesc is the grpc.ServiceDesc for EventService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -128,6 +170,10 @@ var EventService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListEvents",
 			Handler:    _EventService_ListEvents_Handler,
+		},
+		{
+			MethodName: "ListInstanceFailures",
+			Handler:    _EventService_ListInstanceFailures_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -9,6 +9,7 @@ import (
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/events"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -43,19 +44,13 @@ func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEvents
 	if s.log == nil {
 		return nil, status.Error(codes.Unavailable, "event log not configured on this server")
 	}
-	limit := int(req.Limit)
-	if limit <= 0 {
-		limit = 20
-	}
-	limit = min(limit, maxEventLimit)
+	limit := eventLimit(req.Limit)
 	if req.For != "" && req.AfterSeq != nil {
 		return nil, status.Error(codes.InvalidArgument, "after_seq can't be used together with for")
 	}
 
-	if strings.Contains(req.Namespace, "/") {
-		// It becomes part of a key prefix, where "default/Service" would read
-		// the services of "default".
-		return nil, status.Errorf(codes.InvalidArgument, "invalid namespace %q", req.Namespace)
+	if err := checkEventNamespace(req.Namespace); err != nil {
+		return nil, err
 	}
 
 	var (
@@ -98,6 +93,43 @@ func (s *EventService) ListEvents(ctx context.Context, req *generated.ListEvents
 		Status:  &generated.Status{Code: int32(codes.OK)},
 		LastSeq: last,
 	}, nil
+}
+
+// ListInstanceFailures returns the events that say why instances of the
+// namespace failed, and no others. Which those are must not depend on the
+// request: the caller may only have the right to list instances.
+func (s *EventService) ListInstanceFailures(ctx context.Context, req *generated.ListInstanceFailuresRequest) (*generated.ListInstanceFailuresResponse, error) {
+	if s.log == nil {
+		return nil, status.Error(codes.Unavailable, "event log not configured on this server")
+	}
+	if err := checkEventNamespace(req.Namespace); err != nil {
+		return nil, err
+	}
+	namespace := req.Namespace
+	if store.IsAllNamespaces(namespace) {
+		namespace = "" // the access check took it for every namespace too
+	}
+	out, last, err := s.log.ListInstanceFailures(ctx, namespace, req.AfterSeq, eventLimit(req.Limit))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "list instance failures: %v", err)
+	}
+	return &generated.ListInstanceFailuresResponse{Events: protoEvents(out), LastSeq: last}, nil
+}
+
+func eventLimit(asked int32) int {
+	if asked <= 0 {
+		return 20
+	}
+	return min(int(asked), maxEventLimit)
+}
+
+// checkEventNamespace refuses what would name more than a namespace in a key
+// prefix, where "default/Service" would read the services of "default".
+func checkEventNamespace(namespace string) error {
+	if strings.Contains(namespace, "/") {
+		return status.Errorf(codes.InvalidArgument, "invalid namespace %q", namespace)
+	}
+	return nil
 }
 
 // canonicalEventKind normalises a user-supplied kind ("instance",

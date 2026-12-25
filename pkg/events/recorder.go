@@ -20,6 +20,7 @@
 package events
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -58,6 +59,7 @@ type EventLog interface {
 	ListByResource(ctx context.Context, namespace, kind, name string, limit int) ([]types.Event, error)
 	ListLatest(ctx context.Context, namespace string, limit int) (evs []types.Event, last int64, err error)
 	ListSince(ctx context.Context, namespace string, cursor int64, limit int) (evs []types.Event, last int64, err error)
+	ListInstanceFailures(ctx context.Context, namespace string, after *int64, limit int) (evs []types.Event, last int64, err error)
 	LoadCursor(ctx context.Context, consumerID string) (int64, error)
 	SaveCursor(ctx context.Context, consumerID string, seq int64) error
 }
@@ -443,6 +445,87 @@ func (r *Recorder) ListSince(ctx context.Context, namespace string, cursor int64
 		return nil
 	})
 	return evs, last, err
+}
+
+// ListInstanceFailures returns up to limit events of namespace, or of all when
+// it is empty, that say why an instance failed: the newest first, or with after
+// those with a higher Seq in ascending order. last is the cursor for the next
+// call: the highest Seq in evs, else after, else 0. Neither tells where other
+// events are, which the caller may not be allowed to read.
+func (r *Recorder) ListInstanceFailures(ctx context.Context, namespace string, after *int64, limit int) (evs []types.Event, last int64, err error) {
+	limit = max(limit, 1)
+	err = r.db.View(func(txn *badger.Txn) error {
+		seqs := instanceSeqs(txn, namespace)
+		if after == nil {
+			slices.Reverse(seqs)
+			evs, err = failuresOf(txn, seqs, limit)
+			return err
+		}
+		last = *after
+		next, known := slices.BinarySearch(seqs, last)
+		if known {
+			next++
+		}
+		evs, err = failuresOf(txn, seqs[next:], limit)
+		if len(evs) == 0 && !known {
+			// Events expire in order, so if there are older ones, after is from
+			// another data directory, and nothing here has been read with it.
+			evs, err = failuresOf(txn, seqs, limit)
+		}
+		return err
+	})
+	if n := len(evs); n > 0 {
+		last = max(evs[0].Seq, evs[n-1].Seq)
+	}
+	return evs, last, err
+}
+
+// instanceSeqs returns the Seqs of the events about instances of namespace, or
+// of all when it is empty, in ascending order. It reads keys only.
+func instanceSeqs(txn *badger.Txn, namespace string) []int64 {
+	prefix := byResourcePrefix
+	if namespace != "" {
+		prefix += namespace + "/Instance/"
+	}
+	it := txn.NewIterator(badger.IteratorOptions{Prefix: []byte(prefix)})
+	defer it.Close()
+	var seqs []int64
+	for it.Rewind(); it.Valid(); it.Next() {
+		key := it.Item().Key()
+		_, kindAndName, _ := bytes.Cut(key[len(byResourcePrefix):], []byte("/"))
+		if bytes.HasPrefix(kindAndName, []byte("Instance/")) {
+			seqs = append(seqs, keySeq(key))
+		}
+	}
+	slices.Sort(seqs)
+	return seqs
+}
+
+// failuresOf returns the first limit events of seqs that say why an instance
+// failed.
+func failuresOf(txn *badger.Txn, seqs []int64, limit int) (evs []types.Event, err error) {
+	for _, seq := range seqs {
+		if len(evs) >= limit {
+			break
+		}
+		item, err := txn.Get(seqKey(seq))
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			continue // expired since
+		}
+		if err != nil {
+			return nil, err
+		}
+		ev, err := decodeEvent(item)
+		if err != nil {
+			return nil, err
+		}
+		// Servers up to v0.0.1-dev.154 didn't store the service, and nobody can
+		// tell without it what such an event belongs to.
+		if ev.IsInstanceFailure() && ev.Service != "" {
+			evs = append(evs, ev)
+		}
+	}
+	return evs, nil
 }
 
 // lastSeq returns the highest stored Seq. One whose write failed doesn't count:

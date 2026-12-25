@@ -32,6 +32,9 @@ func (l *eventCapture) ListLatest(context.Context, string, int) ([]types.Event, 
 func (l *eventCapture) ListSince(context.Context, string, int64, int) ([]types.Event, int64, error) {
 	return nil, 0, nil
 }
+func (l *eventCapture) ListInstanceFailures(context.Context, string, *int64, int) ([]types.Event, int64, error) {
+	return nil, 0, nil
+}
 func (l *eventCapture) LoadCursor(context.Context, string) (int64, error) { return 0, nil }
 func (l *eventCapture) SaveCursor(context.Context, string, int64) error   { return nil }
 

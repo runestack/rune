@@ -205,6 +205,9 @@ func (l *readinessEvents) ListLatest(context.Context, string, int) ([]types.Even
 func (l *readinessEvents) ListSince(context.Context, string, int64, int) ([]types.Event, int64, error) {
 	return nil, 0, nil
 }
+func (l *readinessEvents) ListInstanceFailures(context.Context, string, *int64, int) ([]types.Event, int64, error) {
+	return nil, 0, nil
+}
 func (l *readinessEvents) LoadCursor(context.Context, string) (int64, error) { return 0, nil }
 func (l *readinessEvents) SaveCursor(context.Context, string, int64) error   { return nil }
 

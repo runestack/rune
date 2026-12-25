@@ -29,6 +29,10 @@ func (s eventServer) ListEvents(ctx context.Context, req *generated.ListEventsRe
 	return s.from.ListEvents(ctx, req)
 }
 
+func (s eventServer) ListInstanceFailures(ctx context.Context, req *generated.ListInstanceFailuresRequest) (*generated.ListInstanceFailuresResponse, error) {
+	return s.from.ListInstanceFailures(ctx, req)
+}
+
 type serviceServer struct {
 	generated.UnimplementedServiceServiceServer
 	from *crashServer

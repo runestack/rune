@@ -90,4 +90,11 @@ func TestReadonlyToken_SeesNoSecretInFailedInstance(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, evs.String(), "invalid environment variable: =***")
 	require.NotContains(t, evs.String(), "hunter2")
+
+	// Whoever may list instances may read this too, so it must say the same.
+	failures, err := generated.NewEventServiceClient(conn).ListInstanceFailures(asReader, &generated.ListInstanceFailuresRequest{Namespace: "default"})
+	require.NoError(t, err)
+	require.Len(t, failures.Events, 1)
+	require.Equal(t, instances.Instances[0].StatusMessage, failures.Events[0].Message)
+	require.Equal(t, instances.Instances[0].FailureReason, failures.Events[0].Reason)
 }

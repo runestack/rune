@@ -329,6 +329,125 @@ func (x *ListEventsResponse) GetLastSeq() int64 {
 	return 0
 }
 
+type ListInstanceFailuresRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Empty means every namespace, and needs the right to list instances in all.
+	Namespace string `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	// Limit caps the number of events returned. 0 uses a server default, and
+	// the server returns 1000 at most.
+	Limit int32 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
+	// To follow the failures: the last_seq of the previous response. There can be
+	// more until last_seq stays the same.
+	AfterSeq      *int64 `protobuf:"varint,3,opt,name=after_seq,json=afterSeq,proto3,oneof" json:"after_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListInstanceFailuresRequest) Reset() {
+	*x = ListInstanceFailuresRequest{}
+	mi := &file_pkg_api_proto_events_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListInstanceFailuresRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListInstanceFailuresRequest) ProtoMessage() {}
+
+func (x *ListInstanceFailuresRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_api_proto_events_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListInstanceFailuresRequest.ProtoReflect.Descriptor instead.
+func (*ListInstanceFailuresRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_api_proto_events_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ListInstanceFailuresRequest) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+func (x *ListInstanceFailuresRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+func (x *ListInstanceFailuresRequest) GetAfterSeq() int64 {
+	if x != nil && x.AfterSeq != nil {
+		return *x.AfterSeq
+	}
+	return 0
+}
+
+type ListInstanceFailuresResponse struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Events []*Event               `protobuf:"bytes,1,rep,name=events,proto3" json:"events,omitempty"`
+	// The highest number in events, else after_seq, else 0. Pass it as the next
+	// after_seq.
+	LastSeq       int64 `protobuf:"varint,2,opt,name=last_seq,json=lastSeq,proto3" json:"last_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListInstanceFailuresResponse) Reset() {
+	*x = ListInstanceFailuresResponse{}
+	mi := &file_pkg_api_proto_events_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListInstanceFailuresResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListInstanceFailuresResponse) ProtoMessage() {}
+
+func (x *ListInstanceFailuresResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_api_proto_events_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListInstanceFailuresResponse.ProtoReflect.Descriptor instead.
+func (*ListInstanceFailuresResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_api_proto_events_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ListInstanceFailuresResponse) GetEvents() []*Event {
+	if x != nil {
+		return x.Events
+	}
+	return nil
+}
+
+func (x *ListInstanceFailuresResponse) GetLastSeq() int64 {
+	if x != nil {
+		return x.LastSeq
+	}
+	return 0
+}
+
 var File_pkg_api_proto_events_proto protoreflect.FileDescriptor
 
 const file_pkg_api_proto_events_proto_rawDesc = "" +
@@ -365,10 +484,20 @@ const file_pkg_api_proto_events_proto_rawDesc = "" +
 	"\x06events\x18\x01 \x03(\v2\x0f.rune.api.EventR\x06events\x12(\n" +
 	"\x06status\x18\x02 \x01(\v2\x10.rune.api.StatusR\x06status\x12\x1e\n" +
 	"\blast_seq\x18\x03 \x01(\x03H\x00R\alastSeq\x88\x01\x01B\v\n" +
-	"\t_last_seq2W\n" +
+	"\t_last_seq\"\x81\x01\n" +
+	"\x1bListInstanceFailuresRequest\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x14\n" +
+	"\x05limit\x18\x02 \x01(\x05R\x05limit\x12 \n" +
+	"\tafter_seq\x18\x03 \x01(\x03H\x00R\bafterSeq\x88\x01\x01B\f\n" +
+	"\n" +
+	"_after_seq\"b\n" +
+	"\x1cListInstanceFailuresResponse\x12'\n" +
+	"\x06events\x18\x01 \x03(\v2\x0f.rune.api.EventR\x06events\x12\x19\n" +
+	"\blast_seq\x18\x02 \x01(\x03R\alastSeq2\xbe\x01\n" +
 	"\fEventService\x12G\n" +
 	"\n" +
-	"ListEvents\x12\x1b.rune.api.ListEventsRequest\x1a\x1c.rune.api.ListEventsResponseB-Z+github.com/runestack/rune/pkg/api/generatedb\x06proto3"
+	"ListEvents\x12\x1b.rune.api.ListEventsRequest\x1a\x1c.rune.api.ListEventsResponse\x12e\n" +
+	"\x14ListInstanceFailures\x12%.rune.api.ListInstanceFailuresRequest\x1a&.rune.api.ListInstanceFailuresResponseB-Z+github.com/runestack/rune/pkg/api/generatedb\x06proto3"
 
 var (
 	file_pkg_api_proto_events_proto_rawDescOnce sync.Once
@@ -382,23 +511,28 @@ func file_pkg_api_proto_events_proto_rawDescGZIP() []byte {
 	return file_pkg_api_proto_events_proto_rawDescData
 }
 
-var file_pkg_api_proto_events_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_pkg_api_proto_events_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_pkg_api_proto_events_proto_goTypes = []any{
-	(*Event)(nil),              // 0: rune.api.Event
-	(*ListEventsRequest)(nil),  // 1: rune.api.ListEventsRequest
-	(*ListEventsResponse)(nil), // 2: rune.api.ListEventsResponse
-	(*Status)(nil),             // 3: rune.api.Status
+	(*Event)(nil),                        // 0: rune.api.Event
+	(*ListEventsRequest)(nil),            // 1: rune.api.ListEventsRequest
+	(*ListEventsResponse)(nil),           // 2: rune.api.ListEventsResponse
+	(*ListInstanceFailuresRequest)(nil),  // 3: rune.api.ListInstanceFailuresRequest
+	(*ListInstanceFailuresResponse)(nil), // 4: rune.api.ListInstanceFailuresResponse
+	(*Status)(nil),                       // 5: rune.api.Status
 }
 var file_pkg_api_proto_events_proto_depIdxs = []int32{
 	0, // 0: rune.api.ListEventsResponse.events:type_name -> rune.api.Event
-	3, // 1: rune.api.ListEventsResponse.status:type_name -> rune.api.Status
-	1, // 2: rune.api.EventService.ListEvents:input_type -> rune.api.ListEventsRequest
-	2, // 3: rune.api.EventService.ListEvents:output_type -> rune.api.ListEventsResponse
-	3, // [3:4] is the sub-list for method output_type
-	2, // [2:3] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	5, // 1: rune.api.ListEventsResponse.status:type_name -> rune.api.Status
+	0, // 2: rune.api.ListInstanceFailuresResponse.events:type_name -> rune.api.Event
+	1, // 3: rune.api.EventService.ListEvents:input_type -> rune.api.ListEventsRequest
+	3, // 4: rune.api.EventService.ListInstanceFailures:input_type -> rune.api.ListInstanceFailuresRequest
+	2, // 5: rune.api.EventService.ListEvents:output_type -> rune.api.ListEventsResponse
+	4, // 6: rune.api.EventService.ListInstanceFailures:output_type -> rune.api.ListInstanceFailuresResponse
+	5, // [5:7] is the sub-list for method output_type
+	3, // [3:5] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_pkg_api_proto_events_proto_init() }
@@ -410,13 +544,14 @@ func file_pkg_api_proto_events_proto_init() {
 	file_pkg_api_proto_events_proto_msgTypes[0].OneofWrappers = []any{}
 	file_pkg_api_proto_events_proto_msgTypes[1].OneofWrappers = []any{}
 	file_pkg_api_proto_events_proto_msgTypes[2].OneofWrappers = []any{}
+	file_pkg_api_proto_events_proto_msgTypes[3].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_api_proto_events_proto_rawDesc), len(file_pkg_api_proto_events_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
