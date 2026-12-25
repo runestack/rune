@@ -93,6 +93,15 @@ type IPProvider interface {
 	InstanceIP(ctx context.Context, instance *types.Instance) (string, error)
 }
 
+// ExitReporter is implemented by runners that can tell how an instance ended.
+type ExitReporter interface {
+	// ExitCode reports ended as false while the instance's container or
+	// process runs, or if it was never started. A code below 0 is unknown. An
+	// error that satisfies errdefs.IsNotFound means that it no longer exists;
+	// any other, that the runner couldn't tell.
+	ExitCode(ctx context.Context, instance *types.Instance) (code int, ended bool, err error)
+}
+
 // SettingsChecker is implemented by runners whose instances keep settings
 // from when they were created that the node may since have changed.
 // StaleSettings says what is wrong with a running instance's, or returns ""

@@ -326,6 +326,9 @@ func (r *ProcessRunner) Start(ctx context.Context, instance *types.Instance) (er
 			if exitErr, ok := err.(*exec.ExitError); ok {
 				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
 					exitCode = status.ExitStatus()
+					if status.Signaled() { // as shells and Docker report it
+						exitCode = 128 + int(status.Signal())
+					}
 				}
 			}
 			proc.status.ErrorMessage = err.Error()
@@ -1081,6 +1084,19 @@ func (r *ProcessRunner) Status(ctx context.Context, instance *types.Instance) (t
 	defer proc.mu.RUnlock()
 
 	return proc.status.State, nil
+}
+
+// ExitCode implements runner.ExitReporter.
+func (r *ProcessRunner) ExitCode(ctx context.Context, instance *types.Instance) (int, bool, error) {
+	r.mu.RLock()
+	proc, exists := r.processes[instance.ID]
+	r.mu.RUnlock()
+	if !exists {
+		return 0, false, fmt.Errorf("instance with ID %s not found: %w", instance.ID, errdefs.ErrNotFound)
+	}
+	proc.mu.RLock()
+	defer proc.mu.RUnlock()
+	return proc.status.ExitCode, !proc.status.FinishedAt.IsZero(), nil
 }
 
 // List lists all process instances

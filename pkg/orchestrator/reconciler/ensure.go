@@ -151,6 +151,7 @@ func (r *Reconciler) slotHolder(ctx context.Context, service *types.Service, dat
 				log.Str("service", service.Name),
 				log.Str("instance", name),
 				log.Str("reason", views[j].Reason))
+			r.recordFailure(ctx, service, inst)
 			// Always remove the old instance from health monitoring
 			// (regardless of current service.Health configuration)
 			r.healthController.RemoveInstance(inst.ID)
@@ -250,6 +251,9 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	// creates nothing and other services wait. The per-instance
 	// teardowns below then see Terminating and skip their own
 	// drains.
+	for _, inst := range plan.Retire { // before any is stopped
+		r.recordFailure(ctx, service, inst)
+	}
 	if len(plan.Retire) > 1 {
 		r.instanceController.WithdrawServiceInstances(ctx, service, plan.Retire)
 	}
@@ -273,6 +277,7 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		r.logger.Info("Replacing broken instance",
 			log.Str("service", service.Name),
 			log.Str("instance", inst.Name))
+		r.recordFailure(ctx, service, inst)
 		r.healthController.RemoveInstance(inst.ID)
 		oldMayRun = r.retire(ctx, inst, exclusive) || oldMayRun
 	}
@@ -351,6 +356,15 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 		return r.replaceStale(ctx, service, stale, generateHashInstanceName(service, taken), stale.Instance.Ordinal)
 	}
 	return undone
+}
+
+// recordFailure records how an instance ended that is about to be removed, if
+// it did by itself. One of another service, with the same name, says nothing
+// about this one.
+func (r *Reconciler) recordFailure(ctx context.Context, service *types.Service, inst *types.Instance) {
+	if inst.ServiceID == service.ID {
+		r.instanceController.RecordFailure(ctx, inst)
+	}
 }
 
 // classifyInstances classifies the service's instances, once per reconcile:

@@ -36,9 +36,17 @@ type Event struct {
 	Reason  string `protobuf:"bytes,8,opt,name=reason,proto3" json:"reason,omitempty"`
 	Message string `protobuf:"bytes,9,opt,name=message,proto3" json:"message,omitempty"`
 	// Timestamps are RFC 3339 strings.
-	FirstSeen     string `protobuf:"bytes,10,opt,name=first_seen,json=firstSeen,proto3" json:"first_seen,omitempty"`
-	LastSeen      string `protobuf:"bytes,11,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
-	Count         int32  `protobuf:"varint,12,opt,name=count,proto3" json:"count,omitempty"`
+	FirstSeen string `protobuf:"bytes,10,opt,name=first_seen,json=firstSeen,proto3" json:"first_seen,omitempty"`
+	LastSeen  string `protobuf:"bytes,11,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
+	Count     int32  `protobuf:"varint,12,opt,name=count,proto3" json:"count,omitempty"`
+	// Service is the name of the service an Instance or Service event is about.
+	Service string `protobuf:"bytes,13,opt,name=service,proto3" json:"service,omitempty"`
+	// TemplateGeneration is the service's template generation that the instance
+	// was created from. 0 = unknown.
+	TemplateGeneration int64 `protobuf:"varint,14,opt,name=template_generation,json=templateGeneration,proto3" json:"template_generation,omitempty"`
+	// ExitCode is how the instance's container or process ended. Unset if
+	// unknown or not applicable.
+	ExitCode      *int32 `protobuf:"varint,15,opt,name=exit_code,json=exitCode,proto3,oneof" json:"exit_code,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -153,6 +161,27 @@ func (x *Event) GetLastSeen() string {
 func (x *Event) GetCount() int32 {
 	if x != nil {
 		return x.Count
+	}
+	return 0
+}
+
+func (x *Event) GetService() string {
+	if x != nil {
+		return x.Service
+	}
+	return ""
+}
+
+func (x *Event) GetTemplateGeneration() int64 {
+	if x != nil {
+		return x.TemplateGeneration
+	}
+	return 0
+}
+
+func (x *Event) GetExitCode() int32 {
+	if x != nil && x.ExitCode != nil {
+		return *x.ExitCode
 	}
 	return 0
 }
@@ -304,7 +333,7 @@ var File_pkg_api_proto_events_proto protoreflect.FileDescriptor
 
 const file_pkg_api_proto_events_proto_rawDesc = "" +
 	"\n" +
-	"\x1apkg/api/proto/events.proto\x12\brune.api\x1a\x1apkg/api/proto/common.proto\"\x9b\x02\n" +
+	"\x1apkg/api/proto/events.proto\x12\brune.api\x1a\x1apkg/api/proto/common.proto\"\x96\x03\n" +
 	"\x05Event\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x03R\x03seq\x12\x1c\n" +
@@ -319,7 +348,12 @@ const file_pkg_api_proto_events_proto_rawDesc = "" +
 	"first_seen\x18\n" +
 	" \x01(\tR\tfirstSeen\x12\x1b\n" +
 	"\tlast_seen\x18\v \x01(\tR\blastSeen\x12\x14\n" +
-	"\x05count\x18\f \x01(\x05R\x05count\"\x89\x01\n" +
+	"\x05count\x18\f \x01(\x05R\x05count\x12\x18\n" +
+	"\aservice\x18\r \x01(\tR\aservice\x12/\n" +
+	"\x13template_generation\x18\x0e \x01(\x03R\x12templateGeneration\x12 \n" +
+	"\texit_code\x18\x0f \x01(\x05H\x00R\bexitCode\x88\x01\x01B\f\n" +
+	"\n" +
+	"_exit_code\"\x89\x01\n" +
 	"\x11ListEventsRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x10\n" +
 	"\x03for\x18\x02 \x01(\tR\x03for\x12\x14\n" +
@@ -373,6 +407,7 @@ func file_pkg_api_proto_events_proto_init() {
 		return
 	}
 	file_pkg_api_proto_common_proto_init()
+	file_pkg_api_proto_events_proto_msgTypes[0].OneofWrappers = []any{}
 	file_pkg_api_proto_events_proto_msgTypes[1].OneofWrappers = []any{}
 	file_pkg_api_proto_events_proto_msgTypes[2].OneofWrappers = []any{}
 	type x struct{}

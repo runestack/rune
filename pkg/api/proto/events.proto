@@ -33,6 +33,14 @@ message Event {
   string first_seen = 10;
   string last_seen = 11;
   int32 count = 12;
+  // Service is the name of the service an Instance or Service event is about.
+  string service = 13;
+  // TemplateGeneration is the service's template generation that the instance
+  // was created from. 0 = unknown.
+  int64 template_generation = 14;
+  // ExitCode is how the instance's container or process ended. Unset if
+  // unknown or not applicable.
+  optional int32 exit_code = 15;
 }
 
 message ListEventsRequest {

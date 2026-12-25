@@ -1073,6 +1073,12 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 		return fmt.Errorf("failed to get runner for restart: %w", err)
 	}
 
+	// Asked before the container is stopped. The check can also have failed
+	// because it had already ended by itself.
+	if reason == RestartReasonHealthCheckFailure && !c.recordExit(ctx, currentInstance) {
+		c.emit(types.EventLevelError, currentInstance, eventHealthCheckFailed, "its health check failed")
+	}
+
 	// Withdraw from the dataplane BEFORE stopping (RUNE-042 §4/§6.3): the
 	// liveness-restart path had the same stop-before-withdraw defect as
 	// DeleteInstance — new connections kept landing on the container being

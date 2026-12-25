@@ -61,4 +61,16 @@ type Event struct {
 
 	// Count is how many times the folded event has occurred (>=1).
 	Count int `json:"count" yaml:"count"`
+
+	// Service is the name of the service an Instance or Service event is about.
+	Service string `json:"service,omitempty" yaml:"service,omitempty"`
+
+	// TemplateGeneration is the service's template generation that the instance
+	// was created from, 0 if unknown. It tells a crash of the old version from
+	// one of the new.
+	TemplateGeneration int64 `json:"templateGeneration,omitempty" yaml:"templateGeneration,omitempty"`
+
+	// ExitCode is how the instance's container or process ended, nil if unknown
+	// or not applicable.
+	ExitCode *int32 `json:"exitCode,omitempty" yaml:"exitCode,omitempty"`
 }

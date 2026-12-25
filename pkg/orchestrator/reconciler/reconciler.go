@@ -37,6 +37,7 @@ type InstanceOps interface {
 	StopInstance(ctx context.Context, instance *types.Instance) error
 	DeleteInstance(ctx context.Context, instance *types.Instance) error
 	TryDeleteInstance(ctx context.Context, instance *types.Instance) error
+	RecordFailure(ctx context.Context, instance *types.Instance)
 	RetireInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error
 	FinishTeardown(ctx context.Context, instance *types.Instance, keepIfRunning bool) (bool, error)
 	WithdrawServiceInstances(ctx context.Context, service *types.Service, instances []*types.Instance)

@@ -206,18 +206,9 @@ func (r *DockerRunner) Remove(ctx context.Context, instance *runetypes.Instance,
 // change. If the label lookup finds nothing the container is
 // genuinely gone and the not-found error stands (recreate is correct).
 func (r *DockerRunner) Status(ctx context.Context, instance *runetypes.Instance) (runetypes.InstanceStatus, error) {
-	containerID, err := r.getContainerID(ctx, instance)
+	inspected, err := r.inspectInstance(ctx, instance)
 	if err != nil {
-		return "", fmt.Errorf("failed to get container ID: %w", err)
-	}
-
-	// Get container information
-	inspected, err := r.client.ContainerInspect(ctx, containerID)
-	if client.IsErrNotFound(err) && instance.ContainerID != "" {
-		inspected, err = r.healStaleContainerMapping(ctx, instance, containerID)
-	}
-	if err != nil {
-		return "", fmt.Errorf("failed to inspect container: %w", err)
+		return "", err
 	}
 
 	// Map Docker state to Rune instance status
@@ -228,6 +219,33 @@ func (r *DockerRunner) Status(ctx context.Context, instance *runetypes.Instance)
 	} else {
 		return runetypes.InstanceStatusStopped, nil
 	}
+}
+
+func (r *DockerRunner) inspectInstance(ctx context.Context, instance *runetypes.Instance) (container.InspectResponse, error) {
+	containerID, err := r.getContainerID(ctx, instance)
+	if err != nil {
+		return container.InspectResponse{}, fmt.Errorf("failed to get container ID: %w", err)
+	}
+	inspected, err := r.client.ContainerInspect(ctx, containerID)
+	if client.IsErrNotFound(err) && instance.ContainerID != "" {
+		inspected, err = r.healStaleContainerMapping(ctx, instance, containerID)
+	}
+	if err != nil {
+		return container.InspectResponse{}, fmt.Errorf("failed to inspect container: %w", err)
+	}
+	return inspected, nil
+}
+
+// ExitCode implements runner.ExitReporter.
+func (r *DockerRunner) ExitCode(ctx context.Context, instance *runetypes.Instance) (int, bool, error) {
+	inspected, err := r.inspectInstance(ctx, instance)
+	if err != nil {
+		return 0, false, err
+	}
+	if s := inspected.State.Status; s != container.StateExited && s != container.StateDead {
+		return 0, false, nil
+	}
+	return inspected.State.ExitCode, true, nil
 }
 
 // healStaleContainerMapping re-resolves an instance whose stored
