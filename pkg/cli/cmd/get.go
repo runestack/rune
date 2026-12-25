@@ -3,10 +3,16 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"os/signal"
+	"slices"
 	"sort"
+	"syscall"
+	"time"
 
 	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
@@ -676,53 +682,72 @@ func watchServices(ctx context.Context, serviceClient resourceWatcher.ServiceWat
 	return watcher.Watch(ctx, adapter)
 }
 
-// watchNamespaces watches namespaces for changes
+// watchNamespaces shows namespaces, and shows them again when they change, until
+// Ctrl-C or the timeout.
 func watchNamespaces(ctx context.Context, namespaceClient *client.NamespaceClient, resourceName string, opts *getOptions) error {
-	// For now, implement basic watching using the client
-	watchCh, err := namespaceClient.WatchNamespaces(nil, nil)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if opts.watchTimeout != "" {
+		timeout, err := time.ParseDuration(opts.watchTimeout)
+		if err != nil {
+			return fmt.Errorf("invalid timeout value: %w", err)
+		}
+		// Not a deadline: the server would get it too, and could end the watch
+		// with an error just before the timeout ends it here.
+		defer time.AfterFunc(timeout, stop).Stop()
+	}
+
+	var fieldSelector map[string]string
+	if resourceName != "" {
+		fieldSelector = map[string]string{"name": resourceName}
+	}
+	watchCh, err := namespaceClient.WatchNamespaces(ctx, nil, fieldSelector)
 	if err != nil {
 		return fmt.Errorf("failed to watch namespaces: %w", err)
 	}
 
-	// Print initial namespaces
-	namespaces, err := namespaceClient.ListNamespaces(nil, nil)
-	if err != nil {
-		return fmt.Errorf("failed to list initial namespaces: %w", err)
-	}
-
-	// Create table for display
 	table := NewResourceTable()
 	table.ShowHeaders = !opts.noHeaders
 	table.ShowLabels = opts.showLabels
 
-	// Display initial state
-	if len(namespaces) > 0 {
-		table.RenderNamespaces(namespaces)
-	}
-
-	fmt.Println("Watching namespaces... (press Ctrl+C to stop)")
-
-	// Watch for changes
+	namespaces := map[string]*types.Namespace{}
+	// Events come in groups, above all the first ones: show each group once.
+	show := time.After(namespaceWatchSettle)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case _, ok := <-watchCh:
-			if !ok {
+		case event, ok := <-watchCh:
+			switch {
+			case ctx.Err() != nil:
 				return nil
+			case !ok:
+				return errors.New("the server ended the watch")
+			case event.Error != nil:
+				return fmt.Errorf("watch error: %w", event.Error)
+			case event.EventType == "DELETED":
+				delete(namespaces, event.Namespace.Name)
+			default:
+				namespaces[event.Namespace.Name] = event.Namespace
 			}
-			// For now, just re-list and display
-			namespaces, err := namespaceClient.ListNamespaces(nil, nil)
-			if err != nil {
-				fmt.Printf("Error listing namespaces: %v\n", err)
-				continue
+			if show == nil {
+				show = time.After(namespaceWatchSettle)
 			}
-			// Clear screen and re-render (simple approach)
+		case <-show:
+			show = nil
+			list := slices.Collect(maps.Values(namespaces))
+			sortNamespaces(list, "name") // a map has no order
+			sortNamespaces(list, opts.sortBy)
 			fmt.Print("\033[2J\033[H") // Clear screen
-			table.RenderNamespaces(namespaces)
+			if err := table.RenderNamespaces(list); err != nil {
+				return err
+			}
+			fmt.Println("Watching namespaces... (press Ctrl+C to stop)")
 		}
 	}
 }
+
+const namespaceWatchSettle = 200 * time.Millisecond
 
 // watchInstances watches instances for changes
 func watchInstances(ctx context.Context, instanceClient resourceWatcher.InstanceWatcher, resourceName string, opts *getOptions) error {
