@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -274,7 +275,7 @@ func TestWatchCrashes_SaysWhyItCannot(t *testing.T) {
 		want = "  Can't show why services in prod don't come up: " + want + "\n"
 		assert.Equal(t, want, out)
 		assert.Equal(t, 1, s.calls["events"], "it asks only once")
-		assert.Equal(t, want, watch(t, s, errors.New("failed to cast: context deadline exceeded (code 4)"), func() {}, "prod/web"))
+		assert.Equal(t, want, watch(t, s, fmt.Errorf("%w after 1s", client.ErrCastTimeout), func() {}, "prod/web"))
 
 		assert.Empty(t, watch(t, s, errors.New("the plan has changed"), func() {}, "prod/web"), "a cast that didn't wait")
 		assert.Empty(t, watch(t, s, nil, func() {}, "prod/web"))

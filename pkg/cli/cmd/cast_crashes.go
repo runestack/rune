@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -38,7 +39,7 @@ type crashWatcher struct {
 	services   generated.ServiceServiceClient
 	namespaces []*watchedNamespace
 	show       func(print func(io.Writer))
-	said       string // the cast's own error, which can have the reason
+	err        error // how the cast ended
 }
 
 type watchedNamespace struct {
@@ -100,7 +101,7 @@ func (w *crashWatcher) watch(services map[string]*types.Service, apply func() er
 		// A failure can end the cast before it was seen.
 		after, cancelAfter := context.WithTimeout(context.Background(), crashExtraTime)
 		defer cancelAfter()
-		w.said = err.Error()
+		w.err = err
 		w.poll(after)
 		w.summarize()
 	}
@@ -233,8 +234,8 @@ func (w *crashWatcher) report(s *watchedService, ev *generated.Event) {
 		return
 	}
 	s.shown[key] = true
-	if strings.Contains(w.said, ev.Message) {
-		return
+	if w.err != nil && strings.Contains(w.err.Error(), ev.Message) {
+		return // it's shown with the error
 	}
 	w.show(func(out io.Writer) {
 		fmt.Fprintf(out, "  %s %s%s%s\n", format.Error("✗"), w.name(s, ev.Name), what, printable(ev.Message))
@@ -254,7 +255,7 @@ func (w *crashWatcher) summarize() {
 	for _, ns := range w.namespaces {
 		if ns.blind != "" {
 			// Not for a cast that the server refused.
-			if strings.Contains(w.said, "release verify") || strings.Contains(w.said, "deadline exceeded") {
+			if errors.Is(w.err, client.ErrCastTimeout) || strings.Contains(w.err.Error(), "release verify") {
 				w.show(func(out io.Writer) {
 					fmt.Fprintf(out, "  Can't show why services in %s don't come up: %s\n", ns.name, ns.blind)
 				})

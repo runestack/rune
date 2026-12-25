@@ -254,6 +254,9 @@ var ErrDetachWouldPrune = release.ErrDetachWouldPrune
 // longer do what its Expected plan says.
 var ErrPlanChanged = release.ErrPlanChanged
 
+// ErrCastTimeout means that a cast wasn't done within its timeout.
+var ErrCastTimeout = errors.New("cast timed out")
+
 // Expected is p in the form a cast's spec takes.
 func (p *Plan) Expected() *release.Plan {
 	out := &release.Plan{Release: p.Release, Namespace: p.Namespace, Revision: p.Revision, CreatedAt: p.CreatedAt}
@@ -287,6 +290,10 @@ func (c *ReleaseClient) Cast(spec release.ReleaseSpec, payloads CastPayloads, ti
 		var plan *Plan
 		if resp != nil {
 			plan = protoToPlan(resp.GetPlan())
+		}
+		if status.Code(err) == codes.DeadlineExceeded {
+			// Its message is about the connection.
+			return nil, plan, fmt.Errorf("%w after %s", ErrCastTimeout, timeout)
 		}
 		return nil, plan, classifyCastError("cast", err)
 	}

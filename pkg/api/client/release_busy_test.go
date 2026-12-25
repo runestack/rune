@@ -42,3 +42,14 @@ func TestReleaseBusy_PrintedVerbatim(t *testing.T) {
 	_, _, err = rc.DeleteRelease("default", "app", false, false)
 	assert.EqualError(t, err, msg)
 }
+
+func TestCast_SaysThatItTimedOut(t *testing.T) {
+	rc := &ReleaseClient{
+		client: &Client{options: &ClientOptions{CallTimeout: time.Second}},
+		logger: log.NewTestLogger(),
+		svc:    busyReleaseSvc{err: status.Error(codes.DeadlineExceeded, "stream terminated by RST_STREAM with error code: CANCEL")},
+	}
+	_, _, err := rc.Cast(release.ReleaseSpec{Name: "app", Namespace: "default"}, CastPayloads{}, 90*time.Second)
+	assert.ErrorIs(t, err, ErrCastTimeout)
+	assert.EqualError(t, err, "cast timed out after 1m30s")
+}
