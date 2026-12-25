@@ -755,7 +755,7 @@ func TestStopsTheLoopsOfAnInstanceItDrops(t *testing.T) {
 		"restarted": func(c *healthController) error {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			return c.restartInstanceWithBackoff("i", c.instances["i"])
+			return c.restartUnhealthy("i", c.instances["i"])
 		},
 	} {
 		t.Run(name, func(t *testing.T) { testLoopsStop(t, drop) })

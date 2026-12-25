@@ -94,7 +94,7 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 
 	copyServiceSpec(instance, service)
 
-	instance.Metadata.RestartCount = c.restartsOf(ctx, service, instanceName)
+	instance.Metadata.RestartCount, instance.Metadata.RestartStreak = c.restartsOf(ctx, service, instanceName)
 
 	// Save instance to store
 	if err := c.store.Create(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
@@ -479,23 +479,6 @@ func (c *Controller) removeFailedAttemptContainer(ctx context.Context, instance 
 	return nil
 }
 
-// RecreateInstance destroys an existing instance and creates a new one with the same name
-func (c *Controller) RecreateInstance(ctx context.Context, service *types.Service, existingInstance *types.Instance) (*types.Instance, error) {
-	instanceName := existingInstance.Name
-	c.logger.Info("Recreating instance",
-		log.Str("service", service.Name),
-		log.Str("namespace", service.Namespace),
-		log.Str("instance", instanceName))
-
-	// Delete the existing instance
-	if err := c.RetireInstance(ctx, existingInstance, true); err != nil {
-		return nil, fmt.Errorf("failed to delete instance for recreation: %w", err)
-	}
-
-	// Create a new instance — same logical slot, so carry the ordinal forward.
-	return c.CreateInstance(ctx, service, instanceName, existingInstance.Ordinal)
-}
-
 // UpdateInstance updates an existing instance
 func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error {
 	c.logger.Debug("Checking instance for updates",
@@ -539,6 +522,8 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 		// The template could be outdated, and stamping it as current below
 		// would keep the old container for good.
 		return fmt.Errorf("%w: %s: %s", ErrUnknownState, instance.ID, verdict.Reason)
+	case CompatStopping, CompatGone:
+		return nil // stopped by a teardown, which finishes it
 	}
 
 	// For compatible instances, we can apply in-place updates
@@ -1022,7 +1007,8 @@ func (c *Controller) undoTeardown(ctx context.Context, service *types.Service, i
 }
 
 // RestartInstance stops an instance, if the service's restart policy allows it,
-// so that the reconciler replaces it.
+// so that the reconciler replaces it. It returns ErrInstanceKept if another
+// teardown of it is still running.
 func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instance, reason RestartReason) error {
 	c.logger.Info("Restarting instance",
 		log.Str("instance", instance.ID),
@@ -1034,7 +1020,7 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 		// could write to the same volume.
 		c.logger.Info("Skipping restart: instance is already being torn down",
 			log.Str("instance", instance.ID))
-		return nil
+		return ErrInstanceKept
 	}
 	defer end()
 
@@ -1111,8 +1097,10 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 
 	// Asked before the container is stopped. The check can also have failed
 	// because it had already ended by itself.
-	if reason == RestartReasonHealthCheckFailure && !c.recordExit(ctx, currentInstance) {
-		c.emit(types.EventLevelError, currentInstance, eventHealthCheckFailed, "its health check failed")
+	if reason == RestartReasonHealthCheckFailure {
+		if ended, _ := c.recordExit(ctx, currentInstance); !ended {
+			c.emit(types.EventLevelError, currentInstance, eventHealthCheckFailed, "its health check failed")
+		}
 	}
 
 	// Withdraw from the dataplane BEFORE stopping (RUNE-042 §4/§6.3): the
@@ -1159,9 +1147,10 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 	// This write is also what makes the reconciler create the replacement. It
 	// alone does: two parts of Rune that each fill the empty slot start two
 	// containers, on the same volume if it has one.
-	if err := c.markInstanceFailedInPlace(ctx, instance, reason); err != nil {
+	if err := c.markInstanceFailedInPlace(ctx, &service, instance, reason); err != nil {
 		return err
 	}
+	c.dropOlderRecords(ctx, instance)
 	c.logger.Info("Instance stopped for a restart",
 		log.Str("instance", instance.ID),
 		log.Str("reason", string(reason)))

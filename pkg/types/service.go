@@ -553,6 +553,7 @@ const (
 	ServiceReasonLaunchFailed     = "LaunchFailed"     // runner refused to start the instance
 	ServiceReasonExited           = "Exited"           // instance ran to completion (non-zero or otherwise)
 	ServiceReasonUnknown          = "Unknown"          // no recognisable signal
+	ServiceReasonRestartBackoff   = "RestartBackoff"   // waiting before it replaces an instance that keeps failing
 
 	// RUNE-042. "Update" is the user-facing word throughout — the spec field
 	// is updateStrategy, so reasons, events, CLI and docs all say update.

@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,14 +12,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// These tests cover the fixes for the probed-services restart-churn loop:
-// the hardcoded liveness failure threshold, and CrashLoopBackoff state
-// that reset to zero on every recreate because it was keyed on the
-// per-UUID in-memory health entry while each restart mints a new UUID.
+// These tests cover the liveness failure threshold and when a failing
+// instance is stopped.
 
 // seedHealthEntry injects a monitored instance directly (no monitor
 // goroutine, no tickers) so tests drive updateHealthStatus/
-// restartInstanceWithBackoff deterministically.
+// restartUnhealthy deterministically.
 func seedHealthEntry(c *healthController, instance *types.Instance, service *types.Service) *instanceHealth {
 	ih := &instanceHealth{instance: instance, service: service}
 	c.mu.Lock()
@@ -112,63 +111,10 @@ func TestLivenessFailureThresholdDefaultsToThree(t *testing.T) {
 	}))
 }
 
-// TestBackoffSeededFromPersistedRestartCount is the churn-loop regression
-// test: a health-restart replacement arrives with a fresh UUID but carries
-// Metadata.RestartCount; AddInstance must seed backoff from it so the loop
-// can't restart at full speed forever.
-func TestBackoffSeededFromPersistedRestartCount(t *testing.T) {
-	_, _, _, hc := setupHealthController(t)
-	c := hc.(*healthController)
-
-	created := time.Now()
-	instance := &types.Instance{
-		ID:        "replacement-uuid",
-		Name:      "web-0",
-		Namespace: "default",
-		Status:    types.InstanceStatusRunning,
-		CreatedAt: created,
-		Metadata:  &types.InstanceMetadata{RestartCount: 3},
-	}
-	// Health == nil → no monitor goroutine; seeding happens regardless.
-	require.NoError(t, hc.AddInstance(&types.Service{Name: "web", Namespace: "default"}, instance))
-
-	c.mu.RLock()
-	ih := c.instances[instance.ID]
-	c.mu.RUnlock()
-	require.NotNil(t, ih)
-	require.Equal(t, 3, ih.healthRestartCount, "backoff count not seeded from persisted RestartCount")
-	require.Equal(t, created, ih.lastRestartTime, "lastRestartTime not seeded from CreatedAt")
-
-	// A restart attempt right after creation must be deferred: count 3 →
-	// 80s backoff, and the slot was created moments ago.
-	err := c.restartInstanceWithBackoff(instance.ID, ih)
-	require.ErrorIs(t, err, errRestartBackoff)
-}
-
-func TestBackoffNotSeededForFreshInstance(t *testing.T) {
-	_, _, _, hc := setupHealthController(t)
-	c := hc.(*healthController)
-
-	instance := &types.Instance{
-		ID:        "fresh-uuid",
-		Name:      "web-0",
-		Namespace: "default",
-		Status:    types.InstanceStatusRunning,
-		CreatedAt: time.Now(),
-	}
-	require.NoError(t, hc.AddInstance(&types.Service{Name: "web", Namespace: "default"}, instance))
-
-	c.mu.RLock()
-	ih := c.instances[instance.ID]
-	c.mu.RUnlock()
-	require.Zero(t, ih.healthRestartCount)
-	require.True(t, ih.lastRestartTime.IsZero(), "fresh instance must start with no backoff history")
-}
-
-// TestBackoffDecaysAfterStableWindow: a slot that ran healthy past the
-// reset window is a fresh incident — it restarts immediately instead of
-// inheriting months of accumulated RestartCount.
-func TestBackoffDecaysAfterStableWindow(t *testing.T) {
+// A slot that restarted moments ago is stopped at once all the same: the pause
+// before it starts again is the reconciler's, as after a crash. Waiting here
+// too would give a slot failing both ways two schedules.
+func TestRestartsAtOnceWhateverTheHistory(t *testing.T) {
 	baseCtx, testStore, testRunner, hc := setupHealthController(t)
 	ctx, cancel := context.WithCancel(baseCtx)
 	defer cancel()
@@ -176,59 +122,21 @@ func TestBackoffDecaysAfterStableWindow(t *testing.T) {
 	defer hc.Stop()
 	c := hc.(*healthController)
 
-	service := &types.Service{
-		ID:            "decay-svc",
-		Name:          "decay-svc",
-		Namespace:     "default",
-		Runtime:       "container",
-		RestartPolicy: types.RestartPolicyAlways,
-	}
+	service := &types.Service{ID: "svc", Name: "svc", Namespace: "default", Runtime: "container"}
 	require.NoError(t, testStore.CreateService(ctx, service))
-
-	instance := &types.Instance{
-		ID:          "decay-instance",
-		Name:        "decay-instance",
-		Namespace:   "default",
-		ServiceID:   service.ID,
-		ServiceName: service.Name,
-		Status:      types.InstanceStatusRunning,
-		CreatedAt:   time.Now().Add(-time.Hour),
-	}
+	instance := &types.Instance{ID: "replacement", Name: "svc-0", Namespace: "default",
+		ServiceID: service.ID, ServiceName: service.Name, Status: types.InstanceStatusRunning,
+		CreatedAt: time.Now(), Metadata: &types.InstanceMetadata{RestartCount: 6, RestartStreak: 6}}
 	require.NoError(t, testStore.CreateInstance(ctx, instance))
 	ih := seedHealthEntry(c, instance, service)
-	ih.healthRestartCount = 6 // long history…
-	ih.lastRestartTime = time.Now().Add(-healthBackoffResetWindow - time.Minute)
 
-	// …but the last restart was outside the reset window: history is
-	// forgiven and the restart proceeds instead of waiting out 5 minutes.
-	require.NoError(t, c.restartInstanceWithBackoff(instance.ID, ih))
-	// Asynchronous teardown — see the note in
-	// TestLivenessFailureThresholdHonored.
+	c.mu.Lock()
+	err := c.restartUnhealthy(instance.ID, ih)
+	c.mu.Unlock()
+	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		for _, id := range testRunner.GetStoppedInstances() {
-			if id == instance.ID {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(testRunner.GetStoppedInstances(), instance.ID)
 	}, 3*time.Second, 10*time.Millisecond)
-}
-
-// TestBackoffShiftCapped: the count is seeded from a persisted counter
-// that can be large; an uncapped 10s<<count overflows to a zero/garbage
-// backoff and the loop restarts at full speed again.
-func TestBackoffShiftCapped(t *testing.T) {
-	_, _, _, hc := setupHealthController(t)
-	c := hc.(*healthController)
-
-	instance := &types.Instance{ID: "overflow-instance", Status: types.InstanceStatusRunning}
-	ih := seedHealthEntry(c, instance, nil)
-	ih.healthRestartCount = 1000
-	ih.lastRestartTime = time.Now().Add(-4 * time.Minute) // inside the 5m max backoff
-
-	err := c.restartInstanceWithBackoff(instance.ID, ih)
-	require.ErrorIs(t, err, errRestartBackoff,
-		"shift overflow produced a zero backoff and let the restart through")
 }
 
 func TestHealthController_ItsWritesWaitForSpace(t *testing.T) {
@@ -262,7 +170,6 @@ func TestRestartWaitsWhileTheDiskIsFull(t *testing.T) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ih := c.instances[instance.ID]
-	require.ErrorIs(t, c.restartInstanceWithBackoff(instance.ID, ih), errRestartBackoff)
+	require.ErrorIs(t, c.restartUnhealthy(instance.ID, ih), errRestartDeferred)
 	require.Contains(t, c.instances, instance.ID)
-	require.Zero(t, ih.healthRestartCount)
 }

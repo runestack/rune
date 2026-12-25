@@ -119,7 +119,7 @@ func newInstanceView(inst *types.Instance, class instancectl.CompatClass, minRea
 		Ready:       ready,
 		Available:   available,
 		AvailableAt: availableAt,
-		Terminating: inst.Status == types.InstanceStatusTerminating,
+		Terminating: inst.Status == types.InstanceStatusTerminating || class == instancectl.CompatStopping,
 	}
 }
 

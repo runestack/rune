@@ -35,3 +35,10 @@ func TestMergeInstanceStatus_stalledAndInitializingStand(t *testing.T) {
 		}
 	}
 }
+
+// A kept record stays Failed, whatever its stopped container reports.
+func TestMergeInstanceStatus_aKeptRecordStaysFailed(t *testing.T) {
+	for _, observed := range []types.InstanceStatus{types.InstanceStatusRunning, types.InstanceStatusFailed, types.InstanceStatusStopped, types.InstanceStatusExited} {
+		assert.Equal(t, types.InstanceStatusFailed, mergeInstanceStatus(types.InstanceStatusFailed, observed), "seen as %s", observed)
+	}
+}

@@ -28,7 +28,6 @@ type FakeController struct {
 	instances                map[string]*types.Instance // Keyed by ID
 	CreateInstanceCalls      []CreateInstanceCall
 	RetryCreateInstanceCalls []RetryCreateInstanceCall
-	RecreateInstanceCalls    []RecreateInstanceCall
 	UpdateInstanceCalls      []UpdateInstanceCall
 	StopInstanceCalls        []StopInstanceCall
 	DeleteInstanceCalls      []DeleteInstanceCall
@@ -45,7 +44,6 @@ type FakeController struct {
 	// Custom behavior options
 	CreateInstanceFunc      func(ctx context.Context, service *types.Service, instanceName string, ordinal int) (*types.Instance, error)
 	RetryCreateInstanceFunc func(ctx context.Context, service *types.Service, instance *types.Instance) error
-	RecreateInstanceFunc    func(ctx context.Context, service *types.Service, instance *types.Instance) (*types.Instance, error)
 	UpdateInstanceFunc      func(ctx context.Context, service *types.Service, instance *types.Instance) error
 	StopInstanceFunc        func(ctx context.Context, instance *types.Instance) error
 	DeleteInstanceFunc      func(ctx context.Context, instance *types.Instance) error
@@ -58,7 +56,6 @@ type FakeController struct {
 	// Default error responses
 	CreateInstanceError      error
 	RetryCreateInstanceError error
-	RecreateInstanceError    error
 	UpdateInstanceError      error
 	StopInstanceError        error
 	DeleteInstanceError      error
@@ -78,12 +75,6 @@ type CreateInstanceCall struct {
 	Service      *types.Service
 	InstanceName string
 	Ordinal      int
-}
-
-// RecreateInstanceCall records the parameters of a RecreateInstance call
-type RecreateInstanceCall struct {
-	Service  *types.Service
-	Instance *types.Instance
 }
 
 // RetryCreateInstanceCall records the parameters of a RetryCreateInstance call
@@ -227,48 +218,6 @@ func (c *FakeController) RetryCreateInstance(ctx context.Context, service *types
 	return nil
 }
 
-// RecreateInstance records a call to recreate an instance
-func (c *FakeController) RecreateInstance(ctx context.Context, service *types.Service, instance *types.Instance) (*types.Instance, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Record the call
-	c.RecreateInstanceCalls = append(c.RecreateInstanceCalls, RecreateInstanceCall{
-		Service:  service,
-		Instance: instance,
-	})
-
-	// If custom function is provided, use it
-	if c.RecreateInstanceFunc != nil {
-		return c.RecreateInstanceFunc(ctx, service, instance)
-	}
-
-	// If error is set, return it
-	if c.RecreateInstanceError != nil {
-		return nil, c.RecreateInstanceError
-	}
-
-	// Default behavior: Delete and recreate
-	delete(c.instances, instance.ID)
-
-	newInstance := &types.Instance{
-		ID:          instance.ID,
-		Name:        instance.Name,
-		Namespace:   service.Namespace,
-		ServiceID:   service.ID,
-		ServiceName: service.Name,
-		Status:      types.InstanceStatusRunning,
-		CreatedAt:   time.Now(),
-		UpdatedAt:   time.Now(),
-		Environment: make(map[string]string),
-	}
-
-	// Store the new instance
-	c.instances[newInstance.ID] = newInstance
-
-	return newInstance, nil
-}
-
 // UpdateInstance records a call to update an instance
 func (c *FakeController) UpdateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error {
 	c.mu.Lock()
@@ -382,7 +331,7 @@ func (c *FakeController) RepublishServiceByInstance(_ context.Context, _ *types.
 }
 
 // RecordFailure is a no-op on the fake.
-func (c *FakeController) RecordFailure(context.Context, *types.Instance) {}
+func (c *FakeController) RecordFailure(context.Context, *types.Instance) bool { return false }
 
 // EmitInstanceEvent is a no-op on the fake.
 func (c *FakeController) EmitInstanceEvent(types.EventLevel, *types.Instance, string, string) {}
@@ -626,7 +575,6 @@ func (c *FakeController) Reset() {
 
 	c.instances = make(map[string]*types.Instance)
 	c.CreateInstanceCalls = nil
-	c.RecreateInstanceCalls = nil
 	c.UpdateInstanceCalls = nil
 	c.StopInstanceCalls = nil
 	c.DeleteInstanceCalls = nil

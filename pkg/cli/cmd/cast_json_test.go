@@ -35,16 +35,23 @@ type serviceServer struct {
 }
 
 func (s serviceServer) GetService(ctx context.Context, req *generated.GetServiceRequest) (*generated.ServiceResponse, error) {
-	return s.from.GetService(ctx, req)
+	resp, err := s.from.GetService(ctx, req)
+	if err == nil {
+		resp.Service.Scale = 1 // as the file cast asks
+	}
+	return resp, err
 }
 
 // startCrashServer has the CLI talk to a server with those events and services,
 // and returns its releases and a file to cast.
-func startCrashServer(t *testing.T, crashes *crashServer) (*planServer, string) {
+func startCrashServer(t *testing.T, crashes *crashServer, more ...func(*grpc.Server)) (*planServer, string) {
 	t.Helper()
 	s, addr := startPlanServer(t, func(srv *grpc.Server) {
 		generated.RegisterEventServiceServer(srv, eventServer{from: crashes})
 		generated.RegisterServiceServiceServer(srv, serviceServer{from: crashes})
+		for _, register := range more {
+			register(srv)
+		}
 	})
 	s.plan.Changes = append(s.plan.Changes, &generated.PlannedChange{
 		Ref:    &generated.OwnerRef{ResourceType: "service", Namespace: "prod", Name: "web"},

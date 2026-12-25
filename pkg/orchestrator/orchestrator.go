@@ -481,6 +481,13 @@ func (o *orchestrator) CreateService(ctx context.Context, service *types.Service
 }
 
 func (o *orchestrator) UpdateServiceFunc(ctx context.Context, namespace, name string, mutate func(*types.Service) error) error {
+	// A cast or rollback that starts a stopped service again means it to
+	// start at once, as a scale does. Before the write, which starts the pass;
+	// whatever the write leaves, a stopped service has no use for a pause.
+	var before types.Service
+	if o.store.Get(ctx, types.ResourceTypeService, namespace, name, &before) == nil && before.Scale == 0 {
+		instancectl.ForgetPauses(ctx, o.store, &before, o.logger)
+	}
 	var fresh types.Service
 	// Wrapped so a caller's own error is never mistaken for absence, even one
 	// that wraps store.ErrNotFound: callers answer "no such service" by

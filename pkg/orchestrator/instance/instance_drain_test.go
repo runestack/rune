@@ -294,16 +294,3 @@ func TestRestartInstance_DoesNotReviveADeletedInstance(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, types.InstanceStatusDeleted, stored.Status)
 }
-
-// The old container may still run, with the volume the new one would get.
-func TestRecreateInstance_WaitsUntilTheOldContainerIsGone(t *testing.T) {
-	ctx, st, tr, c, _, insts := setupDrainFixture(t, 1, time.Millisecond)
-	svc, err := st.GetService(ctx, "default", insts[0].ServiceName)
-	require.NoError(t, err)
-	tr.ErrorToReturn = errors.New("daemon busy")
-	_, err = c.RecreateInstance(ctx, svc, insts[0])
-	require.ErrorIs(t, err, ErrInstanceKept)
-	all, err := st.ListInstances(ctx, "default")
-	require.NoError(t, err)
-	assert.Len(t, all, 1)
-}

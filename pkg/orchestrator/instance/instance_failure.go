@@ -34,14 +34,19 @@ import (
 // The reconciler filters out Failed+FailedAt records when looking for a
 // live instance to occupy the service's name slot, so it creates the
 // replacement.
-func (c *Controller) markInstanceFailedInPlace(ctx context.Context, instance *types.Instance, restartReason RestartReason) error {
+func (c *Controller) markInstanceFailedInPlace(ctx context.Context, service *types.Service, instance *types.Instance, restartReason RestartReason) error {
 	// Capture the tail of the container's stdout/stderr before we
 	// freeze the record. Without this, `rune logs <id>` falls back
 	// to the LastLogs snapshot only to find the field empty —
 	// defeating the whole point of preserving the postmortem.
 	c.snapshotInstanceLogs(ctx, instance)
+	how := c.howItEnded(ctx, instance, restartReason)
 	now := time.Now()
-	msg := fmt.Sprintf("Preserved for postmortem after %s", restartReason)
+	base := fmt.Sprintf("Preserved for postmortem after %s", restartReason)
+	if how != "" {
+		base = how + types.ReplacedAtOnce
+	}
+	msg := base
 	// Write ONLY the tombstone status fields atomically on the fresh record, so
 	// a concurrent write (e.g. the reconciler's in-place UpdateInstance) can't
 	// resurrect this Failed instance by clobbering it (RFC #129 Phase 1c).
@@ -50,16 +55,29 @@ func (c *Controller) markInstanceFailedInPlace(ctx context.Context, instance *ty
 		if fresh.Status == types.InstanceStatusDeleted {
 			return store.ErrSkipUpdate
 		}
+		msg = base
+		fresh.StatusReason = ""
 		fresh.Status = types.InstanceStatusFailed
-		fresh.StatusMessage = msg
 		fresh.FailedAt = &now
 		fresh.FailureReason = string(restartReason)
 		fresh.UpdatedAt = now
+		// Until the replacement starts, this record is all there is to see.
+		if at := RestartAt(service, &fresh); !at.IsZero() {
+			fresh.StatusReason = types.ServiceReasonRestartBackoff
+			msg = fmt.Sprintf("Replaced at %s, after %d failures in a row (%s)",
+				at.UTC().Format(time.RFC3339), failureStreak(&fresh, now), restartReason)
+			if how != "" {
+				msg = fmt.Sprintf("%s%s%s, after %d failures in a row",
+					how, types.ReplacedAt, at.UTC().Format(time.RFC3339), failureStreak(&fresh, now))
+			}
+		}
+		fresh.StatusMessage = msg
 		return nil
 	}, store.WithHealthController()); err != nil {
 		return fmt.Errorf("mark instance failed: %w", err)
 	}
 	instance.Status = types.InstanceStatusFailed
+	instance.StatusReason = fresh.StatusReason
 	instance.StatusMessage = msg
 	instance.FailedAt = &now
 	instance.FailureReason = string(restartReason)
@@ -69,6 +87,27 @@ func (c *Controller) markInstanceFailedInPlace(ctx context.Context, instance *ty
 		log.Str("container_id", instance.ContainerID),
 		log.Str("reason", string(restartReason)))
 	return nil
+}
+
+// dropOlderRecords deletes the records an instance's slot kept from earlier
+// restarts. A slot that keeps failing would otherwise fill the per-service
+// cap on kept records alone, and push out those of the others.
+func (c *Controller) dropOlderRecords(ctx context.Context, kept *types.Instance) {
+	var all []types.Instance
+	if err := c.store.List(ctx, types.ResourceTypeInstance, kept.Namespace, &all); err != nil {
+		return // the retention sweep removes them later
+	}
+	for i := range all {
+		old := &all[i]
+		if old.ID == kept.ID || old.ServiceID != kept.ServiceID || old.Name != kept.Name ||
+			old.Status != types.InstanceStatusFailed || old.FailedAt == nil {
+			continue
+		}
+		if err := c.DeleteInstance(ctx, old); err != nil {
+			c.logger.Warn("Failed to delete an older record of a restarted instance",
+				log.Str("instance", old.ID), log.Err(err))
+		}
+	}
 }
 
 // recordCreateFailure persists the failure of a CreateInstance attempt

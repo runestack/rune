@@ -256,11 +256,22 @@ func undoneState(service *types.Service, undone error, instances []types.Instanc
 	if s.Status == types.ServiceStatusFailed || (s.Message != "" && undone != cannotTell(service)) {
 		return s
 	}
+	var paused restartPaused
+	if errors.As(undone, &paused) {
+		s.Reason, s.Message = types.ServiceReasonRestartBackoff, string(paused)
+		return s
+	}
 	why := undoneError("the last attempt to start or stop its instances failed; trying again")
 	errors.As(undone, &why)
 	s.Reason, s.Message = types.ServiceReasonUnknown, string(why)
 	return s
 }
+
+// restartPaused is an undone pass that waits before it replaces an instance
+// that keeps failing.
+type restartPaused string
+
+func (e restartPaused) Error() string { return string(e) }
 
 // anyOutdated goes by the records alone. An update is observed when it starts,
 // and casting the same version again clears its progress.
@@ -297,6 +308,9 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
 		class := r.classify(ctx, service, inst, instanceData).Class
+		if class == instancectl.CompatGone {
+			continue
+		}
 		if class == instancectl.CompatUnknown && service.Scale > 0 {
 			// Nothing was learned about the update, so it is where it was.
 			return service.Update, service.Update != nil && service.StatusReason == types.ServiceReasonUpdateStalled

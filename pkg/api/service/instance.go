@@ -495,6 +495,11 @@ func mergeInstanceStatus(stored, observed types.InstanceStatus) types.InstanceSt
 		// stalled one's leftover from a failed start, or an init step's,
 		// which carries the instance's label.
 		return stored
+	case types.InstanceStatusFailed:
+		// A record kept after a failure. Its container, stopped and kept
+		// for its logs, mustn't make it look like an instance that still
+		// counts: `rune restart` would wait for it.
+		return stored
 	}
 	if instanceStatusStoreAuthoritative(stored) {
 		// Container died while the store still reflects boot/teardown.

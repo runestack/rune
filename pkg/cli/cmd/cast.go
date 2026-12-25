@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"maps"
+	"slices"
+
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +14,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
@@ -295,7 +299,13 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		if opts.detach {
 			return apply()
 		}
-		return watchCrashes(apiClient, plan, payloads.Services, show, apply)
+		shownAny := false
+		counted := func(print func(io.Writer)) { shownAny = true; show(print) }
+		err := watchCrashes(apiClient, plan, payloads.Services, counted, apply)
+		if !shownAny && castWaited(err) {
+			showLastFailures(castState(apiClient), payloads.Services, show)
+		}
+		return err
 	}
 	if opts.outputJSON {
 		err = watched(func(print func(io.Writer)) { print(os.Stderr) })
@@ -676,4 +686,88 @@ func printInitStepProgress(w io.Writer, svc *types.Service, seen map[string]type
 			}
 		}
 	}
+}
+
+// castWaited is for a cast that failed waiting for its services, not one the
+// server refused or couldn't take.
+func castWaited(err error) bool {
+	return err != nil && (errors.Is(err, client.ErrCastTimeout) || strings.Contains(err.Error(), "release verify"))
+}
+
+// serviceState is what the cast reads back about a service it waited for:
+// the service, and its instances, kept records included.
+type serviceState func(namespace, name string) (*types.Service, []*types.Instance, error)
+
+func castState(api *client.Client) serviceState {
+	return func(namespace, name string) (*types.Service, []*types.Instance, error) {
+		resp, err := generated.NewServiceServiceClient(api.Conn()).GetService(context.Background(),
+			&generated.GetServiceRequest{Namespace: namespace, Name: name})
+		if err != nil {
+			return nil, nil, err
+		}
+		svc := &types.Service{Namespace: namespace, Name: name, Scale: int(resp.GetService().GetScale()),
+			Metadata: &types.ServiceMetadata{TemplateGeneration: resp.GetService().GetMetadata().GetTemplateGeneration()}}
+		instances, err := client.NewInstanceClient(api).ListInstances(namespace, name, "", "")
+		return svc, instances, err
+	}
+}
+
+// showLastFailures says why a cast that timed out showed nothing: an instance
+// that keeps failing can wait for its replacement for the whole cast, so none
+// of its crashes falls inside it. The newest record kept after a failure of
+// the version being cast says how it ended, or else the count of ready
+// replicas does. A service that has all its replicas of that version ready
+// isn't what the cast waited for, whatever failed before.
+func showLastFailures(state serviceState, services map[string]*types.Service, show func(func(io.Writer))) {
+	for _, key := range slices.Sorted(maps.Keys(services)) {
+		svc := services[key]
+		now, instances, err := state(svc.Namespace, svc.Name)
+		if err != nil {
+			continue
+		}
+		ready := readyOf(now, instances)
+		if ready >= now.Scale {
+			continue
+		}
+		name, why := now.Name, fmt.Sprintf("%d of %d ready", ready, now.Scale)
+		if last := lastFailure(now, instances); last != nil {
+			name, why = last.Name, printable(last.HowItEnded())
+		}
+		show(func(out io.Writer) {
+			fmt.Fprintf(out, "  %s %s: %s\n", format.Error("✗"), name, why)
+		})
+	}
+}
+
+// readyOf counts the service's ready instances of its current version. Not by
+// its status: a cast resets that.
+func readyOf(svc *types.Service, instances []*types.Instance) int {
+	ready := 0
+	for _, inst := range instances {
+		if current(svc, inst) && inst.Status == types.InstanceStatusRunning && inst.IsReady() {
+			ready++
+		}
+	}
+	return ready
+}
+
+// current tells whether inst is of the service's current version. The server
+// lists only the service's instances.
+func current(svc *types.Service, inst *types.Instance) bool {
+	return svc.Metadata == nil || inst.Metadata == nil || inst.Metadata.ServiceGeneration >= svc.Metadata.TemplateGeneration
+}
+
+// lastFailure is the newest instance of the service's current version that
+// was kept after a failure and says how it ended.
+func lastFailure(svc *types.Service, instances []*types.Instance) *types.Instance {
+	var last *types.Instance
+	for _, inst := range instances {
+		if inst.HowItEnded() == "" || !current(svc, inst) {
+			continue
+		}
+		if last == nil || inst.FailedAt.After(*last.FailedAt) {
+			last = inst
+		}
+	}
+	return last
 }

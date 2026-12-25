@@ -15,7 +15,6 @@ import (
 	"github.com/runestack/rune/pkg/runner/manager"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
-	"github.com/runestack/rune/pkg/utils"
 )
 
 // Controller monitors instance health
@@ -96,8 +95,6 @@ type instanceHealth struct {
 	readyWriting       bool // a readiness write is in flight; see applyReadinessThresholdsLocked
 	readinessFailures  int
 	readinessSuccesses int
-	healthRestartCount int // Separate count for health check restarts (backoff calculation)
-	lastRestartTime    time.Time
 }
 
 // NewController creates a new health controller
@@ -198,24 +195,6 @@ func (c *healthController) AddInstance(service *types.Service, instance *types.I
 		return nil
 	}
 
-	// Seed CrashLoopBackoff state from the slot's PERSISTED restart
-	// history. Every health restart replaces the instance with a new
-	// UUID, so keying backoff purely on in-memory per-UUID state reset
-	// it to zero each cycle — a chronically failing probe restarted the
-	// slot every ~40s forever (the probed-services churn loop) instead
-	// of backing off. The replacement takes over Metadata.RestartCount,
-	// and its CreatedAt IS the moment of
-	// that restart; restartInstanceWithBackoff forgives the history
-	// after healthBackoffResetWindow of stable running.
-	priorRestarts := 0
-	if instance.Metadata != nil {
-		priorRestarts = instance.Metadata.RestartCount
-	}
-	lastRestart := time.Time{} // zero = no prior restarts
-	if priorRestarts > 0 {
-		lastRestart = instance.CreatedAt
-	}
-
 	// Create a health state entry for the instance
 	healthState := &instanceHealth{
 		instance:            instance,
@@ -225,8 +204,6 @@ func (c *healthController) AddInstance(service *types.Service, instance *types.I
 		lastCheck:           time.Now(),
 		ready:               instance.IsReady(),
 		consecutiveFailures: 0,
-		healthRestartCount:  priorRestarts,
-		lastRestartTime:     lastRestart,
 	}
 
 	// If no health checks are configured, consider the instance healthy by default
@@ -579,9 +556,9 @@ func (c *healthController) updateHealthStatus(instanceID string, result types.He
 			// `failureThreshold:` — services tuned for slow starts
 			// restarted two probes early.
 			if ih.consecutiveFailures >= livenessFailureThreshold(ih.service) {
-				if err := c.restartInstanceWithBackoff(instanceID, ih); err != nil {
-					if errors.Is(err, errRestartBackoff) {
-						c.logger.Debug("Restart deferred by CrashLoopBackoff",
+				if err := c.restartUnhealthy(instanceID, ih); err != nil {
+					if errors.Is(err, errRestartDeferred) {
+						c.logger.Debug("Restart deferred",
 							log.Str("instance", instanceID),
 							log.Err(err))
 					} else {
@@ -835,16 +812,9 @@ func successThreshold(probe *types.Probe) int {
 	return 1
 }
 
-// errRestartBackoff marks a restart deferred by CrashLoopBackoff — a
-// normal pacing condition, not a failure. Callers match with errors.Is.
-var errRestartBackoff = errors.New("restart deferred by backoff")
-
-// healthBackoffResetWindow is how long a slot must run since its last
-// restart before its backoff history is forgiven (K8s CrashLoopBackoff
-// resets after 10 minutes of successful running). Failing again INSIDE
-// the window means the slot is still crash-looping — escalate; failing
-// after it is a fresh incident — start over at the base backoff.
-const healthBackoffResetWindow = 10 * time.Minute
+// errRestartDeferred marks a restart put off for now, not a failure. Callers
+// match with errors.Is.
+var errRestartDeferred = errors.New("restart deferred")
 
 // livenessFailureThreshold returns the service's configured liveness
 // failureThreshold, defaulting to 3 (K8s default) when unset.
@@ -852,55 +822,22 @@ func livenessFailureThreshold(service *types.Service) int {
 	return failureThreshold(probeOf(service, "liveness"))
 }
 
-// restartInstanceWithBackoff restarts an instance with exponential backoff
-// Note on timing: the restart DECISION (backoff eligibility, counters, removal
-// from the monitor map) is synchronous and happens under the caller's lock; the
-// teardown itself is dispatched to a goroutine. Callers and tests must
-// therefore wait for the effect rather than assume it landed before this
-// returns. See the goroutine below for why.
-func (c *healthController) restartInstanceWithBackoff(instanceID string, ih *instanceHealth) error {
-	// Get the current time
-	now := time.Now()
-
-	// A slot that ran healthy past the reset window since its last
-	// restart is a fresh incident, not a continuing crash loop.
-	if ih.healthRestartCount > 0 && !ih.lastRestartTime.IsZero() &&
-		now.Sub(ih.lastRestartTime) > healthBackoffResetWindow {
-		ih.healthRestartCount = 0
-	}
-
-	// Calculate the backoff duration based on health restart count.
-	// Base backoff is 10 seconds, doubles each restart up to a max of
-	// 5 minutes. The shift is capped BEFORE the multiply: the count is
-	// seeded from the slot's persisted RestartCount, so large values
-	// would otherwise overflow the duration.
-	shift := utils.ToUintNonNegative(ih.healthRestartCount)
-	if shift > 5 {
-		shift = 5 // 10s<<5 = 320s, already past maxBackoff
-	}
-	backoff := 10 * time.Second * time.Duration(1<<shift)
-	maxBackoff := 5 * time.Minute
-	if backoff > maxBackoff {
-		backoff = maxBackoff
-	}
-
-	// Check if enough time has elapsed since the last restart
-	if !ih.lastRestartTime.IsZero() && now.Sub(ih.lastRestartTime) < backoff {
-		// Not enough time has elapsed, skip this restart
-		return fmt.Errorf("%w: next eligible in %v",
-			errRestartBackoff, backoff-(now.Sub(ih.lastRestartTime)))
-	}
-
+// restartUnhealthy stops an instance whose liveness check failed, for the
+// reconciler to replace. The pause before a slot that keeps failing starts
+// again is the reconciler's, the same as after a crash.
+//
+// Note on timing: the restart DECISION (removal from the monitor map) is
+// synchronous and happens under the caller's lock; the teardown itself is
+// dispatched to a goroutine. Callers and tests must therefore wait for the
+// effect rather than assume it landed before this returns. See the goroutine
+// below for why.
+func (c *healthController) restartUnhealthy(instanceID string, ih *instanceHealth) error {
 	// The restart would be refused, and the instance no longer monitored.
 	if err := store.DiskGuardOf(c.store).CheckWrite(); err != nil {
-		return fmt.Errorf("%w: %w", errRestartBackoff, err)
+		return fmt.Errorf("%w: %w", errRestartDeferred, err)
 	}
 
-	// Log the restart attempt
-	c.logger.Info("Restarting unhealthy instance",
-		log.Str("instance", instanceID),
-		log.Int("health_restart_count", ih.healthRestartCount+1),
-		log.Duration("backoff", backoff))
+	c.logger.Info("Restarting unhealthy instance", log.Str("instance", instanceID))
 
 	// Get the instance
 	instance := ih.instance
@@ -943,21 +880,16 @@ func (c *healthController) restartInstanceWithBackoff(instanceID string, ih *ins
 	// under this lock. Fire-and-forget is safe here because every mutation
 	// of ih and c.instances is already done above.
 	go func(inst *types.Instance) {
-		if err := c.instanceController.RestartInstance(ctx, inst, instancectl.RestartReasonHealthCheckFailure); err != nil {
+		// Kept: another teardown of it runs, and sees to its replacement.
+		err := c.instanceController.RestartInstance(ctx, inst, instancectl.RestartReasonHealthCheckFailure)
+		if err != nil && !errors.Is(err, instancectl.ErrInstanceKept) {
 			c.logger.Error("Failed to restart unhealthy instance",
 				log.Str("instance", instanceID),
 				log.Err(err))
 		}
 	}(instance)
 
-	// Update health restart metrics
-	ih.healthRestartCount++
-	ih.lastRestartTime = now
-	ih.consecutiveFailures = 0 // Reset failures after restart
-
-	c.logger.Info("Instance restart initiated successfully",
-		log.Str("instance", instanceID),
-		log.Int("health_restart_count", ih.healthRestartCount))
+	ih.consecutiveFailures = 0
 
 	return nil
 }

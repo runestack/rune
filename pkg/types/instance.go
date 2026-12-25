@@ -1,6 +1,8 @@
 package types
 
 import (
+	"strings"
+
 	"fmt"
 	"time"
 )
@@ -191,6 +193,25 @@ func (i *Instance) IsReady() bool {
 	return i.ReadyChangedAt == nil || i.Ready
 }
 
+// A kept failure record's message says how it ended, followed by one of these.
+const (
+	ReplacedAt     = "; replaced at "
+	ReplacedAtOnce = "; replaced at once"
+)
+
+// HowItEnded says how an instance kept after a failure ended, or "" if its
+// record doesn't say.
+func (i *Instance) HowItEnded() string {
+	if i.Status != InstanceStatusFailed || i.FailedAt == nil {
+		return ""
+	}
+	how, _, found := strings.Cut(i.StatusMessage, ReplacedAt) // ReplacedAtOnce too
+	if !found {
+		return ""
+	}
+	return how
+}
+
 // CountsTowardScale reports whether the instance fills one of its service's
 // slots. Deleted instances don't, nor do failed ones kept for postmortem,
 // which FailedAt marks. A failed instance without it is one the reconciler
@@ -237,8 +258,14 @@ type InstanceMetadata struct {
 	// DeletionTimestamp is the timestamp when the instance was marked for deletion
 	DeletionTimestamp *time.Time `json:"deletionTimestamp,omitempty" yaml:"deletionTimestamp,omitempty"`
 
-	// RestartCount is the number of times this instance has been restarted
+	// RestartCount is how often the instance's slot was restarted after a
+	// failure since the service's version last changed.
 	RestartCount int `json:"restartCount,omitempty" yaml:"restartCount,omitempty"`
+
+	// RestartStreak is how many of those restarts came in a row, without a
+	// long enough run in between. The pause before the next restart grows
+	// with it, so it is kept apart from RestartCount, which only grows.
+	RestartStreak int `json:"restartStreak,omitempty" yaml:"restartStreak,omitempty"`
 
 	// SecretMounts contains the resolved secret mount information for this instance
 	SecretMounts []ResolvedSecretMount `json:"secretMounts,omitempty" yaml:"secretMounts,omitempty"`

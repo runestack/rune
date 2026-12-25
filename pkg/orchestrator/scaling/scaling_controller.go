@@ -1,6 +1,8 @@
 package scaling
 
 import (
+	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
+
 	"context"
 	"errors"
 	"fmt"
@@ -410,6 +412,17 @@ func (c *scalingController) undoSteps(ctx context.Context, op *types.ScalingOper
 	}, store.WithOrchestrator())
 }
 
+// startingAgain forgets the restart pauses of a stopped service that is about
+// to be scaled to scale. Before the write: the pass it starts must not find
+// them, and one that saw the service at 0 may never run.
+func (c *scalingController) startingAgain(ctx context.Context, op *types.ScalingOperation, scale int) {
+	var service types.Service
+	if scale == 0 || c.store.Get(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &service) != nil || service.Scale != 0 {
+		return
+	}
+	instancectl.ForgetPauses(ctx, c.store, &service, c.logger)
+}
+
 // CreateScalingOperation creates a new scaling operation for a service
 func (c *scalingController) CreateScalingOperation(ctx context.Context, service *types.Service, params types.ScalingOperationParams) error {
 	// Create scaling operation
@@ -452,6 +465,7 @@ func (c *scalingController) CreateScalingOperation(ctx context.Context, service 
 
 // Execute immediate scaling by updating the service directly
 func (c *scalingController) executeImmediateScaling(ctx context.Context, op *types.ScalingOperation) error {
+	c.startingAgain(ctx, op, op.TargetScale)
 	// The scale is written before the operation is marked completed: the
 	// other way round, a crash in between loses the request, while this way
 	// round the next start finds the service at the target and completes it.
@@ -683,6 +697,9 @@ func (c *scalingController) processScalingStep(ctx context.Context, op *types.Sc
 // writeStep moves the service from one step to the next. It sets only Scale
 // and what goes with it, so a concurrent status write can't clobber the step.
 func (c *scalingController) writeStep(ctx context.Context, op *types.ScalingOperation, from, next int) error {
+	if from == 0 {
+		c.startingAgain(ctx, op, next)
+	}
 	c.logger.Info("Updating service scale",
 		log.Str("operation_id", op.ID),
 		log.Str("service", op.ServiceName),

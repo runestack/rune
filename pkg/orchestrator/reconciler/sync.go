@@ -17,6 +17,7 @@ import (
 
 	"github.com/runestack/rune/pkg/log"
 	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -68,6 +69,9 @@ func (r *Reconciler) reconcileService(ctx context.Context, service *types.Servic
 	// Stateful services still use it: their slot-based path does not run the
 	// planner yet (Phase 5), so nothing else would remove instances above the
 	// desired scale.
+	if service.Scale == 0 {
+		instancectl.ForgetPauses(ctx, r.store, service, r.logger)
+	}
 	if serviceHasStableIdentity(service) {
 		if err := r.scaleDownService(ctx, service); err != nil {
 			r.logger.Error("Error scaling down service",
@@ -187,20 +191,68 @@ func (r *Reconciler) getServiceInstances(ctx context.Context, service *types.Ser
 }
 
 // restartedNames returns the names of the service's instances that were stopped
-// for a restart and that nothing has replaced yet.
-func (r *Reconciler) restartedNames(ctx context.Context, service *types.Service) []string {
+// for a restart and that nothing has replaced yet: those whose replacement may
+// start now, and those that must wait after failing again too soon.
+func (r *Reconciler) restartedNames(ctx context.Context, service *types.Service) (ready []string, paused []pausedSlot) {
 	var all []types.Instance
 	if err := r.store.List(ctx, types.ResourceTypeInstance, service.Namespace, &all); err != nil {
 		r.logger.Warn("Failed to look up restarted instances",
 			log.Str("service", service.Name), log.Err(err))
-		return nil
+		return nil, nil
 	}
 	all = slices.DeleteFunc(all, func(inst types.Instance) bool { return inst.ServiceID != service.ID })
-	var names []string
-	for _, inst := range instancectl.Restarted(all, time.Now()) {
-		names = append(names, inst.Name)
+	now := time.Now()
+	for i := range all {
+		if instancectl.PullBack(&all[i], now) {
+			r.pullBack(ctx, &all[i], now)
+		}
 	}
-	return names
+	for _, inst := range instancectl.Restarted(all, now) {
+		if at := instancectl.RestartAt(service, &inst); at.After(now) {
+			paused = append(paused, pausedSlot{Name: inst.Name, Until: at, How: inst.HowItEnded()})
+			continue
+		}
+		ready = append(ready, inst.Name)
+	}
+	return ready, paused
+}
+
+// pullBack stores the times PullBack moved. If that fails, this pass goes by
+// them anyway and the next one tries again.
+func (r *Reconciler) pullBack(ctx context.Context, inst *types.Instance, now time.Time) {
+	r.logger.Warn("A kept instance ended after now; was the clock set back?",
+		log.Str("instance", inst.Name), log.Str("now", now.Format(time.RFC3339)))
+	var fresh types.Instance
+	if err := r.store.UpdateFunc(ctx, types.ResourceTypeInstance, inst.Namespace, inst.ID, &fresh, func() error {
+		if !instancectl.PullBack(&fresh, now) {
+			return store.ErrSkipUpdate
+		}
+		return nil
+	}); err != nil {
+		r.logger.Warn("Failed to move the times of a kept instance", log.Str("instance", inst.ID), log.Err(err))
+	}
+}
+
+// pausedSlot is an instance name that waits before its replacement starts.
+type pausedSlot struct {
+	Name  string
+	Until time.Time
+	How   string // how it ended last, if known
+}
+
+// holdPaused wakes the service when the first pause is over, and gives the
+// reason for its status.
+func (r *Reconciler) holdPaused(service *types.Service, paused []pausedSlot) error {
+	first := slices.MinFunc(paused, func(a, b pausedSlot) int { return a.Until.Compare(b.Until) })
+	if r.queue != nil {
+		r.queue.AddAfter(serviceKey(service), time.Until(first.Until))
+	}
+	how := ""
+	if first.How != "" {
+		how = ": " + first.How // a cast that started during the pause saw no crash
+	}
+	return restartPaused(fmt.Sprintf("%s keeps failing%s; it is replaced at %s",
+		first.Name, how, first.Until.UTC().Format(time.RFC3339)))
 }
 
 func runnerTypeOf(service *types.Service) types.RunnerType {
@@ -245,7 +297,17 @@ func (r *Reconciler) scaleDownService(ctx context.Context, service *types.Servic
 		return err
 	}
 
-	if len(instanceData.Instances) <= service.Scale {
+	// A paused slot keeps its place: its replacement is the one with its data.
+	_, paused := r.restartedNames(ctx, service)
+	holding := 0
+	for i := range service.Scale {
+		name := generateInstanceName(service, i)
+		if slices.ContainsFunc(paused, func(p pausedSlot) bool { return p.Name == name }) &&
+			!slices.ContainsFunc(instanceData.Instances, func(inst types.Instance) bool { return inst.Name == name }) {
+			holding++
+		}
+	}
+	if len(instanceData.Instances)+holding <= service.Scale {
 		return nil // No scaling down needed
 	}
 
@@ -265,7 +327,7 @@ func (r *Reconciler) scaleDownService(ctx context.Context, service *types.Servic
 		return a.Name < b.Name
 	})
 
-	excess := len(instanceData.Instances) - service.Scale
+	excess := len(instanceData.Instances) + holding - service.Scale
 	for _, instance := range outsideSlots(service, instanceData.Instances)[:excess] {
 		if instance.Status == types.InstanceStatusTerminating {
 			continue // reapStuckTerminating finishes it
@@ -379,39 +441,18 @@ func (r *Reconciler) reconcileExistingInstance(ctx context.Context, service *typ
 	return nil
 }
 
-// recreateInstance handles recreation of an instance that cannot be updated in-place
+// recreateInstance ends an instance that turned out not to run when it was to
+// be updated in place: a container that ended with code 0 shows as stopped,
+// not broken, and any can end after it was classified. It is ended as a broken
+// one is, so a crash keeps its record and its replacement waits as after any
+// other; the next pass, which the record's change starts, fills the slot.
 func (r *Reconciler) recreateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error {
-	instanceName := instance.ID
 	r.logger.Info("Instance requires recreation",
 		log.Str("service", service.Name),
-		log.Str("instance", instanceName))
-
-	r.instanceController.RecordFailure(ctx, instance)
-
-	// First remove from health monitoring if applicable
-	if service.Health != nil {
-		r.healthController.RemoveInstance(instance.ID)
+		log.Str("instance", instance.Name))
+	if r.endBroken(ctx, service, instance, true) {
+		return r.waiting(service, instance.Name)
 	}
-
-	// Recreate the instance
-	r.logger.Info("Recreating instance",
-		log.Str("service", service.Name),
-		log.Str("instance", instanceName))
-
-	newInstance, err := r.instanceController.RecreateInstance(ctx, service, instance)
-	if err != nil {
-		return fmt.Errorf("failed to recreate instance: %w", err)
-	}
-
-	// Add the new instance to health monitoring if needed
-	if service.Health != nil {
-		if err := r.healthController.AddInstance(service, newInstance); err != nil {
-			r.logger.Error("Failed to add recreated instance to health monitoring",
-				log.Str("instance", instanceName),
-				log.Err(err))
-		}
-	}
-
 	return nil
 }
 
