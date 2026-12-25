@@ -96,3 +96,36 @@ func TestWaitForRestartComplete_NamesTheLastError(t *testing.T) {
 		assert.Contains(t, out.String(), "restarting: failed in timeout")
 	}
 }
+
+// keptFailed lists a replacement that serves and the Failed record that a
+// health restart of the old version kept.
+type keptFailed struct {
+	generated.UnimplementedInstanceServiceServer
+}
+
+func (keptFailed) ListInstances(context.Context, *generated.ListInstancesRequest) (*generated.ListInstancesResponse, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	return &generated.ListInstancesResponse{Instances: []*generated.Instance{
+		{Id: "new", Name: "web-a", ServiceName: "web", Status: generated.InstanceStatus_INSTANCE_STATUS_RUNNING,
+			CreatedAt: now, UpdatedAt: now, Metadata: &generated.InstanceMetadata{Generation: 2}},
+		{Id: "old", Name: "web-a", ServiceName: "web", Status: generated.InstanceStatus_INSTANCE_STATUS_FAILED,
+			CreatedAt: now, UpdatedAt: now, FailedAt: now, Metadata: &generated.InstanceMetadata{Generation: 1}},
+	}}, nil
+}
+
+// A Failed record kept after a health restart isn't waited for: nothing
+// replaces it.
+func TestWaitForRestartComplete_IgnoresAKeptFailedRecord(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer()
+	generated.RegisterInstanceServiceServer(srv, keptFailed{})
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+	api, err := client.NewClient(&client.ClientOptions{Address: lis.Addr().String(), DialTimeout: 5 * time.Second, CallTimeout: time.Second, Logger: log.NewTestLogger()})
+	require.NoError(t, err)
+	defer func() { _ = api.Close() }()
+
+	var out bytes.Buffer
+	require.NoError(t, waitForRestartComplete(api, "web", "prod", 2, 1, 3*time.Second, newPhaseRendererFor("Restarting", 1, &out, false)))
+}
