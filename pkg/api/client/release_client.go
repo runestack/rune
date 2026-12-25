@@ -282,6 +282,9 @@ func (c *ReleaseClient) Cast(spec release.ReleaseSpec, payloads CastPayloads, ti
 	req := &generated.CastRequest{Spec: pspec}
 	// Bound the whole release by the caller's --timeout (aggregate, §4) rather
 	// than the default per-call timeout.
+	if timeout <= 0 {
+		timeout = c.client.options.CallTimeout
+	}
 	ctx, cancel := c.client.ContextWithTimeout(timeout)
 	defer cancel()
 	resp, err := c.svc.Cast(ctx, req)

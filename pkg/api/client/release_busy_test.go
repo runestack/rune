@@ -52,4 +52,6 @@ func TestCast_SaysThatItTimedOut(t *testing.T) {
 	_, _, err := rc.Cast(release.ReleaseSpec{Name: "app", Namespace: "default"}, CastPayloads{}, 90*time.Second)
 	assert.ErrorIs(t, err, ErrCastTimeout)
 	assert.EqualError(t, err, "cast timed out after 1m30s")
+	_, _, err = rc.Cast(release.ReleaseSpec{Name: "app", Namespace: "default"}, CastPayloads{}, 0)
+	assert.EqualError(t, err, "cast timed out after 1s", "the default")
 }
