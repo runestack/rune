@@ -107,6 +107,12 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 	for i := range service.InitSteps {
 		step := service.InitSteps[i]
 		state := &instance.InitStates[i]
+		// Waiting for volumes can take a while.
+		if c.supersededAttempt(ctx, instance) {
+			state.Status = types.InitStepStatusFailed
+			state.Message = "not run: " + errNewerVersion.Error()
+			return fail(step.Name, state.Message, errNewerVersion)
+		}
 
 		skipReason, held, news := "", false, false
 		if onFreshVolume(step) {
@@ -193,6 +199,13 @@ func (c *Controller) executeInitStep(
 			state.Message = "context cancelled"
 			c.persistInitStates(ctx, instance)
 			return ctx.Err()
+		}
+		// A newer version doesn't wait for the old one's tries.
+		if attempt > 1 && c.supersededAttempt(ctx, instance) {
+			state.Status = types.InitStepStatusFailed
+			state.Message = "not tried again: " + errNewerVersion.Error()
+			c.persistInitStates(ctx, instance)
+			return fmt.Errorf("%w (last try: %w)", errNewerVersion, lastErr)
 		}
 		if attempt > 1 && onFreshVolume(step) {
 			skip, _, _, err := fresh.skip(ctx, step)

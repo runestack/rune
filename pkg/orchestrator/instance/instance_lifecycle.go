@@ -14,6 +14,7 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/google/uuid"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
@@ -93,21 +94,6 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 
 	copyServiceSpec(instance, service)
 
-	// Store the service TEMPLATE generation in instance metadata — the
-	// counter that only advances on spec/template changes (cast), never on
-	// scale (issue #142). The compatibility check compares against it, so a
-	// later scale-up doesn't make this instance look stale. ServiceMetadata
-	// may be nil for hand-built services in tests; treat as generation 0.
-	if service.Metadata != nil {
-		instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
-	}
-
-	if service.Metadata != nil {
-		c.logger.Debug("Storing service template generation in instance",
-			log.Str("instance", instanceName),
-			log.Int64("template_generation", service.Metadata.TemplateGeneration))
-	}
-
 	instance.Metadata.RestartCount = c.restartsOf(ctx, service, instanceName)
 
 	// Save instance to store
@@ -115,7 +101,7 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 		return nil, fmt.Errorf("failed to create instance in store: %w", err)
 	}
 
-	if err := c.runCreateAttempt(ctx, service, instance); err != nil {
+	if err := c.runCreateAttempt(ctx, service, instance, false); err != nil {
 		return nil, err
 	}
 	return instance, nil
@@ -157,6 +143,14 @@ func copyServiceSpec(instance *types.Instance, service *types.Service) {
 	}
 	instance.Metadata.Ports = append([]types.ServicePort(nil), service.Ports...)
 	instance.Metadata.Expose = service.Expose
+
+	// The TEMPLATE generation, which a scale doesn't raise: a later scale-up
+	// must not make this instance look stale. It is also the version an
+	// attempt started from.
+	instance.Metadata.ServiceGeneration = 0
+	if service.Metadata != nil {
+		instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
+	}
 }
 
 // RetryCreateInstance re-runs the CreateInstance pipeline against an
@@ -165,10 +159,10 @@ func copyServiceSpec(instance *types.Instance, service *types.Service) {
 // ContainerEverCreatedAt==nil). Called by the reconciler when a
 // stuck record's NextCreateAttemptAt backoff has elapsed.
 //
-// Resets transient state (Status→Pending, StatusMessage cleared,
-// NextCreateAttemptAt cleared) before re-running the create pipeline.
-// CreateAttempts is preserved so the backoff schedule and Stalled
-// threshold see the cumulative history.
+// Resets transient state (Status→Pending, StatusMessage, failure reason,
+// init step states if no steps are left, NextCreateAttemptAt) before re-running the create
+// pipeline. CreateAttempts goes on, so the backoff and the Stalled threshold
+// see the history, unless the record was last tried for an older version.
 func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error {
 	if instance == nil {
 		return fmt.Errorf("retry: nil instance")
@@ -181,6 +175,15 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 
 	applyInstanceStatus(instance, types.InstanceStatusPending, "", "")
 	instance.NextCreateAttemptAt = nil
+	instance.FailureReason = ""
+	if len(service.InitSteps) == 0 {
+		// Nothing would replace them. Otherwise the steps are listed afresh,
+		// from what the last attempt told the cast.
+		instance.InitStates = nil
+	}
+	if WaitsForCurrentVersion(service, instance) {
+		instance.CreateAttempts = 0
+	}
 	if err := c.store.Update(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, instance); err != nil {
 		return fmt.Errorf("reset instance for retry: %w", err)
 	}
@@ -193,6 +196,12 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 	// attempt budget the caller set (an operator restart resets it to 0).
 	if instance.ContainerID != "" {
 		if err := c.removeFailedAttemptContainer(ctx, instance); err != nil {
+			// The current version's failure, or it would be retried at once
+			// every time. The record stays Failed, so the container it may
+			// still have isn't taken for one of this version.
+			if instance.Metadata != nil && service.Metadata != nil {
+				instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
+			}
 			c.recordCreateFailure(ctx, instance, err, err.reason)
 			return err
 		}
@@ -200,17 +209,47 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 
 	// Only now: a container that is still running keeps the spec it has.
 	copyServiceSpec(instance, service)
-	return c.runCreateAttempt(ctx, service, instance)
+	return c.runCreateAttempt(ctx, service, instance, true)
+}
+
+// failIfOutdated ends an attempt for a version the service has moved on from.
+func (c *Controller) failIfOutdated(ctx context.Context, instance *types.Instance) error {
+	if !c.supersededAttempt(ctx, instance) {
+		return nil
+	}
+	err := fmt.Errorf("not started: %w", errNewerVersion)
+	c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
+	return err
+}
+
+// createContainer has the runner create the instance's container, unless the
+// service moved on while the init steps ran.
+func (c *Controller) createContainer(ctx context.Context, r runner.Runner, instance *types.Instance) error {
+	if err := c.failIfOutdated(ctx, instance); err != nil {
+		return err
+	}
+	if err := r.Create(ctx, instance); err != nil {
+		wrapped := fmt.Errorf("failed to create instance: %w", err)
+		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
+		return wrapped
+	}
+	return nil
 }
 
 // runCreateAttempt is the shared body of CreateInstance and
 // RetryCreateInstance — everything after the instance record exists
 // in the store. Walks the create pipeline (runner lookup → env →
 // mounts → init steps → runner.Create → ContainerEverCreatedAt
-// stamp → runner.Start → Running). Every error path routes through
+// stamp → runner.Start → Running). Its failures go through
 // recordCreateFailure so the reason lands on the record and backoff
-// is scheduled.
-func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Service, instance *types.Instance) error {
+// is scheduled; a write that fails for lack of disk space doesn't.
+func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Service, instance *types.Instance, retry bool) error {
+	// A pass that began before the service changed would start every replica
+	// it creates with the old spec, init steps and all.
+	if err := c.failIfOutdated(ctx, instance); err != nil {
+		return err
+	}
+
 	// Create instance based on runtime
 	serviceRunner, err := c.runnerManager.GetServiceRunner(service)
 	if err != nil {
@@ -243,6 +282,8 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 		return wrapped
 	}
 
+	c.releaseDroppedClaims(ctx, instance, retry)
+
 	for _, mount := range instance.Metadata.SecretMounts {
 		secrets = slices.AppendSeq(secrets, maps.Values(mount.Data))
 	}
@@ -266,9 +307,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 		instance.Metadata = &types.InstanceMetadata{}
 	}
 	instance.Metadata.Command = service.Command
-	if len(service.Args) > 0 {
-		instance.Metadata.Args = append([]string(nil), service.Args...)
-	}
+	instance.Metadata.Args = slices.Clone(service.Args)
 
 	// Run init steps before the main container is created (RUNE-121).
 	// On failure this sets instance.Status=Failed and returns an error.
@@ -290,11 +329,8 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 			log.Err(err))
 	}
 
-	// Create the instance using the runner
-	if err := serviceRunner.Create(ctx, instance); err != nil {
-		wrapped := fmt.Errorf("failed to create instance: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
-		return wrapped
+	if err := c.createContainer(ctx, serviceRunner, instance); err != nil {
+		return err
 	}
 
 	// Stamp the first-success marker so the reconciler can tell apart

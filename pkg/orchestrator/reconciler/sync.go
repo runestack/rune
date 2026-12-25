@@ -324,42 +324,36 @@ func (r *Reconciler) reconcileExistingInstance(ctx context.Context, service *typ
 
 	// Stuck-in-create record: ContainerEverCreatedAt is nil so we
 	// know the runner never accepted a container for this UUID. The
-	// classification already routed it here
-	// (the slot is held). Two branches:
+	// classification already routed it here (the slot is held).
 	//
-	//   * Status=Stalled       — retries exhausted. `rune restart <service>`
-	//                            re-arms the slot; a cast will not, because
-	//                            the stuck-in-create gate reports compatible
-	//                            before any generation comparison. Do nothing
-	//                            this tick.
-	//   * Status=Failed        — backoff schedule controls the next
-	//                            attempt. If NextCreateAttemptAt
-	//                            has not yet passed, leave alone.
-	//                            Otherwise call RetryCreateInstance
-	//                            against the same UUID.
-	//
-	// This is the auto-retry counterpart to the loop-break gate
-	// added in PR1; together they restore self-healing without the
-	// UUID-confetti churn.
-	if instance.ContainerEverCreatedAt == nil {
-		switch instance.Status {
-		case types.InstanceStatusStalled:
-			// Operator action required; nothing to do.
-			return nil
-		case types.InstanceStatusFailed:
-			if instance.NextCreateAttemptAt != nil && time.Now().Before(*instance.NextCreateAttemptAt) {
-				// Backoff still in effect.
+	//   * Last tried for an older version — the current one is tried
+	//     now, whatever the old one's backoff or Stalled said: a cast of
+	//     the fix must not wait for the broken version's retries. The
+	//     retry records the current version, so this happens once per
+	//     version.
+	//   * Status=Stalled — retries exhausted. `rune restart <service>`
+	//     re-arms the slot. Do nothing this tick.
+	//   * Status=Failed — backoff schedule controls the next attempt.
+	//     If NextCreateAttemptAt has not yet passed, leave alone.
+	//     Otherwise call RetryCreateInstance against the same UUID.
+	if instance.ContainerEverCreatedAt == nil &&
+		(instance.Status == types.InstanceStatusStalled || instance.Status == types.InstanceStatusFailed) {
+		if !instancectl.WaitsForCurrentVersion(service, instance) {
+			if instance.Status == types.InstanceStatusStalled {
 				return nil
 			}
-			if err := r.instanceController.RetryCreateInstance(ctx, service, instance); err != nil {
-				r.logger.Warn("Retry create on stuck-in-create instance failed; backoff scheduled",
-					log.Str("service", service.Name),
-					log.Str("instance", instance.Name),
-					log.Int("attempt", instance.CreateAttempts),
-					log.Err(err))
+			if instance.NextCreateAttemptAt != nil && time.Now().Before(*instance.NextCreateAttemptAt) {
+				return nil
 			}
-			return nil
 		}
+		if err := r.instanceController.RetryCreateInstance(ctx, service, instance); err != nil {
+			r.logger.Warn("Retry create on stuck-in-create instance failed; backoff scheduled",
+				log.Str("service", service.Name),
+				log.Str("instance", instance.Name),
+				log.Int("attempt", instance.CreateAttempts),
+				log.Err(err))
+		}
+		return nil
 	}
 
 	// Health monitoring must attach even when in-place update is not
