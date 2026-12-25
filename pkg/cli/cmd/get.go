@@ -692,9 +692,9 @@ func watchNamespaces(ctx context.Context, namespaceClient *client.NamespaceClien
 		if err != nil {
 			return fmt.Errorf("invalid timeout value: %w", err)
 		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
+		// Not a deadline: the server would get it too, and could end the watch
+		// with an error just before the timeout ends it here.
+		defer time.AfterFunc(timeout, stop).Stop()
 	}
 
 	var fieldSelector map[string]string
