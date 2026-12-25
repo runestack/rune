@@ -358,6 +358,9 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	if total > 0 {
 		var paused []pausedSlot
 		restarted, paused = r.restartedNames(ctx, service)
+		// One can have its replacement already: after the clock was set back,
+		// that looks older than the record it replaced.
+		restarted = slices.DeleteFunc(restarted, func(name string) bool { return taken[name] })
 		for _, p := range paused {
 			taken[p.Name] = true // a new instance doesn't take the name over
 		}

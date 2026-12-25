@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
 )
@@ -32,4 +33,13 @@ func TestShowPauses(t *testing.T) {
 	showPauses(get, cast, func(print func(io.Writer)) { print(&out) })
 	assert.Equal(t, "  ✗ web: web-0 keeps failing: its container exited with code 4; it is replaced at 2026-01-01T10:00:00Z\n",
 		stripANSI(out.String()))
+}
+
+// Only a cast that waited for its services and timed out has a pause to show.
+func TestCastWaited(t *testing.T) {
+	assert.True(t, castWaited(castError{client.ErrCastTimeout}))
+	assert.True(t, castWaited(errors.New("release verify: service api entered Failed")))
+	assert.False(t, castWaited(client.ErrPlanChanged))
+	assert.False(t, castWaited(errors.New("permission denied")))
+	assert.False(t, castWaited(nil))
 }

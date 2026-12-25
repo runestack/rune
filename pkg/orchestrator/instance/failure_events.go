@@ -90,8 +90,12 @@ func (c *Controller) recordExit(ctx context.Context, instance *types.Instance) (
 // howItEnded says how a kept instance's container ended, as its crash event
 // does, or "" if the runner can't tell.
 func (c *Controller) howItEnded(ctx context.Context, instance *types.Instance, reason RestartReason) string {
-	if reason == RestartReasonHealthCheckFailure {
+	switch reason {
+	case RestartReasonHealthCheckFailure:
 		return "its health check failed"
+	case RestartReasonFailure:
+	default:
+		return "" // only failures pause the replacement
 	}
 	r, err := c.runnerManager.GetInstanceRunner(instance)
 	if err != nil {

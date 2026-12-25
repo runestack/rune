@@ -301,7 +301,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		shownAny := false
 		counted := func(print func(io.Writer)) { shownAny = true; show(print) }
 		err := watchCrashes(apiClient, plan, payloads.Services, counted, apply)
-		if err != nil && !shownAny {
+		if !shownAny && castWaited(err) {
 			showPauses(client.NewServiceClient(apiClient).GetService, payloads.Services, show)
 		}
 		return err
@@ -687,7 +687,13 @@ func printInitStepProgress(w io.Writer, svc *types.Service, seen map[string]type
 	}
 }
 
-// showPauses says why a cast that failed showed no crash: an instance that
+// castWaited is for a cast that failed waiting for its services, not one the
+// server refused or couldn't take.
+func castWaited(err error) bool {
+	return err != nil && (errors.Is(err, client.ErrCastTimeout) || strings.Contains(err.Error(), "release verify"))
+}
+
+// showPauses says why a cast that failed showed nothing: an instance that
 // keeps failing can wait for its replacement for the whole cast, so none of
 // its crashes falls inside it. The service says how it ended last.
 func showPauses(get func(namespace, name string) (*types.Service, error), services map[string]*types.Service, show func(func(io.Writer))) {

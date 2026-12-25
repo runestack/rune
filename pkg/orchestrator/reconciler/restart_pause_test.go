@@ -329,6 +329,22 @@ func TestReconcile_TheClockSetBackDoesntHoldASlot(t *testing.T) {
 	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", kept.ID, kept))
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.NotNil(t, holder(t, ctx, st, "api-1"))
+
+	// Its replacement now looks older than it, which must not make the name
+	// look free again.
+	svc.Scale = 4
+	svc.Metadata.Generation++
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+	for range 2 {
+		require.NoError(t, r.reconcileService(ctx, svc))
+	}
+	named := 0
+	for _, inst := range liveInstances(t, ctx, st) {
+		if inst.Name == "api-1" && inst.CountsTowardScale() {
+			named++
+		}
+	}
+	assert.Equal(t, 1, named, "two instances named api-1")
 }
 
 // keptOps fails every restart with err, as when the container can't be stopped

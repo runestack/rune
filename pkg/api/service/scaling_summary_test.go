@@ -185,3 +185,13 @@ func TestIsScalingComplete_NotWhileTheStateIsUnknown(t *testing.T) {
 	complete, _ = s.isScalingComplete(svc, in, summarizeInstances(in), 2)
 	assert.True(t, complete)
 }
+
+// A paused stateful slot: the others pass through the target count while a
+// scale down removes them.
+func TestIsScalingComplete_NotWhileASlotIsPaused(t *testing.T) {
+	s := testService()
+	in := []*types.Instance{inst("a", types.InstanceStatusRunning)}
+	svc := &types.Service{Scale: 1, Status: types.ServiceStatusDeploying, StatusReason: types.ServiceReasonRestartBackoff}
+	complete, _ := s.isScalingComplete(svc, in, summarizeInstances(in), 1)
+	assert.False(t, complete)
+}
