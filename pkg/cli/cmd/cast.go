@@ -300,7 +300,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	if opts.outputJSON {
 		err = watched(func(print func(io.Writer)) { print(os.Stderr) })
 	} else {
-		err = runWithSpinner(applyLabel, watched)
+		err = runShowing(applyLabel, watched)
 	}
 	if err != nil {
 		if errors.Is(err, client.ErrDetachWouldPrune) {

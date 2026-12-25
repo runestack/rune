@@ -190,7 +190,7 @@ func TestRunWithSpinnerNonTTYTagged(t *testing.T) {
 	// os.Stdout is not a terminal under `go test`, so this exercises the
 	// non-TTY branch without any plumbing.
 	buf := captureStdout(t, func() {
-		if err := runWithSpinner("Applying…", func(func(func(io.Writer))) error { return nil }); err != nil {
+		if err := runWithSpinner("Applying…", func() error { return nil }); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -206,7 +206,7 @@ func TestRunWithSpinnerNonTTYTagged(t *testing.T) {
 func TestRunWithSpinnerPropagatesError(t *testing.T) {
 	want := errors.New("apply failed")
 	captureStdout(t, func() {
-		if got := runWithSpinner("Applying…", func(func(func(io.Writer))) error { return want }); !errors.Is(got, want) {
+		if got := runWithSpinner("Applying…", func() error { return want }); !errors.Is(got, want) {
 			t.Errorf("error not propagated: got %v, want %v", got, want)
 		}
 	})

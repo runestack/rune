@@ -3,14 +3,13 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/runestack/rune/pkg/api/client"
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -18,167 +17,253 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
-// crashServer lists the instances it holds, by the state in its store.
+// crashServer has the services and events of a server.
 type crashServer struct {
-	generated.UnimplementedInstanceServiceServer
-	generated.UnimplementedLogServiceServer
-	mu        sync.Mutex
-	starting  []*generated.Instance
-	failed    []*generated.Instance
-	output    map[string]string
-	listError error
-	calls     int
+	generated.EventServiceClient
+	generated.ServiceServiceClient
+	mu       sync.Mutex
+	services map[string]*generated.ServiceMetadata // by namespace/name
+	log      []*generated.Event
+	pageSize int
+	tooOld   bool
+	denied   bool
+	calls    map[string]int
 }
 
-func (s *crashServer) ListInstances(_ context.Context, req *generated.ListInstancesRequest) (*generated.ListInstancesResponse, error) {
+func newCrashServer() *crashServer {
+	return &crashServer{services: map[string]*generated.ServiceMetadata{}, calls: map[string]int{}, pageSize: 1000}
+}
+
+func (s *crashServer) ListEvents(_ context.Context, req *generated.ListEventsRequest, _ ...grpc.CallOption) (*generated.ListEventsResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.calls++
-	if s.listError != nil {
-		return nil, s.listError
+	s.calls["events"]++
+	if s.denied {
+		return nil, status.Error(codes.PermissionDenied, "no")
 	}
-	var out []*generated.Instance
-	switch req.Status {
-	case generated.InstanceStatus_INSTANCE_STATUS_STARTING:
-		out = s.starting
-	case generated.InstanceStatus_INSTANCE_STATUS_FAILED:
-		out = s.failed
-	default:
-		return nil, errors.New("listing without a state measures what runs")
+	resp := &generated.ListEventsResponse{}
+	if s.tooOld {
+		return resp, nil
 	}
-	return &generated.ListInstancesResponse{Instances: out}, nil
-}
-
-func (s *crashServer) GetLogs(req *generated.LogRequest, stream generated.LogService_GetLogsServer) error {
-	s.mu.Lock()
-	output := s.output[strings.TrimPrefix(req.ResourceTarget, "instance/")]
-	s.mu.Unlock()
-	for _, line := range strings.Split(output, "\n") {
-		if err := stream.Send(&generated.LogResponse{Content: line}); err != nil {
-			return err
+	last := int64(len(s.log))
+	if req.AfterSeq != nil {
+		last = min(last, req.GetAfterSeq()+int64(s.pageSize))
+		for _, ev := range s.log[req.GetAfterSeq():last] {
+			if ev.Namespace == req.Namespace {
+				resp.Events = append(resp.Events, ev)
+			}
 		}
 	}
-	return nil
+	resp.LastSeq = &last
+	return resp, nil
 }
 
-func (s *crashServer) set(change func()) {
+func (s *crashServer) ListServices(_ context.Context, req *generated.ListServicesRequest, _ ...grpc.CallOption) (*generated.ListServicesResponse, error) {
 	s.mu.Lock()
-	change()
+	defer s.mu.Unlock()
+	s.calls["services"]++
+	resp := &generated.ListServicesResponse{}
+	for key, meta := range s.services {
+		if ns, name, _ := strings.Cut(key, "/"); ns == req.Namespace {
+			resp.Services = append(resp.Services, &generated.Service{Namespace: ns, Name: name, Metadata: meta})
+		}
+	}
+	return resp, nil
+}
+
+func (s *crashServer) GetService(_ context.Context, req *generated.GetServiceRequest, _ ...grpc.CallOption) (*generated.ServiceResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls["service"]++
+	meta := s.services[req.Namespace+"/"+req.Name]
+	if meta == nil {
+		return nil, status.Error(codes.NotFound, "no such service")
+	}
+	return &generated.ServiceResponse{Service: &generated.Service{Namespace: req.Namespace, Name: req.Name, Metadata: meta}}, nil
+}
+
+func (s *crashServer) store(key string, template int64, updatedAt string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.services[key] = &generated.ServiceMetadata{TemplateGeneration: template, UpdatedAt: updatedAt}
+}
+
+// emit adds events, and waits until the watcher has seen them.
+func (s *crashServer) emit(evs ...*generated.Event) {
+	s.mu.Lock()
+	s.log = append(s.log, evs...)
 	s.mu.Unlock()
 	time.Sleep(6 * crashPollInterval)
 }
 
-func crashed(id string) *generated.Instance {
-	return &generated.Instance{Id: id, Name: "web-" + id, Namespace: "prod", Status: generated.InstanceStatus_INSTANCE_STATUS_FAILED}
+func failure(instance, reason, message string, template int64) *generated.Event {
+	service, _, _ := strings.Cut(instance, "-")
+	return &generated.Event{Kind: "Instance", Namespace: "prod", Name: instance, Uid: "id-" + instance, Service: service,
+		Level: "ERR", Reason: reason, Message: message, TemplateGeneration: template, LastSeen: "2026-01-01T10:00:00Z"}
 }
 
-// watch runs during while the watcher looks at service web, and returns what
-// it showed.
-func watch(t *testing.T, s *crashServer, result error, during func()) string {
+func crash(instance string, code int32, template int64) *generated.Event {
+	ev := failure(instance, "InstanceCrashed", fmt.Sprintf("its container exited with code %d", code), template)
+	ev.ExitCode = proto.Int32(code)
+	return ev
+}
+
+// watch runs during while the watcher looks at the services, which are
+// namespace/name, and returns what it showed.
+func watch(t *testing.T, s *crashServer, result error, during func(), services ...string) string {
 	t.Helper()
 	old := crashPollInterval
-	crashPollInterval = 40 * time.Millisecond
+	crashPollInterval = 10 * time.Millisecond
 	t.Cleanup(func() { crashPollInterval = old })
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	srv := grpc.NewServer()
-	generated.RegisterInstanceServiceServer(srv, s)
-	generated.RegisterLogServiceServer(srv, s)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-	api, err := client.NewClient(&client.ClientOptions{Address: lis.Addr().String(), DialTimeout: 5 * time.Second, CallTimeout: 5 * time.Second})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = api.Close() })
-
+	cast := map[string]*types.Service{"off": {Name: "off", Namespace: "prod"}}
+	for _, key := range services {
+		ns, name, _ := strings.Cut(key, "/")
+		cast[key] = &types.Service{Name: name, Namespace: ns, Scale: 1}
+	}
 	var out strings.Builder
-	err = watchCrashes(api, map[string]*types.Service{
-		"web": {Name: "web", Namespace: "prod", Scale: 1}, "off": {Name: "off", Namespace: "prod"},
-	}, func(print func(io.Writer)) { print(&out) }, func() error { during(); return result })
+	w := &crashWatcher{events: s, services: s, show: func(print func(io.Writer)) { print(&out) }}
+	err := w.watch(cast, func() error { during(); return result })
 	require.Equal(t, result, err)
 	return stripANSI(out.String())
 }
 
+var errVerify = errors.New("release verify timed out")
+
 func TestWatchCrashes_ShowsEachFailureOnce(t *testing.T) {
-	failedCast := errors.New("timed out")
-	old, oldStart := crashed("old"), crashed("oldstart")
-	oldStart.FailureReason, oldStart.StatusMessage, oldStart.UpdatedAt = "RunnerStartError", "no such file", "1"
-	s := &crashServer{failed: []*generated.Instance{old, oldStart}, output: map[string]string{
-		"old": "not from this cast",
-		"a":   "12:01 starting\n12:01 \x1b[31mPermission denied\x1b[0m\x07",
-		"b":   "12:09 Permission denied\n12:09 starting",
-		"c":   "another reason",
-	}}
-	out := watch(t, s, failedCast, func() {
-		s.set(func() { s.starting = []*generated.Instance{crashed("a")} })
-		s.set(func() { s.starting = []*generated.Instance{crashed("b")} })
-		s.set(func() { s.starting = []*generated.Instance{crashed("c")} })
-	})
-	assert.Equal(t, `  ✗ web: instance web-a crashed. Its last output:
-      12:01 starting
-      12:01 Permission denied
-  ✗ web: instance web-c crashed. Its last output:
-      another reason
-  web failed 3 times during this cast. For more: rune logs c -n prod
+	s := newCrashServer()
+	s.log = []*generated.Event{crash("web-old", 9, 1)}
+	info, down := failure("web-info", "", "Instance running", 1), failure("web-down", "InstanceStoppedWhileDown", "stopped", 1)
+	info.Level, down.Level = "INFO", "WARN"
+	lost := failure("web-d", "InstanceLost", "its container no longer exists", 1)
+	lost.Level = "WARN"
+	service := failure("web", "UpdateStalled", "no progress", 1)
+	service.Kind = "Service"
+	out := watch(t, s, errVerify, func() {
+		s.emit(crash("web-a", 1, 1), info, down, service, crash("other-a", 1, 1), crash("off-a", 1, 1))
+		s.emit(crash("web-b", 1, 1))
+		s.emit(crash("web-c", 137, 1), lost)
+	}, "prod/web")
+	assert.Equal(t, `  ✗ web-a: its container exited with code 1
+  ✗ web-c: its container exited with code 137
+  ✗ web-d: its container no longer exists
+  4 instances of web failed during this cast. For the output of web-c: rune logs id-web-c -n prod
 `, out)
 
-	// The same record is tried again, so only a change tells a new failure.
-	again := crashed("oldstart")
-	again.FailureReason, again.StatusMessage, again.UpdatedAt = "RunnerStartError", "no such file", "2"
-	out = watch(t, s, nil, func() { s.set(func() { s.failed = []*generated.Instance{again} }) })
-	assert.Equal(t, "  ✗ web: instance web-oldstart can't start: no such file\n", out)
+	// No summary when it came up after all.
+	out = watch(t, s, nil, func() { s.emit(failure("web-e", "HealthCheckFailed", "its health check failed", 1)) }, "prod/web")
+	assert.Equal(t, "  ✗ web-e: its health check failed\n", out)
+}
+
+func TestWatchCrashes_FailureRightBeforeTheEnd(t *testing.T) {
+	s := newCrashServer()
+	at := func(ev *generated.Event) func() {
+		return func() { s.mu.Lock(); s.log = append(s.log, ev); s.mu.Unlock() }
+	}
+	out := watch(t, s, errVerify, at(crash("web-a", 1, 1)), "prod/web")
+	assert.Equal(t, "  ✗ web-a: its container exited with code 1\n  For the output of web-a: rune logs id-web-a -n prod\n", out)
+
+	// The error can say it already.
+	out = watch(t, s, errors.New("service web entered Failed during release verify: no such image"),
+		at(failure("web-b", "RunnerCreateError", "no such image", 1)), "prod/web")
+	assert.Empty(t, out)
+}
+
+func TestWatchCrashes_OnlyTheVersionBeingCast(t *testing.T) {
+	const before, applied = "2026-01-01T09:00:00Z", "2026-01-01T10:00:00Z"
+	retried := func(message string) *generated.Event {
+		ev := failure("web-stuck", "RunnerCreateError", message, 3)
+		ev.LastSeen = "2026-01-01T10:00:30Z"
+		return ev
+	}
+	for name, tc := range map[string]struct {
+		template int64 // after the cast
+		want     string
+	}{
+		"template changed": {5, "  ✗ web-stuck can't start: no such image as well\n  ✗ web-new: its container exited with code 3\n"},
+		"same template":    {3, "  ✗ web-old: its container exited with code 2\n  ✗ web-stuck can't start: no such image\n  ✗ web-stuck can't start: no such image as well\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newCrashServer()
+			s.store("prod/web", 3, before)
+			out := watch(t, s, nil, func() {
+				s.emit(crash("web-older", 1, 2), crash("web-old", 2, 3), failure("web-stuck", "RunnerCreateError", "no such image", 3))
+				s.store("prod/web", tc.template, applied)
+				s.emit()
+				s.emit(retried("no such image as well"))
+				if tc.template == 5 {
+					s.emit(crash("web-old2", 2, 3), crash("web-new", 3, 5))
+				}
+			}, "prod/web")
+			assert.Equal(t, tc.want, out)
+		})
+	}
+
+	// The cast failed before it got to this service.
+	s := newCrashServer()
+	s.store("prod/web", 3, before)
+	assert.Empty(t, watch(t, s, errVerify, func() { s.emit(crash("web-old", 2, 3)) }, "prod/web"))
 }
 
 func TestWatchCrashes_Limits(t *testing.T) {
-	s := &crashServer{output: map[string]string{}}
+	s := newCrashServer()
 	out := watch(t, s, nil, func() {
 		for i := range crashReports + 1 {
-			id := string(rune('a' + i))
-			s.set(func() {
-				s.output[id] = strings.Repeat("line\n", crashLogLines) + "reason " + id + strings.Repeat("x", 2*crashLineLength)
-				s.starting = []*generated.Instance{crashed(id)}
-			})
+			s.emit(failure(fmt.Sprintf("web-%d", i), "RunnerStartError",
+				"\x1b[31mreason\x07 "+strings.Repeat("abcd"[i:i+1], 2*crashLineLength), 1))
 		}
-	})
-	assert.Equal(t, crashReports, strings.Count(out, "crashed"))
-	assert.Equal(t, crashReports*(crashLogLines-1), strings.Count(out, "line\n"))
-	assert.Equal(t, crashReports, strings.Count(out, "x…\n"))
+	}, "prod/web")
+	assert.Equal(t, crashReports, strings.Count(out, "can't start: reason "))
+	assert.Equal(t, crashReports, strings.Count(out, "…\n"))
+	assert.NotContains(t, out, "\x07")
+
+	// IDs and times in an error don't make it another one.
+	s = newCrashServer()
+	out = watch(t, s, nil, func() {
+		s.emit(failure("web-a", "RunnerStartError", "container 1a2b at 10:01: no such file", 1),
+			failure("web-a", "RunnerStartError", "container c4d at 10:02: no such file", 1))
+	}, "prod/web")
+	assert.Equal(t, 1, strings.Count(out, "\n"), out)
 }
 
-func TestWatchCrashes_WaitsForTheReason(t *testing.T) {
-	stopped := crashed("stopped")
-	stopped.Status = generated.InstanceStatus_INSTANCE_STATUS_STOPPED
-	probe := crashed("probe")
-	probe.FailureReason, probe.StatusMessage, probe.FailedAt = "health-check-failure", "Preserved for postmortem", "now"
-	up := crashed("up")
-	up.Status = generated.InstanceStatus_INSTANCE_STATUS_STARTING
-
-	s := &crashServer{output: map[string]string{"probe": "listening", "up": "fine"}}
-	out := watch(t, s, nil, func() {
-		s.set(func() { s.starting = []*generated.Instance{stopped, up} })
-		s.set(func() { s.output["stopped"] = "all done" })
-		s.set(func() { s.starting, s.failed = nil, []*generated.Instance{probe} })
-		s.set(func() { s.starting, s.failed = []*generated.Instance{crashed("quiet")}, nil })
-	})
-	assert.Equal(t, `  ✗ web: instance web-stopped exited. Its last output:
-      all done
-  ✗ web: instance web-probe failed (health-check-failure). Its last output:
-      listening
-  ✗ web: instance web-quiet crashed without any output
-`, out)
-
-	// The cast may end before the second look.
-	out = watch(t, &crashServer{}, nil, func() {})
-	assert.Empty(t, out)
-	s = &crashServer{}
-	out = watch(t, s, errors.New("failed"), func() { s.mu.Lock(); s.starting = []*generated.Instance{crashed("fast")}; s.mu.Unlock() })
-	assert.Contains(t, out, "web-fast crashed without any output")
+func TestWatchCrashes_ManyServices(t *testing.T) {
+	s := newCrashServer()
+	s.pageSize = 7
+	var services []string
+	var evs []*generated.Event
+	for i := range 60 {
+		services = append(services, fmt.Sprintf("prod/s%d", i))
+		s.store(services[i], 1, "2026-01-01T09:00:00Z")
+		evs = append(evs, crash(fmt.Sprintf("s%d-0", i), 1, 2))
+	}
+	out := watch(t, s, nil, func() { s.emit(evs...) }, services...)
+	assert.Equal(t, 60, strings.Count(out, "✗"))
+	assert.Equal(t, 1, s.calls["services"])
+	assert.Zero(t, s.calls["service"])
+	assert.Less(t, s.calls["events"], 40)
 }
 
-func TestWatchCrashes_StopsWithoutPermission(t *testing.T) {
-	s := &crashServer{listError: status.Error(codes.PermissionDenied, "no")}
-	out := watch(t, s, errors.New("failed"), func() { s.set(func() {}) })
-	assert.Empty(t, out)
-	assert.Equal(t, 1, s.calls)
+func TestWatchCrashes_NamesTheNamespaceIfThereAreSeveral(t *testing.T) {
+	s := newCrashServer()
+	out := watch(t, s, errVerify, func() { s.emit(crash("web-a", 1, 1), crash("web-b", 1, 1)) }, "prod/web", "test/web")
+	assert.Equal(t, "  ✗ prod/web-a: its container exited with code 1\n"+
+		"  2 instances of prod/web failed during this cast. For the output of prod/web-b: rune logs id-web-b -n prod\n", out)
+}
+
+func TestWatchCrashes_SaysWhyItCannot(t *testing.T) {
+	for want, change := range map[string]func(*crashServer){
+		"no permission to read events":               func(s *crashServer) { s.denied = true },
+		"the server is too old to follow its events": func(s *crashServer) { s.tooOld = true },
+	} {
+		s := newCrashServer()
+		change(s)
+		out := watch(t, s, errVerify, func() { s.emit(crash("web-a", 1, 1)) }, "prod/web")
+		assert.Equal(t, "  Can't show why services in prod don't come up: "+want+"\n", out)
+		assert.Equal(t, 1, s.calls["events"], "it asks only once")
+
+		assert.Empty(t, watch(t, s, errors.New("the plan has changed"), func() {}, "prod/web"), "a cast that didn't wait")
+		assert.Empty(t, watch(t, s, nil, func() {}, "prod/web"))
+	}
 }

@@ -14,8 +14,8 @@ import (
 	"github.com/runestack/rune/test/e2e/harness"
 )
 
-// A service that keeps crashing holds up the cast until it times out. Its last
-// output must be shown, and not again for every new instance.
+// A service that keeps crashing holds up the cast until it times out. Why must be
+// shown, and not again for every new instance.
 func TestCast_ShowsWhyAServiceCrashes(t *testing.T) {
 	harness.RequireDocker(t)
 	ctx := harness.New(t)
@@ -23,8 +23,7 @@ func TestCast_ShowsWhyAServiceCrashes(t *testing.T) {
 	cleanUp := func(release string) {
 		t.Cleanup(func() { ctx.CLI.Run(t, "release", "delete", release, "--yes") })
 	}
-	cast := func(name, script string) harness.Result {
-		cleanUp(name)
+	write := func(name, script string) string {
 		file := filepath.Join(t.TempDir(), name+".yaml")
 		content := fmt.Sprintf(`service:
   name: %s
@@ -39,20 +38,39 @@ func TestCast_ShowsWhyAServiceCrashes(t *testing.T) {
 		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return ctx.CLI.Run(t, "cast", file, "--release", name, "--timeout", "20s")
+		return file
+	}
+	// The server can take 30 seconds to notice a crash.
+	cast := func(name, script string) harness.Result {
+		return ctx.CLI.Run(t, "cast", write(name, script), "--release", name, "--timeout", "45s")
 	}
 
-	r := cast("cast-crash", "echo starting; echo Permission denied >&2; exit 1")
-	if r.Succeeded() || r.Count("Permission denied") != 1 || r.Count("crashed. Its last output:") != 1 {
+	cleanUp("cast-crash")
+	r := cast("cast-crash", "echo Permission denied >&2; exit 3")
+	if r.Succeeded() || r.Count("its container exited with code 3") != 1 || r.Contains("Permission denied") {
 		t.Errorf("want the crash shown once:\n%s", r)
 	}
-	if more := regexp.MustCompile(`For more: rune (logs \S+ -n \S+)`).FindStringSubmatch(r.Stdout); more == nil {
+	if more := regexp.MustCompile(`: rune (logs \S+ -n \S+)`).FindStringSubmatch(r.Stdout); more == nil {
 		t.Errorf("no command for more:\n%s", r)
 	} else if logs := ctx.CLI.Run(t, strings.Fields(more[1])...); !logs.Contains("Permission denied") {
 		t.Errorf("the command shows nothing:\n%s", logs)
 	}
-	if r := cast("cast-exit", "echo all done"); r.Succeeded() || !r.Contains("exited. Its last output:") || !r.Contains("all done") {
-		t.Errorf("want the exit shown:\n%s", r)
+
+	// The version before it still crashes while this one is cast.
+	if r := cast("cast-crash", "exit 4"); r.Succeeded() || r.Contains("with code 3") || r.Count("with code 4") != 1 {
+		t.Errorf("want only the new version's crash:\n%s", r)
+	}
+	// Nothing changes, so it is the same version that crashes.
+	if r := cast("cast-crash", "exit 4"); r.Succeeded() || r.Count("with code 4") != 1 {
+		t.Errorf("want the crash shown again:\n%s", r)
+	}
+
+	// A CI token may cast, but not read events.
+	cleanUp("cast-ci")
+	ci := pinnedCastToken(t, ctx, "ci", "default")
+	r = ci.Run(t, "cast", write("cast-ci", "exit 5"), "--release", "cast-ci", "--timeout", "15s")
+	if r.Succeeded() || !r.Contains("no permission to read events") || r.Contains("with code 5") {
+		t.Errorf("want to be told why nothing is shown:\n%s", r)
 	}
 
 	// The rollback stops the healthy service, which must not look like a crash.
@@ -81,7 +99,8 @@ func TestCast_ShowsWhyAServiceCrashes(t *testing.T) {
 	if r.Succeeded() || !r.Contains("release verify: ") || !r.Contains("stat /no-such-command") || r.Contains("✗ cast-fine") {
 		t.Errorf("want the reason why cast-no-start failed, and only that:\n%s", r)
 	}
-	if r := cast("cast-healthy", "echo fine; sleep 60"); !r.Succeeded() || r.Contains("fine") || r.Contains("✗") {
+	cleanUp("cast-healthy")
+	if r := cast("cast-healthy", "sleep 60"); !r.Succeeded() || r.Contains("✗") {
 		t.Errorf("want nothing shown for a healthy service:\n%s", r)
 	}
 }
