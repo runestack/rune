@@ -1,8 +1,10 @@
 package instance
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -417,4 +419,159 @@ func TestRunInitSteps_ErrInitNotSupported_FailsImmediately(t *testing.T) {
 	assert.Equal(t, types.InstanceStatusFailed, inst.Status)
 	assert.Equal(t, types.InitStepStatusFailed, inst.InitStates[0].Status)
 	assert.Equal(t, types.InitStepReasonRuntimeError, inst.InitStates[0].Reason)
+}
+
+// A newer version written while a step fails stops its retries: the new
+// version would only start after them.
+func TestRunInitSteps_ANewerVersionEndsTheRetries(t *testing.T) {
+	shrinkInitBackoffs(t)
+	ctx, ts, testRunner, c := setupTestController(t)
+	svc := makeInitStepService(ctx, t, ts, "old", []types.InitStep{{Name: "prepare", Image: "x:1", Command: "x"}})
+	svc.Metadata.TemplateGeneration = 1
+	require.NoError(t, ts.CreateService(ctx, svc))
+	inst := &types.Instance{ID: "inst-old", Name: "inst-old", ServiceID: svc.ID, ServiceName: svc.Name,
+		Namespace: "default", Metadata: &types.InstanceMetadata{ServiceGeneration: 1}}
+	require.NoError(t, ts.CreateInstance(ctx, inst))
+	testRunner.InitFunc = func(int, types.InitStep) (int, error) {
+		var newer types.Service
+		require.NoError(t, ts.UpdateFunc(ctx, types.ResourceTypeService, "default", svc.Name, &newer, func() error {
+			newer.Metadata.TemplateGeneration = 2
+			return nil
+		}))
+		return 7, nil
+	}
+
+	require.Error(t, c.runInitSteps(ctx, testRunner, svc, inst))
+	assert.Len(t, testRunner.InitCalls, 1)
+	assert.Equal(t, types.InitStepStatusFailed, inst.InitStates[0].Status)
+}
+
+// A retry follows a spec that dropped its mounts.
+func TestResolveMounts_DropsWhatTheSpecNoLongerHas(t *testing.T) {
+	ctx, _, _, c := setupTestController(t)
+	inst := &types.Instance{ID: "i", Namespace: "default", Metadata: &types.InstanceMetadata{
+		SecretMounts:    []types.ResolvedSecretMount{{Name: "s"}},
+		ConfigmapMounts: []types.ResolvedConfigmapMount{{Name: "c"}},
+		VolumeMounts:    []types.ResolvedVolumeMount{{Name: "v"}},
+	}}
+	require.NoError(t, c.resolveMounts(ctx, &types.Service{Name: "web", Namespace: "default"}, inst))
+	assert.Empty(t, inst.Metadata.SecretMounts)
+	assert.Empty(t, inst.Metadata.ConfigmapMounts)
+	assert.Empty(t, inst.Metadata.VolumeMounts)
+}
+
+// Another service can start sharing the volume between the check for its users
+// and the release; its bind rewrites the same binding.
+func TestReleaseVolume_NotUnderASharingBind(t *testing.T) {
+	ctx, ts, _, c := setupTestController(t)
+	vol := &types.Volume{ID: "data", Name: "data", Namespace: "default", Handle: "/v", Status: types.VolumeStatusBound,
+		BoundNode: "local", BoundClaim: "default/web-1", UpdatedAt: time.Now().Add(-time.Minute)}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", vol))
+	seen := *vol
+
+	_, err := (&mountBinder{store: ts}).writeBinding(ctx, *vol, "local", "default/web-1")
+	require.NoError(t, err)
+	c.releaseVolume(ctx, seen)
+	var got types.Volume
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got))
+	assert.Equal(t, "default/web-1", got.BoundClaim)
+
+	// Bound elsewhere by a write that left the time alone.
+	moved := got
+	moved.BoundClaim = "default/other-0"
+	require.NoError(t, ts.Update(ctx, types.ResourceTypeVolume, "default", "data", &moved))
+	c.releaseVolume(ctx, got)
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got))
+	assert.Equal(t, "default/other-0", got.BoundClaim)
+
+	c.releaseVolume(ctx, got)
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got))
+	assert.Empty(t, got.BoundClaim, "released when nothing wrote it since")
+}
+
+// A retry lists the steps afresh from what the last attempt said about them,
+// which tells the cast a step was skipped for the data on its volume. Without
+// steps left, nothing would replace them.
+func TestRetryCreateInstance_KeepsInitStatesOnlyWithSteps(t *testing.T) {
+	for _, steps := range []int{0, 1} {
+		t.Run(fmt.Sprintf("steps=%d", steps), func(t *testing.T) {
+			ctx, ts, _, c := setupTestController(t)
+			svc := makeInitStepService(ctx, t, ts, "db", nil)
+			svc.Env = map[string]string{"KEY": "{{secret:missing/k}}"} // fails before the steps
+			if steps > 0 {
+				svc.InitSteps = []types.InitStep{{Name: "format", Image: "x"}}
+			}
+			require.NoError(t, ts.CreateService(ctx, svc))
+			told := []types.InitStepState{{Name: "format", Status: types.InitStepStatusSkipped, Reason: types.InitStepReasonVolumeInUse}}
+			inst := &types.Instance{ID: "db-0", Name: "db-0", Namespace: "default", ServiceID: "db", ServiceName: "db",
+				Status: types.InstanceStatusFailed, InitStates: told,
+				Metadata: &types.InstanceMetadata{ServiceGeneration: 1}}
+			require.NoError(t, ts.CreateInstance(ctx, inst))
+
+			require.Error(t, c.RetryCreateInstance(ctx, svc, inst))
+			got, err := ts.GetInstanceByID(ctx, "default", "db-0")
+			require.NoError(t, err)
+			if steps > 0 {
+				assert.Equal(t, told, got.InitStates)
+			} else {
+				assert.Empty(t, got.InitStates)
+			}
+		})
+	}
+}
+
+// A retry lets go of a volume only when the claim is the instance's own, its
+// spec no longer mounts the volume and nothing else uses it.
+func TestReleaseDroppedClaims(t *testing.T) {
+	mount := []types.ResolvedVolumeMount{{Name: "data", VolumeName: "data", VolumeNamespace: "default", MountPath: "/data"}}
+	for name, tc := range map[string]struct {
+		namespace string // the retried instance's; default if empty
+		claim     string
+		mounts    bool // the retried instance still mounts it
+		otherUser bool // another instance mounts it
+		retry     bool
+		status    types.VolumeStatus
+		released  bool
+	}{
+		"dropped":                    {claim: "default/web-1", retry: true, released: true},
+		"another instance uses it":   {claim: "default/web-1", retry: true, otherUser: true},
+		"the spec still mounts it":   {claim: "default/web-1", retry: true, mounts: true},
+		"someone else's claim":       {claim: "default/web-2", retry: true},
+		"same name, other namespace": {namespace: "prod", claim: "default/web-1", retry: true},
+		"a first attempt":            {claim: "default/web-1"},
+		"not Bound":                  {claim: "default/web-1", retry: true, status: types.VolumeStatusReleased, released: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ts, _, c := setupTestController(t)
+			status := cmp.Or(tc.status, types.VolumeStatusBound)
+			require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", &types.Volume{ID: "data", Name: "data",
+				Namespace: "default", Handle: "/v", Status: status, BoundNode: "local", BoundClaim: tc.claim}))
+			inst := &types.Instance{ID: "w1", Name: "web-1", Namespace: cmp.Or(tc.namespace, "default"),
+				Status: types.InstanceStatusPending, Metadata: &types.InstanceMetadata{}}
+			if tc.mounts {
+				inst.Metadata.VolumeMounts = mount
+			}
+			require.NoError(t, ts.CreateInstance(ctx, inst))
+			if tc.otherUser {
+				require.NoError(t, ts.CreateInstance(ctx, &types.Instance{ID: "o", Name: "other-0", Namespace: "default",
+					Status: types.InstanceStatusRunning, Metadata: &types.InstanceMetadata{VolumeMounts: mount}}))
+			}
+
+			c.releaseDroppedClaims(ctx, inst, tc.retry)
+			var got types.Volume
+			require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got))
+			if !tc.released {
+				assert.Equal(t, tc.claim, got.BoundClaim)
+				assert.Equal(t, "local", got.BoundNode)
+				return
+			}
+			assert.Empty(t, got.BoundClaim)
+			assert.Empty(t, got.BoundNode)
+			want := types.VolumeStatusAvailable
+			if status != types.VolumeStatusBound {
+				want = status
+			}
+			assert.Equal(t, want, got.Status)
+		})
+	}
 }

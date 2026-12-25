@@ -5,6 +5,7 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -86,7 +87,19 @@ func (c *Controller) recordCreateFailure(ctx context.Context, instance *types.In
 	if instance == nil {
 		return
 	}
+	// runed is stopping: nothing the attempt did wrong, and the next start
+	// tries again.
+	if ctx.Err() != nil {
+		return
+	}
 	now := time.Now()
+	// The version the attempt was for. An older one's failure counts against
+	// no one: the current version is tried next, at once.
+	var generation int64
+	if instance.Metadata != nil {
+		generation = instance.Metadata.ServiceGeneration
+	}
+	superseded := c.supersededAttempt(ctx, instance)
 
 	// Apply the failure fields atomically on the fresh record. CreateAttempts is
 	// a counter, so it MUST increment the current stored value (not a possibly
@@ -98,8 +111,20 @@ func (c *Controller) recordCreateFailure(ctx context.Context, instance *types.In
 	stalled := false
 	var fresh types.Instance
 	if updateErr := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
-		fresh.CreateAttempts++
 		fresh.FailureReason = reason
+		if instance.Metadata != nil {
+			if fresh.Metadata == nil {
+				fresh.Metadata = &types.InstanceMetadata{}
+			}
+			fresh.Metadata.ServiceGeneration = generation
+		}
+		if superseded {
+			applyInstanceStatus(&fresh, types.InstanceStatusFailed, reason, err.Error())
+			fresh.NextCreateAttemptAt = nil
+			stalled = false
+			return nil
+		}
+		fresh.CreateAttempts++
 		// Flip to Stalled when retries are exhausted so operators get a clear
 		// "stop waiting, take action" signal; while Stalled, NextCreateAttemptAt
 		// stays nil — the reconciler never auto-retries.
@@ -131,7 +156,40 @@ func (c *Controller) recordCreateFailure(ctx context.Context, instance *types.In
 			log.Str("reason", reason),
 			log.Int("attempts", instance.CreateAttempts))
 	}
+	if superseded {
+		// A warning: clients that look for the service's failures must not
+		// take the old version's for the new one's.
+		c.emit(types.EventLevelWarn, instance, reason,
+			fmt.Sprintf("an attempt for version %d failed after a newer one was written: %v", generation, err))
+		return
+	}
 	c.emit(types.EventLevelError, instance, reason, err.Error())
+}
+
+// supersededAttempt tells whether the service has moved on from the version
+// instance's attempt started from.
+func (c *Controller) supersededAttempt(ctx context.Context, instance *types.Instance) bool {
+	if instance.Metadata == nil {
+		return false
+	}
+	var svc types.Service
+	if err := c.store.Get(ctx, types.ResourceTypeService, instance.Namespace, instance.ServiceName, &svc); err != nil {
+		return false
+	}
+	return svc.Metadata != nil && (instance.ServiceID == "" || svc.ID == instance.ServiceID) &&
+		svc.Metadata.TemplateGeneration > instance.Metadata.ServiceGeneration
+}
+
+// errNewerVersion ends an attempt for a version the service has moved on from.
+var errNewerVersion = errors.New("the service has a newer version")
+
+// WaitsForCurrentVersion is for an instance that never got a container and
+// was last tried for an older version of its service. Whatever became of
+// that attempt, it is the current version's to try, at once and with
+// retries of its own, and it counts as pending, not failed.
+func WaitsForCurrentVersion(service *types.Service, in *types.Instance) bool {
+	return in.ContainerEverCreatedAt == nil && service.Metadata != nil && in.Metadata != nil &&
+		in.Metadata.ServiceGeneration < service.Metadata.TemplateGeneration
 }
 
 // Backoff schedule for CreateInstance retries on a stuck-in-create

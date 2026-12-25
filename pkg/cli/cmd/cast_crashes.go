@@ -271,7 +271,8 @@ func (w *crashWatcher) settle(ctx context.Context, s *watchedService) error {
 	}
 	for _, ev := range s.held {
 		// An instance that couldn't start is tried again from the service as it is
-		// then, but keeps the number of the version it was first made from.
+		// then. Older servers gave the retry's event the number of the version the
+		// instance was first made from; current ones give the version it tried.
 		retried := couldNotStart(ev) && later(ev.LastSeen, now.UpdatedAt)
 		if ev.TemplateGeneration == now.TemplateGeneration || retried {
 			w.report(s, ev)

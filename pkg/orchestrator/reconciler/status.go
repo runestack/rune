@@ -22,6 +22,11 @@ func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Ser
 	if service.Status == types.ServiceStatusDeleted {
 		return nil
 	}
+	// runed is stopping: what it gave up on isn't the service's failure, and
+	// would show until the next start's pass is over.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Fetch the latest instance data directly from the store
 	instanceData, err := r.getServiceInstances(ctx, service)
@@ -81,7 +86,7 @@ type serviceState struct {
 //     A failed instance with NO update in flight keeps the old
 //     behaviour exactly.
 func rollUpStatus(service *types.Service, instances []types.Instance, upd *types.UpdateStatus, stalled bool) serviceState {
-	running, worstFailed, worstPending := countByStatus(instances)
+	running, worstFailed, worstPending := countByStatus(service, instances)
 	updating := upd != nil
 	switch {
 	case stalled:
@@ -104,10 +109,16 @@ func rollUpStatus(service *types.Service, instances []types.Instance, upd *types
 // countByStatus also returns the first failed and the first pending instance,
 // whose message becomes the service's: operators get one concrete sentence to
 // act on.
-func countByStatus(instances []types.Instance) (running int, worstFailed, worstPending *types.Instance) {
+func countByStatus(service *types.Service, instances []types.Instance) (running int, worstFailed, worstPending *types.Instance) {
 	for i := range instances {
 		instance := &instances[i]
-		switch instance.Status {
+		status := instance.Status
+		if (status == types.InstanceStatusFailed || status == types.InstanceStatusStalled) &&
+			instancectl.WaitsForCurrentVersion(service, instance) {
+			// An older version's failure; the current one is tried next.
+			status = types.InstanceStatusPending
+		}
+		switch status {
 		case types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusStarting:
 			if worstPending == nil {
 				worstPending = instance
@@ -181,6 +192,12 @@ func (r *Reconciler) saveServiceStatus(ctx context.Context, service *types.Servi
 		}
 		if fresh.Metadata == nil {
 			fresh.Metadata = &types.ServiceMetadata{}
+		}
+		// Worked out from instances of a version the service has left, which
+		// the pass for the new one is about to try again.
+		if to.Status == types.ServiceStatusFailed && service.Metadata != nil &&
+			fresh.Metadata.TemplateGeneration > service.Metadata.TemplateGeneration {
+			return store.ErrSkipUpdate
 		}
 		// Skip only if BOTH the status and the observed generation already
 		// match — otherwise another writer beat us but we still owe the
