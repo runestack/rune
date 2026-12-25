@@ -35,3 +35,15 @@ func TestSpecToProto_ReturnsTheShownPlan(t *testing.T) {
 	both := specToProto(release.ReleaseSpec{Move: true, FileNamespaces: true})
 	require.True(t, both.Move && both.FileNamespaces)
 }
+
+// A cast tells crashes of the old version from its own by these.
+func TestProtoToPlan_KeepsTheVersionsItReplaces(t *testing.T) {
+	plan := protoToPlan(&generated.Plan{Changes: []*generated.PlannedChange{
+		{Replaces: &generated.ServiceVersion{TemplateGeneration: 7, UpdatedAt: "2026-01-02T03:04:05Z"}},
+		{Replaces: &generated.ServiceVersion{}},
+		{},
+	}})
+	require.Equal(t, &ServiceVersion{TemplateGeneration: 7, UpdatedAt: "2026-01-02T03:04:05Z"}, plan.Changes[0].Replaces)
+	require.Equal(t, &ServiceVersion{}, plan.Changes[1].Replaces, "a new service")
+	require.Nil(t, plan.Changes[2].Replaces, "the server doesn't say")
+}
