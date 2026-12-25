@@ -47,6 +47,11 @@ func (b *mountBinder) resolveMounts(ctx context.Context, service *types.Service,
 		instance.Metadata = &types.InstanceMetadata{}
 	}
 
+	// A retry can follow a spec that dropped some of these.
+	instance.Metadata.SecretMounts = nil
+	instance.Metadata.ConfigmapMounts = nil
+	instance.Metadata.VolumeMounts = nil
+
 	// Resolve secret mounts
 	if len(service.SecretMounts) > 0 {
 		instance.Metadata.SecretMounts = make([]types.ResolvedSecretMount, 0, len(service.SecretMounts))

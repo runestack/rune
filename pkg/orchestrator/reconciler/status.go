@@ -107,7 +107,12 @@ func rollUpStatus(service *types.Service, instances []types.Instance, upd *types
 func countByStatus(instances []types.Instance) (running int, worstFailed, worstPending *types.Instance) {
 	for i := range instances {
 		instance := &instances[i]
-		switch instance.Status {
+		status := instance.Status
+		if instancectl.SupersededAttempt(instance) {
+			// The old version's failure; the current one is about to be tried.
+			status = types.InstanceStatusPending
+		}
+		switch status {
 		case types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusStarting:
 			if worstPending == nil {
 				worstPending = instance

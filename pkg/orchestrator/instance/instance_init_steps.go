@@ -194,6 +194,13 @@ func (c *Controller) executeInitStep(
 			c.persistInitStates(ctx, instance)
 			return ctx.Err()
 		}
+		// A newer version doesn't wait for the old one's tries.
+		if attempt > 1 && c.supersededAttempt(ctx, instance) {
+			state.Status = types.InitStepStatusFailed
+			state.Message = "not tried again: the service has a newer version"
+			c.persistInitStates(ctx, instance)
+			return lastErr
+		}
 		if attempt > 1 && onFreshVolume(step) {
 			skip, _, _, err := fresh.skip(ctx, step)
 			if err == nil && skip != "" {

@@ -418,3 +418,42 @@ func TestRunInitSteps_ErrInitNotSupported_FailsImmediately(t *testing.T) {
 	assert.Equal(t, types.InitStepStatusFailed, inst.InitStates[0].Status)
 	assert.Equal(t, types.InitStepReasonRuntimeError, inst.InitStates[0].Reason)
 }
+
+// A newer version written while a step fails stops its retries: the new
+// version would only start after them.
+func TestRunInitSteps_ANewerVersionEndsTheRetries(t *testing.T) {
+	shrinkInitBackoffs(t)
+	ctx, ts, testRunner, c := setupTestController(t)
+	svc := makeInitStepService(ctx, t, ts, "old", []types.InitStep{{Name: "prepare", Image: "x:1", Command: "x"}})
+	svc.Metadata.TemplateGeneration = 1
+	require.NoError(t, ts.CreateService(ctx, svc))
+	inst := &types.Instance{ID: "inst-old", Name: "inst-old", ServiceID: svc.ID, ServiceName: svc.Name,
+		Namespace: "default", Metadata: &types.InstanceMetadata{ServiceGeneration: 1}}
+	require.NoError(t, ts.CreateInstance(ctx, inst))
+	testRunner.InitFunc = func(int, types.InitStep) (int, error) {
+		var newer types.Service
+		require.NoError(t, ts.UpdateFunc(ctx, types.ResourceTypeService, "default", svc.Name, &newer, func() error {
+			newer.Metadata.TemplateGeneration = 2
+			return nil
+		}))
+		return 7, nil
+	}
+
+	require.Error(t, c.runInitSteps(ctx, testRunner, svc, inst))
+	assert.Len(t, testRunner.InitCalls, 1)
+	assert.Equal(t, types.InitStepStatusFailed, inst.InitStates[0].Status)
+}
+
+// A retry follows a spec that dropped its mounts.
+func TestResolveMounts_DropsWhatTheSpecNoLongerHas(t *testing.T) {
+	ctx, _, _, c := setupTestController(t)
+	inst := &types.Instance{ID: "i", Namespace: "default", Metadata: &types.InstanceMetadata{
+		SecretMounts:    []types.ResolvedSecretMount{{Name: "s"}},
+		ConfigmapMounts: []types.ResolvedConfigmapMount{{Name: "c"}},
+		VolumeMounts:    []types.ResolvedVolumeMount{{Name: "v"}},
+	}}
+	require.NoError(t, c.resolveMounts(ctx, &types.Service{Name: "web", Namespace: "default"}, inst))
+	assert.Empty(t, inst.Metadata.SecretMounts)
+	assert.Empty(t, inst.Metadata.ConfigmapMounts)
+	assert.Empty(t, inst.Metadata.VolumeMounts)
+}

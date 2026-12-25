@@ -134,6 +134,63 @@ func (c *Controller) recordCreateFailure(ctx context.Context, instance *types.In
 	c.emit(types.EventLevelError, instance, reason, err.Error())
 }
 
+// ReasonSupersededAttempt is the status reason of an instance whose start
+// attempt failed after a newer version of its service was written. That
+// failure is the old version's: it is retried at once with the new one, and
+// counts neither against the new version's retries nor as the service's.
+const ReasonSupersededAttempt = "SupersededAttempt"
+
+// SupersededAttempt tells whether in failed an attempt for an older version.
+func SupersededAttempt(in *types.Instance) bool {
+	return in.Status == types.InstanceStatusFailed && in.StatusReason == ReasonSupersededAttempt
+}
+
+// supersededAttempt tells whether the service has moved on from the version
+// instance's attempt started from.
+func (c *Controller) supersededAttempt(ctx context.Context, instance *types.Instance) bool {
+	if instance.Metadata == nil {
+		return false
+	}
+	var svc types.Service
+	if err := c.store.Get(ctx, types.ResourceTypeService, instance.Namespace, instance.ServiceName, &svc); err != nil {
+		return false
+	}
+	return svc.Metadata != nil && (instance.ServiceID == "" || svc.ID == instance.ServiceID) &&
+		svc.Metadata.TemplateGeneration > instance.Metadata.ServiceGeneration
+}
+
+// attemptFailed records why a start attempt failed, as the old version's if
+// the service has moved on since it began.
+func (c *Controller) attemptFailed(ctx context.Context, instance *types.Instance, err error, reason string) {
+	if !c.supersededAttempt(ctx, instance) {
+		c.recordCreateFailure(ctx, instance, err, reason)
+		return
+	}
+	generation := instance.Metadata.ServiceGeneration
+	now := time.Now()
+	var fresh types.Instance
+	if updateErr := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
+		fresh.FailureReason = reason
+		applyInstanceStatus(&fresh, types.InstanceStatusFailed, ReasonSupersededAttempt,
+			fmt.Sprintf("an attempt for an older version failed, trying again with the current one: %v", err))
+		fresh.NextCreateAttemptAt = &now
+		if fresh.Metadata == nil {
+			fresh.Metadata = &types.InstanceMetadata{}
+		}
+		fresh.Metadata.ServiceGeneration = generation
+		return nil
+	}, store.WithReconciler()); updateErr != nil {
+		c.logger.Error("Failed to persist create-failure status on instance",
+			log.Str("instance", instance.ID), log.Str("reason", reason), log.Err(updateErr))
+		return
+	}
+	*instance = fresh
+	// A warning: clients that look for the service's failures must not take
+	// the old version's for the new one's.
+	c.emit(types.EventLevelWarn, instance, reason,
+		fmt.Sprintf("an attempt for version %d failed after a newer one was written: %v", generation, err))
+}
+
 // Backoff schedule for CreateInstance retries on a stuck-in-create
 // record. Reconciler tick is ~30s (see reconciler.go), so the
 // schedule 30s → 1m → 2m → 4m → 5m (cap) gives ~17 min total before

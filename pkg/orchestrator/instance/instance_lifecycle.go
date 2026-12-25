@@ -93,21 +93,6 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 
 	copyServiceSpec(instance, service)
 
-	// Store the service TEMPLATE generation in instance metadata — the
-	// counter that only advances on spec/template changes (cast), never on
-	// scale (issue #142). The compatibility check compares against it, so a
-	// later scale-up doesn't make this instance look stale. ServiceMetadata
-	// may be nil for hand-built services in tests; treat as generation 0.
-	if service.Metadata != nil {
-		instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
-	}
-
-	if service.Metadata != nil {
-		c.logger.Debug("Storing service template generation in instance",
-			log.Str("instance", instanceName),
-			log.Int64("template_generation", service.Metadata.TemplateGeneration))
-	}
-
 	instance.Metadata.RestartCount = c.restartsOf(ctx, service, instanceName)
 
 	// Save instance to store
@@ -157,6 +142,14 @@ func copyServiceSpec(instance *types.Instance, service *types.Service) {
 	}
 	instance.Metadata.Ports = append([]types.ServicePort(nil), service.Ports...)
 	instance.Metadata.Expose = service.Expose
+
+	// The TEMPLATE generation, which a scale doesn't raise: a later scale-up
+	// must not make this instance look stale. It is also the version an
+	// attempt started from.
+	instance.Metadata.ServiceGeneration = 0
+	if service.Metadata != nil {
+		instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
+	}
 }
 
 // RetryCreateInstance re-runs the CreateInstance pipeline against an
@@ -181,6 +174,13 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 
 	applyInstanceStatus(instance, types.InstanceStatusPending, "", "")
 	instance.NextCreateAttemptAt = nil
+	// A new version gets retries of its own. The record says which version
+	// from now, or a failure before the next full write would put the old one
+	// back, and every retry would start counting again.
+	if service.Metadata != nil && instance.Metadata != nil && service.Metadata.TemplateGeneration > instance.Metadata.ServiceGeneration {
+		instance.CreateAttempts = 0
+		instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
+	}
 	if err := c.store.Update(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, instance); err != nil {
 		return fmt.Errorf("reset instance for retry: %w", err)
 	}
@@ -215,7 +215,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	serviceRunner, err := c.runnerManager.GetServiceRunner(service)
 	if err != nil {
 		wrapped := fmt.Errorf("failed to get runner for service: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 
@@ -226,7 +226,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	envVars, secrets, err := c.env.resolveEnvVars(ctx, service, instance)
 	if err != nil {
 		wrapped := fmt.Errorf("failed to prepare environment variables: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 	c.logger.Debug("Prepared environment variables",
@@ -239,7 +239,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Resolve secret and config mounts for this instance
 	if err := c.resolveMounts(ctx, service, instance); err != nil {
 		wrapped := fmt.Errorf("failed to resolve secret and config mounts: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 
@@ -266,14 +266,12 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 		instance.Metadata = &types.InstanceMetadata{}
 	}
 	instance.Metadata.Command = service.Command
-	if len(service.Args) > 0 {
-		instance.Metadata.Args = append([]string(nil), service.Args...)
-	}
+	instance.Metadata.Args = slices.Clone(service.Args)
 
 	// Run init steps before the main container is created (RUNE-121).
 	// On failure this sets instance.Status=Failed and returns an error.
 	if err := c.runInitSteps(ctx, serviceRunner, service, instance); err != nil {
-		c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
+		c.attemptFailed(ctx, instance, err, classifyCreateError(err))
 		return err
 	}
 
@@ -293,7 +291,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Create the instance using the runner
 	if err := serviceRunner.Create(ctx, instance); err != nil {
 		wrapped := fmt.Errorf("failed to create instance: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 
@@ -316,7 +314,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Start the instance
 	if err := serviceRunner.Start(ctx, instance); err != nil {
 		wrapped := fmt.Errorf("failed to start instance: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 
