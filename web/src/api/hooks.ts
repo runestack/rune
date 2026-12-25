@@ -5,6 +5,7 @@
    screen shape via ../api/map, and exposes loading/error/reload.
    ============================================================ */
 import { useCallback, useEffect, useState } from "react";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { clients } from "./transport";
 import type {
   ConfigMap, Instance, Namespace, Node, Policy, Principal,
@@ -332,6 +333,8 @@ export interface OverviewData {
     namespaces: number; cpu: number; mem: number; cpuCores: string; memGi: string;
   };
   nodes: Node[];
+  /** What the server wants the operator to act on, worded by the server. */
+  warnings: { code: string; message: string; action: string }[];
   services: Service[];
   events: FeedItem[];
   cpuHistory: number[];
@@ -345,18 +348,27 @@ export function useOverview(): Query<OverviewData> {
     cluster: { name: "rune", context: "", version: "", uptime: "—", nodes: 0 },
     totals: { services: 0, healthy: 0, instances: 0, runningInstances: 0, namespaces: 0, cpu: 0, mem: 0, cpuCores: "—", memGi: "—" },
     nodes: [],
+    warnings: [],
     services: [],
     events: [],
     cpuHistory: [],
     memHistory: [],
   };
   return useQuery<OverviewData>(empty, async (signal) => {
-    const [healthRes, svcRes, instRes, nsRes, verRes] = await Promise.all([
+    const [healthRes, svcRes, instRes, nsRes, verRes, warnings] = await Promise.all([
       clients.health.getHealth({ componentType: "node", includeChecks: false }, { signal }),
       clients.services.listServices({ namespace: ALL_NS }, { signal }),
       clients.instances.listInstances({ namespace: ALL_NS }, { signal }),
       clients.namespaces.listNamespaces({}, { signal }),
       clients.health.getServerVersion({}, { signal }).catch(() => null),
+      // Time limit: the overview must not stay empty because of this.
+      clients.health.getHealth({ componentType: "warnings", includeChecks: false }, { signal, timeoutMs: 5000 })
+        .then((r) => r.warnings.map((w) => ({ code: w.code, message: w.message, action: w.action })))
+        .catch((e: unknown) => {
+          const err = ConnectError.from(e);
+          if (err.code === Code.InvalidArgument) return []; // an older server
+          return [{ code: "", message: "The server's warnings could not be read", action: err.rawMessage }];
+        }),
     ]);
 
     const services = svcRes.services.map(mapService);
@@ -409,6 +421,7 @@ export function useOverview(): Query<OverviewData> {
         cpuCores, memGi,
       },
       nodes,
+      warnings,
       services,
       events: [],
       cpuHistory: flat(cpu),

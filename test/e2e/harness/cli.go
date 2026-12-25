@@ -6,6 +6,7 @@ package harness
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -82,11 +83,25 @@ func (c *CLI) writeConfig(t *testing.T, serverAddr, token string) {
 // non-zero exit from the CLI is data for the caller.
 func (c *CLI) Run(t *testing.T, args ...string) Result {
 	t.Helper()
+	return c.run(t, nil, c.bin, args...)
+}
+
+// RunScript pipes script into bash, as `ssh host 'bash -s' < script` does. The
+// CLI is $RUNE there, and shares its stdin with the rest of the script.
+func (c *CLI) RunScript(t *testing.T, script string) Result {
+	t.Helper()
+	return c.run(t, strings.NewReader(script), "bash", "-s")
+}
+
+func (c *CLI) run(t *testing.T, stdin io.Reader, bin string, args ...string) Result {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), cliTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, c.bin, args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stdin = stdin
 	cmd.Env = append(scrubRuneEnv(os.Environ()),
+		"RUNE="+c.bin,
 		"RUNE_CLI_CONFIG="+c.configPath,
 		// Plain output: no ANSI color tables to fight in assertions.
 		"NO_COLOR=1",

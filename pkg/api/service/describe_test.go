@@ -88,6 +88,22 @@ func TestDescribe_Instance_IP(t *testing.T) {
 	}
 }
 
+func TestDescribe_Instance_InitSteps(t *testing.T) {
+	svc, st := newDescribeTestService(t)
+	putInstance(t, st, &types.Instance{
+		ID: "i-1", Name: "db-0", Namespace: "prod", Status: types.InstanceStatusRunning,
+		InitStates: []types.InitStepState{
+			{Name: "format", Status: types.InitStepStatusSkipped, Message: "the volume holds data"},
+			{Name: "seed", Status: types.InitStepStatusSucceeded},
+		},
+	})
+	resp, err := svc.Describe(context.Background(), &generated.DescribeRequest{Kind: "instance", Name: "db-0", Namespace: "prod"})
+	require.NoError(t, err)
+	require.Len(t, resp.Result.Sections, 1)
+	assert.Equal(t, "Init steps", resp.Result.Sections[0].Title)
+	assert.Equal(t, []string{"format: Skipped, the volume holds data", "seed: Succeeded"}, resp.Result.Sections[0].Lines)
+}
+
 func TestDescribe_Instance_VolumeMountResolved(t *testing.T) {
 	svc, st := newDescribeTestService(t)
 	require.NoError(t, st.Create(context.Background(), types.ResourceTypeVolume, "shared", "flo-data-flo-0",
@@ -291,6 +307,18 @@ func TestDescribe_Service_DiscoveryExternalEndpoint(t *testing.T) {
 	assert.Contains(t, joined, "https://web.example.com/")
 	assert.Contains(t, joined, "TLS: acme")
 	assert.Contains(t, joined, "cert: Issued")
+	assert.NotContains(t, joined, "not served")
+
+	svc.SetNoIngress(true)
+	resp, err = svc.Describe(context.Background(), &generated.DescribeRequest{
+		Kind: "service", Name: "web", Namespace: "prod",
+	})
+	require.NoError(t, err)
+	joined = ""
+	for _, sec := range resp.Result.Sections {
+		joined += strings.Join(sec.Lines, "\n")
+	}
+	assert.Contains(t, joined, "not served: no node has the edge role")
 }
 
 func TestDescribe_Service_DiscoveryOmittedWhenEmpty(t *testing.T) {
@@ -382,4 +410,25 @@ func TestDescribe_BadKind(t *testing.T) {
 	_, err := svc.Describe(context.Background(), &generated.DescribeRequest{Kind: "banana", Name: "x"})
 	require.Error(t, err)
 	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+func TestServiceBeingDeleted_IsShownAsDeleting(t *testing.T) {
+	ctx := context.Background()
+	svc, st := newDescribeTestService(t)
+	require.NoError(t, st.Create(ctx, types.ResourceTypeService, "default", "web",
+		&types.Service{ID: "s1", Name: "web", Namespace: "default", Status: types.ServiceStatusDeleted}))
+	putInstance(t, st, &types.Instance{ID: "i-1", Name: "web-0", Namespace: "default", ServiceName: "web"})
+
+	resp, err := svc.Describe(ctx, &generated.DescribeRequest{Kind: "service", Name: "web", Namespace: "default"})
+	require.NoError(t, err)
+	assert.Equal(t, "Deleting", resp.Result.Status)
+	resp, err = svc.Describe(ctx, &generated.DescribeRequest{Kind: "instance", Name: "web-0", Namespace: "default"})
+	require.NoError(t, err)
+	require.NotEmpty(t, resp.Result.References)
+	assert.Equal(t, "Deleting", resp.Result.References[0].Status)
+
+	web := &types.Service{Name: "web", Status: types.ServiceStatusDeleted}
+	for selector, want := range map[string]bool{"Deleting": true, "Deleted": true, "Pending": false} {
+		assert.Equal(t, want, matchSelectors(web, nil, map[string]string{"status": selector}), selector)
+	}
 }

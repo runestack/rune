@@ -2,9 +2,11 @@ package local
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 
 	"github.com/runestack/rune/pkg/storage/driver"
@@ -20,13 +22,16 @@ func (d *managedDriver) Usage(ctx context.Context, opctx driver.OpContext, handl
 		return 0, 0, err
 	}
 	used, err := duDir(ctx, dir)
+	if uid, ok := foreignOwner(dir, err); ok {
+		err = fmt.Errorf("runed can't read all files of volume %s, as they belong to another user (uid %d): %w", volumeName(opctx, dir), uid, err)
+	}
 	return used, 0, err
 }
 
 // Usage implements driver.UsageReporter for the "local-host" driver. Same
 // directory-walk semantics as the managed driver — the handle is the
 // operator-owned host path.
-func (d *hostDriver) Usage(ctx context.Context, _ driver.OpContext, handle driver.VolumeHandle) (uint64, uint64, error) {
+func (d *hostDriver) Usage(ctx context.Context, opctx driver.OpContext, handle driver.VolumeHandle) (uint64, uint64, error) {
 	dir, err := filepath.EvalSymlinks(string(handle))
 	if err != nil {
 		return 0, 0, err
@@ -35,6 +40,9 @@ func (d *hostDriver) Usage(ctx context.Context, _ driver.OpContext, handle drive
 		return 0, 0, fmt.Errorf("local-host: %q is not in hostPathAllowlist: %w", handle, driver.ErrInvalidConfig)
 	}
 	used, err := duDir(ctx, dir)
+	if uid, ok := foreignOwner(dir, err); ok {
+		err = fmt.Errorf("runed can't read all files of volume %s, as they belong to another user (uid %d): %w", volumeName(opctx, dir), uid, err)
+	}
 	return used, 0, err
 }
 
@@ -52,25 +60,31 @@ func duDir(ctx context.Context, root string) (uint64, error) {
 	if root == "" {
 		return 0, os.ErrNotExist
 	}
-	// Stat up front: WalkDir reports a missing root through the callback,
-	// where the skip-unreadable-entries policy below would swallow it.
-	if _, err := os.Stat(root); err != nil {
+	tree, err := openTree(root)
+	if err != nil {
 		return 0, err
 	}
+	defer tree.Close()
 	var total uint64
 	var n int
-	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+	err = tree.walk(func(name string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrPermission) && path.Base(name) == "lost+found" {
+			return fs.SkipDir // the file system's own, and root's
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			return err // too small a number would look like a real one
+		}
 		if err != nil {
-			// Skip unreadable entries rather than failing the whole walk.
+			// Files come and go during the walk.
 			if d != nil && d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil //nolint:nilerr // best-effort sum
 		}
 		if n++; n%256 == 0 {
 			select {
 			case <-ctx.Done():
-				return filepath.SkipAll
+				return fs.SkipAll
 			default:
 			}
 		}

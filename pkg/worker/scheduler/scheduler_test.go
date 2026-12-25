@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/runestack/rune/pkg/worker"
@@ -152,71 +153,77 @@ func TestScheduler(t *testing.T) {
 }
 
 func TestSchedulerWithTaskExecution(t *testing.T) {
-	ctx := context.Background()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
 
-	scheduler, err := NewScheduler(SchedulerConfig{
-		WorkerPoolConfig: pool.WorkerPoolConfig{
-			NumWorkers:     1,
-			QueueType:      queue.QueueTypePriority,
-			QueueCapacity:  10,
-			DefaultTimeout: time.Second,
-		},
-		DefaultInterval: 100 * time.Millisecond,
-		MaxTasks:        10,
+		scheduler, err := NewScheduler(SchedulerConfig{
+			WorkerPoolConfig: pool.WorkerPoolConfig{
+				NumWorkers:     1,
+				QueueType:      queue.QueueTypePriority,
+				QueueCapacity:  10,
+				DefaultTimeout: time.Second,
+			},
+			DefaultInterval: 100 * time.Millisecond,
+			MaxTasks:        10,
+		})
+		assert.NoError(t, err)
+
+		// Test task execution
+		executionCount := 0
+		task := &FakeTask{
+			ID: "1",
+			ExecuteFn: func(ctx context.Context) error {
+				executionCount++
+				return nil
+			},
+		}
+		err = scheduler.ScheduleInterval(ctx, task, 100*time.Millisecond)
+		assert.NoError(t, err)
+
+		scheduler.Start()
+		time.Sleep(700 * time.Millisecond)
+		synctest.Wait()
+		scheduler.Stop()
+
+		assert.GreaterOrEqual(t, executionCount, 4)
 	})
-	assert.NoError(t, err)
-
-	// Test task execution
-	executionCount := 0
-	task := &FakeTask{
-		ID: "1",
-		ExecuteFn: func(ctx context.Context) error {
-			executionCount++
-			return nil
-		},
-	}
-	err = scheduler.ScheduleInterval(ctx, task, 100*time.Millisecond)
-	assert.NoError(t, err)
-
-	scheduler.Start()
-	time.Sleep(700 * time.Millisecond)
-	scheduler.Stop()
-
-	assert.GreaterOrEqual(t, executionCount, 4)
 }
 
 func TestSchedulerWithTaskError(t *testing.T) {
-	ctx := context.Background()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
 
-	scheduler, err := NewScheduler(SchedulerConfig{
-		WorkerPoolConfig: pool.WorkerPoolConfig{
-			NumWorkers:     1,
-			QueueType:      queue.QueueTypePriority,
-			QueueCapacity:  10,
-			DefaultTimeout: time.Second,
-		},
-		DefaultInterval: 100 * time.Millisecond,
-		MaxTasks:        10,
+		scheduler, err := NewScheduler(SchedulerConfig{
+			WorkerPoolConfig: pool.WorkerPoolConfig{
+				NumWorkers:     1,
+				QueueType:      queue.QueueTypePriority,
+				QueueCapacity:  10,
+				DefaultTimeout: time.Second,
+			},
+			DefaultInterval: 100 * time.Millisecond,
+			MaxTasks:        10,
+		})
+		assert.NoError(t, err)
+
+		// Test task with error
+		executionCount := 0
+		task := &FakeTask{
+			ID: "1",
+			ExecuteFn: func(ctx context.Context) error {
+				executionCount++
+				return assert.AnError
+			},
+		}
+		err = scheduler.ScheduleInterval(ctx, task, 100*time.Millisecond)
+		assert.NoError(t, err)
+
+		scheduler.Start()
+		time.Sleep(700 * time.Millisecond)
+		synctest.Wait()
+		scheduler.Stop()
+
+		assert.GreaterOrEqual(t, executionCount, 4)
 	})
-	assert.NoError(t, err)
-
-	// Test task with error
-	executionCount := 0
-	task := &FakeTask{
-		ID: "1",
-		ExecuteFn: func(ctx context.Context) error {
-			executionCount++
-			return assert.AnError
-		},
-	}
-	err = scheduler.ScheduleInterval(ctx, task, 100*time.Millisecond)
-	assert.NoError(t, err)
-
-	scheduler.Start()
-	time.Sleep(700 * time.Millisecond)
-	scheduler.Stop()
-
-	assert.GreaterOrEqual(t, executionCount, 4)
 }
 
 func TestSchedulerWithCron(t *testing.T) {
@@ -347,92 +354,100 @@ func TestSchedulerWithMixedScheduling(t *testing.T) {
 }
 
 func TestSchedulerWithMaxRuns(t *testing.T) {
-	config := SchedulerConfig{
-		MaxTasks: 10,
-		WorkerPoolConfig: pool.WorkerPoolConfig{
-			NumWorkers:     2,
-			QueueType:      queue.QueueTypePriority,
-			QueueCapacity:  10,
-			DefaultTimeout: time.Second,
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		config := SchedulerConfig{
+			MaxTasks: 10,
+			WorkerPoolConfig: pool.WorkerPoolConfig{
+				NumWorkers:     2,
+				QueueType:      queue.QueueTypePriority,
+				QueueCapacity:  10,
+				DefaultTimeout: time.Second,
+			},
+		}
 
-	scheduler, err := NewScheduler(config)
-	assert.NoError(t, err)
-	assert.NotNil(t, scheduler)
+		scheduler, err := NewScheduler(config)
+		assert.NoError(t, err)
+		assert.NotNil(t, scheduler)
 
-	// Start the scheduler
-	scheduler.Start()
-	defer scheduler.Stop()
+		// Start the scheduler
+		scheduler.Start()
+		defer scheduler.Stop()
 
-	// Test case 1: Interval-based task with max runs (use atomic for thread-safe counter)
-	var executionCount1 int64
-	task1 := worker.NewTask(func(ctx context.Context) error {
-		atomic.AddInt64(&executionCount1, 1)
-		return nil
+		// Test case 1: Interval-based task with max runs (use atomic for thread-safe counter)
+		var executionCount1 int64
+		task1 := worker.NewTask(func(ctx context.Context) error {
+			atomic.AddInt64(&executionCount1, 1)
+			return nil
+		})
+
+		// Schedule task to run every 100ms, max 3 times
+		err = scheduler.Schedule(task1, 100*time.Millisecond, 3)
+		assert.NoError(t, err)
+
+		// Idle workers look at the queue every 100ms, so the third run, due at
+		// 450ms, may start only at 500ms.
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		// Verify task was executed exactly 3 times
+		assert.Equal(t, int64(3), atomic.LoadInt64(&executionCount1))
+
+		// Test case 2: Cron-based task with max runs (use atomic for thread-safe counter)
+		var executionCount2 int64
+		task2 := worker.NewTask(func(ctx context.Context) error {
+			atomic.AddInt64(&executionCount2, 1)
+			return nil
+		})
+
+		// Schedule task to run every second, max 2 times
+		err = scheduler.ScheduleCron(task2, "@every 1s", 2)
+		assert.NoError(t, err)
+
+		// Wait for task to complete its runs
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+
+		// Verify task was executed exactly 2 times
+		assert.Equal(t, int64(2), atomic.LoadInt64(&executionCount2))
 	})
-
-	// Schedule task to run every 100ms, max 3 times
-	err = scheduler.Schedule(task1, 100*time.Millisecond, 3)
-	assert.NoError(t, err)
-
-	// Wait for task to complete its runs
-	time.Sleep(500 * time.Millisecond)
-
-	// Verify task was executed exactly 3 times
-	assert.Equal(t, int64(3), atomic.LoadInt64(&executionCount1))
-
-	// Test case 2: Cron-based task with max runs (use atomic for thread-safe counter)
-	var executionCount2 int64
-	task2 := worker.NewTask(func(ctx context.Context) error {
-		atomic.AddInt64(&executionCount2, 1)
-		return nil
-	})
-
-	// Schedule task to run every second, max 2 times
-	err = scheduler.ScheduleCron(task2, "@every 1s", 2)
-	assert.NoError(t, err)
-
-	// Wait for task to complete its runs
-	time.Sleep(3 * time.Second)
-
-	// Verify task was executed exactly 2 times
-	assert.Equal(t, int64(2), atomic.LoadInt64(&executionCount2))
 }
 
 func TestSchedulerWithZeroMaxRuns(t *testing.T) {
-	config := SchedulerConfig{
-		MaxTasks: 10,
-		WorkerPoolConfig: pool.WorkerPoolConfig{
-			NumWorkers:     2,
-			QueueType:      queue.QueueTypePriority,
-			QueueCapacity:  10,
-			DefaultTimeout: time.Second,
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		config := SchedulerConfig{
+			MaxTasks: 10,
+			WorkerPoolConfig: pool.WorkerPoolConfig{
+				NumWorkers:     2,
+				QueueType:      queue.QueueTypePriority,
+				QueueCapacity:  10,
+				DefaultTimeout: time.Second,
+			},
+		}
 
-	scheduler, err := NewScheduler(config)
-	assert.NoError(t, err)
-	assert.NotNil(t, scheduler)
+		scheduler, err := NewScheduler(config)
+		assert.NoError(t, err)
+		assert.NotNil(t, scheduler)
 
-	// Start the scheduler
-	scheduler.Start()
-	defer scheduler.Stop()
+		// Start the scheduler
+		scheduler.Start()
+		defer scheduler.Stop()
 
-	// Test case: Task with zero max runs (should run indefinitely) (use atomic for thread-safe counter)
-	var executionCount int64
-	task := worker.NewTask(func(ctx context.Context) error {
-		atomic.AddInt64(&executionCount, 1)
-		return nil
+		// Test case: Task with zero max runs (should run indefinitely) (use atomic for thread-safe counter)
+		var executionCount int64
+		task := worker.NewTask(func(ctx context.Context) error {
+			atomic.AddInt64(&executionCount, 1)
+			return nil
+		})
+
+		// Schedule task to run every 100ms, max 0 times (indefinite)
+		err = scheduler.Schedule(task, 100*time.Millisecond, 0)
+		assert.NoError(t, err)
+
+		// Wait for task to run multiple times
+		time.Sleep(800 * time.Millisecond)
+		synctest.Wait()
+
+		// Verify task was executed multiple times
+		assert.GreaterOrEqual(t, atomic.LoadInt64(&executionCount), int64(5))
 	})
-
-	// Schedule task to run every 100ms, max 0 times (indefinite)
-	err = scheduler.Schedule(task, 100*time.Millisecond, 0)
-	assert.NoError(t, err)
-
-	// Wait for task to run multiple times
-	time.Sleep(800 * time.Millisecond)
-
-	// Verify task was executed multiple times
-	assert.GreaterOrEqual(t, atomic.LoadInt64(&executionCount), int64(5))
 }

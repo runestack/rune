@@ -112,11 +112,10 @@ LimitNOFILE=65536
 #     (do-volume + future) which attach a device and mount it under
 #     /var/lib/rune/mounts/. Without it, mount(2) returns EPERM and
 #     every cloud volume gets stuck post-Attach.
-#   - CAP_CHOWN, CAP_FOWNER — applyFSOwnership chown(2) + chmod(2) on
+#   - CAP_CHOWN — taking a cloud disk's root:disk device node over
+#     before blkid and mkfs open it; without it no cloud volume mounts.
+#     Also, with CAP_FOWNER, applyFSOwnership's chown(2) + chmod(2) on
 #     the mount root when VolumeMount.fsUser/fsGroup/fsMode is set.
-#     Cheap, inert when the operator hasn't opted in, and the
-#     alternative is "every operator who flips on fsUser hits an
-#     EPERM the first time".
 #   - CAP_NET_ADMIN — netlink AddrAdd to host each service's cluster
 #     VIP as a /32 on loopback (internal/agent/dataplane). Without it
 #     the dataplane cannot bind VIP listeners and service-to-service

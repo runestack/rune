@@ -104,3 +104,42 @@ func TestClientAutoRefresh(t *testing.T) {
 		t.Fatalf("refresh token should have rotated, got %q", persistedRefresh)
 	}
 }
+
+type refusingAuth struct {
+	generated.UnimplementedAuthServiceServer
+	refresh codes.Code
+}
+
+func (refusingAuth) WhoAmI(context.Context, *generated.WhoAmIRequest) (*generated.WhoAmIResponse, error) {
+	return nil, status.Error(codes.Unauthenticated, "expired")
+}
+
+func (a refusingAuth) Refresh(context.Context, *generated.RefreshRequest) (*generated.RefreshResponse, error) {
+	return nil, status.Error(a.refresh, "refused")
+}
+
+// "Unauthenticated" makes people log in again, which fails too while the
+// server's disk is full.
+func TestClientAutoRefresh_SaysWhenTheServersDiskIsFull(t *testing.T) {
+	for refresh, want := range map[codes.Code]codes.Code{
+		codes.ResourceExhausted: codes.ResourceExhausted,
+		codes.Internal:          codes.Unauthenticated,
+	} {
+		srv := grpc.NewServer()
+		generated.RegisterAuthServiceServer(srv, refusingAuth{refresh: refresh})
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = srv.Serve(lis) }()
+		defer srv.Stop()
+		c, err := client.NewClient(&client.ClientOptions{Address: lis.Addr().String(), RefreshToken: "r", DialTimeout: 5 * time.Second, CallTimeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if _, err := generated.NewAuthServiceClient(c.Conn()).WhoAmI(context.Background(), &generated.WhoAmIRequest{}); status.Code(err) != want {
+			t.Errorf("renewal refused with %v: got %v, want %v", refresh, err, want)
+		}
+	}
+}

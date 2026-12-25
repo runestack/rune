@@ -59,6 +59,25 @@ func NewSecretService(coreStore store.Store, logger log.Logger) *SecretService {
 	}
 }
 
+// secretKeyErr maps a master-key error from the repo to a clear gRPC status, so
+// callers see FailedPrecondition with an actionable reason rather than a
+// misleading NotFound or Internal. Returns nil when err is not key-related.
+//   - ErrKeyUnusable: the startup gate refused the key; surface its reason.
+//   - ErrUndecryptable: the record exists but this key can't read it.
+func secretKeyErr(err error) error {
+	switch {
+	case errors.Is(err, repos.ErrKeyUnusable):
+		reason := err.Error()
+		if _, after, ok := strings.Cut(reason, ": "); ok {
+			reason = after
+		}
+		return status.Error(codes.FailedPrecondition, reason)
+	case errors.Is(err, repos.ErrUndecryptable):
+		return status.Error(codes.FailedPrecondition, "the secret exists but cannot be decrypted with the current master key; restore the correct key and restart runed")
+	}
+	return nil
+}
+
 func (s *SecretService) CreateSecret(ctx context.Context, req *generated.CreateSecretRequest) (*generated.SecretResponse, error) {
 	s.logger.Info("Creating secret", log.Str("name", req.Secret.Name), log.Str("namespace", req.Secret.Namespace))
 	if req.Secret == nil {
@@ -89,6 +108,9 @@ func (s *SecretService) CreateSecret(ctx context.Context, req *generated.CreateS
 			return s.UpdateSecret(ctx, &generated.UpdateSecretRequest{Secret: req.Secret})
 		}
 		s.emitAudit(ctx, "create", sec.Namespace, sec.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.Internal, "create secret: %v", err)
 	}
 	s.logger.Info("Secret created", log.Str("name", req.Secret.Name), log.Str("namespace", req.Secret.Namespace))
@@ -106,6 +128,9 @@ func (s *SecretService) GetSecret(ctx context.Context, req *generated.GetSecretR
 	sec, err := s.repo.Get(ctx, req.Namespace, req.Name)
 	if err != nil {
 		s.emitAudit(ctx, "get", types.NS(req.Namespace), req.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.NotFound, "get: %v", err)
 	}
 	s.emitAudit(ctx, "get", sec.Namespace, sec.Name, types.AuditOutcomeSuccess, "", nil)
@@ -122,7 +147,17 @@ func (s *SecretService) UpdateSecret(ctx context.Context, req *generated.UpdateS
 	// Fetch existing to decide if an update (version bump) is necessary
 	current, err := s.repo.Get(ctx, namespace, req.Secret.Name)
 	if err != nil {
-		s.emitAudit(ctx, "update", namespace, req.Secret.Name, types.AuditOutcomeError, "secret not found", nil)
+		if errors.Is(err, repos.ErrUndecryptable) {
+			// The key is usable (the repo gate would have refused otherwise) but
+			// this record was written under a different key. Replace it wholesale
+			// — there is no readable current to compare against. The repo keeps
+			// the stored owner since we leave it unset.
+			return s.overwriteUnreadableSecret(ctx, namespace, req.Secret)
+		}
+		s.emitAudit(ctx, "update", namespace, req.Secret.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.NotFound, "secret not found: %s/%s", namespace, req.Secret.Name)
 	}
 
@@ -149,6 +184,9 @@ func (s *SecretService) UpdateSecret(ctx context.Context, req *generated.UpdateS
 	// Perform update; repo handles version bump and UpdatedAt
 	if err := s.repo.Update(ctx, namespace, req.Secret.Name, desired, store.WithSource(store.EventSourceAPI)); err != nil {
 		s.emitAudit(ctx, "update", namespace, req.Secret.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.Internal, "update: %v", err)
 	}
 	got, _ := s.repo.Get(ctx, namespace, req.Secret.Name)
@@ -161,6 +199,29 @@ func (s *SecretService) UpdateSecret(ctx context.Context, req *generated.UpdateS
 		meta["version"] = fmt.Sprintf("%d", got.Version)
 	}
 	s.emitAudit(ctx, "update", namespace, req.Secret.Name, types.AuditOutcomeSuccess, "", meta)
+	return &generated.SecretResponse{Secret: toProtoSecret(got, false), Status: &generated.Status{Code: int32(codes.OK)}}, nil
+}
+
+// overwriteUnreadableSecret replaces a stored secret that the current key cannot
+// decrypt (one written under a different key) with a fresh value, when the key
+// is otherwise usable. There is no readable current to diff or to preserve data
+// from, so it writes unconditionally; the repo keeps the stored owner because
+// desired leaves it unset.
+func (s *SecretService) overwriteUnreadableSecret(ctx context.Context, namespace string, in *generated.Secret) (*generated.SecretResponse, error) {
+	desired := &types.Secret{Name: in.Name, Namespace: namespace, Type: in.Type, Data: in.Data}
+	if err := s.repo.Update(ctx, namespace, in.Name, desired, store.WithSource(store.EventSourceAPI)); err != nil {
+		s.emitAudit(ctx, "update", namespace, in.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
+		return nil, status.Errorf(codes.Internal, "update: %v", err)
+	}
+	got, _ := s.repo.Get(ctx, namespace, in.Name)
+	meta := map[string]string{"keyCount": fmt.Sprintf("%d", len(desired.Data)), "replacedUnreadable": "true"}
+	if got != nil {
+		meta["version"] = fmt.Sprintf("%d", got.Version)
+	}
+	s.emitAudit(ctx, "update", namespace, in.Name, types.AuditOutcomeSuccess, "", meta)
 	return &generated.SecretResponse{Secret: toProtoSecret(got, false), Status: &generated.Status{Code: int32(codes.OK)}}, nil
 }
 
@@ -198,7 +259,10 @@ func (s *SecretService) PatchSecret(ctx context.Context, req *generated.PatchSec
 
 	current, err := s.repo.Get(ctx, namespace, req.Name)
 	if err != nil {
-		s.emitAudit(ctx, "patch", namespace, req.Name, types.AuditOutcomeError, "secret not found", nil)
+		s.emitAudit(ctx, "patch", namespace, req.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.NotFound, "secret not found: %s/%s", namespace, req.Name)
 	}
 
@@ -236,6 +300,9 @@ func (s *SecretService) PatchSecret(ctx context.Context, req *generated.PatchSec
 
 	if err := s.repo.Update(ctx, namespace, req.Name, desired, store.WithSource(store.EventSourceAPI)); err != nil {
 		s.emitAudit(ctx, "patch", namespace, req.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.Internal, "patch: %v", err)
 	}
 	got, _ := s.repo.Get(ctx, namespace, req.Name)
@@ -287,14 +354,50 @@ func (s *SecretService) ListSecrets(ctx context.Context, req *generated.ListSecr
 		return nil, status.Error(codes.ResourceExhausted, "rate limit exceeded")
 	}
 	list, err := s.repo.List(ctx, types.NS(req.Namespace))
+	// Neither a partial result nor a blocked key is a hard failure here: both
+	// still return every secret by its plaintext metadata so one bad record — or
+	// a locked store — doesn't hide the namespace and the operator can see and
+	// delete what is there. A record can be unreadable for two reasons that need
+	// opposite remedies, so name them apart and tell the CLI.
+	var notes []string
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "list: %v", err)
+		var partial *repos.PartialDecryptError
+		blocked := errors.Is(err, repos.ErrKeyUnusable)
+		errors.As(err, &partial)
+		if !blocked && partial == nil {
+			return nil, status.Errorf(codes.Internal, "list: %v", err)
+		}
+		if blocked {
+			// Read the reason straight from the gate rather than parsing err: the
+			// error may be a join of the lock and a partial-decrypt result, and we
+			// want only the operator-facing lock reason here.
+			keyReason := s.repo.KeyBlockedReason()
+			s.logger.Warn("Secret store is locked; secrets are listed by name only, data is unavailable",
+				log.Str("reason", keyReason))
+			notes = append(notes, "secret data unavailable: "+keyReason)
+		}
+		if partial != nil && len(partial.Undecryptable) > 0 {
+			s.logger.Warn("Some secrets can't be decrypted with the current master key and are listed by name only",
+				log.Any("secrets", partial.Undecryptable))
+			notes = append(notes, fmt.Sprintf("%d secret(s) can't be decrypted with the current master key", len(partial.Undecryptable)))
+		}
+		if partial != nil && len(partial.Damaged) > 0 {
+			s.logger.Warn("Some secret records are damaged and can't be read (not a key problem)",
+				log.Any("records", partial.Damaged))
+			notes = append(notes, fmt.Sprintf("%d secret record(s) are damaged and can't be read", len(partial.Damaged)))
+		}
 	}
 	out := make([]*generated.Secret, 0, len(list))
 	for _, sec := range list {
 		out = append(out, toProtoSecret(sec, false))
 	}
-	return &generated.ListSecretsResponse{Secrets: out, Status: &generated.Status{Code: int32(codes.OK)}}, nil
+	resp := &generated.ListSecretsResponse{Secrets: out, Status: &generated.Status{Code: int32(codes.OK)}}
+	// Carry a short note so the CLI can say why data (or a record) is missing
+	// while still rendering the names.
+	if len(notes) > 0 {
+		resp.Status.Message = strings.Join(notes, "; ")
+	}
+	return resp, nil
 }
 
 // RevealSecret returns the plaintext payload of a single secret. It is rate
@@ -310,6 +413,9 @@ func (s *SecretService) RevealSecret(ctx context.Context, req *generated.RevealS
 	sec, err := s.repo.Get(ctx, req.Namespace, req.Name)
 	if err != nil {
 		s.emitAudit(ctx, "reveal", types.NS(req.Namespace), req.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.NotFound, "reveal: %v", err)
 	}
 	s.emitAudit(ctx, "reveal", sec.Namespace, sec.Name, types.AuditOutcomeSuccess, "", map[string]string{
@@ -332,6 +438,9 @@ func (s *SecretService) ListSecretVersions(ctx context.Context, req *generated.L
 	versions, err := s.repo.ListVersions(ctx, req.Namespace, req.Name)
 	if err != nil {
 		s.emitAudit(ctx, "list-versions", types.NS(req.Namespace), req.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.NotFound, "list versions: %v", err)
 	}
 	out := make([]*generated.Secret, 0, len(versions))
@@ -361,6 +470,9 @@ func (s *SecretService) RevealSecretVersion(ctx context.Context, req *generated.
 		s.emitAudit(ctx, "reveal-version", types.NS(req.Namespace), req.Name, types.AuditOutcomeError, err.Error(), map[string]string{
 			"version": fmt.Sprintf("%d", req.Version),
 		})
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.NotFound, "reveal version: %v", err)
 	}
 	s.emitAudit(ctx, "reveal-version", sec.Namespace, sec.Name, types.AuditOutcomeSuccess, "", map[string]string{
@@ -385,6 +497,9 @@ func (s *SecretService) RollbackSecret(ctx context.Context, req *generated.Rollb
 	cur, err := s.repo.Get(ctx, req.Namespace, req.Name)
 	if err != nil {
 		s.emitAudit(ctx, "rollback", types.NS(req.Namespace), req.Name, types.AuditOutcomeError, err.Error(), nil)
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.NotFound, "rollback: %v", err)
 	}
 	if int(req.ToVersion) == cur.Version {
@@ -398,6 +513,9 @@ func (s *SecretService) RollbackSecret(ctx context.Context, req *generated.Rollb
 		s.emitAudit(ctx, "rollback", types.NS(req.Namespace), req.Name, types.AuditOutcomeError, err.Error(), map[string]string{
 			"toVersion": fmt.Sprintf("%d", req.ToVersion),
 		})
+		if ke := secretKeyErr(err); ke != nil {
+			return nil, ke
+		}
 		return nil, status.Errorf(codes.Internal, "rollback: %v", err)
 	}
 	s.emitAudit(ctx, "rollback", rolled.Namespace, rolled.Name, types.AuditOutcomeSuccess, "", map[string]string{

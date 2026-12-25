@@ -70,12 +70,15 @@ export function mapInstanceStatus(s: InstanceStatus): StatusKey {
     case InstanceStatus.RUNNING: return "run";
     case InstanceStatus.PENDING:
     case InstanceStatus.CREATED:
+    case InstanceStatus.INITIALIZING:
     case InstanceStatus.STARTING: return "deploy";
+    case InstanceStatus.TERMINATING:
     case InstanceStatus.STOPPING:
     case InstanceStatus.STOPPED:
     case InstanceStatus.EXITED:
     case InstanceStatus.DELETED: return "idle";
-    case InstanceStatus.FAILED: return "fail";
+    case InstanceStatus.FAILED:
+    case InstanceStatus.STALLED: return "fail";
     default: return "idle";
   }
 }
@@ -262,6 +265,9 @@ export function mapVolume(v: PbVolume): Volume {
     svc: v.ownerService || v.boundClaim || "—",
     mode,
     age: ageFrom(v.createdAt),
+    keptSince: v.kept?.since ?? "",
+    keptLeftover: v.kept?.leftover ?? false,
+    keptNeeded: v.kept?.needed ?? false,
   };
 }
 

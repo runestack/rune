@@ -11,10 +11,19 @@ import (
 )
 
 // countingVIPHost counts the VIPs on loopback.
-type countingVIPHost struct{ held atomic.Int32 }
+type countingVIPHost struct {
+	held     atomic.Int32
+	onRemove func()
+}
 
+func (h *countingVIPHost) holdRange() error { return nil }
 func (h *countingVIPHost) add(net.IP) error { h.held.Add(1); return nil }
-func (h *countingVIPHost) remove(net.IP)    { h.held.Add(-1) }
+func (h *countingVIPHost) remove(net.IP) {
+	if h.onRemove != nil {
+		h.onRemove()
+	}
+	h.held.Add(-1)
+}
 
 // startWithOpenConnection returns a production-mode dataplane serving one VIP,
 // and a connection through it.
@@ -86,7 +95,17 @@ func TestStop_KeepsVIPsUntilConnectionsFinish(t *testing.T) {
 	wantStopped(t, stopped, host)
 }
 
-func TestStop_RemovesVIPsWhenConnectionsOutlastIt(t *testing.T) {
-	dp, host, _ := startWithOpenConnection(t)
+// The reset can't reach the client once the VIP is gone.
+func TestStop_ResetsConnectionsThatOutlastItBeforeRemovingVIPs(t *testing.T) {
+	dp, host, conn := startWithOpenConnection(t)
+	var ln *listener
+	for _, ln = range dp.proxy.listeners {
+	}
+	host.onRemove = func() {
+		if n := ln.activeConns(); n != 0 {
+			t.Errorf("the VIP went with %d connections open", n)
+		}
+	}
 	wantStopped(t, stopWithin(dp, 200*time.Millisecond), host)
+	wantReset(t, "client", conn)
 }

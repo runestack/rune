@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,6 +151,10 @@ type Service struct {
 	// field independently of cast; cast does not block on issuance.
 	IngressCert *IngressCertStatus `json:"ingressCert,omitempty" yaml:"ingressCert,omitempty"`
 
+	// ExposeUnserved is set by the client if the server says that nothing
+	// serves Expose. It is about the server, so it is never stored.
+	ExposeUnserved bool `json:"-" yaml:"-"`
+
 	// Instances of this service currently running
 	Instances []Instance `json:"instances,omitempty" yaml:"instances,omitempty"`
 
@@ -247,14 +252,22 @@ type ServiceMetadata struct {
 	// separate recovery path.
 	DeletionTimestamp *time.Time `json:"deletionTimestamp,omitempty" yaml:"deletionTimestamp,omitempty"`
 
+	// DeletionRequested means someone other than a cast asked for this
+	// deletion, so a cast's rollback must not undo it.
+	DeletionRequested bool `json:"deletionRequested,omitempty" yaml:"deletionRequested,omitempty"`
+
 	// Finalizers are the ordered cleanup steps that must complete before the
 	// service record may be removed. Populated when DeletionTimestamp is set
-	// (instance-cleanup, then volume-cleanup iff the service has claimTemplate
-	// volumes). The reconciler pops each entry only after its work is fully
-	// done; when the list is empty the record is deleted (the terminal
+	// (instance-cleanup, then, iff the service has claimTemplate volumes,
+	// volume-cleanup, or volume-release to keep them). The reconciler pops each
+	// entry only after its work is fully done; when the list is empty the record is deleted (the terminal
 	// transition). This gate is what makes the record provably outlive its
 	// instances and volumes — orphans become impossible by construction.
 	Finalizers []FinalizerType `json:"finalizers,omitempty" yaml:"finalizers,omitempty"`
+
+	// DeletingVolumes is set before the teardown deletes the first volume.
+	// Until then, the service can still be brought back with its data.
+	DeletingVolumes bool `json:"deletingVolumes,omitempty" yaml:"deletingVolumes,omitempty"`
 }
 
 // ServicePort represents a port exposed by a service.
@@ -318,7 +331,8 @@ type ServiceExpose struct {
 	AllowCIDRs []string `json:"allowCidrs,omitempty" yaml:"allowCidrs,omitempty"`
 
 	// ClientCert requires a trusted client certificate (mTLS) on inbound
-	// TLS connections, verified at the ingress handshake. The primary
+	// TLS connections: the ingress requests one at the handshake and
+	// verifies it per request against this service's CA. The primary
 	// origin-lockdown control — strongest when the CA is account-specific
 	// (not a CDN's shared origin-pull CA).
 	ClientCert *ExposeClientCert `json:"clientCert,omitempty" yaml:"clientCert,omitempty"`
@@ -506,9 +520,22 @@ const (
 	// ServiceStatusFailed indicates the service failed to deploy or run.
 	ServiceStatusFailed ServiceStatus = "Failed"
 
-	// ServiceStatusDeleted indicates the service has been deleted.
+	// ServiceStatusDeleted indicates the service has been deleted. Its record
+	// stays until the cleanup is done, and until then users see Deleting.
 	ServiceStatusDeleted ServiceStatus = "Deleted"
+
+	// ServiceStatusDeleting is how the API shows ServiceStatusDeleted. It is
+	// never stored.
+	ServiceStatusDeleting ServiceStatus = "Deleting"
 )
+
+// Shown is the status as users see it.
+func (s ServiceStatus) Shown() ServiceStatus {
+	if s == ServiceStatusDeleted {
+		return ServiceStatusDeleting
+	}
+	return s
+}
 
 // Well-known StatusReason values for Service.StatusReason. The reconciler
 // derives one of these from the worst-instance state. Keep this set small
@@ -553,6 +580,37 @@ const (
 	GPUReasonInventoryUnknown = "GpuInventoryUnknown"
 )
 
+// What DeriveServiceReason looks for, in lower case.
+var (
+	imagePhrases = []string{"pull access denied", "manifest unknown", "image not found", "no such image",
+		"imagepullbackoff", "errimagepull", "pull failed"}
+	memoryPhrases  = []string{"oomkilled", "out of memory"}
+	healthPhrases  = []string{"probe", "health check"}
+	placePhrases   = []string{"no node", "no capacity", "schedule"}
+	configPhrases  = []string{"secret", "configmap", "config map", "env"}
+	missingPhrases = []string{"not found", "unresolvable"}
+	restartPhrases = []string{"crashloop", "restart"}
+)
+
+const unauthorizedPhrase = "unauthorized"
+
+// An image pull's error is checked for these, to add a hint about the login.
+var loginPhrases = []string{"authentication required", "forbidden"}
+
+func containsAny(text string, phrases []string) bool {
+	return slices.ContainsFunc(phrases, func(p string) bool { return strings.Contains(text, p) })
+}
+
+// InReasonPhrase reports whether text is a phrase that DeriveServiceReason or the
+// check for a refused registry login looks for, or a part of one. A message
+// without it could get another reason.
+func InReasonPhrase(text string) bool {
+	text = strings.ToLower(text)
+	return slices.ContainsFunc(slices.Concat(imagePhrases, memoryPhrases, healthPhrases, placePhrases, configPhrases,
+		missingPhrases, restartPhrases, []string{unauthorizedPhrase}, loginPhrases),
+		func(p string) bool { return strings.Contains(p, text) })
+}
+
 // DeriveServiceReason inspects an instance's status and message and
 // returns a short, stable Service.StatusReason slug. Used by the
 // reconciler to roll up an unhealthy instance into a service-level
@@ -560,30 +618,20 @@ const (
 func DeriveServiceReason(status InstanceStatus, message string) string {
 	m := strings.ToLower(message)
 	switch {
-	case strings.Contains(m, "pull access denied"),
-		strings.Contains(m, "manifest unknown"),
-		strings.Contains(m, "image not found"),
-		strings.Contains(m, "no such image"),
-		strings.Contains(m, "imagepullbackoff"),
-		strings.Contains(m, "errimagepull"),
-		strings.Contains(m, "pull failed"),
-		strings.Contains(m, "unauthorized") && strings.Contains(m, "image"):
+	case containsAny(m, imagePhrases),
+		strings.Contains(m, unauthorizedPhrase) && strings.Contains(m, "image"):
 		return ServiceReasonImageUnreachable
-	case strings.Contains(m, "oomkilled"),
-		strings.Contains(m, "out of memory"),
-		oomTokenRe.MatchString(m):
+	case containsAny(m, memoryPhrases), oomTokenRe.MatchString(m):
 		return ServiceReasonOutOfMemory
-	case strings.Contains(m, "probe"), strings.Contains(m, "health check"):
+	case containsAny(m, healthPhrases):
 		return ServiceReasonUnhealthy
-	case strings.Contains(m, "no node"), strings.Contains(m, "no capacity"),
-		strings.Contains(m, "schedule"):
+	case containsAny(m, placePhrases):
 		return ServiceReasonUnplaceable
-	case strings.Contains(m, "secret"), strings.Contains(m, "configmap"),
-		strings.Contains(m, "config map"), strings.Contains(m, "env"):
-		if strings.Contains(m, "not found") || strings.Contains(m, "unresolvable") {
+	case containsAny(m, configPhrases):
+		if containsAny(m, missingPhrases) {
 			return ServiceReasonConfigMissing
 		}
-	case strings.Contains(m, "crashloop"), strings.Contains(m, "restart"):
+	case containsAny(m, restartPhrases):
 		return ServiceReasonRestarting
 	}
 	switch status {
@@ -841,6 +889,12 @@ func (s *Service) Validate() error {
 		if s.Expose.Port == "" {
 			return NewValidationError("expose port is required")
 		}
+		// The exposed port must reference a declared port, as cast requires. This
+		// runs when a service is created (CreateService and cast), not on the
+		// update or read paths, so it cannot refuse a service already in the store.
+		if s.exposePort() == nil {
+			return NewValidationError("expose.port must reference a declared service port by name or number")
+		}
 	}
 
 	// Validate volume mounts (RUNE-070).
@@ -854,9 +908,18 @@ func (s *Service) Validate() error {
 		return err
 	}
 
+	// Secret/configmap projection keys and paths must stay inside the mount dir.
+	if err := ValidateMountProjections(s.SecretMounts, s.ConfigmapMounts); err != nil {
+		return err
+	}
+
 	// Process-runtime services may only bind local host-path StorageClasses
 	// via claimTemplate (RUNE-070).
 	if err := ValidateProcessRuntimeVolumes(owner, s.Runtime, s.Volumes); err != nil {
+		return err
+	}
+
+	if err := validateEnvNames(s.Env, s.InitSteps); err != nil {
 		return err
 	}
 
@@ -870,6 +933,27 @@ func (s *Service) Validate() error {
 		return err
 	}
 
+	return nil
+}
+
+// exposePort resolves Expose.Port against the declared ports by name or number,
+// scanning in declaration order so a numeric match on an earlier port wins over
+// a name match on a later one. Returns nil when nothing matches (including when
+// no ports are declared). Mirrors ServiceSpec.portByNameOrNumber.
+func (s *Service) exposePort() *ServicePort {
+	if s.Expose == nil {
+		return nil
+	}
+	ref := s.Expose.Port
+	for i := range s.Ports {
+		p := &s.Ports[i]
+		if p.Name == ref {
+			return p
+		}
+		if n, err := strconv.Atoi(ref); err == nil && n == p.Port {
+			return p
+		}
+	}
 	return nil
 }
 

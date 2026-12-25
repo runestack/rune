@@ -34,8 +34,20 @@ TMP_DIR=""
 BACKUP_RUNE=""
 BACKUP_RUNED=""
 BACKUP_UNIT=""
-UNIT_REFRESHED=false
+OLD_PID=""
+STARTED=false  # the restart has begun
+# The inodes of the files a run backed up. If one is unchanged, the file wasn't
+# replaced, and after a write error its backup may be damaged.
+RUNED_INODE=""
+UNIT_INODE=""
+RUNED_UP=false # the new one is up; from here on nothing is rolled back
 RUNEFILE=""
+# The checksums of the files a run puts in place, and once it is putting the old
+# ones back, the line: rollback <the new runed's> <the old runed's>. It removes this when it is done or has rolled back.
+# So if it is there, a run was killed, the power cut, or a rollback failed: the
+# installed files may not work, and mustn't be backed up over the ones before.
+UNFINISHED=/var/lib/rune-upgrade/unfinished
+KEEP_OLD_BACKUP=false
 
 log() { echo "[upgrade-server] $*"; }
 die() { echo "[upgrade-server] ERROR: $*" >&2; exit 1; }
@@ -74,15 +86,17 @@ Behaviour:
   1. Downloads rune_linux_<arch>.tar.gz from the GitHub release and checks
      it against the release's checksums.txt. If it can't be verified, the
      upgrade stops there, with the server still running as it was.
-  2. Stops $SERVICE_NAME and swaps the binaries.
+  2. Swaps the binaries, while $SERVICE_NAME keeps running.
   3. With --refresh-unit: writes \`runed print-unit\` from the NEW
      binary to $UNIT_PATH (backing up the previous unit) and runs
      \`systemctl daemon-reload\` before restart.
   4. Gives runed cap_net_bind_service if its unit doesn't grant it.
-  5. Starts $SERVICE_NAME and waits up to 60s for it to stay up with its
+  5. Restarts $SERVICE_NAME and waits up to 60s for it to stay up with its
      gRPC port listening.
-  6. On verification failure: restores the backup binaries and (if
-     refreshed) the previous unit, then restarts.
+  6. If that fails, or the script is interrupted before: restores the backup
+     binaries and (if refreshed) the previous unit, and restarts
+     $SERVICE_NAME unless the old one is still running.
+  7. Sets the host up for 'rune upgrade', if this release has it.
 
 Example:
   curl -fsSL https://rune.sh/upgrade-server.sh | bash -s -- --version v0.0.1-dev.43
@@ -108,32 +122,76 @@ ensure_root() {
 # Cleanup runs on every exit. On failure (non-zero exit) it also restores
 # the backups so the operator isn't left with a half-upgraded host.
 cleanup() {
-  local rc=$?
+  local rc=$? failed="" replaced=false bak name pid service
+  # A second Ctrl-C must not stop the rollback, nor a terminal that is gone,
+  # where every message fails.
+  trap '' HUP INT PIPE TERM
+  set +e
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
+    rm -f "$BIN_DIR/.rune.bak.new" "$BIN_DIR/.runed.bak.new" "$UNIT_PATH.bak.new"
   fi
 
-  if [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -f "$BACKUP_RUNED" ]; then
+  if [ $rc -ne 0 ] && [ "$RUNED_UP" = true ]; then
+    log "⚠️  The new version is in place, but this script didn't finish. Run it again."
+  elif [ $rc -ne 0 ] && [ -n "$BACKUP_RUNED" ] && [ -s "$BACKUP_RUNED" ]; then
     log "Upgrade failed; restoring previous binaries from backup"
-    [ -f "$BACKUP_RUNE" ] && install -p -o 0 -g 0 -m 0755 "$BACKUP_RUNE" "$BIN_DIR/rune" || true
-    install -p -o 0 -g 0 -m 0755 "$BACKUP_RUNED" "$BIN_DIR/runed" || true
-    # Restore the previous unit if --refresh-unit had already swapped
-    # it. Skip if we never got that far. daemon-reload is cheap to call
-    # again even when the unit didn't actually change.
-    if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ]; then
-      cp -p "$BACKUP_UNIT" "$UNIT_PATH" || true
-      systemctl daemon-reload || true
-      log "Restored previous systemd unit from $BACKUP_UNIT"
+    [ -s "$BACKUP_RUNE" ] || BACKUP_RUNE=""
+    rm -f "$UNIT_PATH.new" "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
+    # runed is replaced first. If it wasn't, nothing was.
+    if [ "$(inode "$BIN_DIR/runed")" != "$RUNED_INODE" ]; then
+      replaced=true
+      # Until all of it is back, check_backups keeps these backups, whichever of
+      # the two is installed then, and even if it works.
+      (note_unfinished "rollback $(checksum "$BIN_DIR/runed") $(checksum "$BACKUP_RUNED")")
+      if [ -n "$BACKUP_UNIT" ] && [ -f "$BACKUP_UNIT" ] && [ "$(inode "$UNIT_PATH")" != "$UNIT_INODE" ] && ! cmp -s "$BACKUP_UNIT" "$UNIT_PATH"; then
+        # If it can't be copied or synced, the backup itself.
+        if replace_unit "$BACKUP_UNIT" || mv -f "$BACKUP_UNIT" "$UNIT_PATH"; then
+          log "Restored previous systemd unit from $BACKUP_UNIT"
+        else
+          failed=1
+        fi
+        systemctl daemon-reload || true
+      fi
     fi
+    for bak in ${BACKUP_RUNE:+"$BACKUP_RUNE"} "$BACKUP_RUNED"; do
+      name=${bak##*/.}; name=${name%.bak}
+      # An empty one, from an earlier power cut, has a backup from before that.
+      [ "$replaced" = true ] || [ ! -s "$BIN_DIR/$name" ] || continue
+      cmp -s "$bak" "$BIN_DIR/$name" && continue
+      replace_binaries "$bak" || { to_disk; mv -f "$bak" "$BIN_DIR/$name"; } || failed=1
+    done
     if [ "$SKIP_CAPS" != true ]; then set_file_caps "$BIN_DIR/runed" || true; fi
-    if [ "$SKIP_RESTART" != true ]; then
+    to_disk || true
+    pid=$(runed_pid)
+    service="Check that $SERVICE_NAME is up: systemctl status $SERVICE_NAME --no-pager"
+    # With an older backup, the runed that runs may be the version that failed.
+    if [ -n "$pid" ] && [ "$pid" = "$OLD_PID" ] && { [ "$KEEP_OLD_BACKUP" != true ] || cmp -s "/proc/$pid/exe" "$BIN_DIR/runed"; }; then
+      # Unless it is just stopping. Then it starts again from the old files.
+      [ "$STARTED" = true ] || service="$SERVICE_NAME kept running."
+    elif [ -z "$pid$OLD_PID" ] && [ "$STARTED" != true ]; then
+      service="$SERVICE_NAME wasn't running before."
+    elif [ "$SKIP_RESTART" = true ] && [ "$pid" = "$OLD_PID" ]; then
+      service="$SERVICE_NAME still runs the version that failed. Restart it: systemctl restart $SERVICE_NAME"
+    else
       systemctl restart "$SERVICE_NAME" || true
     fi
-    log "Rolled back to previous state; service restart attempted."
+    if [ -n "$failed" ]; then
+      log "⚠️  The rollback failed. What is left of the previous version is in: $BACKUP_RUNED${BACKUP_RUNE:+ $BACKUP_RUNE}${BACKUP_UNIT:+ $BACKUP_UNIT}"
+      log "$service"
+    else
+      rm -f "$UNFINISHED"
+      log "Rolled back to previous state. $service"
+    fi
   fi
   exit "$rc"
 }
 trap cleanup EXIT
+# Without these, cleanup sees status 0 after a signal and rolls nothing back.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 
 # >>> runed checks: identical in install-server.sh and
 # upgrade-server.sh, which are each fetched on their own.
@@ -170,6 +228,46 @@ fetch_release() {
   have=$(sha256sum "$1/rune.tgz" | awk '{ print $1 }')
   [ -n "$want" ] || die "checksums.txt for ${RUNE_VERSION} does not list $asset"
   [ "$have" = "$want" ] || die "checksum mismatch for $asset (expected $want, got $have)"
+}
+
+# to_disk makes what this script changed survive a power cut. Only on the file
+# systems it writes to: a plain sync, for a coreutils from before -f, also waits
+# for a network mount that no longer answers, and doesn't report a write error.
+to_disk() {
+  local path paths=()
+  sync --help 2>/dev/null | grep -e --file-system >/dev/null || { sync; return; }
+  for path in "$BIN_DIR" /etc/systemd/system "$RUNEFILE" /var/lib/rune /var/lib/rune-upgrade; do
+    if [ -e "$path" ]; then paths+=("$path"); fi
+  done
+  sync -f "${paths[@]}" || { log "ERROR: could not write everything to the disk: ${paths[*]}" >&2; return 1; }
+}
+
+# into_place gives $1.new the name $1 once it is on the disk, so a power cut
+# doesn't leave an empty file under that name.
+into_place() { { to_disk && mv -f "$1.new" "$1"; } || { rm -f "$1.new"; return 1; }; }
+
+# replace_binaries puts files named rune and runed, or their .rune.bak and
+# .runed.bak, in place in BIN_DIR. The new files are on the disk before they take
+# over the names, so a power cut leaves each binary complete, old or new.
+replace_binaries() {
+  local file name names=""
+  for file in "$@"; do
+    name=${file##*/}; name=${name#.}; name=${name%.bak}; names="$names $name"
+    if ! install -o 0 -g 0 -m 0755 "$file" "$BIN_DIR/.$name.new"; then
+      rm -f "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
+      return 1
+    fi
+  done
+  # Before it is in place: runed may restart at any moment. The caller does it
+  # again, with the warnings, once the unit is final: it depends on that.
+  if [ "${SKIP_CAPS:-}" != true ]; then set_file_caps "$BIN_DIR/.runed.new" >/dev/null 2>&1 || true; fi
+  if ! to_disk; then
+    rm -f "$BIN_DIR/.rune.new" "$BIN_DIR/.runed.new"
+    return 1
+  fi
+  for name in $names; do
+    mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name" || return 1
+  done
 }
 
 # runed_pid prints the PID of the runed the unit is running, which is not the
@@ -287,21 +385,91 @@ wait_for_runed() {
   return 1
 }
 
+# start_runed starts runed, and remembers where its log begins: lines from
+# earlier starts say nothing about this one.
+start_runed() {
+  to_disk
+  journalctl --sync || true
+  LOG_CURSOR=$(journalctl -q -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p' || true)
+  # Not stop and start: interrupted in between, that leaves the server down.
+  systemctl restart runed || true # require_runed_up reports a failed start
+}
+# No -n for the last lines: after a cursor, journalctl counts from there.
+runed_log() { journalctl -u runed --no-pager ${LOG_CURSOR:+"--after-cursor=$LOG_CURSOR"} "$@"; }
+
+# holder says who listens on port $2 ($1: t for TCP, u for UDP), only counting
+# addresses that match $3 if given. Nothing if it's free.
+holder() {
+  ss -Hln"$1"p "sport = :$2" 2>/dev/null | grep -E "${3:-.}" |
+    sed 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/; t; s/.*/another process/' | head -n 1 || true
+}
+
+# taken_port reads runed's errors since it was started. If one is about a port
+# that is still taken, it prints a sentence saying by whom. Not just the last
+# error: runed may log others while it stops.
+taken_port() {
+  local proto port who
+  read -r proto port <<EOF
+$(grep 'bind: address already in use' | tail -n 1 | sed -n 's/.*listen \([tu]\)[a-z0-9]* [^ ]*:\([0-9]*\): bind: address already in use.*/\1 \2/p')
+EOF
+  [ -n "$port" ] || return 0
+  who=$(holder "$proto" "$port")
+  [ -z "$who" ] || echo " Port $port is already in use by $who."
+}
+
 # require_runed_up dies, showing why, unless runed comes up and stays up.
 require_runed_up() {
   PORT=""
   log "Waiting for runed to come up and stay up"
   if wait_for_runed; then
+    RUNED_UP=true # before the message, which fails if nobody reads it any more
+    rm -f /var/lib/rune-upgrade/unfinished # see upgrade-server.sh
     log "✅ runed is running${PORT:+ and listening on gRPC port $PORT}"
     return 0
   fi
   # The errors first: runed logs dozens of shutdown lines after the one that
   # says why it is stopping.
   echo "--- runed's last errors" >&2
-  journalctl -u runed --no-pager -o cat -n 400 | grep -E 'ERR|FATAL|panic:' | tail -n 5 >&2 || true
+  local errors
+  errors=$(runed_log -o cat | tail -n 400 | grep -E 'ERR|FATAL|panic:' || true)
+  echo "$errors" | tail -n 5 >&2
   echo "--- last journal lines (journalctl -u runed for more)" >&2
-  journalctl -u runed --no-pager -n 15 >&2 || true
-  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above."
+  runed_log | tail -n 15 >&2 || true
+  die "runed did not come up and stay up${PORT:+ on gRPC port $PORT}. See its log lines above.$(echo "$errors" | taken_port)"
+}
+
+# lock_out_upgrade keeps `rune upgrade` from replacing the same files while this
+# script runs, and stops if it is doing so now.
+lock_out_upgrade() {
+  install -d -m 0700 /var/lib/rune-upgrade
+  exec 9> /var/lib/rune-upgrade/lock
+  flock -n 9 || die "'rune upgrade' or another installer is working on this host right now. Wait for it to finish: journalctl -fu runed-upgrade"
+}
+
+# install_upgrader <runed> sets this host up for `rune upgrade`, or
+# takes that away again if this release can't do it. Call it once runed is up;
+# a problem here is no reason to fail.
+install_upgrader() {
+  # Of an upgrade that this script replaced. work first: alone, it means that
+  # nothing had been replaced yet, and the resume would report that.
+  rm -rf /var/lib/rune-upgrade/work
+  rm -f /var/lib/rune-upgrade/pending.json
+  # Searched for, not asked: an older runed takes an argument it doesn't know
+  # for none, and starts a second server.
+  if grep -qF rune-upgrade-applier-9f1c7a52e0d84b6fa3b1c85e27d6409b "$1"; then
+    if "$1" install-upgrader; then
+      log "This host is ready for 'rune upgrade'"
+    else
+      log "⚠️  'rune upgrade' won't work on this host until that is fixed"
+    fi
+  elif [ -e /etc/systemd/system/runed-upgrade.path ]; then
+    systemctl disable --now runed-upgrade.path || true
+    systemctl disable runed-upgrade-resume.service || true
+    rm -f /etc/systemd/system/runed-upgrade.path /etc/systemd/system/runed-upgrade.service \
+      /etc/systemd/system/runed-upgrade-resume.service /usr/local/lib/rune/apply-upgrade
+    systemctl daemon-reload || true
+    log "This release has no 'rune upgrade'; removed its units"
+  fi
 }
 # <<< runed checks
 
@@ -322,42 +490,70 @@ download_release() {
   log "Fetched and verified ${RUNE_VERSION}"
 }
 
-backup_binaries() {
-  BACKUP_RUNE="$BIN_DIR/.rune.bak"
-  BACKUP_RUNED="$BIN_DIR/.runed.bak"
-  # root owns the backups.
-  if [ -f "$BIN_DIR/rune" ]; then
-    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/rune" "$BACKUP_RUNE"
-  elif [ -f "$BACKUP_RUNE" ]; then
-    chown 0:0 "$BACKUP_RUNE"; chmod 0755 "$BACKUP_RUNE"
+inode() { stat -c %i "$1" 2>/dev/null || true; }
+checksum() { sha256sum < "$1" | cut -c 1-64; }
+# Each on a line of its own, even after one that a full disk cut short.
+note_unfinished() { printf '\n%s\n' "$@" >> "$UNFINISHED" || die "could not write $UNFINISHED"; }
+unfinished() { [ -s "$1" ] && [ -s "$UNFINISHED" ] && grep -qx "$(checksum "$1")" "$UNFINISHED"; }
+
+# check_backups decides whether the backups that are there are the version to go
+# back to, rather than what is installed.
+check_backups() {
+  local running="/proc/$OLD_PID/exe" installed="$BIN_DIR/runed" bak="$BIN_DIR/.runed.bak"
+  local rollback=false why="was cut short, and the version it installed isn't up"
+  if grep -qs "^rollback .*$(checksum "$installed")" "$UNFINISHED"; then
+    rollback=true why="failed, and wasn't rolled back completely"
+  elif ! unfinished "$installed"; then
+    rm -f "$UNFINISHED" # something else was installed since
+  elif cmp -s "$running" "$installed"; then
+    log "An earlier upgrade was cut short. Waiting up to 60s to see whether the version it installed works"
+    if wait_for_runed; then rm -f "$UNFINISHED"; fi
   fi
-  if [ -f "$BIN_DIR/runed" ]; then
-    install -p -o 0 -g 0 -m 0755 "$BIN_DIR/runed" "$BACKUP_RUNED"
-  else
-    die "$BIN_DIR/runed not found — is rune installed on this host?"
+  # A rollback may have used up one of the backups, and still need the others.
+  [ -s "$bak" ] || [ "$rollback" = true ] || return 0
+  if [ -e "$UNFINISHED" ]; then
+    KEEP_OLD_BACKUP=true
+    log "An earlier upgrade $why. Keeping the backup of the version before it"
+    if unfinished "$UNIT_PATH" && [ -s "$UNIT_PATH.bak" ]; then BACKUP_UNIT=$UNIT_PATH.bak; fi
+  elif cmp -s "$running" "$bak" && ! cmp -s "$running" "$installed"; then
+    KEEP_OLD_BACKUP=true
+    log "$SERVICE_NAME wasn't restarted since the last upgrade. Keeping the backup of the version that is running"
   fi
-  log "Backed up current binaries to $BACKUP_RUNE / $BACKUP_RUNED"
 }
 
-stop_service() {
-  if [ "$SKIP_RESTART" = true ]; then
-    return
-  fi
-  if systemctl is-active --quiet "$SERVICE_NAME"; then
-    log "Stopping $SERVICE_NAME"
-    systemctl stop "$SERVICE_NAME"
-  else
-    log "$SERVICE_NAME is not active; skipping stop"
-  fi
+backup_binaries() {
+  local name bak
+  [ -f "$BIN_DIR/runed" ] || die "$BIN_DIR/runed not found — is rune installed on this host?"
+  for name in rune runed; do
+    bak=$BIN_DIR/.$name.bak
+    rm -f "$bak.new" # of a run that was killed
+    # Older versions of this script could leave empty binaries after a power
+    # cut. Then the backup from before is the good one.
+    if [ -s "$BIN_DIR/$name" ] && ! { [ "$KEEP_OLD_BACKUP" = true ] && [ -s "$bak" ]; }; then
+      install -p -o 0 -g 0 -m 0755 "$BIN_DIR/$name" "$bak.new"
+    elif [ -f "$bak" ]; then
+      chown 0:0 "$bak"; chmod 0755 "$bak" # root owns the backups
+    fi
+  done
+  # Complete, or not there: a later run may have nothing else to go back to.
+  to_disk || die "could not back up rune and runed in $BIN_DIR"
+  for name in rune runed; do
+    bak=$BIN_DIR/.$name.bak
+    if [ -e "$bak.new" ]; then mv -f "$bak.new" "$bak"; fi
+  done
+  # Of a version that is backed up already, runed was replaced by an earlier run.
+  [ "$KEEP_OLD_BACKUP" = true ] || RUNED_INODE=$(inode "$BIN_DIR/runed")
+  # Only now: cleanup would restore a half-written backup.
+  BACKUP_RUNE=$BIN_DIR/.rune.bak BACKUP_RUNED=$BIN_DIR/.runed.bak
+  [ "$KEEP_OLD_BACKUP" = true ] || log "Backed up current binaries to $BACKUP_RUNE / $BACKUP_RUNED"
 }
 
 swap_binaries() {
-  # `install` is atomic per-file: it writes to a temp inode and renames.
-  # Doing it twice (rune + runed) isn't transactionally atomic across both,
-  # but neither binary is referenced by the other at startup, so a transient
-  # mismatch during the ~ms window between the two `install` calls is fine.
-  install -m 0755 "$TMP_DIR/rune"  "$BIN_DIR/rune"
-  install -m 0755 "$TMP_DIR/runed" "$BIN_DIR/runed"
+  # One after the other, so for a moment the two versions differ. That's fine:
+  # neither binary needs the other to start. runed first: while it is the old
+  # one, there is nothing to roll back.
+  note_unfinished "$(checksum "$TMP_DIR/runed")" "$(checksum "$TMP_DIR/rune")"
+  replace_binaries "$TMP_DIR/runed" "$TMP_DIR/rune" || die "could not write rune and runed to $BIN_DIR"
   log "Installed new binaries to $BIN_DIR"
 }
 
@@ -394,6 +590,10 @@ warn_if_unit_missing_ambient() {
   done
 }
 
+# replace_unit makes $1 the unit file, the way replace_binaries does it: runed
+# doesn't start from an empty unit either.
+replace_unit() { cp -p "$1" "$UNIT_PATH.new" && into_place "$UNIT_PATH"; }
+
 refresh_unit() {
   if [ "$REFRESH_UNIT" != true ]; then
     return
@@ -426,14 +626,16 @@ refresh_unit() {
     die "--refresh-unit: 'runed print-systemd' failed"
   fi
 
-  if [ -f "$UNIT_PATH" ]; then
+  if [ -z "$BACKUP_UNIT" ] && [ -s "$UNIT_PATH" ]; then
+    UNIT_INODE=$(inode "$UNIT_PATH")
+    { cp -p "$UNIT_PATH" "$UNIT_PATH.bak.new" && into_place "$UNIT_PATH.bak"; } || die "could not back up $UNIT_PATH"
     BACKUP_UNIT="${UNIT_PATH}.bak"
-    cp -p "$UNIT_PATH" "$BACKUP_UNIT"
     log "Backed up current unit to $BACKUP_UNIT"
   fi
 
-  install -m 0644 "$new_unit" "$UNIT_PATH"
-  UNIT_REFRESHED=true
+  chmod 0644 "$new_unit"
+  note_unfinished "$(checksum "$new_unit")"
+  replace_unit "$new_unit"
   log "Installed refreshed unit at $UNIT_PATH"
 
   systemctl daemon-reload
@@ -444,12 +646,15 @@ start_service() {
     log "Skipping restart (--skip-restart). Binaries are in place; restart $SERVICE_NAME manually when ready."
     return
   fi
-  log "Starting $SERVICE_NAME"
-  systemctl start "$SERVICE_NAME" || true # verify reports a failed start
+  log "Restarting $SERVICE_NAME"
+  STARTED=true
+  start_runed
 }
 
 verify() {
   if [ "$SKIP_RESTART" = true ]; then
+    RUNED_UP=true # as far as this script goes
+    rm -f "$UNFINISHED"
     return
   fi
 
@@ -466,14 +671,14 @@ verify() {
 cleanup_backups() {
   if [ "$KEEP_BACKUP" = true ]; then
     log "Keeping rollback backups at $BACKUP_RUNE / $BACKUP_RUNED"
-    if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ]; then
+    if [ -n "$BACKUP_UNIT" ]; then
       log "  (previous unit at $BACKUP_UNIT)"
     fi
     log "Remove them when you're satisfied:  rm $BACKUP_RUNE $BACKUP_RUNED${BACKUP_UNIT:+ $BACKUP_UNIT}"
     return
   fi
   rm -f "$BACKUP_RUNE" "$BACKUP_RUNED"
-  if [ "$UNIT_REFRESHED" = true ] && [ -n "$BACKUP_UNIT" ]; then
+  if [ -n "$BACKUP_UNIT" ]; then
     rm -f "$BACKUP_UNIT"
   fi
   log "Removed backup binaries (--no-keep-backup)"
@@ -497,12 +702,14 @@ main() {
   [ -n "$RUNE_VERSION" ] || die "--version is required (e.g. --version v0.0.1-dev.43)"
 
   ensure_root
+  lock_out_upgrade
   check_runefile
 
   log "Upgrading Rune server to $RUNE_VERSION"
   download_release
+  OLD_PID=$(runed_pid)
+  check_backups
   backup_binaries
-  stop_service
   swap_binaries
   # The unit first: whether runed needs a file capability depends on it.
   refresh_unit
@@ -510,6 +717,8 @@ main() {
   warn_if_unit_missing_ambient
   start_service
   verify
+  install_upgrader "$BIN_DIR/runed"
+  to_disk # before the backups go
   cleanup_backups
 
   log "✅ Upgrade to $RUNE_VERSION complete"

@@ -55,6 +55,8 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	rollbackOpts.namespace = namespace
 	// A package can use the mode, so a dry run must render as the real one would.
 	rollbackOpts.dryRun = false
+	// The release stays where it is, whatever runeset.yaml says.
+	rollbackOpts.namespaceGiven = true
 	rendered, cleanup, err := renderRevision(rcl, target, &rollbackOpts)
 	if cleanup != nil {
 		defer cleanup()
@@ -62,7 +64,7 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	if err != nil {
 		return refused(err)
 	}
-	spec, err := planRollback(api, current, target, rendered, &rollbackOpts, opts.dryRun)
+	spec, shown, err := planRollback(api, current, target, rendered, &rollbackOpts, opts.dryRun)
 	if err != nil {
 		return refused(err)
 	}
@@ -94,24 +96,24 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	}
 	fmt.Printf("%s Release %s/%s rolled back to the contents of revision %d (now revision %d)\n",
 		format.Success("✓"), namespace, name, target.number, rel.Revision)
-	printPlanNotes(os.Stdout, plan)
+	printPlanNotes(os.Stdout, withoutNotes(plan, shown))
 	return nil
 }
 
 // planRollback shows what casting rendered would do, and returns the spec to
-// cast, or an error if it may not be.
+// cast and the plan it showed, or an error if it may not be cast.
 func planRollback(api *client.Client, current *types.Release, target releaseRevision, rendered *renderedRelease,
-	opts *castOptions, dryRun bool) (release.ReleaseSpec, error) {
+	opts *castOptions, dryRun bool) (release.ReleaseSpec, *client.Plan, error) {
 	none := release.ReleaseSpec{}
 	if err := rendered.lint(); err != nil {
-		return none, err
+		return none, nil, err
 	}
 	notes, err := secretNotes(rendered.payloads.secrets, target.number)
 	if err != nil {
-		return none, err
+		return none, nil, err
 	}
 	if err := rendered.resolveSecretTemplates(api); err != nil {
-		return none, secretUnreadable(err)
+		return none, nil, secretUnreadable(err)
 	}
 
 	rcl := client.NewReleaseClient(api)
@@ -119,19 +121,19 @@ func planRollback(api *client.Client, current *types.Release, target releaseRevi
 	spec.RollbackOf = target.number
 	plan, err := rcl.PlanSpec(spec)
 	if err != nil {
-		return none, err
+		return none, nil, err
 	}
 	// Which revision to go back to was decided from the current one, and fetching
 	// its package can take a while. From here on, the server checks the plan.
 	now, err := rcl.GetRelease(opts.namespace, opts.releaseName)
 	if err != nil && !errors.Is(err, client.ErrNotFound) {
-		return none, err
+		return none, nil, err
 	}
 	if !unchangedRelease(current, now) {
-		return none, overtaken(errors.New("the release has changed since this started"), target.number)
+		return none, nil, overtaken(errors.New("the release has changed since this started"), target.number)
 	}
 	spec.Expected = plan.Expected()
-	return spec, approveRollback(os.Stdout, opts.releaseName, opts.namespace, plan, notes, opts, dryRun)
+	return spec, plan, approveRollback(os.Stdout, opts.releaseName, opts.namespace, plan, notes, opts, dryRun)
 }
 
 // unchangedRelease reports whether now, nil if it is gone, is still the release
@@ -228,8 +230,18 @@ func approveRollback(w io.Writer, name, namespace string, plan *client.Plan, not
 		fmt.Fprintf(w, "\n%s\n", note)
 	}
 	fmt.Fprintln(w)
+	if err := usedVolumeError(plan, true); err != nil {
+		return err
+	}
 	if !plan.Applyable {
 		return fmt.Errorf("plan has unresolved ownership conflicts; cast the old version again with --adopt to take ownership")
+	}
+	if moves := plan.Expected().Moves(true); len(moves) > 0 && !opts.move {
+		return fmt.Errorf("it would move resources to another namespace, which deletes the old ones and doesn't move their data:\n  - %s\n"+
+			"If you want that, roll back with --move", strings.Join(moves, "\n  - "))
+	}
+	if err := refuseKeyBlockedSecretPrune(plan); err != nil {
+		return err
 	}
 	if dryRun {
 		return nil
@@ -406,17 +418,27 @@ func checkNotARepeat(revs []releaseRevision, from int) error {
 		"If it was one, %s. If not, pass --to %d", revs[from].number, revs[oldest].number, ifRollback, before.number)
 }
 
+// sameContents compares the resources too, as the same text can be deployed to
+// other namespaces.
 func sameContents(a, b releaseRevision) bool {
-	return a.final.RenderedDigest != "" && a.final.RenderedDigest == b.final.RenderedDigest
+	if a.final.RenderedDigest == "" || a.final.RenderedDigest != b.final.RenderedDigest || len(a.intent.Owns) != len(b.intent.Owns) {
+		return false
+	}
+	for _, ref := range a.intent.Owns {
+		if !slices.Contains(b.intent.Owns, ref) {
+			return false
+		}
+	}
+	return true
 }
 
 // renderRevision renders rev again from its source and stored values, and
 // returns an error unless the result is what rev deployed.
 func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOptions) (*renderedRelease, func(), error) {
-	if rev.final.RenderedDigest == "" {
-		return nil, nil, recastInstead("the revision doesn't record what it deployed, so there is no way to check that this would be the same")
+	if err := checkReproducible(rev); err != nil {
+		return nil, nil, recastInstead(err.Error())
 	}
-	rc, err := reproducibleSource(rev.final.Source, opts)
+	rc, err := fetchSource(rev.final.Source, opts)
 	if err != nil {
 		return nil, nil, recastInstead(err.Error())
 	}
@@ -440,6 +462,13 @@ func renderRevision(rcl *client.ReleaseClient, rev releaseRevision, opts *castOp
 			"It has probably changed since. Otherwise this version of rune reads it differently", rev.final.Source.Location))
 	}
 	if !rendered.matches(rev.intent) {
+		// The revision may have put everything in the release's namespace.
+		// Earlier versions of rune always did.
+		override := *opts
+		override.overrideNamespace = true
+		if again, err := renderRunesetValues(rc, &override, values); err == nil && again.matches(rev.intent) {
+			return again, rc.cleanup, nil
+		}
 		return nil, rc.cleanup, recastInstead(fmt.Sprintf("%s no longer gives what the revision deployed. "+
 			"It has probably changed since. Otherwise another version of rune rendered it, or it uses a value that isn't "+
 			"stored exactly, such as a date", rev.final.Source.Location))
@@ -482,9 +511,34 @@ func recastInstead(why string) error {
 		"and values files. Check the plan with --dry-run first", why)
 }
 
-// reproducibleSource fetches a revision's runeset again. Local directories and
-// loose cast files are refused: there is no package to go back to.
-func reproducibleSource(src types.ReleaseSource, opts *castOptions) (*resolvedCast, error) {
+// checkReproducible returns why a revision can't be rolled back to, as far as
+// that shows without fetching anything. Local directories and loose cast files
+// are refused: there is no package to go back to.
+func checkReproducible(rev releaseRevision) error {
+	if rev.final.RenderedDigest == "" {
+		return errors.New("the revision doesn't record what it deployed, so there is no way to check that this would be the same")
+	}
+	switch src := rev.final.Source; src.Type {
+	case types.RunesetSourceTypeRemoteArchive, types.RunesetSourceTypeGitHub:
+		return nil
+	case types.RunesetSourceTypePackageArchive:
+		if utils.FileExists(src.Location) {
+			return nil
+		}
+		why := fmt.Sprintf("package %q is no longer there", src.Location)
+		if !filepath.IsAbs(src.Location) {
+			why += ". The path is relative to the directory it was cast from"
+		}
+		return errors.New(why)
+	case types.RunesetSourceTypeDirectory:
+		return fmt.Errorf("the revision was cast from local files (%s), not a package, so they may have changed", src.Location)
+	default:
+		return fmt.Errorf("unknown source type %q", src.Type)
+	}
+}
+
+// fetchSource fetches the runeset of a revision that passed checkReproducible.
+func fetchSource(src types.ReleaseSource, opts *castOptions) (*resolvedCast, error) {
 	switch src.Type {
 	case types.RunesetSourceTypeRemoteArchive:
 		rc, err := resolveRemoteArchive(src.Location, opts)
@@ -493,13 +547,6 @@ func reproducibleSource(src types.ReleaseSource, opts *castOptions) (*resolvedCa
 		}
 		return rc, nil
 	case types.RunesetSourceTypePackageArchive:
-		if !utils.FileExists(src.Location) {
-			why := fmt.Sprintf("package %q is no longer there", src.Location)
-			if !filepath.IsAbs(src.Location) {
-				why += ". The path is relative to the directory it was cast from"
-			}
-			return nil, errors.New(why)
-		}
 		return resolvePackageArchive(src.Location, opts)
 	case types.RunesetSourceTypeGitHub:
 		loc := src.Location
@@ -507,8 +554,6 @@ func reproducibleSource(src types.ReleaseSource, opts *castOptions) (*resolvedCa
 			loc = loc + "@" + src.Ref
 		}
 		return resolveGitHub(loc, opts)
-	case types.RunesetSourceTypeDirectory:
-		return nil, fmt.Errorf("the revision was cast from local files (%s), not a package, so they may have changed", src.Location)
 	default:
 		return nil, fmt.Errorf("unknown source type %q", src.Type)
 	}

@@ -29,6 +29,11 @@ func newAdminTokenCreateCmd() *cobra.Command {
 				return err
 			}
 			defer api.Close()
+			out, err := openSecretFile(outFile)
+			if err != nil {
+				return err
+			}
+			defer out.discard()
 
 			ac := generated.NewAuthServiceClient(api.Conn())
 			kind := ""
@@ -53,8 +58,8 @@ func newAdminTokenCreateCmd() *cobra.Command {
 			if resp.Secret == "" {
 				return fmt.Errorf("server did not return a token secret")
 			}
-			if err := os.WriteFile(outFile, []byte(resp.Secret), 0o600); err != nil {
-				return fmt.Errorf("failed to write token to %s: %w", outFile, err)
+			if err := out.save(resp.Secret, cmd.OutOrStdout()); err != nil {
+				return err
 			}
 			fmt.Printf("Token created: id=%s name=%s written to %s\n", resp.Id, resp.Name, outFile)
 			return nil

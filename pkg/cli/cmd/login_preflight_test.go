@@ -274,7 +274,8 @@ func TestLoginHintTokenStdinBranch(t *testing.T) {
 	cmd := newLoginCmd()
 	cmd.SetErr(&bytes.Buffer{})
 	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetIn(strings.NewReader("piped-token\n"))
+	in := strings.NewReader("piped-token\nrest")
+	cmd.SetIn(in)
 	cmd.SetArgs([]string{"prod", "--server", "grpcs://" + ln.Addr().String(), "--token-stdin"})
 
 	err := cmd.Execute()
@@ -286,6 +287,9 @@ func TestLoginHintTokenStdinBranch(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "--token TOKEN") {
 		t.Errorf("hint shows the default token flag, not token-stdin: %v", err)
+	}
+	if in.Len() != len("rest") {
+		t.Errorf("read past the token: %d bytes left", in.Len())
 	}
 }
 

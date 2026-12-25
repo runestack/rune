@@ -93,6 +93,24 @@ type IPProvider interface {
 	InstanceIP(ctx context.Context, instance *types.Instance) (string, error)
 }
 
+// ExitReporter is implemented by runners that can tell how an instance ended.
+type ExitReporter interface {
+	// ExitCode reports ended as false while the instance's container or
+	// process runs, or if it was never started. A code below 0 is unknown. An
+	// error that satisfies errdefs.IsNotFound means that it no longer exists;
+	// any other, that the runner couldn't tell.
+	ExitCode(ctx context.Context, instance *types.Instance) (code int, ended bool, err error)
+}
+
+// SettingsChecker is implemented by runners whose instances keep settings
+// from when they were created that the node may since have changed.
+// StaleSettings says what is wrong with a running instance's, or returns ""
+// if they still work. An instance created now must always come back "", or
+// the orchestrator would replace it forever.
+type SettingsChecker interface {
+	StaleSettings(ctx context.Context, instance *types.Instance) (string, error)
+}
+
 // StatsProvider is implemented by runners that can report live resource
 // usage for a running instance (the docker runner via the daemon's stats
 // API). Runners without the capability simply don't implement it — the
@@ -228,6 +246,10 @@ type ExecStream interface {
 
 	// Signal sends a signal to the process.
 	Signal(sigName string) error
+
+	// CloseStdin ends the process's standard input. Its output keeps
+	// coming until the process ends.
+	CloseStdin() error
 
 	// ExitCode returns the exit code after the process has completed.
 	// Returns an error if the process has not completed or if there was an error.

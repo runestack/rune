@@ -69,7 +69,7 @@ func NewSnapshotController(opts SnapshotOptions) (SnapshotController, error) {
 }
 
 func (c *snapshotController) Start(ctx context.Context) error {
-	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
 	watchCh, err := c.store.Watch(c.ctx, types.ResourceTypeSnapshot, "")
 	if err != nil {
 		return fmt.Errorf("snapshot controller: watch: %w", err)
@@ -91,6 +91,7 @@ func (c *snapshotController) Stop() error {
 
 func (c *snapshotController) run(initial <-chan store.WatchEvent) {
 	defer c.wg.Done()
+	c.resume(c.ctx)
 	watchCh := initial
 	for {
 		select {
@@ -124,30 +125,80 @@ func (c *snapshotController) run(initial <-chan store.WatchEvent) {
 	}
 }
 
+// resume lets the drivers remove what was cut off when runed stopped, and goes
+// on with deletions.
+func (c *snapshotController) resume(ctx context.Context) {
+	var snaps []types.Snapshot
+	if err := c.store.ListAll(ctx, types.ResourceTypeSnapshot, &snaps); err != nil {
+		c.logger.Error("Failed to look for unfinished snapshots", log.Err(err))
+		return
+	}
+	c.cleanUp(ctx, snaps)
+	for _, snap := range snaps {
+		if snap.Phase != types.SnapshotPhaseDeleting {
+			continue
+		}
+		if err := c.takeUp(ctx, snap.Namespace, snap.Name); err != nil {
+			c.logger.Error("Failed to go on with deleting a snapshot",
+				log.Str("namespace", snap.Namespace), log.Str("name", snap.Name), log.Err(err))
+		}
+	}
+}
+
+// cleanUp finds the drivers through the records, as an interrupted snapshot has one.
+func (c *snapshotController) cleanUp(ctx context.Context, snaps []types.Snapshot) {
+	done := make(map[string]bool)
+	for _, snap := range snaps {
+		if done[snap.Driver] {
+			continue
+		}
+		done[snap.Driver] = true
+		if cleaner, ok := c.cleanerFor(snap.Driver); ok {
+			if err := cleaner.CleanUpSnapshots(ctx); err != nil {
+				c.logger.Error("Failed to remove unfinished snapshots", log.Str("driver", snap.Driver), log.Err(err))
+			}
+		}
+	}
+}
+
+func (c *snapshotController) cleanerFor(name string) (driver.SnapshotCleaner, bool) {
+	if name == "" {
+		return nil, false
+	}
+	d, err := c.driverFor(name)
+	if err != nil {
+		return nil, false
+	}
+	return driver.As[driver.SnapshotCleaner](d)
+}
+
 func (c *snapshotController) handle(ctx context.Context, ev store.WatchEvent) error {
 	switch ev.Type {
 	case store.WatchEventCreated, store.WatchEventUpdated:
-		// As in the volume controller: act on the snapshot as stored now,
-		// since an event queued behind a long driver call carries a phase
-		// that may already have moved on.
-		var live types.Snapshot
-		if err := c.store.Get(ctx, types.ResourceTypeSnapshot, ev.Namespace, ev.Name, &live); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil
-			}
-			return fmt.Errorf("re-read snapshot %s/%s: %w", ev.Namespace, ev.Name, err)
-		}
-		return c.reconcile(ctx, &live)
+		return c.takeUp(ctx, ev.Namespace, ev.Name)
 	case store.WatchEventDeleted:
 		// Two-phase delete is the controller-driven path (DeleteSnapshot
 		// flips Phase=Deleting and the controller does the driver call,
-		// then deletes the row itself). A bare DELETE event without
-		// driver coordination only happens for snapshots that never
-		// acquired a Handle, so there's nothing to clean up.
+		// then deletes the row itself). Any other DELETE means that the
+		// snapshot itself stays.
 		return nil
 	default:
 		return nil
 	}
+}
+
+// takeUp acts on the snapshot as stored now, as the volume controller does: an
+// event queued behind a long driver call carries a phase that may already have
+// moved on.
+func (c *snapshotController) takeUp(ctx context.Context, namespace, name string) error {
+	var live types.Snapshot
+	if err := c.store.Get(ctx, types.ResourceTypeSnapshot, namespace, name, &live); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("re-read snapshot %s/%s: %w", namespace, name, err)
+	}
+	return c.reconcile(ctx, &live)
 }
 
 func (c *snapshotController) reconcile(ctx context.Context, snap *types.Snapshot) error {
@@ -196,8 +247,11 @@ func (c *snapshotController) create(ctx context.Context, snap *types.Snapshot) e
 	}
 	// Mark Creating before the call so an operator watching the
 	// resource sees the transition even on a long-running snapshot.
-	if err := c.updateStatus(ctx, snap, types.SnapshotPhaseCreating, "", ""); err != nil {
+	if err := c.saveCreate(ctx, snap, types.SnapshotPhaseCreating, "", ""); err != nil {
 		return err
+	}
+	if snap.Phase == types.SnapshotPhaseDeleting {
+		return nil
 	}
 	resolved, err := driverparams.Resolve(ctx, mergeParameters(class.Parameters, src.Parameters), src.Namespace, c.secretLookup)
 	if err != nil {
@@ -208,25 +262,48 @@ func (c *snapshotController) create(ctx context.Context, snap *types.Snapshot) e
 		Volume:       &src,
 		Parameters:   resolved,
 	}
+	reason, message := "", ""
 	handle, err := d.Snapshot(ctx, opctx, driver.SnapshotRequest{
 		Handle:   driver.VolumeHandle(src.Handle),
 		Snapshot: snap,
+		Note:     func(r, m string) { reason, message = r, m },
+		LeftOut: func(files int) {
+			c.logger.Warn("Snapshot leaves out pipes, sockets and devices",
+				log.Str("namespace", snap.Namespace), log.Str("name", snap.Name), log.Int("files", files))
+		},
+		CheckDisk: store.DiskGuardOf(c.store).CheckCopy,
 	})
 	if err != nil {
 		return c.markFailed(ctx, snap, "SnapshotFailed", err.Error())
 	}
 	snap.Handle = string(handle)
-	return c.updateStatus(ctx, snap, types.SnapshotPhaseReady, "", "")
+	err = c.saveCreate(ctx, snap, types.SnapshotPhaseReady, reason, message)
+	if errors.Is(err, store.ErrNotFound) {
+		c.logger.Warn("Snapshot has no record any more, and stays where it is",
+			log.Str("namespace", snap.Namespace), log.Str("name", snap.Name),
+			log.Str("driver", snap.Driver), log.Str("handle", snap.Handle))
+		return nil
+	}
+	return err
 }
 
 func (c *snapshotController) delete(ctx context.Context, snap *types.Snapshot) error {
 	if snap.Handle == "" || snap.Driver == "" {
-		// Nothing for the driver to do; just remove the row.
+		if cleaner, ok := c.cleanerFor(snap.Driver); ok {
+			other, err := cleaner.DeleteFailedSnapshot(ctx, snap)
+			if err != nil {
+				return c.deleteFailed(ctx, snap, "DeleteSnapshotFailed", err)
+			}
+			if other != "" {
+				c.logger.Warn("Another snapshot of this name, without a record, stays where it is",
+					log.Str("namespace", snap.Namespace), log.Str("name", snap.Name), log.Str("path", other))
+			}
+		}
 		return c.removeRow(ctx, snap)
 	}
 	d, err := c.driverFor(snap.Driver)
 	if err != nil {
-		return c.markFailed(ctx, snap, "DriverUnavailable", err.Error())
+		return c.deleteFailed(ctx, snap, "DriverUnavailable", err)
 	}
 	// Best-effort context build. snapshotOpContext walks the source
 	// volume + class fallback chain (live class → volume snapshot →
@@ -235,12 +312,12 @@ func (c *snapshotController) delete(ctx context.Context, snap *types.Snapshot) e
 	opctx := c.snapshotOpContext(ctx, snap)
 	resolved, err := driverparams.Resolve(ctx, opctx.Parameters, snap.Namespace, c.secretLookup)
 	if err != nil {
-		return c.markFailed(ctx, snap, "InvalidParameters", err.Error())
+		return c.deleteFailed(ctx, snap, "InvalidParameters", err)
 	}
 	opctx.Parameters = resolved
 	opctx.Snapshot = snap
 	if err := d.DeleteSnapshot(ctx, opctx, driver.SnapshotHandle(snap.Handle)); err != nil {
-		return c.markFailed(ctx, snap, "DeleteSnapshotFailed", err.Error())
+		return c.deleteFailed(ctx, snap, "DeleteSnapshotFailed", err)
 	}
 	return c.removeRow(ctx, snap)
 }
@@ -279,7 +356,11 @@ func (c *snapshotController) snapshotOpContext(ctx context.Context, snap *types.
 }
 
 func (c *snapshotController) removeRow(ctx context.Context, snap *types.Snapshot) error {
-	if err := c.store.Delete(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name); err != nil {
+	var stored types.Snapshot
+	err := c.store.DeleteFunc(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, &stored, func() error {
+		return isStill(&stored, snap)
+	})
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("delete snapshot %s/%s: %w", snap.Namespace, snap.Name, err)
 	}
 	c.logger.Info("Snapshot removed",
@@ -310,25 +391,67 @@ func (c *snapshotController) driverFor(name string) (driver.Driver, error) {
 	return d, nil
 }
 
-func (c *snapshotController) updateStatus(ctx context.Context, snap *types.Snapshot, phase types.SnapshotPhase, reason, message string) error {
-	snap.Phase = phase
-	snap.Reason = reason
-	snap.Message = message
-	snap.UpdatedAt = time.Now().UTC()
-	if err := c.store.Update(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, snap,
-		store.WithSource(store.EventSourceSnapshotController)); err != nil {
-		return fmt.Errorf("update snapshot %s/%s: %w", snap.Namespace, snap.Name, err)
+// isStill returns store.ErrNotFound if snap's record is gone and there is a new
+// one under its name.
+func isStill(stored, snap *types.Snapshot) error {
+	if stored.ID != snap.ID {
+		return store.ErrNotFound
 	}
 	return nil
 }
 
+// save changes the stored snapshot, and leaves snap as it is stored then.
+func (c *snapshotController) save(ctx context.Context, snap *types.Snapshot, change func(stored *types.Snapshot)) error {
+	var stored types.Snapshot
+	err := c.store.UpdateFunc(ctx, types.ResourceTypeSnapshot, snap.Namespace, snap.Name, &stored, func() error {
+		if err := isStill(&stored, snap); err != nil {
+			return err
+		}
+		stored.UpdatedAt = time.Now().UTC()
+		change(&stored)
+		return nil
+	}, store.WithSource(store.EventSourceSnapshotController))
+	if err != nil {
+		return fmt.Errorf("update snapshot %s/%s: %w", snap.Namespace, snap.Name, err)
+	}
+	*snap = stored
+	return nil
+}
+
+// saveCreate saves a step of taking the snapshot. If someone deleted it
+// meanwhile, it stays Deleting: that event is still to come, and needs the handle.
+func (c *snapshotController) saveCreate(ctx context.Context, snap *types.Snapshot, phase types.SnapshotPhase, reason, message string) error {
+	return c.save(ctx, snap, func(stored *types.Snapshot) {
+		stored.Handle, stored.Driver = snap.Handle, snap.Driver
+		if stored.Phase != types.SnapshotPhaseDeleting {
+			stored.Phase, stored.Reason, stored.Message = phase, reason, message
+		}
+	})
+}
+
 func (c *snapshotController) markFailed(ctx context.Context, snap *types.Snapshot, reason, message string) error {
+	c.logFailed(snap, reason, message)
+	return c.saveCreate(ctx, snap, types.SnapshotPhaseFailed, reason, message)
+}
+
+func (c *snapshotController) deleteFailed(ctx context.Context, snap *types.Snapshot, reason string, err error) error {
+	message := fmt.Sprintf("%v (to drop only Rune's record: rune snapshot delete %s -n %s --abandon-storage)", err, snap.Name, snap.Namespace)
+	c.logFailed(snap, reason, message)
+	err = c.save(ctx, snap, func(stored *types.Snapshot) {
+		stored.Phase, stored.Reason, stored.Message = types.SnapshotPhaseFailed, reason, message
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return nil // someone did just that
+	}
+	return err
+}
+
+func (c *snapshotController) logFailed(snap *types.Snapshot, reason, message string) {
 	c.logger.Error("Snapshot marked failed",
 		log.Str("namespace", snap.Namespace),
 		log.Str("name", snap.Name),
 		log.Str("reason", reason),
 		log.Str("message", message))
-	return c.updateStatus(ctx, snap, types.SnapshotPhaseFailed, reason, message)
 }
 
 // isSelfUpdate reports the controller's own writes by the source they

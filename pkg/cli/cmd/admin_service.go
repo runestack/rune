@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -71,6 +70,15 @@ Examples:
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
+			// An explicitly empty --namespace would silently grant cluster-wide,
+			// the opposite of what someone reaching for the flag wants. Omitting it
+			// is the deliberate cluster-wide path; a given-but-empty value is a
+			// mistake (often an unset shell variable), so refuse it. Trim first, so
+			// `-n " "` is caught too and a surrounding space never reaches the grant.
+			namespace = strings.TrimSpace(namespace)
+			if cmd.Flags().Changed("namespace") && namespace == "" {
+				return fmt.Errorf("--namespace was given empty; omit it for a cluster-wide grant, or name a namespace to pin to")
+			}
 			if len(permissions) == 0 {
 				permissions = []string{"cast"}
 			}
@@ -100,6 +108,13 @@ Examples:
 				return err
 			}
 			defer api.Close()
+			var out *secretFile
+			if outFile != "" {
+				if out, err = openSecretFile(outFile); err != nil {
+					return err
+				}
+				defer out.discard()
+			}
 
 			adminCli := generated.NewAdminServiceClient(api.Conn())
 			authCli := generated.NewAuthServiceClient(api.Conn())
@@ -148,9 +163,9 @@ Examples:
 				return fmt.Errorf("server did not return a token secret")
 			}
 
-			if outFile != "" {
-				if err := os.WriteFile(outFile, []byte(tokResp.Secret), 0o600); err != nil {
-					return fmt.Errorf("write token to %s: %w", outFile, err)
+			if out != nil {
+				if err := out.save(tokResp.Secret, cmd.OutOrStdout()); err != nil {
+					return err
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "Service account %q created. Token written to %s (mode 0600).\n", name, outFile)
 				return nil

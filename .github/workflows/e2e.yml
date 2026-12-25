@@ -1,12 +1,26 @@
-name: E2E Tests (Manual)
+name: E2E Tests
 
 on:
+  # Every commit on dev gets its own run, because a release needs a green one on
+  # the exact commit it tags.
+  push:
+    branches: [ dev ]
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  # A new push to a PR replaces its running tests; runs on dev always finish.
+  group: e2e-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   e2e:
     name: Run E2E Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

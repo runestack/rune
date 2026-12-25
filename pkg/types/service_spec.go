@@ -120,6 +120,8 @@ type ServiceSpec struct {
 
 	// rawNode holds the original YAML mapping node for structural validation
 	rawNode *yaml.Node `json:"-" yaml:"-"`
+	// restored is set for a rollback, see Service.ValidateRestored
+	restored bool `json:"-" yaml:"-"`
 }
 
 // EnvFromSourceSpec defines an import source for environment variables
@@ -319,6 +321,7 @@ func (s *ServiceSpec) Validate() error {
 		s.validatePorts,
 		s.validateHealth,
 		s.validateEnvFrom,
+		s.validateEnvNames,
 		s.validateNetworkPolicy,
 		s.validateAutoscale,
 		s.validateDependencies,
@@ -676,6 +679,9 @@ func (s *ServiceSpec) validateStructureFromNode() error {
 				errors = append(errors, fmt.Sprintf("unknown field '%s' in service specification at line %d", fieldKey.Value, fieldKey.Line))
 				continue
 			}
+			if !s.restored {
+				collectServiceEnvNameErrors(fieldKey.Value, fieldVal, &errors)
+			}
 			if fieldKey.Value == "health" && fieldVal.Kind == yaml.MappingNode {
 				collectServiceHealthErrors(fieldVal, validHealthFields, validProbeFields, &errors)
 			}
@@ -699,6 +705,12 @@ func (s *ServiceSpec) validateStructureFromNode() error {
 			}
 			if fieldKey.Value == "resources" && fieldVal.Kind == yaml.MappingNode {
 				collectResourcesErrors(fieldVal, &errors)
+			}
+			if fieldKey.Value == "networkPolicy" {
+				collectNetworkPolicyKeyErrors(fieldVal, &errors)
+			}
+			if fieldKey.Value == "expose" {
+				collectExposeKeyErrors(fieldVal, &errors)
 			}
 			if fieldKey.Value == "discovery" && fieldVal.Kind == yaml.MappingNode {
 				validDiscoveryFields := map[string]bool{

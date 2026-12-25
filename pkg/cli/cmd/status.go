@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -16,6 +17,8 @@ import (
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // statusTable returns a pterm table configured the same way as the rest of
@@ -156,6 +159,38 @@ type clusterReport struct {
 	// clean probe, so renderCluster emits no line at all rather than
 	// "GPUs: none".
 	GPUs map[string]string `json:"gpus,omitempty" yaml:"gpus,omitempty"`
+
+	// Warnings are what the server wants the operator to act on. Nil if the
+	// server didn't say, so that a script can tell that from none.
+	Warnings *[]warningBrief `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+	// WarningsError says why, unless the server is too old to have any.
+	WarningsError string `json:"warningsError,omitempty" yaml:"warningsError,omitempty"`
+}
+
+type warningBrief struct {
+	Code     string `json:"code" yaml:"code"`
+	Severity string `json:"severity" yaml:"severity"` // "warning" or "error"
+	Message  string `json:"message" yaml:"message"`
+	Action   string `json:"action,omitempty" yaml:"action,omitempty"`
+}
+
+func (cr *clusterReport) collectWarnings(ctx context.Context, hc generated.HealthServiceClient) {
+	resp, err := hc.GetHealth(ctx, &generated.GetHealthRequest{ComponentType: "warnings"})
+	if err != nil {
+		if st := status.Convert(err); st.Code() != codes.InvalidArgument { // an older server
+			cr.WarningsError = st.Message()
+		}
+		return
+	}
+	out := []warningBrief{}
+	for _, c := range resp.GetWarnings() {
+		severity := "warning"
+		if c.Status == generated.HealthStatus_HEALTH_STATUS_UNHEALTHY {
+			severity = "error"
+		}
+		out = append(out, warningBrief{Code: c.Code, Severity: severity, Message: c.Message, Action: c.Action})
+	}
+	cr.Warnings = &out
 }
 
 // nodeUsageBrief is live node pressure: CPU as a percent of capacity
@@ -206,6 +241,7 @@ type statusSummary struct {
 	Running   int `json:"running" yaml:"running"`
 	Deploying int `json:"deploying" yaml:"deploying"`
 	Stopping  int `json:"stopping" yaml:"stopping"`
+	Deleting  int `json:"deleting" yaml:"deleting"`
 	Pending   int `json:"pending" yaml:"pending"`
 	Failed    int `json:"failed" yaml:"failed"`
 	// Instances is the total count of non-deleted instances in the namespace.
@@ -234,7 +270,7 @@ func bucketInstances(insts []*types.Instance) (ready map[string]int, total int, 
 			if inst.IsReady() {
 				ready[inst.ServiceName]++
 			}
-		case types.InstanceStatusStarting, types.InstanceStatusPending, types.InstanceStatusCreated:
+		case types.InstanceStatusStarting, types.InstanceStatusPending, types.InstanceStatusCreated, types.InstanceStatusInitializing:
 			states.Starting++
 		case types.InstanceStatusFailed:
 			states.Failed++
@@ -248,7 +284,7 @@ func bucketInstances(insts []*types.Instance) (ready map[string]int, total int, 
 }
 
 // instanceStateCounts buckets non-deleted instances by status for the
-// summary. Starting folds in Pending/Created (all "coming up" states).
+// summary. Starting folds in Pending, Created and Initializing (all "coming up" states).
 type instanceStateCounts struct {
 	Running     int `json:"running" yaml:"running"`
 	Starting    int `json:"starting" yaml:"starting"`
@@ -289,7 +325,11 @@ func collectStatus(api *client.Client, opts *statusOptions) (*statusReport, erro
 		nsClient := client.NewNamespaceClient(api)
 		nss, err := nsClient.ListNamespaces(nil, nil)
 		if err != nil {
-			return nil, fmt.Errorf("failed to list namespaces: %w", err)
+			err = fmt.Errorf("failed to list namespaces: %w", err)
+			if errors.Is(err, client.ErrPermissionDenied) {
+				err = fmt.Errorf("%w\nTo see one namespace, use `rune status -n <namespace>`", err)
+			}
+			return nil, err
 		}
 		for _, ns := range nss {
 			namespaces = append(namespaces, ns.Name)
@@ -374,6 +414,10 @@ func collectCluster(api *client.Client) *clusterReport {
 			}
 			cr.GPUs = m
 		}
+		cancel()
+	}
+	if ctx, cancel := api.Context(); true {
+		cr.collectWarnings(ctx, hc)
 		cancel()
 	}
 	// Live node pressure (CPU%/mem). Single-node today, so "node" == host.
@@ -591,6 +635,7 @@ func collectNamespace(sc *client.ServiceClient, ic *client.InstanceClient, sec *
 		nr.Summary.Running += boolToInt(s.Status == types.ServiceStatusRunning)
 		nr.Summary.Deploying += boolToInt(s.Status == types.ServiceStatusDeploying)
 		nr.Summary.Stopping += boolToInt(s.Status == types.ServiceStatusStopping)
+		nr.Summary.Deleting += boolToInt(s.Status == types.ServiceStatusDeleting)
 		nr.Summary.Pending += boolToInt(s.Status == types.ServiceStatusPending)
 		nr.Summary.Failed += boolToInt(s.Status == types.ServiceStatusFailed)
 	}
@@ -621,7 +666,7 @@ func statusPriority(status string) int {
 	switch types.ServiceStatus(status) {
 	case types.ServiceStatusFailed:
 		return 0
-	case types.ServiceStatusStopping:
+	case types.ServiceStatusStopping, types.ServiceStatusDeleting:
 		return 1
 	case types.ServiceStatusDeploying:
 		return 2
@@ -687,6 +732,17 @@ func renderCluster(w *os.File, c *clusterReport) {
 		return
 	}
 	fmt.Fprintln(w, format.Highlight("Cluster"))
+	if c.Warnings != nil {
+		for _, warning := range *c.Warnings {
+			fmt.Fprintf(w, "  %-11s %s\n", "Warning:", warning.Message)
+			if warning.Action != "" {
+				fmt.Fprintf(w, "  %-11s %s\n", "", warning.Action)
+			}
+		}
+	}
+	if c.WarningsError != "" {
+		fmt.Fprintf(w, "  %-11s could not be read: %s\n", "Warnings:", c.WarningsError)
+	}
 	if c.ServerVersion != "" {
 		fmt.Fprintf(w, "  %-11s %s\n", "Server:", c.ServerVersion)
 	}
@@ -810,7 +866,7 @@ func renderAllNamespaces(w *os.File, report *statusReport, opts *statusOptions) 
 		return nil
 	}
 
-	rows := [][]string{{"NAMESPACE", "SERVICES", "RUNNING", "DEPLOYING", "STOPPING", "FAILED", "PENDING", "INSTANCES"}}
+	rows := [][]string{{"NAMESPACE", "SERVICES", "RUNNING", "DEPLOYING", "STOPPING", "DELETING", "FAILED", "PENDING", "INSTANCES"}}
 	for _, nr := range report.Namespaces {
 		s := nr.Summary
 		rows = append(rows, []string{
@@ -819,6 +875,7 @@ func renderAllNamespaces(w *os.File, report *statusReport, opts *statusOptions) 
 			countCell(s.Running, types.ServiceStatusRunning),
 			countCell(s.Deploying, types.ServiceStatusDeploying),
 			countCell(s.Stopping, types.ServiceStatusStopping),
+			countCell(s.Deleting, types.ServiceStatusDeleting),
 			countCell(s.Failed, types.ServiceStatusFailed),
 			countCell(s.Pending, types.ServiceStatusPending),
 			instancesCell(s),
@@ -877,6 +934,7 @@ func renderHeader(w *os.File, nr namespaceReport, hideRollUp bool) {
 	}{
 		{types.ServiceStatusFailed, "Failed", s.Failed},
 		{types.ServiceStatusStopping, "Stopping", s.Stopping},
+		{types.ServiceStatusDeleting, "Deleting", s.Deleting},
 		{types.ServiceStatusDeploying, "Deploying", s.Deploying},
 		{types.ServiceStatusPending, "Pending", s.Pending},
 		{types.ServiceStatusRunning, "Running", s.Running},
@@ -998,6 +1056,11 @@ func glyphFor(status types.ServiceStatus) string {
 			return format.Warning("⏸")
 		}
 		return "STOP "
+	case types.ServiceStatusDeleting:
+		if useUnicode {
+			return format.Warning("⊖")
+		}
+		return "DEL  "
 	case types.ServiceStatusFailed:
 		if useUnicode {
 			return format.Error("⚠")
@@ -1020,7 +1083,7 @@ func colorStatus(status string) string {
 		return format.Success("%s", status)
 	case types.ServiceStatusFailed:
 		return format.Error("%s", status)
-	case types.ServiceStatusStopping:
+	case types.ServiceStatusStopping, types.ServiceStatusDeleting:
 		return format.Warning("%s", status)
 	case types.ServiceStatusDeploying:
 		return format.Info("%s", status)
@@ -1038,7 +1101,7 @@ func countCell(n int, status types.ServiceStatus) string {
 	switch status {
 	case types.ServiceStatusFailed:
 		return format.Error("%d", n)
-	case types.ServiceStatusStopping:
+	case types.ServiceStatusStopping, types.ServiceStatusDeleting:
 		return format.Warning("%d", n)
 	case types.ServiceStatusDeploying:
 		return format.Info("%d", n)

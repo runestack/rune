@@ -91,6 +91,7 @@ func (d *pdDriver) Provision(ctx context.Context, opctx driver.OpContext, req dr
 	// existing disk and its data instead of failing on the name clash.
 	// Mirrors the adopt-on-conflict path in dovolume / aws-ebs.
 	if _, err := d.client.getDisk(ctx, project, zone, name); err == nil {
+		req.Found()
 		return driver.VolumeHandle(name), nil
 	} else if !errors.Is(err, errNotFound) {
 		return "", fmt.Errorf("gcepd: lookup existing disk %q: %w", name, err)
@@ -400,6 +401,18 @@ func (d *pdDriver) diskLabels(v *types.Volume) map[string]string {
 // chars, lowercase, starts with a letter, [-a-z0-9].
 func (d *pdDriver) diskName(v *types.Volume) string {
 	return sanitizeGCEName(d.cfg.DiskNamePrefix+v.Namespace+"-"+v.Name, 63)
+}
+
+// DescribeDisk implements driver.DiskDescriber.
+func (d *pdDriver) DescribeDisk(opctx driver.OpContext) string {
+	s := "a Google Cloud disk named " + d.diskName(opctx.Volume)
+	if zone, err := resolveZone(opctx, driver.ProvisionRequest{}); err == nil {
+		s += " in zone " + zone
+	}
+	if project := mergedParam(opctx.Parameters, "project"); project != "" {
+		s += " of project " + project
+	}
+	return s
 }
 
 // snapshotName: "<prefix><ns>-<name>-snap-..." sanitized to GCE's 63-char

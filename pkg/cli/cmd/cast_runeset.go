@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -236,6 +237,22 @@ func readEnvValues() map[string]interface{} {
 	return out
 }
 
+// readValuesFile reads each file once, as it can be a pipe.
+func (o *castOptions) readValuesFile(path string) ([]byte, error) {
+	if b, ok := o.valuesRead[path]; ok {
+		return b, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if o.valuesRead == nil {
+		o.valuesRead = map[string][]byte{}
+	}
+	o.valuesRead[path] = b
+	return b, nil
+}
+
 // mergeRunesetValues merges values from runeset manifest, values dir, env, values files,
 // and --set flags (in order).
 func mergeRunesetValues(mf types.RunesetManifest, root string, opts *castOptions) (map[string]interface{}, error) {
@@ -248,7 +265,7 @@ func mergeRunesetValues(mf types.RunesetManifest, root string, opts *castOptions
 	}
 	mergeInto(merged, readEnvValues())
 	for _, vf := range opts.valuesFiles {
-		b, err := os.ReadFile(vf)
+		b, err := opts.readValuesFile(vf)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read values file %s: %w", vf, err)
 		}
@@ -286,7 +303,7 @@ func mergeCastFileValues(opts *castOptions) (map[string]interface{}, error) {
 	}
 	merged := readEnvValues()
 	for _, vf := range opts.valuesFiles {
-		b, err := os.ReadFile(vf)
+		b, err := opts.readValuesFile(vf)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read values file %s: %w", vf, err)
 		}
@@ -324,13 +341,20 @@ func castMode(opts *castOptions) string {
 
 // renderCastFileBytes runs file's bytes through the same template
 // engine the runeset path uses, with the supplied values + a minimal
-// ctx (just namespace/mode). Returns the file's bytes unchanged when
-// values is nil/empty so non-templated files are zero-cost.
+// ctx (just namespace/mode). Without values, it only fills in that ctx.
 func renderCastFileBytes(filePath string, content []byte, values map[string]interface{}, namespace, mode string) ([]byte, error) {
 	if len(values) == 0 {
-		return content, nil
+		// Not the full engine, which changes more than the references.
+		return contextRef.ReplaceAllFunc(content, func(ref []byte) []byte {
+			if bytes.Contains(ref, []byte("namespace")) {
+				return []byte(namespace)
+			}
+			return []byte(mode)
+		}), nil
 	}
 	ctx := map[string]interface{}{
+		"namespace": namespace,
+		"mode":      mode,
 		"Namespace": namespace,
 		"Mode":      mode,
 	}
@@ -397,7 +421,7 @@ func mergeValuesFromDir(dir string, target map[string]interface{}) error {
 // buildContextFromManifest constructs the context map used by renderer from manifest and flags.
 func buildContextFromManifest(mf types.RunesetManifest, opts *castOptions) types.RunesetContext {
 	// effective namespace
-	effectiveNS := utils.PickFirstNonEmpty(opts.namespace, mf.Namespace)
+	effectiveNS := opts.releaseHome(mf.Namespace)
 	release := utils.PickFirstNonEmpty(opts.releaseName, mf.Name)
 
 	// Build execution context map (read-only)
@@ -477,7 +501,7 @@ func extractRunesetArchive(archivePath string, wanted func(name string) bool) (d
 			"instead, such as a sign-in page", err)
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(limitUnpacked(gz))
 
 	tmpDir, err := os.MkdirTemp("", "runeset-*")
 	if err != nil {
@@ -517,6 +541,29 @@ func extractRunesetArchive(archivePath string, wanted func(name string) bool) (d
 	}
 }
 
+// limitUnpacked limits all that is decompressed, also headers, which tar reads
+// on its own and which can be most of the archive. Each entry has some room for them.
+func limitUnpacked(r io.Reader) io.Reader {
+	return &unpackLimit{r: r, left: maxUnpackedBytes + 4096*int64(maxUnpackedEntries)}
+}
+
+type unpackLimit struct {
+	r    io.Reader
+	left int64
+}
+
+func (l *unpackLimit) Read(p []byte) (int, error) {
+	n, err := l.r.Read(p)
+	if l.left -= int64(n); l.left < 0 {
+		return 0, errUnpacksToMore()
+	}
+	return n, err
+}
+
+func errUnpacksToMore() error {
+	return fmt.Errorf("the archive unpacks to more than the limit of %d bytes", maxUnpackedBytes)
+}
+
 // limitedEntries returns the entries of tr that wanted accepts, one per call,
 // and fails when they pass a limit. Parent directories count too, as they are
 // created whether or not the archive lists them. So does each repeat of a name.
@@ -531,7 +578,7 @@ func limitedEntries(tr *tar.Reader, wanted func(name string) bool) func() (*tar.
 			}
 			// Skipping an entry still means decompressing it.
 			if hdr.Size > maxUnpackedBytes-size {
-				return nil, fmt.Errorf("the archive unpacks to more than the limit of %d bytes", maxUnpackedBytes)
+				return nil, errUnpacksToMore()
 			}
 			size += hdr.Size
 			if wanted != nil && !wanted(hdr.Name) {
@@ -619,7 +666,7 @@ func showSource(source string) string {
 	}
 	u, err := url.Parse(source)
 	// With a / in it, a password counts as part of the path.
-	if err != nil || (u.Host != "github.com" && strings.Contains(u.Path, "@")) {
+	if err != nil || (u.Host != "github.com" && strings.Contains(u.Path, "@")) || (u.Host == "github.com" && credentialsInPath(u.Path)) {
 		return scheme + "…"
 	}
 	return publicURL(u)

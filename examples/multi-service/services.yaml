@@ -25,9 +25,11 @@ services:
       ingress:
         - from:
             - service: frontend
+              namespace: default
       egress:
         - to:
             - service: api
+              namespace: default
           ports:
             - http
     expose:
@@ -77,9 +79,11 @@ services:
       ingress:
         - from:
             - service: frontend
+              namespace: default
       egress:
         - to:
             - service: db
+              namespace: default
           ports:
             - postgres
     expose:
@@ -125,6 +129,7 @@ services:
       ingress:
         - from:
             - service: api
+              namespace: default
       egress:
         - to:
             - cidr: 0.0.0.0/0

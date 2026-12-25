@@ -79,10 +79,23 @@ func (s *BadgerCertStore) Set(ctx context.Context, host string, cert, key []byte
 		certDataKey:  string(key),
 	}
 
-	if existing, err := s.repo.Get(ctx, CertNamespace, name); err == nil && existing != nil {
+	existing, err := s.repo.Get(ctx, CertNamespace, name)
+	switch {
+	case err == nil && existing != nil:
 		existing.Data = data
 		return s.repo.Update(ctx, CertNamespace, name, existing)
-	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+	case errors.Is(err, repos.ErrUndecryptable):
+		// The stored record can't be read with the current key, but a freshly
+		// issued cert must still replace it wholesale — otherwise the host never
+		// gets a usable cert and ACME is asked for one again and again. Update
+		// reads only the stored version, not the data, so it replaces regardless.
+		return s.repo.Update(ctx, CertNamespace, name, &types.Secret{
+			Name:      name,
+			Namespace: CertNamespace,
+			Type:      "static",
+			Data:      data,
+		})
+	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return fmt.Errorf("acme: load existing cert for %q: %w", host, err)
 	}
 

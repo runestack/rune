@@ -24,12 +24,20 @@ const (
 	DeletionOperationStatusFailed DeletionOperationStatus = "failed"
 )
 
+// Finished reports whether the operation has ended, either way.
+func (s DeletionOperationStatus) Finished() bool {
+	return s == DeletionOperationStatusCompleted || s == DeletionOperationStatusFailed
+}
+
 // FinalizerType represents the type of cleanup operation
 type FinalizerType string
 
 const (
 	// Resource cleanup finalizers
-	FinalizerTypeVolumeCleanup  FinalizerType = "volume-cleanup"
+	FinalizerTypeVolumeCleanup FinalizerType = "volume-cleanup"
+	// FinalizerTypeVolumeRelease takes the place of volume-cleanup if the
+	// volumes are to be kept: it marks and unbinds them.
+	FinalizerTypeVolumeRelease  FinalizerType = "volume-release"
 	FinalizerTypeNetworkCleanup FinalizerType = "network-cleanup"
 	FinalizerTypeSecretCleanup  FinalizerType = "secret-cleanup"
 	FinalizerTypeConfigCleanup  FinalizerType = "config-cleanup"
@@ -95,6 +103,14 @@ type DeletionOperation struct {
 
 	// Name of the service being deleted
 	ServiceName string `json:"service_name"`
+
+	// ID of the service being deleted. Another service can take the name
+	// afterwards. Empty on operations stored before it was recorded.
+	ServiceID string `json:"service_id,omitempty"`
+
+	// Requested is the service's DeletionRequested, copied here because the
+	// service's own record goes away.
+	Requested bool `json:"requested,omitempty"`
 
 	// Total number of instances to delete
 	TotalInstances int `json:"total_instances"`
@@ -166,12 +182,21 @@ type DeletionRequest struct {
 	// already being deleted. Rejected for a service that is not.
 	AbandonFinalizers bool `json:"abandon_finalizers,omitempty"`
 
+	// KeepVolumes keeps the volumes that the service made from a claimTemplate.
+	// In-process callers only.
+	KeepVolumes bool `json:"-"`
+
 	// Precondition, when set, must accept the service as stored for it to be
 	// marked for deletion. It runs inside the write that marks it, so it also
 	// sees a change made since the caller read the service; its error aborts
 	// the delete and nothing is written. In-process callers only: the API
 	// never sets it.
 	Precondition func(*Service) error `json:"-"`
+
+	// ByCast marks a delete made by a cast, which its rollback may undo.
+	// Anyone else's delete, an uninstall's included, stands. In-process
+	// callers only, like Precondition.
+	ByCast bool `json:"-"`
 }
 
 // DeletionResponse represents the response from a deletion request

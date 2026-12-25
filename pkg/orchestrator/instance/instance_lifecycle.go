@@ -5,7 +5,10 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -37,7 +40,7 @@ func (c *Controller) ListInstances(ctx context.Context, namespace string) ([]*ty
 }
 
 func (c *Controller) ListRunningInstances(ctx context.Context, namespace string) ([]*types.Instance, error) {
-	runningInstances, err := c.CollectRunningInstances(ctx)
+	runningInstances, _, err := c.CollectRunningInstances(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list running instances: %w", err)
 	}
@@ -104,6 +107,8 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 			log.Str("instance", instanceName),
 			log.Int64("template_generation", service.Metadata.TemplateGeneration))
 	}
+
+	instance.Metadata.RestartCount = c.restartsOf(ctx, service, instanceName)
 
 	// Save instance to store
 	if err := c.store.Create(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
@@ -218,7 +223,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	instance.Runner = serviceRunner.Type()
 
 	// Build environment variables and interpolate secret:/config: values
-	envVars, err := c.prepareEnvVars(ctx, service, instance)
+	envVars, secrets, err := c.env.resolveEnvVars(ctx, service, instance)
 	if err != nil {
 		wrapped := fmt.Errorf("failed to prepare environment variables: %w", err)
 		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
@@ -237,6 +242,11 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
+
+	for _, mount := range instance.Metadata.SecretMounts {
+		secrets = slices.AppendSeq(secrets, maps.Values(mount.Data))
+	}
+	serviceRunner = secretHidingRunner{serviceRunner, secrets, service}
 
 	// Store original image for future compatibility checks
 	if service.Image != "" {
@@ -263,14 +273,18 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Run init steps before the main container is created (RUNE-121).
 	// On failure this sets instance.Status=Failed and returns an error.
 	if err := c.runInitSteps(ctx, serviceRunner, service, instance); err != nil {
-		wrapped := fmt.Errorf("init steps failed: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
-		return wrapped
+		c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
+		return err
 	}
 
 	// Update instance with pending status
 	instance.Status = types.InstanceStatusStarting
 	if err := c.store.Update(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
+		// The disk may have filled up since the attempt began. A container
+		// created now could not be recorded.
+		if errors.Is(err, store.ErrDiskSpace) {
+			return err
+		}
 		c.logger.Error("Failed to update instance status",
 			log.Str("instance", instance.ID),
 			log.Err(err))
@@ -329,7 +343,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	}
 	instance.CreateAttempts = 0
 	instance.NextCreateAttemptAt = nil
-	if err := c.store.Update(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
+	if err := c.recordStarted(ctx, instance); err != nil {
 		c.logger.Error("Failed to update instance status",
 			log.Str("instance", instance.ID),
 			log.Err(err))
@@ -342,6 +356,30 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	c.republishLocalInstances(ctx)
 
 	return nil
+}
+
+// recordStarted stores an instance whose container has just started. It tries
+// again if another write gets in between, such as one that records the new
+// container's address: nothing would ever move the instance on from Starting.
+func (c *Controller) recordStarted(ctx context.Context, instance *types.Instance) error {
+	var stored types.Instance
+	err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &stored, func() error {
+		switch stored.Status {
+		case types.InstanceStatusTerminating, types.InstanceStatusDeleted, types.InstanceStatusFailed:
+			// Deleted or restarted meanwhile, so it must not come back. That
+			// it has a container is still noted, or a Failed one would be
+			// taken for an instance that never got any, and never replaced.
+			stored.ContainerID = instance.ContainerID
+			stored.ContainerEverCreatedAt = instance.ContainerEverCreatedAt
+		default:
+			stored = *instance
+		}
+		return nil
+	})
+	if err == nil {
+		instance.Status, instance.StatusMessage = stored.Status, stored.StatusMessage
+	}
+	return err
 }
 
 func (c *Controller) persistContainerID(ctx context.Context, instance *types.Instance) {
@@ -414,7 +452,7 @@ func (c *Controller) RecreateInstance(ctx context.Context, service *types.Servic
 		log.Str("instance", instanceName))
 
 	// Delete the existing instance
-	if err := c.DeleteInstance(ctx, existingInstance); err != nil {
+	if err := c.RetireInstance(ctx, existingInstance, true); err != nil {
 		return nil, fmt.Errorf("failed to delete instance for recreation: %w", err)
 	}
 
@@ -443,11 +481,8 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 	// the recreation error for outdated ones would destroy them through this
 	// path regardless of any budget — the budget would govern nothing.
 	//
-	// This is behaviour-preserving today: the reconciler's ensure* loops
-	// still delete outdated instances themselves (they act on the boolean
-	// view before ever calling here), so the leave-alone branch only absorbs
-	// the mid-reconcile race this used to recreate on. Phase 4 moves that
-	// decision into the planner and this branch becomes load-bearing.
+	// A STALE one is left to the reconciler for the same reason, and gets
+	// its in-place updates until then.
 	verdict := c.ClassifyInstance(ctx, instance, service)
 	switch verdict.Class {
 	case CompatBroken:
@@ -464,6 +499,10 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 			log.Str("service", service.Name),
 			log.Str("reason", verdict.Reason))
 		return nil
+	case CompatUnknown:
+		// The template could be outdated, and stamping it as current below
+		// would keep the old container for good.
+		return fmt.Errorf("%w: %s: %s", ErrUnknownState, instance.ID, verdict.Reason)
 	}
 
 	// For compatible instances, we can apply in-place updates
@@ -578,6 +617,7 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 
 // StopInstance stops an instance but keeps it in the store
 func (c *Controller) StopInstance(ctx context.Context, instance *types.Instance) error {
+	defer c.teardowns.begin(instance.ID)()
 	c.logger.Info("Stopping instance",
 		log.Str("instance", instance.ID))
 
@@ -684,6 +724,68 @@ func (c *Controller) StopInstance(ctx context.Context, instance *types.Instance)
 
 // DeleteInstance marks an instance for deletion and cleans up runner resources
 func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instance) error {
+	return c.deleteInstance(ctx, instance, deleteAnyway)
+}
+
+// ifStillRunning is what a teardown does with an instance whose container could
+// be neither stopped nor removed.
+type ifStillRunning int
+
+const (
+	deleteAnyway ifStillRunning = iota
+	putBack
+	leaveTerminating // FinishTeardown tries again
+)
+
+// ErrInstanceKept is what TryDeleteInstance returns for an instance it left
+// as it was.
+var ErrInstanceKept = errors.New("its container could be neither stopped nor removed")
+
+// TryDeleteInstance is DeleteInstance for a teardown that can wait. If the
+// container could be neither stopped nor removed, it may still be running, so
+// the instance goes back to what it was. Any other error is DeleteInstance's,
+// and the instance is gone.
+func (c *Controller) TryDeleteInstance(ctx context.Context, instance *types.Instance) error {
+	return c.deleteInstance(ctx, instance, putBack)
+}
+
+// RetireInstance is DeleteInstance for an instance that is to be replaced. It
+// returns ErrInstanceKept if another teardown of it is still running. With
+// keepIfRunning, it also does if the container could be neither stopped nor
+// removed, and the instance stays Terminating then.
+func (c *Controller) RetireInstance(ctx context.Context, instance *types.Instance, keepIfRunning bool) error {
+	// Once runed is stopping, it gets no answer about any container and takes
+	// them all for broken.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	end, ok := c.teardowns.beginAlone(instance.ID)
+	if !ok {
+		return ErrInstanceKept
+	}
+	defer end()
+
+	// A restart can have stopped it since the caller read it.
+	current, err := c.store.GetInstanceByID(ctx, instance.Namespace, instance.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read instance: %w", err)
+	}
+	if !current.CountsTowardScale() {
+		return nil
+	}
+	*instance = *current
+	mode := deleteAnyway
+	if keepIfRunning {
+		mode = leaveTerminating
+	}
+	return c.deleteInstance(ctx, instance, mode)
+}
+
+func (c *Controller) deleteInstance(ctx context.Context, instance *types.Instance, stillRunning ifStillRunning) error {
+	defer c.teardowns.begin(instance.ID)()
 	c.logger.Info("Marking instance for deletion",
 		log.Str("instance", instance.ID),
 		log.Str("namespace", instance.Namespace),
@@ -697,6 +799,7 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	// one shared drain, which makes this false and skips the per-instance
 	// wait here.
 	wasServing := instance.Status == types.InstanceStatusRunning
+	prevStatus, prevMessage := instance.Status, instance.StatusMessage
 
 	// Flip to Terminating immediately so `rune get instances` shows
 	// the truth ("this is being torn down") instead of Running during
@@ -705,9 +808,13 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	// final Status=Deleted write below is the authoritative one. Only
 	// flip from non-terminal states (don't resurrect a Failed/Stalled
 	// tombstone into Terminating).
+	//
+	// One that may be kept isn't marked twice. Each write makes the service
+	// reconcile again, so retries would follow each other without a pause.
 	if instance.Status != types.InstanceStatusDeleted &&
 		instance.Status != types.InstanceStatusFailed &&
-		instance.Status != types.InstanceStatusStalled {
+		instance.Status != types.InstanceStatusStalled &&
+		(stillRunning == deleteAnyway || instance.Status != types.InstanceStatusTerminating) {
 		instance.Status = types.InstanceStatusTerminating
 		instance.StatusMessage = "Stopping and removing container"
 		instance.UpdatedAt = time.Now()
@@ -744,29 +851,17 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	// for instances that never had a container.
 	c.snapshotInstanceLogs(ctx, instance)
 
-	// Get the runner for this instance
-	runner, err := c.runnerManager.GetInstanceRunner(instance)
+	failedToStop, failedToRemove, err := c.stopAndRemove(ctx, instance)
+	if stillRunning != deleteAnyway && failedToStop && failedToRemove {
+		if stillRunning == putBack {
+			c.undoTeardown(ctx, owningService, instance, prevStatus, prevMessage)
+		} else {
+			c.explainKept(ctx, instance)
+		}
+		return ErrInstanceKept
+	}
 	if err != nil {
-		return fmt.Errorf("failed to get runner for instance: %w", err)
-	}
-
-	// Track failures separately for better error reporting
-	failedToStop := false
-	failedToRemove := false
-
-	// Try to stop and remove with runner
-	if err := runner.Stop(ctx, instance, 10*time.Second); err != nil {
-		c.logger.Debug("Failed to stop instance with runner",
-			log.Str("instance", instance.ID),
-			log.Err(err))
-		failedToStop = true
-	}
-
-	if err := runner.Remove(ctx, instance, true); err != nil {
-		c.logger.Debug("Failed to remove instance with runner",
-			log.Str("instance", instance.ID),
-			log.Err(err))
-		failedToRemove = true
+		return err
 	}
 
 	// Mark the instance as deleted in the store
@@ -801,6 +896,10 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	c.republishLocalInstances(ctx)
 
 	// Report any runner errors
+	return teardownError(failedToStop, failedToRemove)
+}
+
+func teardownError(failedToStop, failedToRemove bool) error {
 	if failedToStop && failedToRemove {
 		return fmt.Errorf("failed to both stop and remove instance; instance marked as deleted but resources may remain")
 	}
@@ -816,11 +915,92 @@ func (c *Controller) DeleteInstance(ctx context.Context, instance *types.Instanc
 	return nil
 }
 
-// RestartInstance restarts an instance with respect to the service's restart policy
+// stopAndRemove tears down the instance's container and says which part of it
+// failed. A container that is already gone needs neither. An error means
+// neither could be tried.
+func (c *Controller) stopAndRemove(ctx context.Context, instance *types.Instance) (failedToStop, failedToRemove bool, err error) {
+	runner, err := c.runnerManager.GetInstanceRunner(instance)
+	if err != nil {
+		return true, true, fmt.Errorf("failed to get runner for instance: %w", err)
+	}
+	if err := runner.Stop(ctx, instance, 10*time.Second); err != nil && !errdefs.IsNotFound(err) {
+		c.logger.Debug("Failed to stop instance with runner",
+			log.Str("instance", instance.ID),
+			log.Err(err))
+		failedToStop = true
+	}
+	if err := runner.Remove(ctx, instance, true); err != nil && !errdefs.IsNotFound(err) {
+		c.logger.Debug("Failed to remove instance with runner",
+			log.Str("instance", instance.ID),
+			log.Err(err))
+		failedToRemove = true
+	}
+	return failedToStop, failedToRemove, nil
+}
+
+// explainKept says on the instance why it doesn't go away, as its replacement
+// waits for that. It does so only once: each write makes the service reconcile
+// again.
+func (c *Controller) explainKept(ctx context.Context, instance *types.Instance) {
+	const why = "Its container can be neither stopped nor removed. Trying again."
+	var fresh types.Instance
+	changed := false
+	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
+		changed = fresh.Status == types.InstanceStatusTerminating && fresh.StatusMessage != why
+		if !changed {
+			return store.ErrSkipUpdate
+		}
+		fresh.StatusMessage = why
+		fresh.UpdatedAt = time.Now()
+		return nil
+	}); err != nil {
+		c.logger.Warn("Failed to record why an instance is kept",
+			log.Str("instance", instance.ID), log.Err(err))
+		return
+	}
+	if changed {
+		c.emit(types.EventLevelWarn, instance, "StopFailed", why+" No replacement starts until then.")
+	}
+}
+
+// undoTeardown puts an instance marked Terminating back into service.
+func (c *Controller) undoTeardown(ctx context.Context, service *types.Service, instance *types.Instance, status types.InstanceStatus, message string) {
+	if status == types.InstanceStatusTerminating {
+		return // the teardown was another's, so there is nothing to undo
+	}
+	var fresh types.Instance
+	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
+		if fresh.Status != types.InstanceStatusTerminating {
+			return store.ErrSkipUpdate
+		}
+		fresh.Status, fresh.StatusMessage, fresh.UpdatedAt = status, message, time.Now()
+		return nil
+	}); err != nil {
+		c.logger.Error("Failed to put instance back after a failed teardown",
+			log.Str("instance", instance.ID), log.Err(err))
+		return
+	}
+	instance.Status, instance.StatusMessage = status, message
+	c.republishService(ctx, service)
+	c.republishLocalInstances(ctx)
+}
+
+// RestartInstance stops an instance, if the service's restart policy allows it,
+// so that the reconciler replaces it.
 func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instance, reason RestartReason) error {
 	c.logger.Info("Restarting instance",
 		log.Str("instance", instance.ID),
 		log.Str("reason", string(reason)))
+
+	end, ok := c.teardowns.beginAlone(instance.ID)
+	if !ok {
+		// Whoever tears it down also sees to its replacement. A second one
+		// could write to the same volume.
+		c.logger.Info("Skipping restart: instance is already being torn down",
+			log.Str("instance", instance.ID))
+		return nil
+	}
+	defer end()
 
 	// First, verify the instance still exists and is in a valid state
 	currentInstance, err := c.store.GetInstanceByID(ctx, instance.Namespace, instance.ID)
@@ -828,30 +1008,12 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 		return fmt.Errorf("instance no longer exists: %w", err)
 	}
 
-	// Stuck-in-create record (Failed or Stalled with no container ever
-	// created): there's nothing to stop, no tombstone to spawn, and
-	// we want to keep the SAME UUID so operators following the slot
-	// don't have to chase a moving identifier. Reset the backoff
-	// counter so this manual restart gives the record a fresh
-	// retry budget, then re-run the create pipeline against the
-	// existing record.
+	// Without a container there is nothing to stop. The reconciler retries
+	// these in place, and an operator's `rune restart` re-arms them.
 	if currentInstance.ContainerEverCreatedAt == nil &&
 		(currentInstance.Status == types.InstanceStatusFailed ||
 			currentInstance.Status == types.InstanceStatusStalled) {
-		var service types.Service
-		if err := c.store.Get(ctx, types.ResourceTypeService, currentInstance.Namespace, currentInstance.ServiceName, &service); err != nil {
-			return fmt.Errorf("failed to get service for restart: %w", err)
-		}
-		if serviceBeingDeleted(&service) {
-			c.logger.Info("Skipping restart: service is being deleted",
-				log.Str("instance", currentInstance.ID), log.Str("service", service.Name))
-			return nil
-		}
-		c.logger.Info("Operator restart on stuck-in-create instance; resetting attempt counter",
-			log.Str("instance", currentInstance.ID),
-			log.Int("prior_attempts", currentInstance.CreateAttempts))
-		currentInstance.CreateAttempts = 0
-		return c.RetryCreateInstance(ctx, &service, currentInstance)
+		return nil
 	}
 
 	// Check if the instance is in a state that can be restarted
@@ -879,35 +1041,29 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 		return nil
 	}
 
-	// Manual restarts always override any policy
-	if reason == RestartReasonManual {
-		c.logger.Info("Manual restart requested, overriding restart policy",
-			log.Str("instance", instance.ID))
-	} else {
-		// Check restart policy for non-manual restarts
-		restartPolicy := types.RestartPolicyAlways // Default to Always
-		if service.RestartPolicy != "" {
-			restartPolicy = service.RestartPolicy
-		}
+	// Check the restart policy
+	restartPolicy := types.RestartPolicyAlways // Default to Always
+	if service.RestartPolicy != "" {
+		restartPolicy = service.RestartPolicy
+	}
 
-		// Implement restart policy
-		switch restartPolicy {
-		case types.RestartPolicyNever:
-			// No automatic restarts allowed
-			c.logger.Info("Skipping restart due to 'Never' policy",
+	// Implement restart policy
+	switch restartPolicy {
+	case types.RestartPolicyNever:
+		// No automatic restarts allowed
+		c.logger.Info("Skipping restart due to 'Never' policy",
+			log.Str("instance", instance.ID),
+			log.Str("reason", string(reason)))
+		return nil
+
+	case types.RestartPolicyOnFailure:
+		// Only restart if the reason is a failure or health check issue
+		isFailureRelated := reason == RestartReasonFailure || reason == RestartReasonHealthCheckFailure
+		if !isFailureRelated {
+			c.logger.Info("Skipping restart due to 'OnFailure' policy with non-failure reason",
 				log.Str("instance", instance.ID),
 				log.Str("reason", string(reason)))
 			return nil
-
-		case types.RestartPolicyOnFailure:
-			// Only restart if the reason is a failure or health check issue
-			isFailureRelated := reason == RestartReasonFailure || reason == RestartReasonHealthCheckFailure
-			if !isFailureRelated {
-				c.logger.Info("Skipping restart due to 'OnFailure' policy with non-failure reason",
-					log.Str("instance", instance.ID),
-					log.Str("reason", string(reason)))
-				return nil
-			}
 		}
 	}
 
@@ -917,6 +1073,12 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 		return fmt.Errorf("failed to get runner for restart: %w", err)
 	}
 
+	// Asked before the container is stopped. The check can also have failed
+	// because it had already ended by itself.
+	if reason == RestartReasonHealthCheckFailure && !c.recordExit(ctx, currentInstance) {
+		c.emit(types.EventLevelError, currentInstance, eventHealthCheckFailed, "its health check failed")
+	}
+
 	// Withdraw from the dataplane BEFORE stopping (RUNE-042 §4/§6.3): the
 	// liveness-restart path had the same stop-before-withdraw defect as
 	// DeleteInstance — new connections kept landing on the container being
@@ -924,97 +1086,67 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 	// to Failed), publish the shrunken endpoint set, and give in-flight
 	// requests the drain window.
 	wasServing := currentInstance.Status == types.InstanceStatusRunning
-	if wasServing {
-		var fresh types.Instance
-		if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
-			if fresh.Status != types.InstanceStatusRunning {
-				return store.ErrSkipUpdate
-			}
-			fresh.Status = types.InstanceStatusTerminating
-			fresh.StatusMessage = "Restarting; draining connections"
-			fresh.UpdatedAt = time.Now()
-			return nil
-		}, store.WithHealthController()); err != nil {
-			c.logger.Warn("Failed to mark instance Terminating before restart",
-				log.Str("instance", instance.ID),
-				log.Err(err))
+	var fresh types.Instance
+	if err := c.store.UpdateFunc(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, &fresh, func() error {
+		if !fresh.CountsTowardScale() {
+			return store.ErrSkipUpdate
 		}
+		fresh.Status = types.InstanceStatusTerminating
+		fresh.StatusMessage = "Restarting; draining connections"
+		// Recorded now, so that the replacement still counts as a restart if
+		// runed is killed before the container has stopped.
+		fresh.FailureReason = string(reason)
+		fresh.UpdatedAt = time.Now()
+		return nil
+	}, store.WithHealthController()); err != nil {
+		return fmt.Errorf("mark instance Terminating before restart: %w", err)
+	}
+	if wasServing {
 		c.republishService(ctx, &service)
 		c.republishLocalInstances(ctx)
 	}
 	c.drainAfterWithdraw(ctx, &service, wasServing, instance.ID)
 
-	// Stop the failing container — but preserve it. The new container
-	// naming scheme (<namespace>-<service>-<ordinal>-<id_prefix>) means
-	// the replacement instance's container gets a fresh ID-suffixed name,
-	// so leaving this one stopped-but-present doesn't block anything.
+	// Stop the failing container but keep it, for its logs. If that fails, it
+	// may still be running and writing to its volumes, so the instance stays
+	// Terminating: the reconciler finishes the teardown before it creates a
+	// replacement.
 	stopTimeout := 10 * time.Second
-	if err := runner.Stop(ctx, instance, stopTimeout); err != nil {
-		c.logger.Warn("Failed to stop instance gracefully before tombstone; proceeding anyway",
-			log.Str("instance", instance.ID),
-			log.Err(err))
+	if err := runner.Stop(ctx, instance, stopTimeout); err != nil && !errdefs.IsNotFound(err) {
+		return fmt.Errorf("stop instance for a restart: %w", err)
 	}
 
-	// Mark the failing instance Failed in place. The instance record
-	// becomes its own tombstone — same UUID, same Name, container still
+	// Mark the instance Failed in place: same UUID, same Name, container still
 	// addressable via instance.ContainerID. Postmortem (rune logs,
 	// rune exec --debug) keeps working until the retention GC sweeps it.
+	//
+	// This write is also what makes the reconciler create the replacement. It
+	// alone does: two parts of Rune that each fill the empty slot start two
+	// containers, on the same volume if it has one.
 	if err := c.markInstanceFailedInPlace(ctx, instance, reason); err != nil {
-		c.logger.Error("Failed to mark failing instance as Failed",
-			log.Str("instance", instance.ID),
-			log.Err(err))
-		// Keep going — the replacement still needs to spawn.
+		return err
 	}
-
-	// Spawn a fresh replacement instance with the same logical Name
-	// (e.g. "landing-0") but a brand-new UUID. Reconciler's slot lookup
-	// filters Failed records, so it sees the slot as unfilled and our
-	// new record claims it. Same Name across the tombstone + the live
-	// replacement is fine — they're disambiguated by Status and ID.
-	// `service` was already loaded above for the restart-policy check.
-	replacement, err := c.CreateInstance(ctx, &service, instance.Name, instance.Ordinal)
-	if err != nil {
-		return fmt.Errorf("failed to spawn replacement for %s: %w", instance.ID, err)
-	}
-
-	// Carry restart counters forward from the tombstone so operators
-	// can still see "this slot has restarted N times" — RestartCount
-	// lives on the live instance's metadata, not on the tombstone's.
-	if replacement.Metadata == nil {
-		replacement.Metadata = &types.InstanceMetadata{}
-	}
-	priorRestarts := 0
-	if instance.Metadata != nil {
-		priorRestarts = instance.Metadata.RestartCount
-	}
-	replacement.Metadata.RestartCount = priorRestarts + 1
-	if err := c.store.Update(ctx, types.ResourceTypeInstance, replacement.Namespace, replacement.ID, replacement); err != nil {
-		c.logger.Warn("Failed to carry restart counter to replacement",
-			log.Str("replacement", replacement.ID),
-			log.Err(err))
-	}
-
-	c.logger.Info("Restart complete: tombstoned + replaced",
-		log.Str("tombstone", instance.ID),
-		log.Str("replacement", replacement.ID),
-		log.Str("reason", string(reason)),
-		log.Int("restart_count", replacement.Metadata.RestartCount))
-
+	c.logger.Info("Instance stopped for a restart",
+		log.Str("instance", instance.ID),
+		log.Str("reason", string(reason)))
 	return nil
 }
 
-// CollectRunningInstances gathers all running instances from all runners
-func (c *Controller) CollectRunningInstances(ctx context.Context) (map[string]*RunningInstance, error) {
+// CollectRunningInstances gathers all running instances from all runners, and
+// says which runners could not tell.
+func (c *Controller) CollectRunningInstances(ctx context.Context) (map[string]*RunningInstance, []types.RunnerType, error) {
 	instances := make(map[string]*RunningInstance)
+	var unknown []types.RunnerType
 
 	// Collect instances from docker runner
 	dockerRunner, err := c.runnerManager.GetDockerRunner()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get docker runner: %w", err)
+		return nil, nil, fmt.Errorf("failed to get docker runner: %w", err)
 	}
 	dockerInstances, err := dockerRunner.List(ctx, "")
 	if err != nil {
 		c.logger.Error("Failed to list docker instances", log.Err(err))
+		unknown = append(unknown, types.RunnerTypeDocker)
 		// Continue with other runners even if one fails
 	} else {
 		for _, instance := range dockerInstances {
@@ -1029,11 +1161,12 @@ func (c *Controller) CollectRunningInstances(ctx context.Context) (map[string]*R
 	// Collect instances from process runner
 	processRunner, err := c.runnerManager.GetProcessRunner()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get process runner: %w", err)
+		return nil, nil, fmt.Errorf("failed to get process runner: %w", err)
 	}
 	processInstances, err := processRunner.List(ctx, "")
 	if err != nil {
 		c.logger.Error("Failed to list process instances", log.Err(err))
+		unknown = append(unknown, types.RunnerTypeProcess)
 		// Continue with other runners even if one fails
 	} else {
 		for _, instance := range processInstances {
@@ -1045,5 +1178,5 @@ func (c *Controller) CollectRunningInstances(ctx context.Context) (map[string]*R
 		}
 	}
 
-	return instances, nil
+	return instances, unknown, nil
 }

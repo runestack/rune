@@ -319,15 +319,17 @@ func newSecretDeleteCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "delete <name>",
 		Short: "Delete a secret",
-		Long: `Alias for 'rune delete secret <name>' — both share the same handler. Secret
-deletion is unconditional (no interactive confirmation today); deletes are
-recorded in the audit log.`,
+		Long: `Alias for 'rune delete secret <name>' — both share the same handler. Deletes
+are recorded in the audit log. A secret the current master key can't read can
+still be deleted, since delete needs no key; you are asked to confirm first
+unless --yes.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDeleteSecret(cmd.Context(), args[0], opts)
 		},
 	}
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "default", "Namespace")
+	cmd.Flags().BoolVarP(&opts.force, "yes", "y", false, "Delete without confirmation, even if the secret can't be read with the current master key")
 	return cmd
 }
 

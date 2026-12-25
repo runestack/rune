@@ -4,9 +4,11 @@
 package types
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -90,6 +92,11 @@ type Volume struct {
 	// volume only. Empty defers to the StorageClass.
 	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
 
+	// Kept is set while the volume is kept on purpose, e.g. by 'rune release
+	// delete --keep-volumes': until a cast that uses it is deployed, or someone
+	// deletes it by name. Whatever else deletes volumes leaves it alone.
+	Kept *VolumeKept `json:"kept,omitempty" yaml:"kept,omitempty"`
+
 	// Parameters are driver-specific overrides merged on top of
 	// StorageClass.Parameters. Example: hostPath for the local-host driver.
 	Parameters map[string]string `json:"parameters,omitempty" yaml:"parameters,omitempty"`
@@ -147,20 +154,196 @@ type Volume struct {
 	// Message is a human-readable description of the status.
 	Message string `json:"message,omitempty" yaml:"message,omitempty"`
 
-	// InitializedFor records the wall-clock timestamp at which an init
-	// step (RUNE-121) belonging to a given service ran to Succeeded
-	// against this volume. Keys are service IDs ("<namespace>/<name>"
-	// for namespaced services). Used as the freshness anchor for
-	// runIf=freshVolume so that subsequent restarts and crash-recovery
-	// skip the step on volumes that already carry initialised data.
-	// Cleared by the volume controller on reclaim.
+	// InitializedFor records when a service's init steps all finished on
+	// this volume, by "<namespace>/<service ID>:<directory>", so that the
+	// freshVolume ones don't run there again. The key without a directory is
+	// for older versions, which know no other and would run the steps. Its time
+	// is zero if nothing was initialized, only skipped or refused.
+	//
+	// "<namespace>/<service ID>#<file>" records that the file of a fileMissing
+	// step was there, or that all steps finished, and with " by <step>" that
+	// only this one did.
 	InitializedFor map[string]time.Time `json:"initializedFor,omitempty" yaml:"initializedFor,omitempty"`
+
+	// InitReported holds, under the keys of InitializedFor, the init steps that
+	// need no warning if they are skipped again: the service has started since.
+	InitReported map[string][]string `json:"initReported,omitempty" yaml:"initReported,omitempty"`
+
+	// Initializing holds, by "<namespace>/<service name>", what a service's
+	// init steps have begun on this volume and not finished.
+	Initializing map[string]VolumeInit `json:"initializing,omitempty" yaml:"initializing,omitempty"`
 
 	// Creation timestamp.
 	CreatedAt time.Time `json:"createdAt" yaml:"createdAt"`
 
 	// Last update timestamp.
 	UpdatedAt time.Time `json:"updatedAt" yaml:"updatedAt"`
+}
+
+// VolumeKept is the mark on a volume that is kept.
+type VolumeKept struct {
+	Since time.Time `json:"since" yaml:"since"`
+
+	// ReclaimPolicy is the volume's own, which applies again without the mark.
+	// With it, Volume.ReclaimPolicy is retain, for versions that don't know the
+	// mark.
+	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
+
+	// Leftover says that nobody asked for the mark: Rune set it, because the
+	// volume has data from before the cast that uses it, or because of Needed. The
+	// next deployed cast that makes or declares the volume ends it, without asking.
+	Leftover bool `json:"leftover,omitempty" yaml:"leftover,omitempty"`
+
+	// Needed says that a Leftover volume would have been deleted, but a service
+	// needed it.
+	Needed bool `json:"needed,omitempty" yaml:"needed,omitempty"`
+
+	// Found says that the storage was there before the volume, so nobody has said
+	// yet that it may be deleted. With ReclaimPolicy delete, no cast ends such a
+	// Leftover mark, as the same file would delete the data later on.
+	Found bool `json:"found,omitempty" yaml:"found,omitempty"`
+}
+
+// Stays reports whether a deployed cast leaves the mark.
+func (k *VolumeKept) Stays() bool { return k.Found && k.ReclaimPolicy == ReclaimPolicyDelete }
+
+// SinceText is Since as messages give it.
+func (k *VolumeKept) SinceText() string { return k.Since.UTC().Format("2006-01-02 15:04 UTC") }
+
+// Why completes "volume x is kept".
+func (k *VolumeKept) Why() string {
+	switch {
+	case k.Needed:
+		return "since " + k.SinceText() + ", as another service needed it"
+	case k.Leftover:
+		return "since " + k.SinceText() + ", as it has data from before"
+	}
+	return "on purpose since " + k.SinceText()
+}
+
+// KeptText describes v, which is kept, in a list: its size, as that is what
+// keeping costs, and why it is kept.
+func (v *Volume) KeptText() string {
+	if v.Size == "" {
+		return "kept " + v.Kept.Why()
+	}
+	return v.Size + ", kept " + v.Kept.Why()
+}
+
+// Keep marks v as kept on purpose, also one that Rune has marked by itself, and
+// reports whether it wasn't already.
+func (v *Volume) Keep(at time.Time) bool {
+	if v.Kept != nil {
+		changed := v.Kept.Leftover
+		v.Kept.Leftover, v.Kept.Needed, v.Kept.Found = false, false, false
+		if changed {
+			v.UpdatedAt = at
+		}
+		return changed
+	}
+	v.Kept = &VolumeKept{Since: at, ReclaimPolicy: v.ReclaimPolicy}
+	v.ReclaimPolicy = ReclaimPolicyRetain
+	if v.Status == VolumeStatusReleased { // about to be deleted, which the mark stops
+		v.Status = VolumeStatusPending
+		if v.Handle != "" {
+			v.Status = VolumeStatusAvailable
+		}
+		v.StatusReason, v.Message = "", ""
+	}
+	v.UpdatedAt = at
+	return true
+}
+
+// EndKeep removes the mark, after which the volume's own reclaim policy applies.
+func (v *Volume) EndKeep() {
+	if v.Kept != nil {
+		v.ReclaimPolicy, v.Kept = v.Kept.ReclaimPolicy, nil
+	}
+}
+
+// TakeRetain makes retain v's own reclaim policy if t says so. Never the other
+// way: a template's delete isn't about data that was there before.
+func (v *Volume) TakeRetain(t *VolumeClaimTemplate) {
+	if t == nil || cmp.Or(t.ReclaimPolicy, ReclaimPolicyRetain) != ReclaimPolicyRetain {
+		return
+	}
+	v.ReclaimPolicy = ReclaimPolicyRetain
+	if v.Kept != nil {
+		v.Kept.ReclaimPolicy = ReclaimPolicyRetain
+	}
+}
+
+// OwnReclaimPolicy is the reclaim policy that v has without the mark.
+func (v *Volume) OwnReclaimPolicy() ReclaimPolicy {
+	if v.Kept != nil {
+		return v.Kept.ReclaimPolicy
+	}
+	return v.ReclaimPolicy
+}
+
+// MadeBy reports whether the service ("namespace/name") made v from a
+// claimTemplate, so that v goes with it. One that a release has declared since
+// goes with that release instead.
+func (v *Volume) MadeBy(service string) bool {
+	return v.OwnerService == service && v.OwnedBy == nil
+}
+
+// TemplateFor returns the claimTemplate that a replica of s has the volume of
+// that name from, or nil.
+func (s *Service) TemplateFor(volume string) *VolumeClaimTemplate {
+	tmpl, ordinal := s.templateOf(volume)
+	if ordinal >= s.Scale {
+		return nil
+	}
+	return tmpl
+}
+
+// TemplateAtAnyScale is TemplateFor, also for replicas that s doesn't have now.
+func (s *Service) TemplateAtAnyScale(volume string) *VolumeClaimTemplate {
+	tmpl, _ := s.templateOf(volume)
+	return tmpl
+}
+
+func (s *Service) templateOf(volume string) (*VolumeClaimTemplate, int) {
+	for _, m := range s.Volumes {
+		if i, ok := ClaimTemplateOrdinal(volume, m.Name, s.Name); ok && m.ClaimTemplate != nil {
+			return m.ClaimTemplate, i
+		}
+	}
+	return nil, 0
+}
+
+// ClaimTemplateOrdinal returns which replica of service the volume is for, if it
+// has the name that ClaimTemplateVolumeName gives for mount.
+func ClaimTemplateOrdinal(volume, mount, service string) (int, bool) {
+	ordinal, ok := strings.CutPrefix(volume, mount+"-"+service+"-")
+	i, err := strconv.Atoi(ordinal)
+	return i, ok && err == nil && i >= 0 && ClaimTemplateVolumeName(mount, service, i) == volume
+}
+
+// ClaimTemplateVolumeName names the volume that a replica of service makes from
+// the claimTemplate of a mount, or finds again.
+func ClaimTemplateVolumeName(mount, service string, ordinal int) string {
+	return fmt.Sprintf("%s-%s-%d", mount, service, ordinal)
+}
+
+// MountedVolumes lists the volumes that s mounts: those it claims by name, also
+// if it is paused, and those that its replicas have from a claimTemplate.
+func (s *Service) MountedVolumes() (claimed, made []OwnerRef) {
+	ref := func(namespace, name string) OwnerRef {
+		return OwnerRef{ResourceType: ResourceTypeVolume, Namespace: NS(namespace), Name: name}
+	}
+	for _, m := range s.Volumes {
+		switch {
+		case m.ClaimTemplate != nil:
+			for i := range s.Scale {
+				made = append(made, ref(s.Namespace, ClaimTemplateVolumeName(m.Name, s.Name, i)))
+			}
+		case m.Claim != nil:
+			claimed = append(claimed, ref(m.Claim.Volume(s.Namespace)))
+		}
+	}
+	return claimed, made
 }
 
 // GetID implements NamespacedResource.
@@ -271,11 +454,41 @@ type VolumeMount struct {
 	FSMode string `json:"fsMode,omitempty" yaml:"fsMode,omitempty"`
 }
 
+// VolumeInit is one service's unfinished initialization of a volume.
+type VolumeInit struct {
+	// Dirs are the directories that the service mounts, "." for all of the
+	// volume.
+	Dirs map[string]DirInit `json:"dirs,omitempty" yaml:"dirs,omitempty"`
+}
+
+// DirInit is the state of a directory that was empty when its initialization
+// began. Only init steps have written there since.
+type DirInit struct {
+	// Used means that it wasn't empty, so the steps don't run there.
+	Used bool `json:"used,omitempty" yaml:"used,omitempty"`
+	// StepsDone identifies the steps that finished.
+	StepsDone []string `json:"stepsDone,omitempty" yaml:"stepsDone,omitempty"`
+	// Left sums up what the directory held when a step last finished or
+	// stopped. It is empty if runed couldn't read the directory.
+	Left string `json:"left,omitempty" yaml:"left,omitempty"`
+	// Running are the instances whose steps may have written since. Without
+	// any, a difference from Left is somebody else's work.
+	Running []string `json:"running,omitempty" yaml:"running,omitempty"`
+}
+
 // VolumeClaim is a reference to an existing Volume.
 type VolumeClaim struct {
 	// Name is the bare name (resolved in the service's namespace) or
 	// "<namespace>/<name>" for cross-namespace claims.
 	Name string `json:"name" yaml:"name"`
+}
+
+// Volume names the claimed volume, for a service in namespace ns.
+func (c *VolumeClaim) Volume(ns string) (namespace, name string) {
+	if before, after, ok := strings.Cut(c.Name, "/"); ok && before != "" {
+		return before, after
+	}
+	return ns, c.Name
 }
 
 // VolumeClaimTemplate causes the controller to auto-provision one Volume per
@@ -287,6 +500,16 @@ type VolumeClaimTemplate struct {
 	AccessMode       AccessMode        `json:"accessMode" yaml:"accessMode"`
 	Parameters       map[string]string `json:"parameters,omitempty" yaml:"parameters,omitempty"`
 	ReclaimPolicy    ReclaimPolicy     `json:"reclaimPolicy,omitempty" yaml:"reclaimPolicy,omitempty"`
+}
+
+// HostPathWarning returns advice about a volume's parameters if they take the
+// hostPath from a secret, and "" otherwise.
+func HostPathWarning(params map[string]string) string {
+	if ref, err := ParseResourceRef(params["hostPath"]); err != nil || ref.Type != ResourceTypeSecret {
+		return ""
+	}
+	return "hostpath-from-secret: hostPath comes from a secret, but the path isn't kept secret — " +
+		"everyone who may read volumes sees it as the volume's handle"
 }
 
 // SnapshotSchedule configures recurring driver snapshots for a Volume.
@@ -539,6 +762,7 @@ func ValidateProcessRuntimeVolumes(owner string, runtime RuntimeType, vols []Vol
 //   - OwnedBy is the release-ownership stamp; a direct client write must not
 //     claim release ownership. The release applier re-stamps it after these
 //     helpers run.
+//   - Kept protects the volume's data, so only the commands for it end it.
 //   - The binding and driver-output fields travel with them.
 //
 // Timestamps are handled by the repo (CreatedAt stamped unconditionally on
@@ -561,6 +785,9 @@ func ZeroServerOwnedVolumeFields(v *Volume) {
 	v.StatusReason = ""
 	v.Message = ""
 	v.InitializedFor = nil
+	v.Initializing = nil
+	v.InitReported = nil
+	v.Kept = nil
 	v.OwnedBy = nil
 }
 
@@ -583,7 +810,24 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 	v.StatusReason = stored.StatusReason
 	v.Message = stored.Message
 	v.InitializedFor = stored.InitializedFor
+	v.Initializing = stored.Initializing
+	v.InitReported = stored.InitReported
 	v.OwnedBy = stored.OwnedBy
+	CarryVolumeKept(stored, v)
+}
+
+// CarryVolumeKept copies the mark from the stored volume onto an incoming
+// update. The update's reclaim policy then applies once the mark is gone.
+func CarryVolumeKept(stored, v *Volume) {
+	policy := v.ReclaimPolicy
+	if v.Kept != nil && policy == ReclaimPolicyRetain { // v was read while kept
+		policy = v.Kept.ReclaimPolicy
+	}
+	v.Kept, v.ReclaimPolicy = nil, policy
+	if stored.Kept != nil {
+		v.Kept = &VolumeKept{Since: stored.Kept.Since, ReclaimPolicy: policy, Leftover: stored.Kept.Leftover, Needed: stored.Kept.Needed, Found: stored.Kept.Found}
+		v.ReclaimPolicy = ReclaimPolicyRetain
+	}
 }
 
 // ErrStorageClassImmutable is what a write gets for changing the storage class
@@ -592,6 +836,14 @@ func CarryServerOwnedVolumeFields(stored, v *Volume) {
 // VolumeReasonStorageClassChanged marks a volume whose class changed while it
 // provisioned; it is recorded under the class whose driver made its storage.
 const VolumeReasonStorageClassChanged = "StorageClassChanged"
+
+// VolumeReasonTargetHasData marks a volume that wasn't restored from its
+// snapshot because its storage already has data.
+const VolumeReasonTargetHasData = "TargetHasData"
+
+// VolumeReasonRestoreInterrupted marks a volume whose restore from a snapshot
+// was cut off, and might leave a second disk behind if it were repeated.
+const VolumeReasonRestoreInterrupted = "RestoreInterrupted"
 
 // VolumeReasonProvisionFailedWillRetry marks a volume whose provision failed
 // with a retry scheduled: its class is about to be provisioned again.

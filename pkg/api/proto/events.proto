@@ -10,9 +10,9 @@ option go_package = "github.com/runestack/rune/pkg/api/generated";
 // Phase 2). The same store is folded into `DescribeService.Describe`'s
 // Events field and read here by `rune get events`.
 service EventService {
-  // ListEvents returns the most-recent events for a resource (when
-  // For is set) or every recent event in the namespace (when For is
-  // empty). Newest first.
+  // ListEvents returns the most recent events of a resource (when for is
+  // set) or of the namespace, newest first. With after_seq, it returns the
+  // events after that number instead, oldest first.
   rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
 }
 
@@ -33,6 +33,14 @@ message Event {
   string first_seen = 10;
   string last_seen = 11;
   int32 count = 12;
+  // Service is the name of the service an Instance or Service event is about.
+  string service = 13;
+  // TemplateGeneration is the service's template generation that the instance
+  // was created from. 0 = unknown.
+  int64 template_generation = 14;
+  // ExitCode is how the instance's container or process ended. Unset if
+  // unknown or not applicable.
+  optional int32 exit_code = 15;
 }
 
 message ListEventsRequest {
@@ -43,11 +51,22 @@ message ListEventsRequest {
   // For optionally narrows to a specific resource: "<kind>/<name>".
   // Empty returns events across all resources in the namespace.
   string for = 2;
-  // Limit caps the number of events returned. 0 uses a server default.
+  // Limit caps the number of events returned. 0 uses a server default, and
+  // the server returns 1000 at most.
   int32 limit = 3;
+  // To follow events: the last_seq of the previous response. A response can
+  // have fewer events than limit, or none, while there are more: read on
+  // until last_seq stays the same. An event that directly repeats the last one
+  // of its resource is returned again, with the same id and a higher count. Not
+  // together with for.
+  optional int64 after_seq = 4;
 }
 
 message ListEventsResponse {
   repeated Event events = 1;
   Status status = 2;
+  // How far the server has read, also past events of other namespaces. Pass it
+  // as the next after_seq. Absent when for is set, and from servers that don't
+  // know after_seq.
+  optional int64 last_seq = 3;
 }

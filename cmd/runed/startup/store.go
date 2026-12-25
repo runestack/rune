@@ -1,12 +1,15 @@
 package startup
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/runestack/rune/internal/config"
+	"github.com/runestack/rune/pkg/crypto"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
 )
@@ -14,9 +17,9 @@ import (
 // mustOpenStore runs startup phases 3-4 (RUNE-313): the state store, the
 // dev-mode storage overlay, and the registry-secret bootstrap.
 //
-// Ordering constraint: the registry bootstrap writes docker.registries into
-// the GLOBAL viper, which runnerManager.Initialize() reads from
-// apiServer.Start(). It must therefore complete before the control-plane
+// Ordering constraint: the registry bootstrap resolves credentials into the
+// runner manager's in-memory holder, which runnerManager.Initialize() reads
+// from apiServer.Start(). It must therefore complete before the control-plane
 // phase, not merely "before runner construction".
 func mustOpenStore(b *boot) *controlPlane {
 	logger := b.logger
@@ -35,7 +38,12 @@ func mustOpenStore(b *boot) *controlPlane {
 		os.Exit(1)
 	}
 
-	stateStore, _, err := openStateStore(logger, appCfg, b.flags.DataDir)
+	// The gate is shared (by pointer) with every SecretRepo built from this
+	// store, so the startup verdict on the master key is enforced the same way
+	// whichever subsystem reads or writes a secret. It is created before the
+	// store opens and decided just below, before any secret is touched.
+	keyGate := &store.SecretKeyGate{}
+	stateStore, _, err := openStateStore(logger, appCfg, b.flags.DataDir, keyGate)
 	if err != nil {
 		logger.Error("Failed to open state store", log.Err(err))
 		os.Exit(1)
@@ -47,13 +55,20 @@ func mustOpenStore(b *boot) *controlPlane {
 	// allowCreateMissing=true and a default ~/.rune/volumes root
 	// that's mkdir'able under the developer's home (the production
 	// /var/lib/rune/volumes default usually requires root). Operator
-	// config wins; we never overwrite explicit values.
+	// config wins; we never overwrite explicit values. Independent of the key
+	// decision, so it runs either way.
 	if b.flags.DevMode && appCfg != nil {
 		applyDevModeStorageOverlay(&appCfg.Storage, logger)
 	}
 
-	// Bootstrap and resolve registry secrets into viper before runner init
-	if err := bootstrapAndResolveRegistryAuth(appCfg, stateStore, logger); err != nil {
+	// Decide the master key, publish the verdict to the gate, hand a usable key
+	// to the store, and bootstrap registry auth only when the key is usable. This
+	// is the one block that makes the key gate real, so it lives in a tested
+	// function; a registry-bootstrap failure is fatal, a missing/wrong key is not.
+	// (Registry auth resolves into the in-memory holder the runner reads.)
+	if err := secretKeyStartup(b.ctx, stateStore, appCfg, keyGate, logger, func() error {
+		return bootstrapAndResolveRegistryAuth(appCfg, stateStore, logger)
+	}); err != nil {
 		logger.Error("Failed to bootstrap/resolve registry auth", log.Err(err))
 		os.Exit(1)
 	}
@@ -75,9 +90,81 @@ func loadRunefile(logger log.Logger, path string) (*config.Config, error) {
 	return appCfg, nil
 }
 
-func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string) (store.Store, string, error) {
+// secretKeyStartup is the block that makes the key gate real: it decides whether
+// the configured master key may be used, publishes the verdict to keyGate
+// (shared by pointer with every SecretRepo built from the store), hands a usable
+// key to the store so no repo re-reads the key file on first use, and bootstraps
+// registry auth only when the key is usable. bootstrapRegistries is injected so
+// this is testable without a real registry. It returns an error only for a
+// registry-bootstrap failure (fatal to the caller); a missing or wrong key is
+// not an error — it blocks secret reads/writes and leaves the rest serving.
+func secretKeyStartup(ctx context.Context, st store.Store, appCfg *config.Config, keyGate *store.SecretKeyGate, logger log.Logger, bootstrapRegistries func() error) error {
+	keyBytes, keyUsable, keyReason := decideSecretKey(ctx, st, appCfg, logger)
+	keyGate.Set(keyUsable, keyReason)
+	if keyUsable && len(keyBytes) == 32 {
+		// Set before the first SecretRepo is built (registry bootstrap below), so
+		// none re-reads the key file — which could mint a new key if the file was
+		// swapped while runed ran, stranding the secrets written under it.
+		st.SetKEKBytes(keyBytes)
+	}
+	if !keyUsable {
+		logger.Error("Secret master key unavailable — secret reads and writes are blocked until runed is restarted with the key restored", log.Str("reason", keyReason))
+		logger.Warn("Starting without registry credentials because the secret master key is unavailable", log.Str("reason", keyReason))
+		return nil
+	}
+	// Registry credentials are secrets, so resolve them only with a usable key,
+	// and only after it is set on the store.
+	if err := bootstrapRegistries(); err != nil {
+		return err
+	}
+	// After the bootstrap, because that writes unreadable registry secrets again.
+	warnOfUnreadableSecrets(ctx, st, crypto.KEKSource(appCfg.Secret.Encryption.KEK.Source), keyBytes, keyGate, logger)
+	return nil
+}
+
+// privateDir creates path for runed's use only, and closes an existing one to
+// other users.
+//
+// The data dir around it stays open, because volumes live there too and may
+// belong to other users.
+func privateDir(logger log.Logger, path string) error {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return err
+	}
+	return closeToOthers(logger, path, os.Geteuid())
+}
+
+// closeToOthers narrows a directory that uid owns to its owner, and never
+// widens it. It only warns about one owned by somebody else: uid may be
+// getting in through the very permissions this would remove, and chmod can
+// still succeed, because the systemd unit gives runed CAP_FOWNER.
+func closeToOthers(logger log.Logger, path string, uid int) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	mode := info.Mode().Perm()
+	if mode&0o077 == 0 {
+		return nil
+	}
+	was := log.Str("mode", fmt.Sprintf("%04o", mode))
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != uid {
+		logger.Warn("Other users may be able to open this directory; runed doesn't own it, so it left it as it is. To close it, make the user runed runs as its owner, then restart runed",
+			log.Str("path", path), was)
+		return nil
+	}
+	if err := os.Chmod(path, mode&0o700); err != nil {
+		logger.Warn("Other users may be able to open this directory; runed could not close it",
+			log.Str("path", path), was, log.Err(err))
+		return nil
+	}
+	logger.Info("Closed directory to other users", log.Str("path", path), was)
+	return nil
+}
+
+func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string, keyGate *store.SecretKeyGate) (store.Store, string, error) {
 	storeDir := filepath.Join(dataDirPath, "store")
-	if err := os.MkdirAll(storeDir, 0755); err != nil {
+	if err := privateDir(logger, storeDir); err != nil {
 		return nil, storeDir, fmt.Errorf("create data dir: %w", err)
 	}
 	if appCfg.Secret.Encryption.KEK.Source == "file" && appCfg.Secret.Encryption.KEK.File == "" {
@@ -87,8 +174,10 @@ func openStateStore(logger log.Logger, appCfg *config.Config, dataDirPath string
 		Path:                    storeDir,
 		SecretEncryptionEnabled: appCfg.Secret.Encryption.Enabled,
 		KEKOptions:              appCfg.KEKOptions(),
+		KEKGate:                 keyGate,
 		SecretLimits:            appCfg.Secret.Limits,
 		ConfigLimits:            appCfg.ConfigResource.Limits,
+		MinFreeDiskMB:           appCfg.MinFreeDiskMB,
 	})
 	if err := st.Open(storeDir); err != nil {
 		return nil, storeDir, err

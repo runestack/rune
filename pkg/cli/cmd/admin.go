@@ -3,7 +3,6 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/spf13/cobra"
@@ -21,16 +20,23 @@ func newAdminCmd() *cobra.Command {
 }
 
 func newAdminBootstrapCmd() *cobra.Command {
-	var outFile string
+	var outFile, server string
 	cmd := &cobra.Command{
 		Use:   "bootstrap",
 		Short: "Bootstrap root management token (server-enforced local-only if configured)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			api, err := newAPIClient("", "")
+			api, err := newAPIClient(server, "")
 			if err != nil {
-				return err
+				return bootstrapConnectError(err)
 			}
 			defer api.Close()
+			var out *secretFile
+			if outFile != "" {
+				if out, err = openSecretFile(outFile); err != nil {
+					return err
+				}
+				defer out.discard()
+			}
 			ac := generated.NewAdminServiceClient(api.Conn())
 			ctx, cancel := api.Context()
 			defer cancel()
@@ -41,9 +47,9 @@ func newAdminBootstrapCmd() *cobra.Command {
 			if resp.TokenSecret == "" {
 				return fmt.Errorf("server did not return a token secret")
 			}
-			if outFile != "" {
-				if err := os.WriteFile(outFile, []byte(resp.TokenSecret), 0o600); err != nil {
-					return fmt.Errorf("failed to write token: %w", err)
+			if out != nil {
+				if err := out.save(resp.TokenSecret, cmd.OutOrStdout()); err != nil {
+					return err
 				}
 				fmt.Println("Bootstrap token written to", outFile)
 				return nil
@@ -53,6 +59,7 @@ func newAdminBootstrapCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&outFile, "out-file", "", "Write token to file (0600). If empty, print to stdout")
+	cmd.Flags().StringVar(&server, "api-server", "", "Address of the API server, instead of the current context's")
 	return cmd
 }
 

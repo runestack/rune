@@ -14,8 +14,9 @@ var ErrInvalidPayload = errors.New("invalid cast payload")
 // ValidatePayloads checks the services a cast carries before anything is
 // planned. Each is validated as it would be written: a copy with the
 // server-owned fields cleared, so a client value for one of those is dropped
-// on write rather than refused here.
-func ValidatePayloads(p Payloads) error {
+// on write rather than refused here. For a rollback, see
+// types.Service.ValidateRestored.
+func ValidatePayloads(p Payloads, rollback bool) error {
 	keys := make([]string, 0, len(p.Services))
 	for k := range p.Services {
 		keys = append(keys, k)
@@ -35,7 +36,11 @@ func ValidatePayloads(p Payloads) error {
 			return fmt.Errorf("%w %s: copy failed", ErrInvalidPayload, key)
 		}
 		sanitizeServerFields(written)
-		if err := written.Validate(); err != nil {
+		validate := written.Validate
+		if rollback {
+			validate = written.ValidateRestored
+		}
+		if err := validate(); err != nil {
 			return fmt.Errorf("%w %s: %v", ErrInvalidPayload, key, err)
 		}
 	}

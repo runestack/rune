@@ -3,10 +3,12 @@ package cmd
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -27,6 +29,7 @@ type renderedRelease struct {
 	manifest  types.RunesetManifest
 	values    map[string]interface{}
 	digest    string
+	rollback  bool // brings back a revision that was accepted before
 
 	resources []release.DesiredResource
 	payloads  castPayloads
@@ -71,12 +74,21 @@ func (r *renderedRelease) lint() error {
 			}
 		}
 	}
+	if r.namespace != "" {
+		if err := utils.ValidateDNS1123Name(r.namespace); err != nil {
+			errs = append(errs, fmt.Sprintf("the release's namespace %q is invalid: %v", r.namespace, err))
+		}
+	}
 	for _, s := range r.payloads.services {
 		check("service", s.Namespace, s.Name)
 		// Services carry a richer schema; reuse the same Validate the server runs
 		// at create time so we fail fast on it too.
 		if s.Name != "" {
-			if err := s.Validate(); err != nil {
+			validate := s.Validate
+			if r.rollback {
+				validate = s.ValidateRestored
+			}
+			if err := validate(); err != nil {
 				errs = append(errs, fmt.Sprintf("service %q: %v", s.Name, err))
 			}
 		}
@@ -97,18 +109,41 @@ func (r *renderedRelease) lint() error {
 	return nil
 }
 
+// hostPathWarnings returns, sorted, what types.HostPathWarning says about the
+// rendered volumes and claim templates.
+func (r *renderedRelease) hostPathWarnings() []string {
+	var warns []string
+	add := func(name string, params map[string]string) {
+		if w := types.HostPathWarning(params); w != "" {
+			warns = append(warns, name+": "+w)
+		}
+	}
+	for _, v := range r.payloads.volumes {
+		add(v.Name, v.Parameters)
+	}
+	for _, s := range r.payloads.services {
+		for _, v := range s.Volumes {
+			if v.ClaimTemplate != nil {
+				add(s.Name+"/"+v.Name, v.ClaimTemplate.Parameters)
+			}
+		}
+	}
+	sort.Strings(warns)
+	return warns
+}
+
 // updateWarnings returns the advisory update findings for the rendered
 // services, sorted so repeated casts print the same order. These never fail a
 // cast — they exist because `rune lint` is opt-in and nobody runs it before a
-// deploy that looks fine.
-func (r *renderedRelease) updateWarnings() []string {
+// deploy that looks fine. stored reads a service as it is before the cast.
+func (r *renderedRelease) updateWarnings(stored func(namespace, name string) (*types.Service, error)) []string {
 	keys := make([]string, 0, len(r.payloads.services))
 	for k := range r.payloads.services {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
-	var warns []string
+	warns := r.hostPathWarnings()
 	for _, k := range keys {
 		s := r.payloads.services[k]
 		if s == nil {
@@ -117,10 +152,26 @@ func (r *renderedRelease) updateWarnings() []string {
 		// Sort services, not findings: UpdateWarnings orders its rules by how
 		// much they should change your mind, and that order is worth keeping.
 		for _, w := range s.UpdateWarnings() {
+			if strings.HasPrefix(w, types.WarnRecreatesStateful+":") && !replacesReplicas(stored, s) {
+				continue
+			}
 			warns = append(warns, fmt.Sprintf("%s: %s", s.Name, w))
 		}
 	}
 	return warns
+}
+
+// replacesReplicas reports whether casting svc replaces replicas that run now.
+// If it can't tell, it says yes.
+func replacesReplicas(stored func(namespace, name string) (*types.Service, error), svc *types.Service) bool {
+	old, err := stored(svc.Namespace, svc.Name)
+	if errors.Is(err, client.ErrNotFound) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return old.Scale > 0 && svc.Scale > 0 && old.CalculateTemplateHash() != svc.CalculateTemplateHash()
 }
 
 // renderResolvedCast renders a resolvedCast into a renderedRelease. It reuses
@@ -192,6 +243,7 @@ func renderRunesetRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease
 // renderRunesetValues is renderRunesetRelease with the merged values already
 // known; nil merges them from the runeset and opts.
 func renderRunesetValues(rc *resolvedCast, opts *castOptions, values map[string]interface{}) (*renderedRelease, error) {
+	rollback := values != nil // a revision's recorded ones
 	root := rc.runesetRoot
 	mf, err := types.ParseRunesetManifest(filepath.Join(root, "runeset.yaml"))
 	if err != nil {
@@ -225,12 +277,13 @@ func renderRunesetValues(rc *resolvedCast, opts *castOptions, values map[string]
 		manifest:  mf,
 		values:    values,
 		payloads:  newCastPayloads(),
+		rollback:  rollback,
 	}
 	names := make([]string, len(castFiles))
 	for i := range castFiles {
 		names[i] = filepath.Base(castFiles[i])
 	}
-	if err := collectRenderedCasts(out, rendered, names, ctx.Namespace); err != nil {
+	if err := collectRenderedCasts(out, rendered, names, opts.overrideNamespace); err != nil {
 		return nil, err
 	}
 	out.digest = digestRendered(rendered)
@@ -266,7 +319,7 @@ func renderInlineRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease,
 		rendered = append(rendered, b)
 		names = append(names, filepath.Base(fp))
 	}
-	if err := collectRenderedCasts(out, rendered, names, ns); err != nil {
+	if err := collectRenderedCasts(out, rendered, names, opts.overrideNamespace); err != nil {
 		return nil, err
 	}
 	out.digest = digestRendered(rendered)
@@ -276,17 +329,30 @@ func renderInlineRelease(rc *resolvedCast, opts *castOptions) (*renderedRelease,
 // collectRenderedCasts parses each rendered castfile, lints it, and extracts the
 // concrete resources into the renderedRelease's desired-ref set and payloads.
 // Lint errors are aggregated and returned together (line-numbered, per file).
-func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []string, namespace string) error {
+// Resources that don't name a namespace go in the release's, or all do with override.
+func collectRenderedCasts(out *renderedRelease, rendered [][]byte, names []string, override bool) error {
 	var lintErrs []string
 	for i, b := range rendered {
 		name := names[i]
-		cf, err := types.ParseCastFileFromBytes(b, namespace)
+		cf, err := types.ParseCastFileFromBytes(b, out.namespace)
 		if err != nil {
 			return fmt.Errorf("failed to parse %s: %w", name, err)
+		}
+		if override {
+			cf.SetNamespace(out.namespace)
+		}
+		if out.rollback {
+			cf.SetRestored()
 		}
 		if errs := cf.Lint(); len(errs) > 0 {
 			for _, le := range errs {
 				lintErrs = append(lintErrs, fmt.Sprintf("%s: %s", name, le.Error()))
+			}
+			continue
+		}
+		if errs := unresolvedNamespaces(cf); len(errs) > 0 {
+			for _, e := range errs {
+				lintErrs = append(lintErrs, name+": "+e)
 			}
 			continue
 		}
@@ -417,14 +483,35 @@ func (r *renderedRelease) toReleaseSpec(name string, src types.ReleaseSource, op
 		Values:         r.values,
 		RenderedDigest: r.digest,
 		Resources:      r.resources,
-		Options:        release.Options{Adopt: opts.adopt},
+		Mounts:         release.Mounts(r.payloads.services),
+		Options:        release.Options{Adopt: opts.adopt, Uses: release.UsesOf(r.payloads.services)},
 		Detach:         opts.detach,
 		Atomic:         opts.atomic,
+		Move:           opts.move,
+		FileNamespaces: !opts.overrideNamespace,
 	}
 }
 
 // totalResources counts every desired resource (for display).
 func (r *renderedRelease) totalResources() int { return len(r.resources) }
+
+// ingressWarnings warns once if services are exposed on a server that serves no
+// public address. The cast goes on, as the role can be added later.
+func (r *renderedRelease) ingressWarnings(plan *client.Plan) []string {
+	var urls []string
+	for _, svc := range r.payloads.services {
+		if url := externalURL(svc); url != "" {
+			urls = append(urls, url)
+		}
+	}
+	if !plan.NoIngress || len(urls) == 0 {
+		return nil
+	}
+	slices.Sort(urls)
+	return []string{fmt.Sprintf("this server doesn't serve public addresses: no node has the edge role, so nothing answers at %s. "+
+		"To turn it on, add \"edge\" to node.role in the server's runefile (or to --node-role, which overrides it) and restart runed",
+		strings.Join(slices.Compact(urls), ", "))}
+}
 
 // printUpdateWarnings renders advisory findings under the plan block. Same
 // glyph and shape as `rune lint` so the two read as one thing.

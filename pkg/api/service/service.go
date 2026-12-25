@@ -46,6 +46,16 @@ type ServiceService struct {
 	runnerManager *manager.RunnerManager
 	logger        log.Logger
 	vipAllocator  VIPAllocator // optional; nil disables VIP allocation
+	noIngress     bool
+}
+
+// SetNoIngress says that no node has the edge role.
+func (s *ServiceService) SetNoIngress(v bool) { s.noIngress = v }
+
+func (s *ServiceService) toProto(service *types.Service) *generated.Service {
+	p := client.ServiceToProto(service)
+	p.ExposeUnserved = s.noIngress && p.GetExpose().GetHost() != ""
+	return p
 }
 
 // NewServiceService creates a new ServiceService with the given orchestrator and logger.
@@ -180,7 +190,7 @@ func (s *ServiceService) CreateService(ctx context.Context, req *generated.Creat
 
 	// Convert back to protobuf message
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(service),
+		Service: s.toProto(service),
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
 			Message: "Service created successfully",
@@ -232,7 +242,7 @@ func (s *ServiceService) GetService(ctx context.Context, req *generated.GetServi
 
 	// Convert to protobuf message
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(service),
+		Service: s.toProto(service),
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
 			Message: "Service retrieved successfully",
@@ -263,8 +273,7 @@ func (s *ServiceService) ListServices(ctx context.Context, req *generated.ListSe
 
 	s.logger.Debug("Found services", log.Int("count", len(services)))
 
-	// Convert to protobuf messages and apply filtering
-	protoServices := make([]*generated.Service, 0, len(services))
+	kept := make([]*types.Service, 0, len(services))
 	for _, service := range services {
 		// Apply selector filtering (both labels and fields)
 		if !matchSelectors(service, req.LabelSelector, req.FieldSelector) {
@@ -287,16 +296,14 @@ func (s *ServiceService) ListServices(ctx context.Context, req *generated.ListSe
 					service.Instances = append(service.Instances, *inst)
 				}
 			}
-			enrichEmbeddedUsage(ctx, s.runnerManager, service.Instances, s.logger)
 		}
+		kept = append(kept, service)
+	}
+	enrichServicesUsage(ctx, s.runnerManager, kept, s.logger)
 
-		protoService := client.ServiceToProto(service)
-		if err != nil {
-			s.logger.Error("Failed to convert service to proto", log.Err(err))
-			continue
-		}
-
-		protoServices = append(protoServices, protoService)
+	protoServices := make([]*generated.Service, 0, len(kept))
+	for _, service := range kept {
+		protoServices = append(protoServices, s.toProto(service))
 	}
 
 	s.logger.Debug("Found proto services", log.Int("count", len(protoServices)))
@@ -344,7 +351,7 @@ func matchSelectors(service *types.Service, labels map[string]string, fields map
 				return false
 			}
 		case "status":
-			if string(service.Status) != v {
+			if string(service.Status) != v && string(service.Status.Shown()) != v {
 				return false
 			}
 		case "runtime":
@@ -437,7 +444,7 @@ func (s *ServiceService) UpdateService(ctx context.Context, req *generated.Updat
 
 	// Convert back to protobuf message
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(updated),
+		Service: s.toProto(updated),
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
 			Message: "Service updated successfully",
@@ -457,6 +464,9 @@ func carryStoredState(stored, next *types.Service, readID string, identity *type
 	if err := types.CheckReservedLabels(stored.Labels, next.Labels); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := next.ValidateNewEnvNames(stored); err != nil {
+		return status.Errorf(codes.InvalidArgument, "invalid service: %v", err)
+	}
 	next.ID = identity.ID
 
 	// Every metadata field is the server's, including the ones the proto has
@@ -470,6 +480,7 @@ func carryStoredState(stored, next *types.Service, readID string, identity *type
 	// Observed state is the server's too; a client's copy of it is ignored.
 	next.Instances = stored.Instances
 	next.Update = stored.Update
+	next.IngressCert = stored.IngressCert
 	next.Status, next.StatusReason, next.StatusMessage = stored.Status, stored.StatusReason, stored.StatusMessage
 
 	// Cast/update payloads never carry VIP; merge operator discovery
@@ -487,7 +498,7 @@ func carryStoredState(stored, next *types.Service, readID string, identity *type
 // stampUpdate moves next's counters past stored's if the update changed
 // anything, or if force asks for it.
 //
-// Two hashes, two counters (RUNE-042 §5.6):
+// Two hashes drive two counters:
 //   - the FULL hash drives Generation — "the desired state changed, go
 //     reconcile", which includes scale and the update knobs;
 //   - the TEMPLATE hash drives TemplateGeneration — "what a container
@@ -898,6 +909,11 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 		return nil, status.Errorf(codes.Internal, "failed to get service: %v", err)
 	}
 
+	if service.Metadata != nil && service.Metadata.DeletionTimestamp != nil {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"service %s/%s is being deleted; wait for that to finish", namespace, req.Name)
+	}
+
 	// Track the current scale and target scale
 	currentScale := service.Scale
 	targetScale := int(req.Scale)
@@ -923,20 +939,11 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 		}
 	}
 
-	// Check if we're already at the target scale
-	if currentScale == targetScale {
-		// Convert service to proto and return it
-		return &generated.ServiceResponse{
-			Service: client.ServiceToProto(service),
-			Status: &generated.Status{
-				Code:    int32(codes.OK),
-				Message: fmt.Sprintf("Service already at scale %d", targetScale),
-			},
-		}, nil
-	}
-
-	// Create scaling parameters
+	// An operation is created even at the target scale: it supersedes any
+	// earlier request still in progress, which would otherwise move the
+	// service away again.
 	params := types.ScalingOperationParams{
+		ID:              fmt.Sprintf("scale-%s-%d", service.Name, time.Now().UnixNano()),
 		CurrentScale:    currentScale,
 		TargetScale:     targetScale,
 		StepSize:        1,  // Default step size
@@ -960,12 +967,16 @@ func (s *ServiceService) ScaleService(ctx context.Context, req *generated.ScaleS
 		return nil, status.Errorf(codes.Internal, "failed to initiate scaling: %v", err)
 	}
 
-	// Convert current service to proto and return it
+	message := fmt.Sprintf("Scaling operation initiated to %d", targetScale)
+	if currentScale == targetScale {
+		message = fmt.Sprintf("Service already at scale %d", targetScale)
+	}
 	return &generated.ServiceResponse{
-		Service: client.ServiceToProto(service),
+		Service:            s.toProto(service),
+		ScalingOperationId: params.ID,
 		Status: &generated.Status{
 			Code:    int32(codes.OK),
-			Message: fmt.Sprintf("Scaling operation initiated to %d", targetScale),
+			Message: message,
 		},
 	}, nil
 }
@@ -1055,7 +1066,7 @@ func (s *ServiceService) WatchServices(req *generated.WatchServicesRequest, stre
 
 		// Send to client
 		err = stream.Send(&generated.WatchServicesResponse{
-			Service:   client.ServiceToProto(service),
+			Service:   s.toProto(service),
 			EventType: generated.EventType_EVENT_TYPE_ADDED,
 			Status:    &generated.Status{Code: int32(codes.OK)},
 		})
@@ -1121,7 +1132,7 @@ func (s *ServiceService) WatchServices(req *generated.WatchServicesRequest, stre
 
 			// Send to client
 			err = stream.Send(&generated.WatchServicesResponse{
-				Service:   client.ServiceToProto(&service),
+				Service:   s.toProto(&service),
 				EventType: eventType,
 				Status:    &generated.Status{Code: int32(codes.OK)},
 			})
@@ -1181,6 +1192,13 @@ func (s *ServiceService) WatchScaling(req *generated.WatchScalingRequest, stream
 			return nil
 
 		case <-ticker.C:
+			// The operation is read before the service, so that a completed
+			// one's scale is already written.
+			var op *types.ScalingOperation
+			if req.OperationId != "" {
+				op = s.followScaleRequest(ctx, namespace, req.OperationId)
+			}
+
 			// Get current service state
 			service, err := s.orchestrator.GetService(ctx, namespace, req.ServiceName)
 			if err != nil {
@@ -1189,6 +1207,14 @@ func (s *ServiceService) WatchScaling(req *generated.WatchScalingRequest, stream
 				}
 				s.logger.Error("Failed to get service for scaling watch", log.Err(err))
 				return status.Errorf(codes.Internal, "failed to get service: %v", err)
+			}
+
+			if why := scaleRequestEnded(op, service); why != "" {
+				return stream.Send(&generated.ScalingStatusResponse{
+					CurrentScale: utils.ToInt32NonNegative(service.Scale),
+					TargetScale:  req.TargetScale,
+					Status:       &generated.Status{Code: int32(codes.Aborted), Message: why},
+				})
 			}
 
 			// Get and count instances
@@ -1242,6 +1268,44 @@ func (s *ServiceService) WatchScaling(req *generated.WatchScalingRequest, stream
 	}
 }
 
+// followScaleRequest reads a scale request's operation, or the one that
+// superseded it with the same target, since that one carries the request on.
+// Nil if it cannot be read.
+func (s *ServiceService) followScaleRequest(ctx context.Context, namespace, id string) *types.ScalingOperation {
+	op, err := s.orchestrator.GetScalingOperation(ctx, namespace, id)
+	for hops := 0; err == nil && hops < 10 && op.Status == types.ScalingOperationStatusCancelled && op.SupersededBy != ""; hops++ {
+		next, nerr := s.orchestrator.GetScalingOperation(ctx, namespace, op.SupersededBy)
+		if nerr != nil || next.TargetScale != op.TargetScale {
+			break
+		}
+		op = next
+	}
+	if err != nil {
+		s.logger.Debug("Scaling operation not readable", log.Str("operation_id", id), log.Err(err))
+		return nil
+	}
+	return op
+}
+
+// scaleRequestEnded says why the request behind op will not complete, if it
+// won't: a later request superseded it, it failed, or the service was scaled
+// again after it completed.
+func scaleRequestEnded(op *types.ScalingOperation, service *types.Service) string {
+	if op == nil {
+		return ""
+	}
+	switch {
+	case op.Status == types.ScalingOperationStatusCancelled:
+		return fmt.Sprintf("scaling %s to %d stopped: %s", service.Name, op.TargetScale, op.FailureReason)
+	case op.Status == types.ScalingOperationStatusFailed:
+		return fmt.Sprintf("scaling %s to %d failed: %s", service.Name, op.TargetScale, op.FailureReason)
+	case op.Status == types.ScalingOperationStatusCompleted && service.Scale != op.TargetScale:
+		return fmt.Sprintf("scaling %s to %d stopped: the scale was changed to %d by another request",
+			service.Name, op.TargetScale, service.Scale)
+	}
+	return ""
+}
+
 // isScalingComplete determines if scaling is complete based on service state and target.
 //
 // Scale-to-0 used to require len(instances)==0, which made drain wait on
@@ -1261,7 +1325,10 @@ func (s *ServiceService) isScalingComplete(service *types.Service, instances []*
 	}
 
 	// Scale up/down: complete when service scale and running instances match target.
-	isComplete := service.Scale == int(targetScale) && summary.running == int(targetScale)
+	// An instance that can't be inspected keeps its last status, so the count
+	// proves nothing then.
+	isComplete := service.Scale == int(targetScale) && summary.running == int(targetScale) &&
+		service.StatusReason != types.ServiceReasonUnknown
 	s.logger.Debug("Scale up/down check",
 		log.Int("service_scale", service.Scale),
 		log.Int("target_scale", int(targetScale)),
@@ -1308,8 +1375,9 @@ func summarizeInstances(instances []*types.Instance) instanceSummary {
 			out.running++
 			out.live++
 		case types.InstanceStatusPending,
-			types.InstanceStatusStarting,
-			types.InstanceStatusCreated:
+			types.InstanceStatusCreated,
+			types.InstanceStatusInitializing,
+			types.InstanceStatusStarting:
 			out.pending++
 			out.live++
 		case types.InstanceStatusFailed:

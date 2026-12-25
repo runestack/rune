@@ -92,6 +92,11 @@ func (m *MockExecStream) ResizeTerminal(width, height uint32) error {
 	return args.Error(0)
 }
 
+func (m *MockExecStream) CloseStdin() error {
+	args := m.Called()
+	return args.Error(0)
+}
+
 func (m *MockExecStream) Signal(sigName string) error {
 	args := m.Called(sigName)
 	return args.Error(0)

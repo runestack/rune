@@ -85,8 +85,9 @@ type instanceHealth struct {
 	readinessResults    []types.HealthCheckResult
 	livenessStatus      bool
 	readinessStatus     bool
-	promoted            bool // true once promoteToRunningOnReady has succeeded
-	monitoring          bool // true while monitorInstance goroutine is running
+	promoted            bool               // true once promoteToRunningOnReady has succeeded
+	monitoring          bool               // true while monitorInstance goroutine is running
+	stop                context.CancelFunc // ends that goroutine
 	lastCheck           time.Time
 	consecutiveFailures int
 	// ready mirrors the instance's persisted readiness verdict
@@ -137,7 +138,7 @@ func (c *healthController) Start(ctx context.Context) error {
 
 	// Create a context with cancel for all background operations
 	c.ctxMu.Lock()
-	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.ctx, c.cancel = store.WithCancelWaitingForDisk(ctx)
 	c.ctxMu.Unlock()
 
 	return nil
@@ -202,8 +203,8 @@ func (c *healthController) AddInstance(service *types.Service, instance *types.I
 	// UUID, so keying backoff purely on in-memory per-UUID state reset
 	// it to zero each cycle — a chronically failing probe restarted the
 	// slot every ~40s forever (the probed-services churn loop) instead
-	// of backing off. RestartInstance carries Metadata.RestartCount to
-	// the replacement, and the replacement's CreatedAt IS the moment of
+	// of backing off. The replacement takes over Metadata.RestartCount,
+	// and its CreatedAt IS the moment of
 	// that restart; restartInstanceWithBackoff forgives the history
 	// after healthBackoffResetWindow of stable running.
 	priorRestarts := 0
@@ -260,17 +261,17 @@ func (c *healthController) startMonitorLocked(ih *instanceHealth, instanceID str
 		return
 	}
 	ih.monitoring = true
+	removed, stop := context.WithCancel(context.Background())
+	ih.stop = stop
 	c.wg.Add(1)
 	go func() {
 		defer func() {
 			c.mu.Lock()
-			if cur, ok := c.instances[instanceID]; ok {
-				cur.monitoring = false
-			}
+			ih.monitoring = false
 			c.mu.Unlock()
 			c.wg.Done()
 		}()
-		c.monitorInstance(instanceID)
+		c.monitorInstance(removed, instanceID)
 	}()
 }
 
@@ -283,14 +284,22 @@ func (c *healthController) RemoveInstance(instanceID string) error {
 		log.Str("instance", instanceID))
 
 	// Check if instance is being monitored
-	if _, exists := c.instances[instanceID]; !exists {
+	ih, exists := c.instances[instanceID]
+	if !exists {
 		return nil
 	}
 
-	// Remove instance from monitored instances
-	delete(c.instances, instanceID)
-
+	c.dropLocked(instanceID, ih)
 	return nil
+}
+
+// dropLocked forgets an instance and stops its loops: if it is added again,
+// they would probe it next to the new ones. Caller must hold c.mu.
+func (c *healthController) dropLocked(instanceID string, ih *instanceHealth) {
+	delete(c.instances, instanceID)
+	if ih.stop != nil {
+		ih.stop()
+	}
 }
 
 // GetHealthStatus gets the current health status of an instance
@@ -323,8 +332,8 @@ func (c *healthController) GetHealthStatus(ctx context.Context, instanceID strin
 	}, nil
 }
 
-// monitorInstance monitors the health of an instance
-func (c *healthController) monitorInstance(instanceID string) {
+// monitorInstance monitors the health of an instance until removed is done.
+func (c *healthController) monitorInstance(removed context.Context, instanceID string) {
 	c.logger.Debug("Starting health monitoring for instance",
 		log.Str("instance", instanceID))
 
@@ -358,35 +367,6 @@ func (c *healthController) monitorInstance(instanceID string) {
 	readinessProbe := service.Health.Readiness
 	c.mu.RUnlock()
 
-	// Configure check intervals with sensible defaults
-	livenessInterval := 10 * time.Second
-	readinessInterval := 10 * time.Second
-	livenessInitialDelay := 0 * time.Second
-	readinessInitialDelay := 0 * time.Second
-
-	if livenessProbe != nil && livenessProbe.IntervalSeconds > 0 {
-		livenessInterval = time.Duration(livenessProbe.IntervalSeconds) * time.Second
-	}
-	if readinessProbe != nil && readinessProbe.IntervalSeconds > 0 {
-		readinessInterval = time.Duration(readinessProbe.IntervalSeconds) * time.Second
-	}
-	if livenessProbe != nil && livenessProbe.InitialDelaySeconds > 0 {
-		livenessInitialDelay = time.Duration(livenessProbe.InitialDelaySeconds) * time.Second
-	}
-	if readinessProbe != nil && readinessProbe.InitialDelaySeconds > 0 {
-		readinessInitialDelay = time.Duration(readinessProbe.InitialDelaySeconds) * time.Second
-	}
-
-	// Start the readiness monitoring goroutine BEFORE waiting on the
-	// liveness initial delay. Each probe owns its own initial-delay
-	// sleep, and they must run concurrently. Previously this goroutine
-	// was spawned only after the liveness time.Sleep below, which made
-	// the readiness probe's effective initial delay
-	// livenessInitialDelay + readinessInitialDelay. With equal delays
-	// (e.g. both 120s) the readiness probe did not start for 240s, so
-	// any instance whose liveness probe failed it within that window
-	// was restarted before its readiness probe ever ran — leaving the
-	// instance stuck in Starting (readiness never promotes it).
 	// Wait briefly for Start() to install the controller context. A
 	// reconcile tick can call AddInstance before Start() finishes if
 	// controllers start in the wrong order (fixed in orchestrator, but
@@ -397,76 +377,47 @@ func (c *healthController) monitorInstance(instanceID string) {
 			log.Str("instance", instanceID))
 		return
 	}
+	monitorCtx, cancel := context.WithCancel(monitorCtx)
+	context.AfterFunc(removed, cancel)
 
+	// Each probe waits for its own initial delay, at the same time. If
+	// readiness waited for the liveness delay as well, an instance could be
+	// restarted by a failing liveness probe before its readiness probe ever
+	// ran, and would stay Starting.
 	if readinessProbe != nil {
-		// Create a goroutine for readiness checks
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
-			if !sleepUntilDone(monitorCtx, readinessInitialDelay) {
-				return
-			}
-			// First probe right after the initial delay — don't wait an
-			// extra interval (ticker's first fire is one period later).
-			c.performHealthCheck(instanceID, readinessProbe, "readiness")
-			readinessTicker := time.NewTicker(readinessInterval)
-			defer readinessTicker.Stop()
-
-			for {
-				// Check if context is nil before using it
-				c.ctxMu.RLock()
-				ctx := c.ctx
-				c.ctxMu.RUnlock()
-
-				if ctx == nil {
-					c.logger.Debug("Context is nil, stopping readiness monitoring",
-						log.Str("instance", instanceID))
-					return
-				}
-
-				select {
-				case <-ctx.Done():
-					return
-				case <-readinessTicker.C:
-					if readinessProbe != nil {
-						c.performHealthCheck(instanceID, readinessProbe, "readiness")
-					}
-				}
-			}
+			c.probeLoop(monitorCtx, instanceID, readinessProbe, "readiness")
 		}()
 	}
+	if livenessProbe != nil {
+		c.probeLoop(monitorCtx, instanceID, livenessProbe, "liveness")
+	}
+	<-monitorCtx.Done()
+	c.logger.Debug("Stopping health monitoring for instance",
+		log.Str("instance", instanceID))
+}
 
-	// Main goroutine for liveness checks. Wait for the liveness
-	// initial delay before starting checks.
-	if !sleepUntilDone(monitorCtx, livenessInitialDelay) {
+// probeLoop runs one probe until ctx is done: right after its initial delay,
+// then at its interval.
+func (c *healthController) probeLoop(ctx context.Context, instanceID string, probe *types.Probe, checkType string) {
+	if !sleepUntilDone(ctx, time.Duration(probe.InitialDelaySeconds)*time.Second) {
 		return
 	}
-	if livenessProbe != nil {
-		c.performHealthCheck(instanceID, livenessProbe, "liveness")
+	interval := 10 * time.Second
+	if probe.IntervalSeconds > 0 {
+		interval = time.Duration(probe.IntervalSeconds) * time.Second
 	}
-	livenessTicker := time.NewTicker(livenessInterval)
-	defer livenessTicker.Stop()
+	c.performHealthCheck(instanceID, probe, checkType)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	for {
-		// Check if context is nil before using it
-		c.ctxMu.RLock()
-		ctx := c.ctx
-		c.ctxMu.RUnlock()
-
-		if ctx == nil {
-			c.logger.Debug("Context is nil, stopping liveness monitoring",
-				log.Str("instance", instanceID))
-			return
-		}
-
 		select {
 		case <-ctx.Done():
-			c.logger.Debug("Stopping health monitoring for instance",
-				log.Str("instance", instanceID))
 			return
-		case <-livenessTicker.C:
-			if livenessProbe != nil {
-				c.performHealthCheck(instanceID, livenessProbe, "liveness")
-			}
+		case <-ticker.C:
+			c.performHealthCheck(instanceID, probe, checkType)
 		}
 	}
 }
@@ -686,6 +637,9 @@ func (c *healthController) updateHealthStatus(instanceID string, result types.He
 						ih2.promoted = false // allow the next readiness pass to retry
 					}
 					c.mu.Unlock()
+					if errors.Is(err, store.ErrDiskSpace) {
+						return // every probe retries; the store logs that the disk is full
+					}
 					c.logger.Warn("Failed to promote instance to Running on readiness pass",
 						log.Str("instance", id),
 						log.Err(err))
@@ -802,7 +756,7 @@ func (c *healthController) applyReadinessThresholdsLocked(ih *instanceHealth, in
 			ih2.readyWriting = false
 		}
 		c.mu.Unlock()
-		if err != nil {
+		if err != nil && !errors.Is(err, store.ErrDiskSpace) {
 			// The next probe resyncs ih.ready from the store and retries.
 			c.logger.Warn("Failed to record instance readiness",
 				log.Str("instance", instanceID),
@@ -937,6 +891,11 @@ func (c *healthController) restartInstanceWithBackoff(instanceID string, ih *ins
 			errRestartBackoff, backoff-(now.Sub(ih.lastRestartTime)))
 	}
 
+	// The restart would be refused, and the instance no longer monitored.
+	if err := store.DiskGuardOf(c.store).CheckWrite(); err != nil {
+		return fmt.Errorf("%w: %w", errRestartBackoff, err)
+	}
+
 	// Log the restart attempt
 	c.logger.Info("Restarting unhealthy instance",
 		log.Str("instance", instanceID),
@@ -963,7 +922,7 @@ func (c *healthController) restartInstanceWithBackoff(instanceID string, ih *ins
 	// be an inline delete rather than RemoveInstance (which would deadlock).
 	// Doing it first also means the restart goroutine below cannot race a
 	// probe against a slot we are about to replace.
-	delete(c.instances, instanceID)
+	c.dropLocked(instanceID, ih)
 	c.logger.Info("Removing instance from health monitoring",
 		log.Str("instance", instanceID))
 

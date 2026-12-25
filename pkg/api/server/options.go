@@ -10,11 +10,12 @@ import (
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/observe"
 	"github.com/runestack/rune/pkg/orchestrator"
-	"github.com/runestack/rune/pkg/orchestrator/wiring"
 	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/runner/manager"
+	"github.com/runestack/rune/pkg/storage/driver/local"
 	"github.com/runestack/rune/pkg/storage/driverparams"
 	"github.com/runestack/rune/pkg/store"
+	"github.com/runestack/rune/pkg/types"
 	"google.golang.org/grpc"
 )
 
@@ -53,11 +54,20 @@ type Options struct {
 	// API server to depend on every networking-layer package.
 	ExtraGRPCRegistrars []func(grpc.ServiceRegistrar)
 
+	// Warnings are asked on every `rune status` for what the operator should
+	// act on.
+	Warnings []func() []types.Warning
+
 	// NetworkStatusProvider, if set, is wired into AdminService so
 	// the NetworkStatus RPC can report ClusterNetwork CIDR + VIP
 	// allocations. Supplied by runed alongside the VIP allocator
 	// (RUNE-040).
 	NetworkStatusProvider service.NetworkStatusProvider
+
+	// UpgradeStager, if set, is wired into AdminService so UpgradeServer
+	// can stage server upgrades. Unset (dev shells, tests) the RPC
+	// answers Unimplemented.
+	UpgradeStager service.UpgradeStager
 
 	// VIPAllocator, if set, is plugged into ServiceService so each
 	// CreateService call assigns a stable VIP from the pool.
@@ -88,20 +98,15 @@ type Options struct {
 	// ReclaimPolicy:delete as retain.
 	StoragePreserveOnDelete bool
 
-	// InitialMountResolver, if set, is installed on the instance
-	// controller before the orchestrator's first reconcile tick. Lets
-	// cmd/runed pre-seed a never-ready stub so the production window
-	// between orchestrator start and agent.volumes registering the
-	// real resolver returns transient "not yet mounted" errors instead
-	// of falling back to Volume.Handle.
-	InitialMountResolver wiring.MountResolver
-
 	// NodeID is this machine's identity (agent.Identity().NodeID),
 	// loaded from node-identity.json before the control plane starts.
 	// Threaded to the orchestrator so created instances carry the same
 	// node ID as their volumes and log streams, and to the runner manager
 	// so container-derived instances agree.
 	NodeID string
+
+	// NoIngress is set if no node has the edge role.
+	NoIngress bool
 
 	// EventLog is the persisted resource event log (RUNE-126 Phase 2).
 	// When set, the orchestrator wires it into the instance and volume
@@ -251,6 +256,25 @@ func WithExtraGRPCRegistrar(reg func(grpc.ServiceRegistrar)) Option {
 	}
 }
 
+// WithUpgradeStager plugs the stager into AdminService so UpgradeServer can
+// stage server upgrades.
+func WithUpgradeStager(u service.UpgradeStager) Option {
+	return func(opts *Options) {
+		opts.UpgradeStager = u
+	}
+}
+
+// WithWarnings adds a source of warnings for `rune status` and the dashboard.
+// It is called on every request, so it should report what is already known. See
+// types.Warning for what the texts must not contain.
+func WithWarnings(source func() []types.Warning) Option {
+	return func(opts *Options) {
+		if source != nil {
+			opts.Warnings = append(opts.Warnings, source)
+		}
+	}
+}
+
 // WithNetworkStatusProvider plugs the live VIP allocator into the
 // AdminService.NetworkStatus RPC.
 func WithNetworkStatusProvider(p service.NetworkStatusProvider) Option {
@@ -307,17 +331,11 @@ func WithStorageSecretLookup(lookup driverparams.SecretLookup) Option {
 	}
 }
 
-// WithInitialMountResolver pre-installs a MountResolver on the
-// instance controller before the orchestrator's first reconcile.
-// cmd/runed passes a never-ready stub so the production startup
-// window between orchestrator start and agent.volumes registering
-// the real resolver returns transient "not yet mounted" errors —
-// rather than falling back to Volume.Handle as the bind source,
-// which is a UUID for cloud drivers and a fast-path that's correct
-// only for local-driver tests.
-func WithInitialMountResolver(resolver wiring.MountResolver) Option {
+// WithNoIngress says that no node has the edge role, so clients can tell that
+// nothing serves the addresses in expose.
+func WithNoIngress() Option {
 	return func(opts *Options) {
-		opts.InitialMountResolver = resolver
+		opts.NoIngress = true
 	}
 }
 
@@ -364,4 +382,11 @@ func WithSession(s SessionOptions) Option {
 	return func(opts *Options) {
 		opts.Session = s
 	}
+}
+
+// preservesLocalVolumes reports whether the local driver keeps the data of a
+// deleted volume whatever its reclaim policy. The setting exists for the whole
+// server and for the driver alone.
+func (o *Options) preservesLocalVolumes() bool {
+	return o.StoragePreserveOnDelete || local.PreservesOnDelete(o.StorageDriverConfigs[local.DriverNameLocal])
 }

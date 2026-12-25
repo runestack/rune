@@ -95,6 +95,11 @@ type Store interface {
 
 	// GetOpts returns the store options/config in use
 	GetOpts() StoreOptions
+
+	// SetKEKBytes sets the master key that SecretRepos built from this store
+	// use, so the key validated once at startup is shared rather than lazily
+	// re-read per repo. Call before serving; not safe against concurrent GetOpts.
+	SetKEKBytes(key []byte)
 }
 
 // Transaction represents a store transaction.

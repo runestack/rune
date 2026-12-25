@@ -106,3 +106,36 @@ func TestDeleteService_AMissingServiceIsNotFoundEndToEnd(t *testing.T) {
 		assert.ErrorIs(t, err, ErrServiceNotFound, "IgnoreNotFound=%v", ignore)
 	}
 }
+
+// A delete that a release rollback lifts ends as failed, so a client following
+// it is not told the service is gone, nor left waiting.
+func TestUpdateServiceFunc_LiftingADeleteEndsItsOperation(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	require.NoError(t, st.Open(""))
+	o, err := NewOrchestrator(OrchestratorOptions{
+		Store:         st,
+		Logger:        log.NewTestLogger(),
+		RunnerManager: manager.NewTestRunnerManager(nil),
+	})
+	require.NoError(t, err)
+	require.NoError(t, o.CreateService(ctx, &types.Service{ID: "web-id", Name: "web", Namespace: "default", Image: "img"}))
+	resp, err := o.DeleteService(ctx, &types.DeletionRequest{Namespace: "default", Name: "web", ByCast: true})
+	require.NoError(t, err)
+
+	update := func(mutate func(*types.ServiceMetadata)) types.DeletionOperationStatus {
+		require.NoError(t, o.UpdateServiceFunc(ctx, "default", "web", func(svc *types.Service) error {
+			md := *svc.Metadata
+			mutate(&md)
+			svc.Metadata = &md
+			return nil
+		}))
+		op, err := o.GetDeletionStatus(ctx, "default", resp.DeletionID)
+		require.NoError(t, err)
+		return op.Status
+	}
+	require.False(t, update(func(md *types.ServiceMetadata) { md.ObservedGeneration++ }).Finished())
+	require.Equal(t, types.DeletionOperationStatusFailed, update(func(md *types.ServiceMetadata) {
+		md.DeletionTimestamp, md.Finalizers = nil, nil
+	}))
+}

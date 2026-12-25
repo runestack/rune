@@ -22,13 +22,15 @@ const (
 //
 // See RUNE-126 §5.
 type Event struct {
-	// ID is the stable, per-resource identifier "<kind>/<name>/<resourceSeq>".
+	// ID is the stable identifier "<kind>/<name>/<seq>", with the Seq of the
+	// first occurrence.
 	// It is the idempotency key for server-side dedup at any consumer.
 	ID string `json:"id" yaml:"id"`
 
 	// Seq is a node-global monotonic sequence number. It lets an
 	// external consumer track delivery progress with a single cursor
-	// (see EventLog.ListSince) instead of a per-resource map.
+	// (see EventLog.ListSince) instead of a per-resource map. An event that
+	// repeats gets a new one and keeps its ID.
 	Seq int64 `json:"seq" yaml:"seq"`
 
 	// Namespace / Kind / Name identify the resource the event is about.
@@ -59,4 +61,16 @@ type Event struct {
 
 	// Count is how many times the folded event has occurred (>=1).
 	Count int `json:"count" yaml:"count"`
+
+	// Service is the name of the service an Instance or Service event is about.
+	Service string `json:"service,omitempty" yaml:"service,omitempty"`
+
+	// TemplateGeneration is the service's template generation that the instance
+	// was created from, 0 if unknown. It tells a crash of the old version from
+	// one of the new.
+	TemplateGeneration int64 `json:"templateGeneration,omitempty" yaml:"templateGeneration,omitempty"`
+
+	// ExitCode is how the instance's container or process ended, nil if unknown
+	// or not applicable.
+	ExitCode *int32 `json:"exitCode,omitempty" yaml:"exitCode,omitempty"`
 }

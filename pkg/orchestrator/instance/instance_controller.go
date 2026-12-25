@@ -18,6 +18,8 @@ import (
 type RestartReason string
 
 const (
+	// RestartReasonManual is no longer given; records stored by older
+	// releases may still carry it.
 	RestartReasonManual             RestartReason = "manual"
 	RestartReasonHealthCheckFailure RestartReason = "health-check-failure"
 	RestartReasonUpdate             RestartReason = "update"
@@ -50,11 +52,9 @@ type Controller struct {
 	// epBinding powers the RUNE-063 networking data plane: the
 	// publisher and the node identity it was wired with, behind ONE
 	// atomic pointer because the pair is read together and nodeID is
-	// also read by the mount path. Late-bound BY DESIGN (RUNE-311 D4):
-	// runed calls SetEndpointPublisher on a live controller after
-	// agent identity exists, while reconcile goroutines read — a plain
-	// field write here was a data race. When unset, every lifecycle
-	// transition leaves networking to the runner (dev/standalone).
+	// also read by the mount path. Set when the orchestrator starts. When
+	// unset, every lifecycle transition leaves networking to the runner
+	// (dev/standalone).
 	epBinding atomic.Pointer[endpointBinding]
 
 	// drainWindowOverride, when non-zero, replaces the per-service drain
@@ -70,6 +70,12 @@ type Controller struct {
 	// log indefinitely for a cluster that isn't changing.
 	publishedMu   sync.Mutex
 	lastPublished map[string]string
+
+	// localInstancesTurn lets one caller at a time publish this node's
+	// instance table. A channel, so that waiting for it ends with the context.
+	localInstancesTurn chan struct{}
+
+	teardowns teardowns
 
 	// nodeID is the identity of the machine this controller places
 	// instances on — agent.Identity().NodeID, the SAME string
@@ -88,9 +94,8 @@ type Controller struct {
 	// handle); the resolver-first path is what makes future
 	// block-device drivers (do-volume, ...) usable, since for those
 	// Volume.Handle is a cloud-side identifier rather than a host
-	// filesystem path. Same late-bound atomic story as epBinding:
-	// runed seeds a not-ready stub at construction and swaps the real
-	// subsystem in after start. Nil-safe when never set.
+	// filesystem path. Set when the orchestrator starts, like epBinding.
+	// Nil-safe when never set.
 	mountRes atomic.Pointer[mountResolverBox]
 }
 
@@ -116,9 +121,7 @@ func (c *Controller) endpointBinding() (EndpointPublisher, string) {
 	return nil, ""
 }
 
-// resolver returns the current MountResolver, nil when none is wired.
-// Read it at each use — never capture it — so runed's live swap of the
-// not-ready stub for the real subsystem is observed.
+// resolver returns the MountResolver, nil when none is wired.
 func (c *Controller) resolver() MountResolver {
 	if b := c.mountRes.Load(); b != nil {
 		return b.r
@@ -160,31 +163,27 @@ func (c *Controller) NodeID() string {
 }
 
 // NewController creates a new instance controller. Construction
-// covers every dependency that exists at startup; the endpoint publisher
-// and mount resolver are deliberately NOT options — they depend on agent
-// identity that runed only has after start, and arrive late through
-// SetEndpointPublisher / SetMountResolver.
+// covers every dependency that exists by then; the endpoint publisher and
+// mount resolver come from the node, which runed builds afterwards, and are
+// set when the orchestrator starts (see wiring.Node).
 func NewController(store store.Store, runnerManager manager.IRunnerManager, logger log.Logger, opts ...Option) *Controller {
 	secretRepo := repos.NewSecretRepo(store)
 	configRepo := repos.NewConfigRepo(store)
 	c := &Controller{
-		store:         store,
-		runnerManager: runnerManager,
-		logger:        logger.WithComponent("instance-controller"),
-		env:           newEnvResolver(secretRepo, configRepo),
-		lastPublished: map[string]string{},
+		store:              store,
+		runnerManager:      runnerManager,
+		logger:             logger.WithComponent("instance-controller"),
+		env:                newEnvResolver(secretRepo, configRepo),
+		lastPublished:      map[string]string{},
+		localInstancesTurn: make(chan struct{}, 1),
 	}
 	// The binder reads mountResolver and nodeID through the controller at
-	// each use — never captured — because runed wires both into a live
-	// controller after start.
+	// each use — never captured — because both arrive when the
+	// orchestrator starts, after this controller is built.
 	//
-	// Its node ID comes from endpointBinding, NOT from c.NodeID(), and the
-	// difference is load-bearing: endpointBinding is empty until the
-	// networking data plane is wired and resolveVolumeMount skips binding
-	// while it is, whereas c.NodeID() is never empty (it falls back to a
-	// literal). Switching this to c.NodeID() would start binding volumes
-	// earlier AND would make embedded callers with no identity bind every
-	// volume to that fallback literal, which is not a node.
+	// Its node ID comes from endpointBinding, NOT from c.NodeID(), which is
+	// never empty (it falls back to a literal): embedded callers with no
+	// identity would bind every volume to that literal, which is not a node.
 	c.mounts = newMountBinder(store, secretRepo, configRepo,
 		c.resolver,
 		func() string { _, nodeID := c.endpointBinding(); return nodeID })
@@ -195,12 +194,10 @@ func NewController(store store.Store, runnerManager manager.IRunnerManager, logg
 }
 
 // SetEndpointPublisher wires the networking data plane (RUNE-063) into
-// the controller. LATE-BOUND: runed calls this on a live controller
-// after agent identity exists, while reconciles are already running —
-// the atomic swap is what makes that safe. nodeID identifies the host
-// running this controller and is used as the LocalInstances table key.
-// Passing a nil publisher disables endpoint publication
-// (dev/standalone mode).
+// the controller. The orchestrator calls it once, before it starts
+// reconciling. nodeID identifies the host running this controller and is
+// used as the LocalInstances table key. Passing a nil publisher disables
+// endpoint publication (dev/standalone mode).
 func (c *Controller) SetEndpointPublisher(publisher EndpointPublisher, nodeID string) {
 	c.epBinding.Store(&endpointBinding{publisher: publisher, nodeID: nodeID})
 }
@@ -213,9 +210,8 @@ func (c *Controller) BindsVolumes() bool {
 }
 
 // SetMountResolver wires the agent-side volumes Subsystem (RUNE-069)
-// into the controller. LATE-BOUND: runed seeds a not-ready stub at
-// construction and swaps the real subsystem in on a live controller
-// after start. Passing nil disables the resolver-first path;
+// into the controller. The orchestrator calls it once, before it starts
+// reconciling. Passing nil disables the resolver-first path;
 // resolveVolumeMount then uses Volume.Handle exclusively (the previous
 // behaviour, correct only for in-tree local / local-host drivers).
 func (c *Controller) SetMountResolver(resolver MountResolver) {
@@ -232,18 +228,20 @@ func (c *Controller) EmitInstanceEvent(level types.EventLevel, instance *types.I
 // failures are logged but never surfaced to the caller (events are
 // observability, never on a correctness path).
 func (c *Controller) emit(level types.EventLevel, instance *types.Instance, reason, message string) {
+	c.emitEvent(types.Event{Level: level, Reason: reason, Message: message}, instance)
+}
+
+// emitEvent is emit for an event with more to say. It fills in the instance.
+func (c *Controller) emitEvent(e types.Event, instance *types.Instance) {
 	if c.events == nil || instance == nil {
 		return
 	}
-	if err := c.events.Emit(context.Background(), types.Event{
-		Namespace: instance.Namespace,
-		Kind:      "Instance",
-		Name:      instance.Name,
-		UID:       instance.ID,
-		Level:     level,
-		Reason:    reason,
-		Message:   message,
-	}); err != nil {
+	e.Namespace, e.Kind, e.Name, e.UID = instance.Namespace, "Instance", instance.Name, instance.ID
+	e.Service = instance.ServiceName
+	if instance.Metadata != nil {
+		e.TemplateGeneration = instance.Metadata.ServiceGeneration
+	}
+	if err := c.events.Emit(context.Background(), e); err != nil {
 		c.logger.Warn("Failed to emit instance event",
 			log.Str("instance", instance.Name), log.Err(err))
 	}

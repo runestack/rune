@@ -14,6 +14,7 @@ import (
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
+	"github.com/runestack/rune/pkg/utils"
 	"github.com/spf13/cobra"
 )
 
@@ -28,9 +29,15 @@ type castOptions struct {
 	recursiveDir    bool
 	forceGeneration bool
 	createNamespace bool
+	namespaceGiven  bool // namespace comes from -n, not from the context or default
+	move            bool // let resources change namespace (--move)
+
+	// Put everything in the release's namespace, whatever the file says.
+	overrideNamespace bool
 
 	// Runeset / release flags
 	valuesFiles []string
+	valuesRead  map[string][]byte
 	setValues   []string
 	renderOnly  bool
 	releaseName string
@@ -78,13 +85,17 @@ func newCastCmd() *cobra.Command {
 		Args:         cobra.MinimumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			opts.namespaceGiven = opts.namespace != ""
+			if opts.overrideNamespace && !opts.namespaceGiven {
+				return errors.New("--override-namespace needs -n, to say which namespace to use")
+			}
 			opts.namespace = releaseNamespace(opts.namespace)
 			return runCast(cmd.Context(), args, opts)
 		},
 	}
 
 	// Local flags for the cast command
-	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "", "Namespace to deploy the service in (overrides existing namespace if specified)")
+	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "", "Namespace for the release, and for resources that don't name one (default: the one in runeset.yaml, then the context's)")
 	cmd.Flags().StringVar(&opts.tag, "tag", "", "Tag for this deployment (e.g., 'stable', 'canary')")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Validate the service definition without deploying it")
 	cmd.Flags().BoolVar(&opts.detach, "detach", false, "Detach from the deployment and return immediately")
@@ -105,8 +116,10 @@ func newCastCmd() *cobra.Command {
 
 	// Stateful-release flags (CAST_REFACTOR_PLAN §7)
 	cmd.Flags().BoolVar(&opts.adopt, "adopt", false, "Take over resources that are unmanaged or owned by another release")
+	cmd.Flags().BoolVar(&opts.overrideNamespace, "override-namespace", false, "Put every resource in the namespace given with -n, also those that name another one. References between them aren't changed")
+	cmd.Flags().BoolVar(&opts.move, "move", false, "Let resources move to another namespace: the old ones are deleted, and their data isn't moved")
 	cmd.Flags().BoolVar(&opts.atomic, "atomic", false, "Roll back this cast's changes if it fails (note: a verify timeout also triggers rollback)")
-	cmd.Flags().BoolVar(&opts.yes, "yes", false, "Skip the confirmation prompt for plans that prune or adopt")
+	cmd.Flags().BoolVar(&opts.yes, "yes", false, "Skip the confirmation prompt for plans that prune, adopt or stop keeping volumes")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output format: json (emit structured plan + result)")
 	return cmd
 }
@@ -167,6 +180,9 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	if err := rendered.lint(); err != nil {
 		return err
 	}
+	if err := rendered.refuseDuplicates(opts.overrideNamespace); err != nil {
+		return err
+	}
 
 	spec := rendered.toReleaseSpec(rc.releaseName, rc.source, opts)
 
@@ -179,6 +195,15 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 	defer apiClient.Close()
 	rcl := client.NewReleaseClient(apiClient)
 
+	if opts.namespaceGiven {
+		err = refuseContradiction(rcl, rc.releaseName, opts.namespace, utils.PickFirstNonEmpty(rendered.manifest.Namespace, releaseNamespace("")), rendered)
+	} else {
+		err = refuseSecondRelease(rcl, rc.releaseName, opts.namespace, rendered)
+	}
+	if err != nil {
+		return err
+	}
+
 	// Resolve cast-time `{{ secret:... }}` templates in secret payloads before
 	// shipping them (RUNE-105). Out-of-release components are revealed via the API.
 	if err := rendered.resolveSecretTemplates(apiClient); err != nil {
@@ -187,40 +212,52 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 
 	plan, err := rcl.PlanSpec(spec)
 	if err != nil {
-		return err
+		return explainDenied(err, rendered.namespace, rendered)
+	}
+
+	// Decided here, but shown after the plan.
+	refused := castRefusal(plan, opts, rc.releaseName)
+	warnings := append(rendered.updateWarnings(client.NewServiceClient(apiClient).GetService), rendered.ingressWarnings(plan)...)
+	if opts.namespaceGiven {
+		usual := releaseNamespace("")
+		if second := secondCopyWarning(rcl, rc.releaseName, opts.namespace, usual, rendered, func() (*renderedRelease, error) {
+			withoutN := *opts
+			withoutN.namespace, withoutN.namespaceGiven, withoutN.overrideNamespace = usual, false, false
+			return renderResolvedCast(rc, &withoutN)
+		}); second != "" {
+			warnings = append([]string{second}, warnings...)
+		}
 	}
 
 	// 4) --dry-run: render the plan block and stop (applies nothing — C4).
 	if opts.dryRun {
 		if opts.outputJSON {
-			return writeCastJSON(buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil))
+			out := buildCastJSON(rc.releaseName, rendered.namespace, true, plan, nil)
+			out.Warnings = warnings
+			return writeDryRunJSON(out, refused)
 		}
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
-		printUpdateWarnings(os.Stdout, rendered.updateWarnings())
+		printUpdateWarnings(os.Stdout, warnings)
+		if refused != nil {
+			return refused
+		}
 		fmt.Println(format.Dim("dry-run: nothing was applied. Re-run without --dry-run to apply."))
 		return nil
 	}
 
-	// 5) Detach pre-check (C3): refuse --detach when the plan prunes. We surface
-	// it here (before any mutation) rather than letting the server reject mid-flight.
-	if opts.detach && planHasPrune(plan) {
-		return fmt.Errorf("--detach is not allowed: this plan prunes resources (detach is create/update-only)\n"+
-			"hint: drop --detach to apply the destructive plan, or run 'rune release diff %s' to inspect it", rc.releaseName)
-	}
-
-	// 6) Display the plan, then confirm before applying anything destructive (C5).
+	// 5) Display the plan, then confirm before applying anything destructive (C5).
 	if !opts.outputJSON {
 		printCastBanner([]string{rc.source.Location}, opts.detach)
 		renderPlanBlock(os.Stdout, rc.releaseName, rendered.namespace, 0, plan)
 		fmt.Println()
 		// Under the plan and above the confirm prompt: the last place an
 		// operator is still deciding.
-		printUpdateWarnings(os.Stdout, rendered.updateWarnings())
+		printUpdateWarnings(os.Stdout, warnings)
 	}
-	if !plan.Applyable {
-		return fmt.Errorf("plan has unresolved ownership conflicts; pass --adopt to take ownership")
+	if refused != nil {
+		return refused
 	}
 	ok, err := confirmApply(plan, opts)
 	if err != nil {
@@ -231,9 +268,9 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		return fmt.Errorf("cast aborted by user")
 	}
 
-	spec.Expected = expectedPlan(plan, opts)
+	spec.Expected, spec.EndKeep = agreedTo(plan, opts)
 
-	// 7) Apply via the Cast RPC (server reconciles: create → update → verify →
+	// 6) Apply via the Cast RPC (server reconciles: create → update → verify →
 	// prune-last; C1). A spinner shows activity while the blocking reconcile runs
 	// (rune-scale-style loading UX); detach returns near-instantly.
 	timeout, _ := time.ParseDuration(opts.timeoutStr) // validated above
@@ -277,27 +314,31 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		}
 		return err
 	}
+	shown := plan
 	if appliedPlan != nil {
 		plan = appliedPlan
 	}
 
 	// 8) Emit result.
 	if opts.outputJSON {
-		return writeCastJSON(buildCastJSON(rc.releaseName, rendered.namespace, false, plan, releaseToResult(rel)))
+		out := buildCastJSON(rc.releaseName, rendered.namespace, false, plan, releaseToResult(rel))
+		out.Warnings = warnings
+		return writeCastJSON(out)
 	}
 	printCastReleaseSummary(rel, startTime, opts)
-	printPlanNotes(os.Stdout, plan)
+	printPlanNotes(os.Stdout, withoutNotes(plan, shown))
 	return nil
 }
 
-// expectedPlan is the only plan the server may apply, or nil for any. --yes and
-// --detach accept whatever the plan turns out to be. Otherwise only the one
-// shown was accepted, or needed no asking.
-func expectedPlan(plan *client.Plan, opts *castOptions) *release.Plan {
-	if opts.yes || opts.detach {
-		return nil
+// agreedTo returns the only plan the server may apply, or nil for any, and whether
+// any may also stop keeping volumes. --yes and --detach accept whatever the plan
+// turns out to be. Otherwise only the one shown was accepted, or needed no asking.
+// A detached cast asks about kept volumes, so the answer holds only for that plan.
+func agreedTo(plan *client.Plan, opts *castOptions) (expected *release.Plan, endKeep bool) {
+	if opts.yes || opts.detach && !planEndsKeep(plan) {
+		return nil, opts.yes
 	}
-	return plan.Expected()
+	return plan.Expected(), false
 }
 
 // releaseToResult projects an applied Release for the JSON output.
