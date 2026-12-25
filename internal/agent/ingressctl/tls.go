@@ -124,8 +124,9 @@ func (c *Controller) syncTLS(ctx context.Context, svcs []*types.Service) {
 	pairs := map[pairKey]manualPair{}
 	owners := make(map[string]tlsOwner, len(hosts))
 	shared := make(map[string]sharedWarning)
+	secrets := onceGetter{from: c.cfg.Secrets, read: map[string]secretRead{}}
 	for _, h := range hosts {
-		c.syncHost(ctx, h, pairs)
+		c.syncHost(ctx, h, secrets, pairs)
 		owner, ok := c.tls.owners[h.host]
 		if ok {
 			owners[h.host] = owner
@@ -149,6 +150,28 @@ func (c *Controller) syncTLS(ctx context.Context, svcs []*types.Service) {
 		c.cfg.ACME.Submit(r)
 	}
 	c.tls.requests = keep
+}
+
+// onceGetter reads each secret once. If one changed between two reads, services
+// that name the same secret would seem to disagree.
+type onceGetter struct {
+	from secretGetter
+	read map[string]secretRead
+}
+
+type secretRead struct {
+	secret *types.Secret
+	err    error
+}
+
+func (g onceGetter) Get(ctx context.Context, namespace, name string) (*types.Secret, error) {
+	key := namespace + "/" + name
+	r, ok := g.read[key]
+	if !ok {
+		r.secret, r.err = g.from.Get(ctx, namespace, name)
+		g.read[key] = r
+	}
+	return r.secret, r.err
 }
 
 // groupByHost collects the hosts that want a cert, with their manual
@@ -208,10 +231,10 @@ func usesManualTLS(s *types.Service) bool {
 
 // syncHost picks h's owner and writes its cert if that is a manual one not
 // in place yet. pairs collects what the secrets hold.
-func (c *Controller) syncHost(ctx context.Context, h *hostTLS, pairs map[pairKey]manualPair) {
+func (c *Controller) syncHost(ctx context.Context, h *hostTLS, secrets secretGetter, pairs map[pairKey]manualPair) {
 	var sources []*manualSource
 	for _, svc := range h.manual {
-		if src := c.readManual(ctx, h.host, svc); src != nil {
+		if src := c.readManual(ctx, h.host, svc, secrets); src != nil {
 			sources = append(sources, src)
 			if !src.unread {
 				pairs[pairKey{h.host, src.source}] = src.pair
@@ -370,7 +393,7 @@ func (c *Controller) forgetACME(match func(acme.Request) bool) {
 	}
 }
 
-// readManual reads the Secret that s names for host, or returns
+// readManual reads the Secret that s names for host from secrets, or returns
 // nil if the reference is not one to a secret.
 //
 // Expose.TLS.Secret accepts the three canonical resource-ref shapes
@@ -379,7 +402,7 @@ func (c *Controller) forgetACME(match func(acme.Request) bool) {
 //
 // Until a missing secret appears the ingress route is still applied, so HTTP
 // works; TLS handshakes surface "no cert for host".
-func (c *Controller) readManual(ctx context.Context, host string, s *types.Service) *manualSource {
+func (c *Controller) readManual(ctx context.Context, host string, s *types.Service, secrets secretGetter) *manualSource {
 	ref, refErr := types.ParseResourceRefWithDefaults(s.Expose.TLS.Secret, types.ResourceTypeSecret, s.Namespace)
 	if refErr != nil {
 		c.warnManualOnce(host, "ref-parse", "manual TLS: secret ref parse failed",
@@ -400,7 +423,7 @@ func (c *Controller) readManual(ctx context.Context, host string, s *types.Servi
 	src := &manualSource{svc: s, source: ref.Namespace + "/" + ref.Name}
 	fields := []log.Field{log.Str("host", host), log.Str("namespace", s.Namespace), log.Str("secret", src.source)}
 	prev, known := c.tls.pairs[pairKey{host, src.source}]
-	secret, err := c.cfg.Secrets.Get(ctx, ref.Namespace, ref.Name)
+	secret, err := secrets.Get(ctx, ref.Namespace, ref.Name)
 	if err != nil {
 		c.warnManualOnce(host, "secret-lookup", "manual TLS: secret lookup failed", append(fields, log.Err(err))...)
 		// A secret written under another master key stays unreadable until it is

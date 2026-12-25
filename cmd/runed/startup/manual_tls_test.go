@@ -32,13 +32,19 @@ type passCountingStore struct {
 	store.Store
 	passes     atomic.Int64
 	failSecret atomic.Value
+	// onSecretRead, when set, sees how each read of a secret ended.
+	onSecretRead func(name string, err error)
 }
 
 func (s *passCountingStore) Get(ctx context.Context, rt types.ResourceType, ns, name string, out interface{}) error {
 	if fail, _ := s.failSecret.Load().(string); rt == types.ResourceTypeSecret && (fail == "*" || fail == name) {
 		return errors.New("file with ID: 3 not found") // Badger's words for corruption
 	}
-	return s.Store.Get(ctx, rt, ns, name, out)
+	err := s.Store.Get(ctx, rt, ns, name, out)
+	if rt == types.ResourceTypeSecret && s.onSecretRead != nil {
+		s.onSecretRead(name, err)
+	}
+	return err
 }
 
 func (s *passCountingStore) ListAll(ctx context.Context, rt types.ResourceType, out interface{}) error {

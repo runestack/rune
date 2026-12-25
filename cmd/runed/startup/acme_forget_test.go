@@ -700,3 +700,35 @@ func TestSharedHost_NamesTheServicesThatDisagree(t *testing.T) {
 	require.Len(t, lines, 3, "switching back")
 	assert.Regexp(t, `certFrom"?[:=]"?prod/a\b`, lines[2])
 }
+
+// The secret appears while a pass reads it for the services that share it. The
+// younger one must not count as the owner until the next pass.
+func TestSharedHost_SecretAppearsDuringAPass(t *testing.T) {
+	issued, issuedKey := selfSigned(t, manualHost, 1)
+	manual, manualKey := selfSigned(t, manualHost, 2)
+	const msg = "ask for different certs"
+	other := exposed("web", "/", acmeMode)
+	other.Namespace = "staging"
+	h := openManualTLS(t, exposed("a", "/a", manualMode("a-tls")), exposed("same", "/same", manualMode("a-tls")), other)
+	var after atomic.Int64 // the pass after which to create it, or 0
+	h.st.onSecretRead = func(_ string, err error) {
+		// The first read that misses in a new pass is the older service's.
+		pass := after.Load()
+		if err == nil || pass == 0 || h.st.passes.Load() <= pass || !after.CompareAndSwap(pass, 0) {
+			return
+		}
+		assert.NoError(t, h.secrets.Create(context.Background(), &types.Secret{Name: "a-tls", Namespace: "prod", Type: "static",
+			Data: map[string]string{"tls.crt": string(manual), "tls.key": string(manualKey)}}))
+	}
+	h.start(&countingIssuer{cert: issued, key: issuedKey})
+	h.wait(10)
+	require.Len(t, h.logs.matching(msg), 1)
+
+	after.Store(h.st.passes.Load())
+	h.wait(10)
+	require.Zero(t, after.Load(), "the secret was not created")
+	h.served(manual, "after the secret appeared")
+	lines := h.logs.matching(msg)
+	require.Len(t, lines, 2)
+	assert.Regexp(t, `certFrom"?[:=]"?prod/a\b`, lines[1])
+}

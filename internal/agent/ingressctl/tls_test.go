@@ -1,6 +1,7 @@
 package ingressctl
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -59,4 +60,29 @@ func TestPickManual(t *testing.T) {
 			assert.Equal(t, tc.hold, hold)
 		})
 	}
+}
+
+type countingGetter map[string]int
+
+func (g countingGetter) Get(_ context.Context, namespace, name string) (*types.Secret, error) {
+	g[namespace+"/"+name]++
+	if name == "missing" {
+		return nil, errors.New("missing")
+	}
+	return &types.Secret{Namespace: namespace, Name: name}, nil
+}
+
+func TestOnceGetter(t *testing.T) {
+	reads := countingGetter{}
+	g := onceGetter{from: reads, read: map[string]secretRead{}}
+	for range 2 {
+		for _, namespace := range []string{"prod", "staging"} {
+			secret, err := g.Get(context.Background(), namespace, "tls")
+			assert.NoError(t, err)
+			assert.Equal(t, namespace, secret.Namespace, "the other namespace's secret")
+		}
+		_, err := g.Get(context.Background(), "prod", "missing")
+		assert.Error(t, err)
+	}
+	assert.Equal(t, countingGetter{"prod/tls": 1, "staging/tls": 1, "prod/missing": 1}, reads)
 }
