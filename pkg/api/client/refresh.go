@@ -71,12 +71,14 @@ func (a *authState) currentToken() string {
 func (a *authState) refresh(ctx context.Context, cc *grpc.ClientConn, staleToken string) error {
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
-
 	a.tokenMu.Lock()
 	cur, rt := a.accessToken, a.refreshToken
 	a.tokenMu.Unlock()
 	if cur != staleToken {
 		return nil // another goroutine already refreshed past the token we used
+	}
+	if err := ctx.Err(); err != nil {
+		return err // the caller gave up while others tried
 	}
 
 	ctx, cancel := untilRefreshed(ctx)
@@ -105,7 +107,7 @@ func (a *authState) refresh(ctx context.Context, cc *grpc.ClientConn, staleToken
 const minRefreshTime = 10 * time.Second
 
 // untilRefreshed is ctx for a refresh, which goes on when the caller gives up.
-// The server replaces the refresh token as it answers, and takes a later use of
+// The server replaces the refresh token as it answers, and soon takes any use of
 // the old one for theft: if the answer is lost, so is the session.
 func untilRefreshed(ctx context.Context) (context.Context, context.CancelFunc) {
 	end := time.Now().Add(minRefreshTime)
