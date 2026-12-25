@@ -85,6 +85,12 @@ func (s *crashServer) GetService(_ context.Context, req *generated.GetServiceReq
 	return &generated.ServiceResponse{Service: &generated.Service{Namespace: req.Namespace, Name: req.Name, Metadata: meta}}, nil
 }
 
+func (s *crashServer) called(what string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[what]
+}
+
 func (s *crashServer) store(key string, template int64, updatedAt string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -194,8 +200,13 @@ func TestWatchCrashes_OnlyTheVersionBeingCast(t *testing.T) {
 				s.emit()
 				s.emit(retried("no such image as well"))
 				if tc.template == 5 {
-					s.emit(crash("web-old2", 2, 3), crash("web-new", 3, 5))
+					late := crash("web-old2", 2, 3)
+					late.LastSeen = "2026-01-01T10:00:30Z"
+					s.emit(late, crash("web-new", 3, 5))
 				}
+				asked := s.called("service")
+				s.emit()
+				assert.Equal(t, asked, s.called("service"), "nothing is left to decide")
 			}, "prod/web")
 			assert.Equal(t, tc.want, out)
 		})
@@ -260,8 +271,10 @@ func TestWatchCrashes_SaysWhyItCannot(t *testing.T) {
 		s := newCrashServer()
 		change(s)
 		out := watch(t, s, errVerify, func() { s.emit(crash("web-a", 1, 1)) }, "prod/web")
-		assert.Equal(t, "  Can't show why services in prod don't come up: "+want+"\n", out)
+		want = "  Can't show why services in prod don't come up: " + want + "\n"
+		assert.Equal(t, want, out)
 		assert.Equal(t, 1, s.calls["events"], "it asks only once")
+		assert.Equal(t, want, watch(t, s, errors.New("failed to cast: context deadline exceeded (code 4)"), func() {}, "prod/web"))
 
 		assert.Empty(t, watch(t, s, errors.New("the plan has changed"), func() {}, "prod/web"), "a cast that didn't wait")
 		assert.Empty(t, watch(t, s, nil, func() {}, "prod/web"))
