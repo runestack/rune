@@ -18,8 +18,11 @@ import (
 // planServer shows plan for every release and keeps what it is asked to cast.
 type planServer struct {
 	generated.UnimplementedReleaseServiceServer
-	plan *generated.Plan
-	cast *generated.ReleaseSpec
+	plan   *generated.Plan
+	cast   *generated.ReleaseSpec
+	during func() error // runs while it casts
+	// history is the release's, newest first.
+	history []*generated.Release
 }
 
 func (s *planServer) Plan(context.Context, *generated.PlanRequest) (*generated.PlanResponse, error) {
@@ -28,14 +31,26 @@ func (s *planServer) Plan(context.Context, *generated.PlanRequest) (*generated.P
 
 func (s *planServer) Cast(_ context.Context, req *generated.CastRequest) (*generated.CastResponse, error) {
 	s.cast = req.Spec
+	if s.during != nil {
+		if err := s.during(); err != nil {
+			return nil, err
+		}
+	}
 	return &generated.CastResponse{Release: &generated.Release{Name: "app", Revision: 4}, Plan: s.plan}, nil
 }
 
+func (s *planServer) History(context.Context, *generated.HistoryRequest) (*generated.HistoryResponse, error) {
+	return &generated.HistoryResponse{Revisions: s.history}, nil
+}
+
 func (s *planServer) GetRelease(context.Context, *generated.GetReleaseRequest) (*generated.ReleaseResponse, error) {
+	if len(s.history) > 0 {
+		return &generated.ReleaseResponse{Release: s.history[0]}, nil
+	}
 	return &generated.ReleaseResponse{Release: &generated.Release{Name: "app", Revision: 3}}, nil
 }
 
-func startPlanServer(t *testing.T) (*planServer, string) {
+func startPlanServer(t *testing.T, more ...func(*grpc.Server)) (*planServer, string) {
 	t.Helper()
 	s := &planServer{plan: &generated.Plan{Release: "app", Namespace: "default", Applyable: true, Revision: 3,
 		CreatedAt: "2026-12-17T04:00:00Z", Changes: []*generated.PlannedChange{{
@@ -45,6 +60,9 @@ func startPlanServer(t *testing.T) (*planServer, string) {
 	require.NoError(t, err)
 	srv := grpc.NewServer()
 	generated.RegisterReleaseServiceServer(srv, s)
+	for _, register := range more {
+		register(srv)
+	}
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	return s, lis.Addr().String()

@@ -40,9 +40,16 @@ func (c *Controller) Plan(ctx context.Context, spec release.ReleaseSpec) (*relea
 	if found {
 		prev = current
 	}
-	plan, err := release.BuildPlan(spec.Name, spec.Namespace, spec.Resources, prev, &liveLookup{c: c}, spec.Options)
+	live := &liveLookup{c: c, versions: map[types.OwnerRef]release.ServiceVersion{}}
+	plan, err := release.BuildPlan(spec.Name, spec.Namespace, spec.Resources, prev, live, spec.Options)
 	if err != nil {
 		return nil, err
+	}
+	for i := range plan.Changes {
+		if ch := &plan.Changes[i]; ch.Ref.ResourceType == types.ResourceTypeService {
+			version := live.versions[ch.Ref]
+			ch.Replaces = &version
+		}
 	}
 	// A plan says which resources exist and which release owns them, so
 	// previewing one needs read access to everything it names.

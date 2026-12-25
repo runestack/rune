@@ -62,6 +62,16 @@ type PlannedChange struct {
 	// into use. Their reclaim policy applies once the cast is deployed.
 	EndsKeep []types.OwnerRef
 	Notes    []string
+	// Replaces is the version of a service that the change replaces, empty if
+	// there is none. It is nil if the server is too old to say.
+	Replaces *ServiceVersion
+}
+
+// ServiceVersion tells two versions of a service apart. UpdatedAt is as in the
+// service's metadata.
+type ServiceVersion struct {
+	TemplateGeneration int64
+	UpdatedAt          string
 }
 
 // Plan is the render-friendly projection of a reconcile plan (diff).
@@ -254,6 +264,9 @@ var ErrDetachWouldPrune = release.ErrDetachWouldPrune
 // longer do what its Expected plan says.
 var ErrPlanChanged = release.ErrPlanChanged
 
+// ErrCastTimeout means that a cast wasn't done within its timeout.
+var ErrCastTimeout = errors.New("cast timed out")
+
 // Expected is p in the form a cast's spec takes.
 func (p *Plan) Expected() *release.Plan {
 	out := &release.Plan{Release: p.Release, Namespace: p.Namespace, Revision: p.Revision, CreatedAt: p.CreatedAt}
@@ -279,6 +292,9 @@ func (c *ReleaseClient) Cast(spec release.ReleaseSpec, payloads CastPayloads, ti
 	req := &generated.CastRequest{Spec: pspec}
 	// Bound the whole release by the caller's --timeout (aggregate, §4) rather
 	// than the default per-call timeout.
+	if timeout <= 0 {
+		timeout = c.client.options.CallTimeout
+	}
 	ctx, cancel := c.client.ContextWithTimeout(timeout)
 	defer cancel()
 	resp, err := c.svc.Cast(ctx, req)
@@ -287,6 +303,10 @@ func (c *ReleaseClient) Cast(spec release.ReleaseSpec, payloads CastPayloads, ti
 		var plan *Plan
 		if resp != nil {
 			plan = protoToPlan(resp.GetPlan())
+		}
+		if status.Code(err) == codes.DeadlineExceeded {
+			// Its message is about the connection.
+			return nil, plan, fmt.Errorf("%w after %s", ErrCastTimeout, timeout)
 		}
 		return nil, plan, classifyCastError("cast", err)
 	}
@@ -653,6 +673,9 @@ func protoToPlan(p *generated.Plan) *Plan {
 			pc.Name = ref.GetName()
 		}
 		pc.EndsKeep = protoToOwnerRefs(ch.GetEndsKeep())
+		if v := ch.GetReplaces(); v != nil {
+			pc.Replaces = &ServiceVersion{TemplateGeneration: v.GetTemplateGeneration(), UpdatedAt: v.GetUpdatedAt()}
+		}
 		out.Changes = append(out.Changes, pc)
 	}
 	return out

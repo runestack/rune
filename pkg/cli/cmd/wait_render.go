@@ -345,10 +345,15 @@ func (r *phaseRenderer) printNonTTYTransition(running, pending int32) {
 // progress line, and runs fn. The line is cleared before fn's result is
 // rendered either way; fn's error is returned unchanged.
 func runWithSpinner(label string, fn func() error) error {
+	return runShowing(label, func(func(func(io.Writer))) error { return fn() })
+}
+
+// runShowing is runWithSpinner for a fn that prints lines that stay, with show.
+func runShowing(label string, fn func(show func(print func(io.Writer))) error) error {
 	out := os.Stdout
 	if !term.IsTerminal(int(out.Fd())) {
 		fmt.Fprintf(out, "%s %s\n", taskTag(), strings.TrimSuffix(label, "…"))
-		return fn()
+		return fn(func(print func(io.Writer)) { print(out) })
 	}
 	started := time.Now()
 	s := newSpinner(out, func(frame string) string {
@@ -358,7 +363,7 @@ func runWithSpinner(label string, fn func() error) error {
 			format.Dim("(%s)", formatDuration(time.Since(started))))
 	})
 	s.start()
-	err := fn()
+	err := fn(func(print func(io.Writer)) { s.interrupt(func() { print(out) }) })
 	s.stop()
 	return err
 }
