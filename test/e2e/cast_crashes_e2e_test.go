@@ -40,9 +40,8 @@ func TestCast_ShowsWhyAServiceCrashes(t *testing.T) {
 		}
 		return file
 	}
-	// The server can take 30 seconds to notice a crash.
 	cast := func(name, script string) harness.Result {
-		return ctx.CLI.Run(t, "cast", write(name, script), "--release", name, "--timeout", "45s")
+		return ctx.CLI.Run(t, "cast", write(name, script), "--release", name, "--timeout", "15s")
 	}
 
 	cleanUp("cast-crash")
@@ -68,7 +67,7 @@ func TestCast_ShowsWhyAServiceCrashes(t *testing.T) {
 	// A CI token may cast, but not read events.
 	cleanUp("cast-ci")
 	ci := pinnedCastToken(t, ctx, "ci", "default")
-	r = ci.Run(t, "cast", write("cast-ci", "exit 5"), "--release", "cast-ci", "--timeout", "15s")
+	r = ci.Run(t, "cast", write("cast-ci", "exit 5"), "--release", "cast-ci", "--timeout", "8s")
 	if r.Succeeded() || !r.Contains("no permission to read events") || r.Contains("with code 5") {
 		t.Errorf("want to be told why nothing is shown:\n%s", r)
 	}
