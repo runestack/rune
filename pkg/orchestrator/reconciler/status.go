@@ -22,6 +22,11 @@ func (r *Reconciler) updateServiceStatus(ctx context.Context, service *types.Ser
 	if service.Status == types.ServiceStatusDeleted {
 		return nil
 	}
+	// runed is stopping: what it gave up on isn't the service's failure, and
+	// would show until the next start's pass is over.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Fetch the latest instance data directly from the store
 	instanceData, err := r.getServiceInstances(ctx, service)

@@ -107,7 +107,8 @@ func (c *Controller) runInitSteps(ctx context.Context, serviceRunner runner.Runn
 	for i := range service.InitSteps {
 		step := service.InitSteps[i]
 		state := &instance.InitStates[i]
-		if i > 0 && c.supersededAttempt(ctx, instance) {
+		// Waiting for volumes can take a while.
+		if c.supersededAttempt(ctx, instance) {
 			state.Status = types.InitStepStatusFailed
 			state.Message = "not run: " + errNewerVersion.Error()
 			return fail(step.Name, state.Message, errNewerVersion)

@@ -14,6 +14,7 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/google/uuid"
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/runner"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
@@ -211,6 +212,30 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 	return c.runCreateAttempt(ctx, service, instance, true)
 }
 
+// failIfOutdated ends an attempt for a version the service has moved on from.
+func (c *Controller) failIfOutdated(ctx context.Context, instance *types.Instance) error {
+	if !c.supersededAttempt(ctx, instance) {
+		return nil
+	}
+	err := fmt.Errorf("not started: %w", errNewerVersion)
+	c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
+	return err
+}
+
+// createContainer has the runner create the instance's container, unless the
+// service moved on while the init steps ran.
+func (c *Controller) createContainer(ctx context.Context, r runner.Runner, instance *types.Instance) error {
+	if err := c.failIfOutdated(ctx, instance); err != nil {
+		return err
+	}
+	if err := r.Create(ctx, instance); err != nil {
+		wrapped := fmt.Errorf("failed to create instance: %w", err)
+		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
+		return wrapped
+	}
+	return nil
+}
+
 // runCreateAttempt is the shared body of CreateInstance and
 // RetryCreateInstance — everything after the instance record exists
 // in the store. Walks the create pipeline (runner lookup → env →
@@ -219,6 +244,12 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 // recordCreateFailure so the reason lands on the record and backoff
 // is scheduled; a write that fails for lack of disk space doesn't.
 func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Service, instance *types.Instance, retry bool) error {
+	// A pass that began before the service changed would start every replica
+	// it creates with the old spec, init steps and all.
+	if err := c.failIfOutdated(ctx, instance); err != nil {
+		return err
+	}
+
 	// Create instance based on runtime
 	serviceRunner, err := c.runnerManager.GetServiceRunner(service)
 	if err != nil {
@@ -298,18 +329,8 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 			log.Err(err))
 	}
 
-	// The service can have moved on while the init steps ran.
-	if c.supersededAttempt(ctx, instance) {
-		err := fmt.Errorf("not started: %w", errNewerVersion)
-		c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
+	if err := c.createContainer(ctx, serviceRunner, instance); err != nil {
 		return err
-	}
-
-	// Create the instance using the runner
-	if err := serviceRunner.Create(ctx, instance); err != nil {
-		wrapped := fmt.Errorf("failed to create instance: %w", err)
-		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
-		return wrapped
 	}
 
 	// Stamp the first-success marker so the reconciler can tell apart

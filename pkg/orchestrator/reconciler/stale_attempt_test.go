@@ -242,6 +242,53 @@ func TestReconcile_AnOutdatedAttemptStopsAtTheNextStep(t *testing.T) {
 	}
 }
 
+// The pass that creates the replicas began before the new version was
+// stored: the replicas after it don't run the old version's steps, which
+// would hold up the new version for each of them.
+func TestReconcile_NoOutdatedStepStartsForTheNextReplicas(t *testing.T) {
+	for _, stateful := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateful=%v", stateful), func(t *testing.T) {
+			noOutdatedStep(t, stateful)
+		})
+	}
+}
+
+func noOutdatedStep(t *testing.T, stateful bool) {
+	ctx, st, tr, r := updateFixture(t)
+	useRunner(r, st, tr)
+	v1 := updateSvc(t, ctx, st, 3, 1)
+	v1.InitSteps = []types.InitStep{{Name: "prepare", Image: "alpine", RestartPolicy: types.InitStepRestartNever}}
+	if stateful {
+		v1.Volumes = []types.VolumeMount{{Name: "data", MountPath: "/data", ClaimTemplate: &types.VolumeClaimTemplate{}}}
+		for i := range 3 {
+			vol, status := fmt.Sprintf("data-api-%d", i), types.VolumeStatusAvailable
+			if i > 0 {
+				status = types.VolumeStatusStalled // not ready, and waited for no longer
+			}
+			require.NoError(t, st.Create(ctx, types.ResourceTypeVolume, "default", vol, &types.Volume{
+				ID: vol, Name: vol, Namespace: "default", Handle: "/v/" + vol, Status: status}))
+		}
+	}
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", "api", v1))
+	tr.InitFunc = func(call int, _ types.InitStep) (int, error) {
+		if call == 1 {
+			writeVersion(t, ctx, st, func(svc *types.Service) { svc.InitSteps = nil })
+		}
+		return 0, nil
+	}
+	require.NoError(t, r.reconcileService(ctx, v1))
+	assert.Len(t, tr.InitCalls, 1, "the old version's step ran for the next replicas")
+	if !stateful {
+		return
+	}
+	// Nor do they wait for their volumes.
+	for _, inst := range liveInstances(t, ctx, st) {
+		if inst.Name != "api-0" {
+			assert.Contains(t, inst.StatusMessage, "newer version", inst.Name)
+		}
+	}
+}
+
 // v1 claimed a volume for an attempt that failed; v2 mounts none. The claim
 // would keep the volume in use, for another service and for a delete.
 func TestReconcile_ARetryReleasesAVolumeTheSpecDropped(t *testing.T) {
@@ -352,4 +399,24 @@ func TestReconcile_ANewVersionGetsRetriesOfItsOwn(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A runed that is stopping gives up on the attempt under way. The service
+// keeps its status rather than showing that as its failure until the next
+// start has tried again.
+func TestReconcile_StoppingLeavesTheServiceStatus(t *testing.T) {
+	ctx, st, tr, r := updateFixture(t)
+	useRunner(r, st, tr)
+	v1 := updateSvc(t, ctx, st, 1, 1)
+	v1.InitSteps = []types.InitStep{{Name: "prepare", Image: "alpine", RestartPolicy: types.InitStepRestartNever}}
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", "api", v1))
+	stopping, stop := context.WithCancel(ctx)
+	tr.InitFunc = func(int, types.InitStep) (int, error) {
+		stop()
+		return -1, context.Canceled
+	}
+	_ = r.reconcileService(stopping, v1)
+	svc, err := st.GetService(ctx, "default", "api")
+	require.NoError(t, err)
+	assert.Equal(t, types.ServiceStatusRunning, svc.Status, svc.StatusMessage)
 }
