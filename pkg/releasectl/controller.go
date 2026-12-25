@@ -464,7 +464,11 @@ func (r *records) save(ctx context.Context, rel *types.Release, expect int) erro
 
 // --- LiveLookup over the cluster, reading the OwnedBy stamp ---
 
-type liveLookup struct{ c *Controller }
+type liveLookup struct {
+	c *Controller
+	// versions, if set, gets those of the services that were looked up.
+	versions map[types.OwnerRef]release.ServiceVersion
+}
 
 func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 	switch ref.ResourceType {
@@ -476,6 +480,10 @@ func (l *liveLookup) Lookup(ref types.OwnerRef) (release.LiveState, error) {
 		var ob *types.OwnedBy
 		if svc.Metadata != nil {
 			ob = svc.Metadata.OwnedBy
+			if l.versions != nil {
+				l.versions[ref] = release.ServiceVersion{
+					TemplateGeneration: svc.Metadata.TemplateGeneration, UpdatedAt: svc.Metadata.UpdatedAt}
+			}
 		}
 		return release.LiveState{Exists: true, OwnedBy: ob}, nil
 	case types.ResourceTypeSecret:

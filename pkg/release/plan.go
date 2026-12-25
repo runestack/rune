@@ -64,6 +64,15 @@ type PlannedChange struct {
 	// Notes are human-readable caveats about the change, e.g. parts of a
 	// service update that running instances only pick up when replaced.
 	Notes []string
+	// Replaces is the version of a service that the change replaces, empty if
+	// there is none. It is nil for other resources, and in a plan being executed.
+	Replaces *ServiceVersion
+}
+
+// ServiceVersion tells two versions of a service apart.
+type ServiceVersion struct {
+	TemplateGeneration int64
+	UpdatedAt          time.Time
 }
 
 // Plan is the full set of changes a cast revision will make, in apply order

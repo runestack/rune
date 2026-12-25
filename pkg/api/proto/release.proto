@@ -151,6 +151,14 @@ message PlannedChange {
   // Volumes that someone chose to keep, and that this change takes into use. Once
   // the cast is deployed, their reclaim policy applies, so clients ask first.
   repeated OwnerRef ends_keep = 6;
+  // The version of a service that the change replaces, empty if there is none.
+  // Only PlanResponse has it. Absent for other resources and from older servers.
+  ServiceVersion replaces = 7;
+}
+
+message ServiceVersion {
+  int64 template_generation = 1;
+  string updated_at = 2; // as in ServiceMetadata
 }
 
 // Plan is the full set of changes a cast revision would make, in apply order.

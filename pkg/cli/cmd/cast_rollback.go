@@ -76,7 +76,7 @@ func runReleaseRollback(namespace, name string, toRevision int, opts *castOption
 	var rel *types.Release
 	var plan *client.Plan
 	err = runShowing("Applying…", func(show func(func(io.Writer))) error {
-		return watchCrashes(api, rendered.payloads.services, show, func() error {
+		return watchCrashes(api, shown, rendered.payloads.services, show, func() error {
 			var castErr error
 			rel, plan, castErr = rcl.Cast(spec, client.CastPayloads{
 				Services:   rendered.payloads.services,

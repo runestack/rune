@@ -34,8 +34,9 @@ type crashServer struct {
 	broken   bool // events can't be read
 	noGet    bool // a service can't be read
 	frozen   bool // it doesn't answer
-	noList   bool // nor does it list services
-	calls    map[string]int
+	// afterwards is how long a call goes on after its caller gave up.
+	afterwards time.Duration
+	calls      map[string]int
 }
 
 func newCrashServer() *crashServer {
@@ -43,27 +44,31 @@ func newCrashServer() *crashServer {
 }
 
 // answers is false once a caller gave up on a frozen server.
-func (s *crashServer) answers(ctx context.Context, not *bool) bool {
+func (s *crashServer) answers(ctx context.Context) bool {
 	for ctx.Err() == nil {
 		s.mu.Lock()
-		frozen := *not
+		frozen := s.frozen
 		s.mu.Unlock()
 		if !frozen {
 			return true
 		}
 		time.Sleep(time.Millisecond)
 	}
+	time.Sleep(s.afterwards)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls["finished"]++
 	return false
 }
 
-func (s *crashServer) set(what *bool) {
+func (s *crashServer) set(what *bool, to bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	*what = true
+	*what = to
 }
 
 func (s *crashServer) ListEvents(ctx context.Context, req *generated.ListEventsRequest, _ ...grpc.CallOption) (*generated.ListEventsResponse, error) {
-	if !s.answers(ctx, &s.frozen) {
+	if !s.answers(ctx) {
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 	s.mu.Lock()
@@ -76,9 +81,6 @@ func (s *crashServer) ListEvents(ctx context.Context, req *generated.ListEventsR
 		return nil, status.Error(codes.PermissionDenied, "no")
 	}
 	resp := &generated.ListEventsResponse{}
-	if s.tooOld {
-		return resp, nil
-	}
 	last := int64(len(s.log))
 	if req.AfterSeq != nil {
 		last = min(last, req.GetAfterSeq()+int64(s.pageSize))
@@ -89,22 +91,6 @@ func (s *crashServer) ListEvents(ctx context.Context, req *generated.ListEventsR
 		}
 	}
 	resp.LastSeq = &last
-	return resp, nil
-}
-
-func (s *crashServer) ListServices(ctx context.Context, req *generated.ListServicesRequest, _ ...grpc.CallOption) (*generated.ListServicesResponse, error) {
-	if !s.answers(ctx, &s.noList) {
-		return nil, status.FromContextError(ctx.Err()).Err()
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls["services"]++
-	resp := &generated.ListServicesResponse{}
-	for key, meta := range s.services {
-		if ns, name, _ := strings.Cut(key, "/"); ns == req.Namespace {
-			resp.Services = append(resp.Services, &generated.Service{Namespace: ns, Name: name, Metadata: meta})
-		}
-	}
 	return resp, nil
 }
 
@@ -154,6 +140,24 @@ func crash(instance string, code int32, template int64) *generated.Event {
 	return ev
 }
 
+// plan replaces the services that there are now.
+func (s *crashServer) plan(services map[string]*types.Service) *client.Plan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	plan := &client.Plan{}
+	for _, svc := range services {
+		ch := client.PlannedChange{ResourceType: "service", Namespace: svc.Namespace, Name: svc.Name}
+		if !s.tooOld {
+			ch.Replaces = &client.ServiceVersion{}
+		}
+		if meta := s.services[svc.Namespace+"/"+svc.Name]; meta != nil && !s.tooOld {
+			ch.Replaces = &client.ServiceVersion{TemplateGeneration: meta.TemplateGeneration, UpdatedAt: meta.UpdatedAt}
+		}
+		plan.Changes = append(plan.Changes, ch)
+	}
+	return plan
+}
+
 // watch runs during while the watcher looks at the services, which are
 // namespace/name, and returns what it showed.
 func watch(t *testing.T, s *crashServer, result error, during func(), services ...string) string {
@@ -168,7 +172,7 @@ func watch(t *testing.T, s *crashServer, result error, during func(), services .
 	}
 	var out strings.Builder
 	w := &crashWatcher{events: s, services: s, show: func(print func(io.Writer)) { print(&out) }}
-	err := w.watch(cast, func() error { during(); return result })
+	err := w.watch(s.plan(cast), cast, func() error { during(); return result })
 	require.Equal(t, result, err)
 	return stripANSI(out.String())
 }
@@ -254,8 +258,16 @@ func TestWatchCrashes_OnlyTheVersionBeingCast(t *testing.T) {
 		})
 	}
 
-	// The cast failed before it got to this service.
+	// Both versions were written in the same second.
 	s := newCrashServer()
+	s.store("prod/web", 3, before)
+	assert.Contains(t, watch(t, s, nil, func() {
+		s.store("prod/web", 5, before)
+		s.emit(retried("no such image"))
+	}, "prod/web"), "no such image")
+
+	// The cast failed before it got to this service.
+	s = newCrashServer()
 	s.store("prod/web", 3, before)
 	assert.Empty(t, watch(t, s, errVerify, func() { s.emit(crash("web-old", 2, 3)) }, "prod/web"))
 }
@@ -293,7 +305,6 @@ func TestWatchCrashes_ManyServices(t *testing.T) {
 	}
 	out := watch(t, s, nil, func() { s.emit(evs...) }, services...)
 	assert.Equal(t, 60, strings.Count(out, "✗"))
-	assert.Equal(t, 1, s.calls["services"])
 	assert.Zero(t, s.calls["service"])
 	assert.Less(t, s.calls["events"], 40)
 }
@@ -315,7 +326,7 @@ func TestWatchCrashes_SaysWhyItCannot(t *testing.T) {
 		out := watch(t, s, errVerify, func() { s.emit(crash("web-a", 1, 1)) }, "prod/web")
 		want = "  Can't show why services in prod don't come up: " + want + "\n"
 		assert.Equal(t, want, out)
-		assert.Equal(t, 1, s.calls["events"], "it asks only once")
+		assert.LessOrEqual(t, s.calls["events"], 1, "it doesn't ask again")
 		assert.Equal(t, want, watch(t, s, fmt.Errorf("%w after 1s", client.ErrCastTimeout), func() {}, "prod/web"))
 
 		assert.Empty(t, watch(t, s, errors.New("the plan has changed"), func() {}, "prod/web"), "a cast that didn't wait")
@@ -323,20 +334,11 @@ func TestWatchCrashes_SaysWhyItCannot(t *testing.T) {
 	}
 }
 
-// dev.154 numbers its events, but doesn't say which service they are about.
-func TestWatchCrashes_ServerThatDoesNotNameTheService(t *testing.T) {
-	s := newCrashServer()
-	ready := failure("web-a", "Ready", "readiness probe passed", 0)
-	ready.Level, ready.Service = "INFO", ""
-	out := watch(t, s, errVerify, func() { s.emit(ready) }, "prod/web")
-	assert.Equal(t, "  Can't show why services in prod don't come up: the server is too old for that\n", out)
-}
-
 func TestWatchCrashes_ReadingFailsLater(t *testing.T) {
 	s := newCrashServer()
 	out := watch(t, s, errVerify, func() {
 		s.emit(crash("web-a", 1, 1))
-		s.set(&s.broken)
+		s.set(&s.broken, true)
 		s.emit(crash("web-b", 2, 1))
 	}, "prod/web")
 	assert.Equal(t, `  ✗ web-a: its container exited with code 1
@@ -346,18 +348,16 @@ func TestWatchCrashes_ReadingFailsLater(t *testing.T) {
 
 	s = newCrashServer()
 	s.store("prod/web", 3, "2026-01-01T09:00:00Z")
-	s.set(&s.noGet)
+	s.set(&s.noGet, true)
 	out = watch(t, s, errVerify, func() { s.emit(crash("web-a", 1, 3)) }, "prod/web")
 	assert.Equal(t, "  Can't show why services in prod don't come up: can't read the service: broken\n", out)
 
 	// It works again before the end.
 	s = newCrashServer()
 	out = watch(t, s, errVerify, func() {
-		s.set(&s.broken)
+		s.set(&s.broken, true)
 		s.emit(crash("web-a", 1, 1))
-		s.mu.Lock()
-		s.broken = false
-		s.mu.Unlock()
+		s.set(&s.broken, false)
 		s.emit()
 	}, "prod/web")
 	assert.NotContains(t, out, "can't read")
@@ -366,31 +366,44 @@ func TestWatchCrashes_ReadingFailsLater(t *testing.T) {
 
 func TestWatchCrashes_DoesNotWaitLongForTheServer(t *testing.T) {
 	s := newCrashServer()
-	s.set(&s.frozen)
+	s.set(&s.frozen, true)
 	start := time.Now()
 	var began time.Duration
 	out := watch(t, s, errVerify, func() { began = time.Since(start) }, "prod/web", "test/web")
-	assert.Less(t, began, crashTimeBefore+time.Second)
-	assert.Less(t, time.Since(start), crashTimeBefore+crashTimeAfter+time.Second)
-	assert.Equal(t, 2, strings.Count(out, "the server doesn't answer"), out)
+	assert.InDelta(t, 2, began.Seconds(), 0.5)
+	assert.InDelta(t, 2, time.Since(start).Seconds(), 0.5, "there is nothing more to read")
+	assert.Equal(t, 2, strings.Count(out, "the server took too long to answer"), out)
 
-	// A slow start doesn't lose what comes later.
+	// It freezes during the cast.
 	s = newCrashServer()
-	s.set(&s.frozen)
-	out = watch(t, s, nil, func() {
-		s.mu.Lock()
-		s.frozen = false
-		s.mu.Unlock()
-		s.emit()
-		s.emit(crash("web-a", 1, 1))
-	}, "prod/web")
-	assert.Equal(t, "  ✗ web-a: its container exited with code 1\n", out)
+	var ended time.Time
+	out = watch(t, s, errVerify, func() { s.set(&s.frozen, true); ended = time.Now() }, "prod/web")
+	assert.InDelta(t, 3, time.Since(ended).Seconds(), 0.5)
+	assert.Contains(t, out, "can't read events")
+}
 
-	// Nothing is shown before it knows which version there was.
-	s = newCrashServer()
+// By the time such a server says where its events end, the cast may have crashed
+// something.
+func TestWatchCrashes_ServerAnswersTooLate(t *testing.T) {
+	s := newCrashServer()
 	s.store("prod/web", 3, "2026-01-01T09:00:00Z")
-	s.set(&s.noList)
-	assert.Empty(t, watch(t, s, nil, func() { s.emit(crash("web-old", 1, 3)) }, "prod/web"))
+	s.set(&s.frozen, true)
+	out := watch(t, s, errVerify, func() {
+		s.store("prod/web", 4, "2026-01-01T10:00:00Z")
+		s.emit(crash("web-a", 1, 4))
+		s.set(&s.frozen, false)
+		s.emit(crash("web-b", 1, 4))
+	}, "prod/web")
+	assert.Equal(t, "  Can't show why services in prod don't come up: the server took too long to answer\n", out)
+}
+
+// The first call can be renewing the login, and its new token must be saved.
+func TestWatchCrashes_LetsTheFirstCallFinish(t *testing.T) {
+	s := newCrashServer()
+	s.set(&s.frozen, true)
+	s.afterwards = 300 * time.Millisecond
+	watch(t, s, nil, func() {}, "prod/web")
+	assert.Equal(t, 1, s.called("finished"))
 }
 
 func TestCastError_IsSafeToPrint(t *testing.T) {

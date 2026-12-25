@@ -295,7 +295,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		if opts.detach {
 			return apply()
 		}
-		return watchCrashes(apiClient, payloads.Services, show, apply)
+		return watchCrashes(apiClient, plan, payloads.Services, show, apply)
 	}
 	if opts.outputJSON {
 		err = watched(func(print func(io.Writer)) { print(os.Stderr) })

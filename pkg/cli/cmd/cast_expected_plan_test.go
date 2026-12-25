@@ -21,6 +21,8 @@ type planServer struct {
 	plan   *generated.Plan
 	cast   *generated.ReleaseSpec
 	during func() error // runs while it casts
+	// history is the release's, newest first.
+	history []*generated.Release
 }
 
 func (s *planServer) Plan(context.Context, *generated.PlanRequest) (*generated.PlanResponse, error) {
@@ -37,7 +39,14 @@ func (s *planServer) Cast(_ context.Context, req *generated.CastRequest) (*gener
 	return &generated.CastResponse{Release: &generated.Release{Name: "app", Revision: 4}, Plan: s.plan}, nil
 }
 
+func (s *planServer) History(context.Context, *generated.HistoryRequest) (*generated.HistoryResponse, error) {
+	return &generated.HistoryResponse{Revisions: s.history}, nil
+}
+
 func (s *planServer) GetRelease(context.Context, *generated.GetReleaseRequest) (*generated.ReleaseResponse, error) {
+	if len(s.history) > 0 {
+		return &generated.ReleaseResponse{Release: s.history[0]}, nil
+	}
 	return &generated.ReleaseResponse{Release: &generated.Release{Name: "app", Revision: 3}}, nil
 }
 

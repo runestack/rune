@@ -62,6 +62,16 @@ type PlannedChange struct {
 	// into use. Their reclaim policy applies once the cast is deployed.
 	EndsKeep []types.OwnerRef
 	Notes    []string
+	// Replaces is the version of a service that the change replaces, empty if
+	// there is none. It is nil if the server is too old to say.
+	Replaces *ServiceVersion
+}
+
+// ServiceVersion tells two versions of a service apart. UpdatedAt is as in the
+// service's metadata.
+type ServiceVersion struct {
+	TemplateGeneration int64
+	UpdatedAt          string
 }
 
 // Plan is the render-friendly projection of a reconcile plan (diff).
@@ -663,6 +673,9 @@ func protoToPlan(p *generated.Plan) *Plan {
 			pc.Name = ref.GetName()
 		}
 		pc.EndsKeep = protoToOwnerRefs(ch.GetEndsKeep())
+		if v := ch.GetReplaces(); v != nil {
+			pc.Replaces = &ServiceVersion{TemplateGeneration: v.GetTemplateGeneration(), UpdatedAt: v.GetUpdatedAt()}
+		}
 		out.Changes = append(out.Changes, pc)
 	}
 	return out

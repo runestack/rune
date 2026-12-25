@@ -47,17 +47,18 @@ type crashWatcher struct {
 type watchedNamespace struct {
 	name     string
 	services map[string]*watchedService
-	// begun is closed once the rest is set, and before of each service.
+	// begun is closed once last and blind are set.
 	begun  chan struct{}
 	last   int64  // number of the last event read
 	blind  string // why its events can't be followed, if so
+	late   bool   // it hadn't begun when the cast started
 	unread string // why the last read failed, if it did
 }
 
 type watchedService struct {
-	namespace, name string
-	// before is the service as the cast found it, nil if there was none.
-	before *generated.ServiceMetadata
+	ref types.OwnerRef
+	// before is the version that the cast found, empty if there was none.
+	before client.ServiceVersion
 	// held are failures of instances that aren't newer than before. Whether they
 	// are about the version being cast shows once the cast has written the
 	// service: not every cast changes what its instances are made from.
@@ -67,23 +68,24 @@ type watchedService struct {
 	withLogs *generated.Event
 }
 
-// watchCrashes runs apply, and shows why instances of services fail in the
-// meantime. The error it returns is apply's, safe to print.
-func watchCrashes(api *client.Client, services map[string]*types.Service, show func(func(io.Writer)), apply func() error) error {
+// watchCrashes runs apply, which does what plan says, and shows why instances of
+// services fail in the meantime. The error it returns is apply's, safe to print.
+func watchCrashes(api *client.Client, plan *client.Plan, services map[string]*types.Service, show func(func(io.Writer)), apply func() error) error {
 	w := &crashWatcher{
 		events:   generated.NewEventServiceClient(api.Conn()),
 		services: generated.NewServiceServiceClient(api.Conn()),
 		show:     show,
 	}
-	if err := w.watch(services, apply); err != nil {
+	if err := w.watch(plan, services, apply); err != nil {
 		return castError{err}
 	}
 	return nil
 }
 
-func (w *crashWatcher) watch(services map[string]*types.Service, apply func() error) error {
+func (w *crashWatcher) watch(plan *client.Plan, services map[string]*types.Service, apply func() error) error {
 	beginning, cancelBegin := context.WithCancel(context.Background())
-	w.begin(beginning, services)
+	w.addServices(plan, services)
+	w.begin(beginning)
 	defer func() {
 		cancelBegin()
 		// One can be renewing the login, whose new token must still be saved.
@@ -91,9 +93,6 @@ func (w *crashWatcher) watch(services map[string]*types.Service, apply func() er
 			<-ns.begun
 		}
 	}()
-	before, cancelBefore := context.WithTimeout(context.Background(), crashTimeBefore)
-	defer cancelBefore()
-	w.wait(before)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -119,17 +118,19 @@ func (w *crashWatcher) watch(services map[string]*types.Service, apply func() er
 		after, cancelAfter := context.WithTimeout(context.Background(), crashTimeAfter)
 		defer cancelAfter()
 		w.err = err
-		w.wait(after)
 		w.poll(after)
 		w.summarize()
 	}
 	return err
 }
 
-// begin starts to note, for each namespace, where its events end now and which
-// version of each service there is. Listing services can take the server a few
-// seconds, but it reads the versions first, so the cast may start meanwhile.
-func (w *crashWatcher) begin(ctx context.Context, services map[string]*types.Service) {
+// addServices notes which services to watch, and the version of each that the
+// plan replaces.
+func (w *crashWatcher) addServices(plan *client.Plan, services map[string]*types.Service) {
+	replaces := map[types.OwnerRef]*client.ServiceVersion{}
+	for _, ch := range plan.Changes {
+		replaces[types.OwnerRef{ResourceType: types.ResourceType(ch.ResourceType), Namespace: ch.Namespace, Name: ch.Name}] = ch.Replaces
+	}
 	byName := map[string]*watchedNamespace{}
 	for _, svc := range services {
 		if svc.Scale == 0 {
@@ -140,62 +141,54 @@ func (w *crashWatcher) begin(ctx context.Context, services map[string]*types.Ser
 			ns = &watchedNamespace{name: svc.Namespace, services: map[string]*watchedService{}, begun: make(chan struct{})}
 			byName[svc.Namespace] = ns
 		}
-		ns.services[svc.Name] = &watchedService{namespace: svc.Namespace, name: svc.Name,
-			shown: map[string]bool{}, failed: map[string]bool{}}
+		s := &watchedService{
+			ref:   types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: svc.Namespace, Name: svc.Name},
+			shown: map[string]bool{}, failed: map[string]bool{},
+		}
+		ns.services[svc.Name] = s
+		if version := replaces[s.ref]; version != nil {
+			s.before = *version
+		} else {
+			// Such a server doesn't report crashes either.
+			ns.blind = "the server is too old for that"
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(byName)) {
-		ns := byName[name]
-		w.namespaces = append(w.namespaces, ns)
-		go func() {
-			defer close(ns.begun)
-			ns.blind = w.beginNamespace(ctx, ns)
-		}()
+		w.namespaces = append(w.namespaces, byName[name])
 	}
 }
 
-// wait returns when all namespaces have begun, or when ctx ends.
-func (w *crashWatcher) wait(ctx context.Context) {
+// begin finds out where the events of each namespace end now. It returns after
+// crashTimeBefore at the latest. What it learns later is no use: the cast may
+// have crashed something by then.
+func (w *crashWatcher) begin(ctx context.Context) {
+	for _, ns := range w.namespaces {
+		go func() {
+			defer close(ns.begun)
+			if ns.blind != "" {
+				return
+			}
+			resp, err := w.events.ListEvents(ctx, &generated.ListEventsRequest{Namespace: ns.name, Limit: 1})
+			if err != nil {
+				ns.blind = whyUnread(err)
+			}
+			ns.last = resp.GetLastSeq()
+		}()
+	}
+	limit, cancel := context.WithTimeout(ctx, crashTimeBefore)
+	defer cancel()
 	for _, ns := range w.namespaces {
 		select {
 		case <-ns.begun:
-		case <-ctx.Done():
-			return
+		case <-limit.Done():
+		}
+		select {
+		case <-ns.begun:
+		default:
+			ns.late = true
 		}
 	}
 }
-
-func (ns *watchedNamespace) hasBegun() bool {
-	select {
-	case <-ns.begun:
-		return true
-	default:
-		return false
-	}
-}
-
-func (w *crashWatcher) beginNamespace(ctx context.Context, ns *watchedNamespace) (blind string) {
-	resp, err := w.events.ListEvents(ctx, &generated.ListEventsRequest{Namespace: ns.name, Limit: 1})
-	if err != nil {
-		return whyUnread(err)
-	}
-	if resp.LastSeq == nil {
-		return serverTooOld
-	}
-	ns.last = resp.GetLastSeq()
-
-	stored, err := w.services.ListServices(ctx, &generated.ListServicesRequest{Namespace: ns.name})
-	if err != nil {
-		return "can't list services: " + printable(status.Convert(err).Message())
-	}
-	for _, svc := range stored.Services {
-		if s := ns.services[svc.Name]; s != nil {
-			s.before = svc.Metadata
-		}
-	}
-	return ""
-}
-
-const serverTooOld = "the server is too old for that"
 
 func whyUnread(err error) string {
 	if status.Code(err) == codes.PermissionDenied {
@@ -207,7 +200,7 @@ func whyUnread(err error) string {
 // poll shows what failed since the last time.
 func (w *crashWatcher) poll(ctx context.Context) {
 	for _, ns := range w.namespaces {
-		if !ns.hasBegun() || ns.blind != "" {
+		if ns.late || ns.blind != "" {
 			continue
 		}
 		for w.read(ctx, ns) {
@@ -230,19 +223,11 @@ func (w *crashWatcher) read(ctx context.Context, ns *watchedNamespace) bool {
 		return false // the next poll tries again
 	}
 	ns.unread = ""
-	if resp.LastSeq == nil {
-		ns.blind = serverTooOld
-		return false
-	}
 	for _, ev := range resp.Events {
-		if ev.Kind == "Instance" && ev.Service == "" {
-			ns.blind = serverTooOld
-			return false
-		}
 		s := ns.services[ev.Service]
 		switch {
 		case s == nil || !isFailure(ev):
-		case s.before == nil || ev.TemplateGeneration > s.before.TemplateGeneration:
+		case ev.TemplateGeneration > s.before.TemplateGeneration:
 			w.report(s, ev)
 		default:
 			s.held = append(s.held, ev)
@@ -259,14 +244,14 @@ func (w *crashWatcher) settle(ctx context.Context, s *watchedService) error {
 	if len(s.held) == 0 {
 		return nil
 	}
-	resp, err := w.services.GetService(ctx, &generated.GetServiceRequest{Namespace: s.namespace, Name: s.name})
+	resp, err := w.services.GetService(ctx, &generated.GetServiceRequest{Namespace: s.ref.Namespace, Name: s.ref.Name})
 	if err != nil {
 		return err
 	}
-	if resp.GetService().GetMetadata().GetUpdatedAt() == s.before.GetUpdatedAt() {
+	now := resp.GetService().GetMetadata()
+	if (client.ServiceVersion{TemplateGeneration: now.GetTemplateGeneration(), UpdatedAt: now.GetUpdatedAt()}) == s.before {
 		return nil
 	}
-	now := resp.Service.Metadata
 	for _, ev := range s.held {
 		// An instance that couldn't start is tried again from the service as it is
 		// then, but keeps the number of the version it was first made from.
@@ -312,15 +297,14 @@ func (w *crashWatcher) saidBy(s *watchedService, message string) bool {
 	if w.err == nil {
 		return false
 	}
-	ref := types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: s.namespace, Name: s.name}
 	text := w.err.Error()
-	return strings.Contains(text, ref.Key()+" ") && strings.Contains(text, message)
+	return strings.Contains(text, s.ref.Key()+" ") && strings.Contains(text, message)
 }
 
 // name says which namespace it is in, if the cast has several.
 func (w *crashWatcher) name(s *watchedService, name string) string {
 	if len(w.namespaces) > 1 {
-		return s.namespace + "/" + name
+		return s.ref.Namespace + "/" + name
 	}
 	return name
 }
@@ -351,8 +335,8 @@ func (w *crashWatcher) summarize() {
 // unknown says why failures may be missing, or "".
 func (ns *watchedNamespace) unknown() string {
 	switch {
-	case !ns.hasBegun():
-		return "the server doesn't answer"
+	case ns.late:
+		return "the server took too long to answer"
 	case ns.blind != "":
 		return ns.blind
 	}
@@ -362,11 +346,11 @@ func (ns *watchedNamespace) unknown() string {
 func (w *crashWatcher) summarizeService(s *watchedService) {
 	var parts []string
 	if n := len(s.failed); n > 1 {
-		parts = append(parts, fmt.Sprintf("%d instances of %s failed during this cast.", n, w.name(s, s.name)))
+		parts = append(parts, fmt.Sprintf("%d instances of %s failed during this cast.", n, w.name(s, s.ref.Name)))
 	}
 	if s.withLogs != nil {
 		parts = append(parts, fmt.Sprintf("For the output of %s: rune logs %s -n %s",
-			w.name(s, s.withLogs.Name), s.withLogs.Uid, s.namespace))
+			w.name(s, s.withLogs.Name), s.withLogs.Uid, s.ref.Namespace))
 	}
 	if len(parts) > 0 {
 		w.show(func(out io.Writer) { fmt.Fprintf(out, "  %s\n", strings.Join(parts, " ")) })

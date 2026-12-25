@@ -574,6 +574,12 @@ func toProtoPlan(p *release.Plan) *generated.Plan {
 		if ch.Conflict != nil {
 			pc.ConflictReason = ch.Conflict.Reason
 		}
+		if v := ch.Replaces; v != nil {
+			pc.Replaces = &generated.ServiceVersion{TemplateGeneration: v.TemplateGeneration}
+			if !v.UpdatedAt.IsZero() {
+				pc.Replaces.UpdatedAt = v.UpdatedAt.Format(time.RFC3339)
+			}
+		}
 		out.Changes = append(out.Changes, pc)
 	}
 	return out

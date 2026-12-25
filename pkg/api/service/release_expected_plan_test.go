@@ -162,3 +162,29 @@ func TestGetRelease_Strays(t *testing.T) {
 	require.Len(t, pending, 1)
 	require.Equal(t, "old", pending[0].Name)
 }
+
+// Clients compare it with what GetService says.
+func TestPlan_SaysWhichVersionItReplaces(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewTestStore()
+	orch := orchestrator.NewFakeOrchestrator()
+	s := NewReleaseService(releasectl.NewController(orch, st, log.NewTestLogger()), st, log.NewTestLogger())
+	req := &generated.PlanRequest{Spec: webCastRequest(t, false).Spec}
+	req.Spec.Resources = append(req.Spec.Resources, &generated.OwnerRef{ResourceType: "configmap", Namespace: "default", Name: "cfg"})
+
+	resp, err := s.Plan(ctx, req)
+	require.NoError(t, err)
+	require.Len(t, resp.Plan.Changes, 2)
+	require.NotNil(t, resp.Plan.Changes[0].Replaces, "a new service")
+	require.True(t, proto.Equal(&generated.ServiceVersion{}, resp.Plan.Changes[0].Replaces))
+	require.Nil(t, resp.Plan.Changes[1].Replaces)
+
+	web := &types.Service{ID: "w", Name: "web", Namespace: "default", Image: "nginx:1", Scale: 1, Metadata: &types.ServiceMetadata{
+		Generation: 9, TemplateGeneration: 7, UpdatedAt: time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)}}
+	require.NoError(t, orch.CreateService(ctx, web))
+	resp, err = s.Plan(ctx, req)
+	require.NoError(t, err)
+	meta := (&ServiceService{}).toProto(web).Metadata
+	require.True(t, proto.Equal(&generated.ServiceVersion{TemplateGeneration: 7, UpdatedAt: meta.UpdatedAt}, resp.Plan.Changes[0].Replaces),
+		"got %v", resp.Plan.Changes[0].Replaces)
+}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
+	"github.com/runestack/rune/pkg/types"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,8 +34,8 @@ type serviceServer struct {
 	from *crashServer
 }
 
-func (s serviceServer) ListServices(ctx context.Context, req *generated.ListServicesRequest) (*generated.ListServicesResponse, error) {
-	return s.from.ListServices(ctx, req)
+func (s serviceServer) GetService(ctx context.Context, req *generated.GetServiceRequest) (*generated.ServiceResponse, error) {
+	return s.from.GetService(ctx, req)
 }
 
 // startCrashServer has the CLI talk to a server with those events and services,
@@ -44,6 +45,10 @@ func startCrashServer(t *testing.T, crashes *crashServer) (*planServer, string) 
 	s, addr := startPlanServer(t, func(srv *grpc.Server) {
 		generated.RegisterEventServiceServer(srv, eventServer{from: crashes})
 		generated.RegisterServiceServiceServer(srv, serviceServer{from: crashes})
+	})
+	s.plan.Changes = append(s.plan.Changes, &generated.PlannedChange{
+		Ref:    &generated.OwnerRef{ResourceType: "service", Namespace: "prod", Name: "web"},
+		Action: generated.Action_ACTION_CREATE, Replaces: &generated.ServiceVersion{},
 	})
 	old := crashPollInterval
 	crashPollInterval = 10 * time.Millisecond
@@ -90,4 +95,46 @@ func TestCast_JSONIsAloneOnStdout(t *testing.T) {
 	shown, err := io.ReadAll(errFile)
 	require.NoError(t, err)
 	assert.Contains(t, stripANSI(string(shown)), "✗ web-a: its container exited with code 3")
+}
+
+// A detached cast doesn't wait, so nothing may hold it up.
+func TestCast_DetachedDoesNotWatch(t *testing.T) {
+	crashes := newCrashServer()
+	s, file := startCrashServer(t, crashes)
+	s.during = func() error { crashes.emit(crash("web-a", 3, 1)); return nil }
+	out := captureStdout(t, func() {
+		require.NoError(t, runCast(context.Background(), []string{file},
+			optsNS("prod", &castOptions{timeoutStr: "10s", yes: true, detach: true})))
+	})
+	assert.NotContains(t, out, "✗")
+	assert.Zero(t, crashes.called("events"))
+}
+
+func TestRollback_ShowsCrashes(t *testing.T) {
+	crashes := newCrashServer()
+	s, _ := startCrashServer(t, crashes)
+	s.during = func() error { crashes.emit(crash("web-a", 3, 1)); return nil }
+
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(root+"/casts", 0o755))
+	writeFile(t, root+"/runeset.yaml", "name: app\nversion: 0.1.0\n")
+	writeFile(t, root+"/casts/web.yaml", "service: {name: web, image: nginx, scale: 1}\n")
+	archive := filepath.Join(t.TempDir(), "app.runeset.tgz")
+	require.NoError(t, tarGzDir(root, archive))
+	opts := optsNS("prod", &castOptions{releaseName: "app", timeoutStr: "10s", yes: true})
+	rc, err := resolvePackageArchive(archive, opts)
+	require.NoError(t, err)
+	defer rc.cleanup()
+	rendered, err := renderRunesetValues(rc, opts, map[string]interface{}{})
+	require.NoError(t, err)
+	revision := func(number int32, digest string) *generated.Release {
+		return &generated.Release{Name: "app", Namespace: "prod", Revision: number, Status: "deployed", RenderedDigest: digest,
+			CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z",
+			Source: &generated.ReleaseSource{Type: string(types.RunesetSourceTypePackageArchive), Location: archive},
+			Owns:   []*generated.OwnerRef{{ResourceType: "service", Namespace: "prod", Name: "web"}}}
+	}
+	s.history = []*generated.Release{revision(2, "other"), revision(1, rendered.digest)}
+
+	out := captureStdout(t, func() { require.NoError(t, runReleaseRollback("prod", "app", 1, opts)) })
+	assert.Contains(t, stripANSI(out), "✗ web-a: its container exited with code 3")
 }
