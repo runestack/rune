@@ -229,6 +229,35 @@ func (s *refuseOps) UpdateFunc(ctx context.Context, rt types.ResourceType, ns, n
 	return s.TestStore.UpdateFunc(ctx, rt, ns, name, target, mutate, opts...)
 }
 
+func (s *refuseOps) Create(ctx context.Context, rt types.ResourceType, ns, name string, v interface{}) error {
+	if rt == types.ResourceTypeDeletionOperation && s.refuse {
+		return errors.New("store unavailable")
+	}
+	return s.TestStore.Create(ctx, rt, ns, name, v)
+}
+
+// With no operation open, the last step creates one, and a failure to keeps
+// the record for another try.
+func TestDeletionOps_KeepsTheRecordUntilAnOperationIsCreated(t *testing.T) {
+	ctx := context.Background()
+	st := &refuseOps{TestStore: setupStore(t), refuse: true}
+	svc := tombstonedService("default", "web", 0, false)
+	svc.Metadata.DeletionRequested = true
+	require.NoError(t, st.CreateService(ctx, svc))
+	r := reconcilerOver(st)
+	require.Error(t, r.reconcileDeletion(ctx, svc))
+	require.NoError(t, st.Get(ctx, types.ResourceTypeService, "default", "web", &types.Service{}))
+
+	st.refuse = false
+	require.NoError(t, r.reconcileDeletion(ctx, svc))
+	var ops []types.DeletionOperation
+	require.NoError(t, st.List(ctx, types.ResourceTypeDeletionOperation, "default", &ops))
+	require.Len(t, ops, 1)
+	require.True(t, ops[0].Requested)
+	require.Equal(t, svc.ID, ops[0].ServiceID)
+	require.Equal(t, types.DeletionOperationStatusCompleted, ops[0].Status)
+}
+
 // An operation left open for an earlier service of the same name is not this
 // one's.
 func TestDeletionOps_OnlyThisServicesOperations(t *testing.T) {

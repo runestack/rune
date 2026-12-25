@@ -940,6 +940,8 @@ func (a *applier) Prune(ctx context.Context, ref types.OwnerRef) error {
 			a.c.log.Info("Not pruning a resource another owner now holds", log.Str("resource", ref.Key()))
 		case outcomeOnPurpose:
 			a.c.log.Info("Not pruning a volume that is kept on purpose", log.Str("resource", ref.Key()))
+		case outcomeGone, outcomeAlreadyDeleting:
+			a.c.log.Info("Not pruning a resource that is already deleted or being deleted; a rollback leaves it so", log.Str("resource", ref.Key()))
 		}
 	case outcomeDeleted:
 		// Revert lifts or recreates only a teardown this prune started.
@@ -1054,7 +1056,7 @@ func (a *applier) deleteIfOurs(ctx context.Context, ref types.OwnerRef) (deleteO
 
 // logLeftDeleted says what the cast's "rolled back" leaves out.
 func (a *applier) logLeftDeleted(ref types.OwnerRef) {
-	a.c.log.Info("Rollback leaves the service deleted: its delete was not this cast's alone",
+	a.c.log.Info("Rollback leaves the service deleted, because a delete other than this cast's own asked for it",
 		log.Str("service", ref.Name), log.Str("namespace", ref.Namespace))
 }
 
@@ -1272,6 +1274,7 @@ func (a *applier) Revert(ctx context.Context, ref types.OwnerRef) error {
 		// is restored — but the instances the failed cast created may still be
 		// running, stamped with the generation it reached.
 		if !pi.Pruned {
+			a.logLeftDeleted(ref)
 			return nil
 		}
 		if requested, err := a.deletionRequested(ctx, ref, pi.Service.ID); err != nil || requested {
