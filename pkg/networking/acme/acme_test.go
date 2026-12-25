@@ -86,6 +86,7 @@ func makeCert(t *testing.T, notAfter time.Time) []byte {
 	tmpl := x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      pkix.Name{CommonName: "test"},
+		DNSNames:     []string{"*.example.com", "h.example"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     notAfter,
 	}
