@@ -18,8 +18,9 @@ const (
 	eventInstanceCrashed   = "InstanceCrashed"
 	eventInstanceLost      = "InstanceLost"
 	eventHealthCheckFailed = "HealthCheckFailed"
-	// Every container ends in a reboot, and a crash while runed was down
-	// looks the same; neither should read as a crash.
+	// For containers that ended while runed was down, as all do in a reboot;
+	// a crash in that time looks the same. Docker restarting while runed
+	// runs is not told apart from a crash.
 	eventStoppedWhileDown = "InstanceStoppedWhileDown"
 )
 
