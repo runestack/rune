@@ -520,6 +520,9 @@ func (s *ServiceClient) WatchServices(namespace string, labelSelector string, fi
 					return
 				}
 				s.logger.Error("Error receiving watch event", log.Err(err))
+				if status.Code(err) == codes.PermissionDenied {
+					err = convertGRPCError("watch services", err)
+				}
 				eventCh <- WatchEvent{
 					Error: fmt.Errorf("watch error: %w", err),
 				}
@@ -649,13 +652,11 @@ func (s *ServiceClient) WatchScaling(namespace, name string, targetScale int, op
 					return
 				}
 				s.logger.Error("Error receiving scaling status", log.Err(err), log.Str("name", name))
-				// Send error to channel
-				eventCh <- &generated.ScalingStatusResponse{
-					Status: &generated.Status{
-						Code:    int32(codes.Internal),
-						Message: fmt.Sprintf("Stream error: %s", err.Error()),
-					},
+				st := &generated.Status{Code: int32(codes.Internal), Message: fmt.Sprintf("Stream error: %s", err.Error())}
+				if refused := status.Convert(err); refused.Code() == codes.PermissionDenied {
+					st = &generated.Status{Code: int32(codes.PermissionDenied), Message: refused.Message()}
 				}
+				eventCh <- &generated.ScalingStatusResponse{Status: st}
 				return
 			}
 

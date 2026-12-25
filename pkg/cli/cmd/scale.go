@@ -205,8 +205,9 @@ const stuckTerminatingTimeout = 90 * time.Second
 // waitForScalingComplete waits for scaling operations to complete, rendering
 // progress via the given phaseRenderer. The renderer's finish() is called
 // exactly once: on success, on server-reported error, on timeout, on
-// premature stream close, or on auto-detach. Callers should not call
-// finish() themselves.
+// premature stream close, or on auto-detach. Only if the server refuses the
+// watch is it stop(), as the scaling itself may be fine. Callers should not
+// call either themselves.
 //
 // Auto-detach (returns non-nil error with a problem summary) fires on:
 //   - Any Stalled instance — reconciler has given up, waiting is pointless
@@ -244,7 +245,11 @@ func waitForScalingComplete(apiClient *client.Client, ctx context.Context, servi
 				return fmt.Errorf("scaling operation ended without completion notification")
 			}
 			if err := scalingStatusError(status.Status); err != nil {
-				renderer.finish(false, status.Status.Message)
+				if errors.Is(err, client.ErrPermissionDenied) {
+					renderer.stop()
+				} else {
+					renderer.finish(false, status.Status.Message)
+				}
 				return err
 			}
 
@@ -310,9 +315,17 @@ func scalingStatusError(st *generated.Status) error {
 	case st.Code == int32(codes.Aborted):
 		// The request will not complete, and the message says why.
 		return errors.New(st.Message)
+	case st.Code == int32(codes.PermissionDenied):
+		return acceptedNotFollowed("scaling", fmt.Errorf("%w: %s", client.ErrPermissionDenied, st.Message))
 	default:
 		return fmt.Errorf("scaling error: %s", st.Message)
 	}
+}
+
+// acceptedNotFollowed is the error for a change the server took from a caller
+// who may not watch it. It is an error because the outcome is unknown.
+func acceptedNotFollowed(change string, refusal error) error {
+	return fmt.Errorf("the server accepted the %s, but you may not follow it, so the outcome is unknown: %w", change, refusal)
 }
 
 // scalingDetachError builds a single human-readable error that bundles the
