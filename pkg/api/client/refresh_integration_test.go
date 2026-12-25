@@ -143,3 +143,52 @@ func TestClientAutoRefresh_SaysWhenTheServersDiskIsFull(t *testing.T) {
 		}
 	}
 }
+
+type slowRefresh struct {
+	generated.UnimplementedAuthServiceServer
+	asked chan struct{}
+}
+
+func (slowRefresh) WhoAmI(context.Context, *generated.WhoAmIRequest) (*generated.WhoAmIResponse, error) {
+	return nil, status.Error(codes.Unauthenticated, "expired")
+}
+
+func (s slowRefresh) Refresh(ctx context.Context, _ *generated.RefreshRequest) (*generated.RefreshResponse, error) {
+	close(s.asked)
+	select {
+	case <-ctx.Done(): // the answer is lost, though the old token is used up
+	case <-time.After(200 * time.Millisecond):
+	}
+	return &generated.RefreshResponse{AccessToken: "new", RefreshToken: "next"}, nil
+}
+
+// The server takes a second use of the old refresh token for theft.
+func TestClientAutoRefresh_KeepsTheNewTokenWhenTheCallerGivesUp(t *testing.T) {
+	svc := slowRefresh{asked: make(chan struct{})}
+	srv := grpc.NewServer()
+	generated.RegisterAuthServiceServer(srv, svc)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+	var saved string
+	c, err := client.NewClient(&client.ClientOptions{
+		Address: lis.Addr().String(), RefreshToken: "r", DialTimeout: 5 * time.Second, CallTimeout: 5 * time.Second,
+		OnRefresh: func(_, refresh string, _ int64) error { saved = refresh; return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-svc.asked; cancel() }()
+	if _, err := generated.NewAuthServiceClient(c.Conn()).WhoAmI(ctx, &generated.WhoAmIRequest{}); err == nil {
+		t.Error("the call went on after it was cancelled")
+	}
+	if saved != "next" {
+		t.Errorf("saved refresh token %q", saved)
+	}
+}

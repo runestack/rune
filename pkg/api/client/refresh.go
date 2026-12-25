@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/log"
@@ -78,6 +79,8 @@ func (a *authState) refresh(ctx context.Context, cc *grpc.ClientConn, staleToken
 		return nil // another goroutine already refreshed past the token we used
 	}
 
+	ctx, cancel := untilRefreshed(ctx)
+	defer cancel()
 	resp, err := generated.NewAuthServiceClient(cc).Refresh(ctx, &generated.RefreshRequest{RefreshToken: rt})
 	if err != nil {
 		return err
@@ -97,6 +100,19 @@ func (a *authState) refresh(ctx context.Context, cc *grpc.ClientConn, staleToken
 		}
 	}
 	return nil
+}
+
+const minRefreshTime = 10 * time.Second
+
+// untilRefreshed is ctx for a refresh, which goes on when the caller gives up.
+// The server replaces the refresh token as it answers, and takes a later use of
+// the old one for theft: if the answer is lost, so is the session.
+func untilRefreshed(ctx context.Context) (context.Context, context.CancelFunc) {
+	end := time.Now().Add(minRefreshTime)
+	if d, ok := ctx.Deadline(); ok && d.After(end) {
+		end = d
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), end)
 }
 
 // shouldRefresh reports whether an error from method warrants an auto-refresh.
