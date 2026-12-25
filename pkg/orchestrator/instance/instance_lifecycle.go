@@ -100,7 +100,7 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 		return nil, fmt.Errorf("failed to create instance in store: %w", err)
 	}
 
-	if err := c.runCreateAttempt(ctx, service, instance); err != nil {
+	if err := c.runCreateAttempt(ctx, service, instance, false); err != nil {
 		return nil, err
 	}
 	return instance, nil
@@ -158,10 +158,10 @@ func copyServiceSpec(instance *types.Instance, service *types.Service) {
 // ContainerEverCreatedAt==nil). Called by the reconciler when a
 // stuck record's NextCreateAttemptAt backoff has elapsed.
 //
-// Resets transient state (Status→Pending, StatusMessage cleared,
-// NextCreateAttemptAt cleared) before re-running the create pipeline.
-// CreateAttempts is preserved so the backoff schedule and Stalled
-// threshold see the cumulative history.
+// Resets transient state (Status→Pending, StatusMessage, failure reason,
+// init step states if no steps are left, NextCreateAttemptAt) before re-running the create
+// pipeline. CreateAttempts goes on, so the backoff and the Stalled threshold
+// see the history, unless the record was last tried for an older version.
 func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error {
 	if instance == nil {
 		return fmt.Errorf("retry: nil instance")
@@ -174,12 +174,14 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 
 	applyInstanceStatus(instance, types.InstanceStatusPending, "", "")
 	instance.NextCreateAttemptAt = nil
-	// A new version gets retries of its own. The record says which version
-	// from now, or a failure before the next full write would put the old one
-	// back, and every retry would start counting again.
-	if service.Metadata != nil && instance.Metadata != nil && service.Metadata.TemplateGeneration > instance.Metadata.ServiceGeneration {
+	instance.FailureReason = ""
+	if len(service.InitSteps) == 0 {
+		// Nothing would replace them. Otherwise the steps are listed afresh,
+		// from what the last attempt told the cast.
+		instance.InitStates = nil
+	}
+	if WaitsForCurrentVersion(service, instance) {
 		instance.CreateAttempts = 0
-		instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
 	}
 	if err := c.store.Update(ctx, types.ResourceTypeInstance, instance.Namespace, instance.ID, instance); err != nil {
 		return fmt.Errorf("reset instance for retry: %w", err)
@@ -193,6 +195,12 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 	// attempt budget the caller set (an operator restart resets it to 0).
 	if instance.ContainerID != "" {
 		if err := c.removeFailedAttemptContainer(ctx, instance); err != nil {
+			// The current version's failure, or it would be retried at once
+			// every time. The record stays Failed, so the container it may
+			// still have isn't taken for one of this version.
+			if instance.Metadata != nil && service.Metadata != nil {
+				instance.Metadata.ServiceGeneration = service.Metadata.TemplateGeneration
+			}
 			c.recordCreateFailure(ctx, instance, err, err.reason)
 			return err
 		}
@@ -200,22 +208,22 @@ func (c *Controller) RetryCreateInstance(ctx context.Context, service *types.Ser
 
 	// Only now: a container that is still running keeps the spec it has.
 	copyServiceSpec(instance, service)
-	return c.runCreateAttempt(ctx, service, instance)
+	return c.runCreateAttempt(ctx, service, instance, true)
 }
 
 // runCreateAttempt is the shared body of CreateInstance and
 // RetryCreateInstance — everything after the instance record exists
 // in the store. Walks the create pipeline (runner lookup → env →
 // mounts → init steps → runner.Create → ContainerEverCreatedAt
-// stamp → runner.Start → Running). Every error path routes through
+// stamp → runner.Start → Running). Its failures go through
 // recordCreateFailure so the reason lands on the record and backoff
-// is scheduled.
-func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Service, instance *types.Instance) error {
+// is scheduled; a write that fails for lack of disk space doesn't.
+func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Service, instance *types.Instance, retry bool) error {
 	// Create instance based on runtime
 	serviceRunner, err := c.runnerManager.GetServiceRunner(service)
 	if err != nil {
 		wrapped := fmt.Errorf("failed to get runner for service: %w", err)
-		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 
@@ -226,7 +234,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	envVars, secrets, err := c.env.resolveEnvVars(ctx, service, instance)
 	if err != nil {
 		wrapped := fmt.Errorf("failed to prepare environment variables: %w", err)
-		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 	c.logger.Debug("Prepared environment variables",
@@ -239,9 +247,11 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Resolve secret and config mounts for this instance
 	if err := c.resolveMounts(ctx, service, instance); err != nil {
 		wrapped := fmt.Errorf("failed to resolve secret and config mounts: %w", err)
-		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
+
+	c.releaseDroppedClaims(ctx, instance, retry)
 
 	for _, mount := range instance.Metadata.SecretMounts {
 		secrets = slices.AppendSeq(secrets, maps.Values(mount.Data))
@@ -271,7 +281,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Run init steps before the main container is created (RUNE-121).
 	// On failure this sets instance.Status=Failed and returns an error.
 	if err := c.runInitSteps(ctx, serviceRunner, service, instance); err != nil {
-		c.attemptFailed(ctx, instance, err, classifyCreateError(err))
+		c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
 		return err
 	}
 
@@ -288,10 +298,17 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 			log.Err(err))
 	}
 
+	// The service can have moved on while the init steps ran.
+	if c.supersededAttempt(ctx, instance) {
+		err := fmt.Errorf("not started: %w", errNewerVersion)
+		c.recordCreateFailure(ctx, instance, err, classifyCreateError(err))
+		return err
+	}
+
 	// Create the instance using the runner
 	if err := serviceRunner.Create(ctx, instance); err != nil {
 		wrapped := fmt.Errorf("failed to create instance: %w", err)
-		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 
@@ -314,7 +331,7 @@ func (c *Controller) runCreateAttempt(ctx context.Context, service *types.Servic
 	// Start the instance
 	if err := serviceRunner.Start(ctx, instance); err != nil {
 		wrapped := fmt.Errorf("failed to start instance: %w", err)
-		c.attemptFailed(ctx, instance, wrapped, classifyCreateError(wrapped))
+		c.recordCreateFailure(ctx, instance, wrapped, classifyCreateError(wrapped))
 		return wrapped
 	}
 

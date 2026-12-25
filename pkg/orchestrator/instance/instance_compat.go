@@ -100,9 +100,9 @@ func preClassifyInstance(instance *types.Instance, service *types.Service) (v Co
 	// exact churn that RUNE-BUG-RECONCILER-CHURN-ON-STABLE-PRECONDITION-FAILURE
 	// describes. Report OK so the reconciler leaves the record in
 	// place; the reconciler's retry-in-place branch handles backoff
-	// (Failed) or holds-without-retry (Stalled — operator must run
-	// `rune restart <service>` to re-arm; a cast will not, because this
-	// gate reports compatible before any generation comparison).
+	// (Failed) or holds-without-retry (Stalled — `rune restart <service>`
+	// re-arms it, and so does a new version: the reconciler tries a record
+	// left from an older one again at once, see WaitsForCurrentVersion).
 	//
 	// This guard stays FIRST and stays OK. Everything below assumes a
 	// container existed at some point.

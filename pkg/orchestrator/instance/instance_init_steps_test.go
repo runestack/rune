@@ -3,6 +3,7 @@ package instance
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -456,4 +457,56 @@ func TestResolveMounts_DropsWhatTheSpecNoLongerHas(t *testing.T) {
 	assert.Empty(t, inst.Metadata.SecretMounts)
 	assert.Empty(t, inst.Metadata.ConfigmapMounts)
 	assert.Empty(t, inst.Metadata.VolumeMounts)
+}
+
+// Another service can start sharing the volume between the check for its users
+// and the release; its bind rewrites the same binding.
+func TestReleaseVolume_NotUnderASharingBind(t *testing.T) {
+	ctx, ts, _, c := setupTestController(t)
+	vol := &types.Volume{ID: "data", Name: "data", Namespace: "default", Handle: "/v", Status: types.VolumeStatusBound,
+		BoundNode: "local", BoundClaim: "default/web-1", UpdatedAt: time.Now().Add(-time.Minute)}
+	require.NoError(t, ts.Create(ctx, types.ResourceTypeVolume, "default", "data", vol))
+	seen := *vol
+
+	_, err := (&mountBinder{store: ts}).writeBinding(ctx, *vol, "local", "default/web-1")
+	require.NoError(t, err)
+	c.releaseVolume(ctx, seen)
+	var got types.Volume
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got))
+	assert.Equal(t, "default/web-1", got.BoundClaim)
+
+	c.releaseVolume(ctx, got)
+	require.NoError(t, ts.Get(ctx, types.ResourceTypeVolume, "default", "data", &got))
+	assert.Empty(t, got.BoundClaim, "released when nothing wrote it since")
+}
+
+// A retry lists the steps afresh from what the last attempt said about them,
+// which tells the cast a step was skipped for the data on its volume. Without
+// steps left, nothing would replace them.
+func TestRetryCreateInstance_KeepsInitStatesOnlyWithSteps(t *testing.T) {
+	for _, steps := range []int{0, 1} {
+		t.Run(fmt.Sprintf("steps=%d", steps), func(t *testing.T) {
+			ctx, ts, _, c := setupTestController(t)
+			svc := makeInitStepService(ctx, t, ts, "db", nil)
+			svc.Env = map[string]string{"KEY": "{{secret:missing/k}}"} // fails before the steps
+			if steps > 0 {
+				svc.InitSteps = []types.InitStep{{Name: "format", Image: "x"}}
+			}
+			require.NoError(t, ts.CreateService(ctx, svc))
+			told := []types.InitStepState{{Name: "format", Status: types.InitStepStatusSkipped, Reason: types.InitStepReasonVolumeInUse}}
+			inst := &types.Instance{ID: "db-0", Name: "db-0", Namespace: "default", ServiceID: "db", ServiceName: "db",
+				Status: types.InstanceStatusFailed, InitStates: told,
+				Metadata: &types.InstanceMetadata{ServiceGeneration: 1}}
+			require.NoError(t, ts.CreateInstance(ctx, inst))
+
+			require.Error(t, c.RetryCreateInstance(ctx, svc, inst))
+			got, err := ts.GetInstanceByID(ctx, "default", "db-0")
+			require.NoError(t, err)
+			if steps > 0 {
+				assert.Equal(t, told, got.InitStates)
+			} else {
+				assert.Empty(t, got.InitStates)
+			}
+		})
+	}
 }

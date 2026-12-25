@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
+	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/store/repos"
 	"github.com/runestack/rune/pkg/types"
@@ -462,6 +464,62 @@ var errClaimMoved = errors.New("volume claim changed during bind")
 
 // bindAttempts bounds how often a bind re-checks a claim that keeps moving.
 const bindAttempts = 3
+
+// releaseDroppedClaims lets go of the volumes that an earlier attempt of the
+// instance claimed and that its spec no longer mounts. Its record says
+// nothing about them any more, so the claim alone would keep them in use.
+// One that another instance uses stays bound. Only a retry has had an
+// earlier attempt.
+func (c *Controller) releaseDroppedClaims(ctx context.Context, instance *types.Instance, retry bool) {
+	if !retry {
+		return
+	}
+	var volumes []types.Volume
+	if err := c.store.ListAll(ctx, types.ResourceTypeVolume, &volumes); err != nil {
+		c.logger.Warn("Failed to look up volumes an earlier attempt claimed",
+			log.Str("instance", instance.ID), log.Err(err))
+		return
+	}
+	claim := types.NS(instance.Namespace) + "/" + instance.Name
+	var instances []types.Instance
+	for _, vol := range volumes {
+		ns, name, _ := strings.Cut(vol.BoundClaim, "/")
+		if _, mounts := types.VolumeMountOf(*instance, vol); mounts || types.NS(ns)+"/"+name != claim {
+			continue
+		}
+		if instances == nil {
+			if err := c.store.ListAll(ctx, types.ResourceTypeInstance, &instances); err != nil {
+				return
+			}
+		}
+		if len(types.VolumeUsers(vol, instances, instance.ID)) == 0 {
+			c.releaseVolume(ctx, vol)
+		}
+	}
+}
+
+// releaseVolume clears vol's binding, unless it was written since: a bind
+// that shares the volume rewrites the same binding, for a user the caller
+// didn't see.
+func (c *Controller) releaseVolume(ctx context.Context, vol types.Volume) {
+	var stored types.Volume
+	err := c.store.UpdateFunc(ctx, types.ResourceTypeVolume, vol.Namespace, vol.Name, &stored, func() error {
+		if stored.BoundNode != vol.BoundNode || stored.BoundClaim != vol.BoundClaim ||
+			!stored.UpdatedAt.Equal(vol.UpdatedAt) {
+			return store.ErrSkipUpdate
+		}
+		stored.BoundNode, stored.BoundClaim = "", ""
+		if stored.Handle != "" && stored.Status == types.VolumeStatusBound {
+			stored.Status = types.VolumeStatusAvailable
+		}
+		stored.UpdatedAt = time.Now().UTC()
+		return nil
+	})
+	if err != nil {
+		c.logger.Warn("Failed to release a volume the spec no longer mounts",
+			log.Str("volume", vol.Name), log.Err(err))
+	}
+}
 
 // bindVolume points vol's binding at this node and instance, unless an
 // instance that may still be running uses it. Taking the binding moves
