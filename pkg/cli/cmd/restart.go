@@ -156,7 +156,9 @@ func waitForRestartComplete(apiClient *client.Client, serviceName, namespace str
 		var failed []string
 		var stuck []string
 		for _, inst := range instances {
-			if inst.Status == types.InstanceStatusDeleted {
+			// A Failed record kept after a health restart has a replacement
+			// of its own; nothing replaces the record.
+			if !inst.CountsTowardScale() {
 				continue
 			}
 			gen := int64(0)
@@ -254,7 +256,7 @@ func restartProblems(instanceClient *client.InstanceClient, serviceName, namespa
 	}
 	var problems []string
 	for _, inst := range instances {
-		if inst.Status == types.InstanceStatusDeleted || inst.Status == types.InstanceStatusRunning {
+		if !inst.CountsTowardScale() || inst.Status == types.InstanceStatusRunning {
 			continue
 		}
 		gen := int64(0)
