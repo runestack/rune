@@ -158,6 +158,21 @@ func requireAnswer(t *testing.T, allowed, namespace string, got bool, err error)
 	return false
 }
 
+// The check must not read a name more loosely than the store does.
+func TestServer_WatchNeedsTheExactNamespace(t *testing.T) {
+	s := newWatchServer(t)
+	ctx := s.as(t, "team-a-read", teamARead...)
+	for transport, call := range map[string]streamCall{"grpc": s.grpc, "http": s.http} {
+		for _, asked := range []string{"Team-A", " team-a", "team-a ", "team-a/"} {
+			t.Run(transport+"/"+asked, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				s.requireWatches(ctx, t, call, asked, "team-a", "team-a")
+			})
+		}
+	}
+}
+
 // What happens later in another namespace must not be seen either.
 func TestServer_WatchServicesStaysInItsNamespace(t *testing.T) {
 	s := newWatchServer(t)
