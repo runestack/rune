@@ -87,6 +87,40 @@ func (c *Controller) recordExit(ctx context.Context, instance *types.Instance) (
 	return true, false
 }
 
+// howItEnded says how a kept instance's container ended, as its crash event
+// does, or "" if the runner can't tell.
+func (c *Controller) howItEnded(ctx context.Context, instance *types.Instance, reason RestartReason) string {
+	if reason == RestartReasonHealthCheckFailure {
+		return "its health check failed"
+	}
+	r, err := c.runnerManager.GetInstanceRunner(instance)
+	if err != nil {
+		return ""
+	}
+	reporter, ok := r.(runner.ExitReporter)
+	if !ok {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, exitCodeTimeout)
+	defer cancel()
+	code, ended, err := reporter.ExitCode(ctx, instance)
+	if err != nil || !ended {
+		return ""
+	}
+	return exitMessage(instance, code)
+}
+
+func exitMessage(instance *types.Instance, code int) string {
+	what := "container"
+	if instance.Runner == types.RunnerTypeProcess {
+		what = "process"
+	}
+	if code < 0 {
+		return fmt.Sprintf("its %s exited", what)
+	}
+	return fmt.Sprintf("its %s exited with code %d", what, code)
+}
+
 func (c *Controller) emitEnded(instance *types.Instance, what string, code int) (crashed bool) {
 	ev := types.Event{Level: types.EventLevelError, Reason: eventInstanceCrashed,
 		Message: fmt.Sprintf("its %s exited", what)}

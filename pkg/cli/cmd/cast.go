@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"maps"
+	"slices"
+
 	"context"
 	"errors"
 	"fmt"
@@ -295,7 +298,13 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		if opts.detach {
 			return apply()
 		}
-		return watchCrashes(apiClient, plan, payloads.Services, show, apply)
+		shownAny := false
+		counted := func(print func(io.Writer)) { shownAny = true; show(print) }
+		err := watchCrashes(apiClient, plan, payloads.Services, counted, apply)
+		if err != nil && !shownAny {
+			showPauses(client.NewServiceClient(apiClient).GetService, payloads.Services, show)
+		}
+		return err
 	}
 	if opts.outputJSON {
 		err = watched(func(print func(io.Writer)) { print(os.Stderr) })
@@ -675,5 +684,21 @@ func printInitStepProgress(w io.Writer, svc *types.Service, seen map[string]type
 				}
 			}
 		}
+	}
+}
+
+// showPauses says why a cast that failed showed no crash: an instance that
+// keeps failing can wait for its replacement for the whole cast, so none of
+// its crashes falls inside it. The service says how it ended last.
+func showPauses(get func(namespace, name string) (*types.Service, error), services map[string]*types.Service, show func(func(io.Writer))) {
+	for _, key := range slices.Sorted(maps.Keys(services)) {
+		svc := services[key]
+		now, err := get(svc.Namespace, svc.Name)
+		if err != nil || now.StatusReason != types.ServiceReasonRestartBackoff {
+			continue
+		}
+		show(func(out io.Writer) {
+			fmt.Fprintf(out, "  %s %s: %s\n", format.Error("✗"), svc.Name, printable(now.StatusMessage))
+		})
 	}
 }

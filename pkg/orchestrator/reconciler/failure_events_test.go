@@ -26,6 +26,17 @@ type exitRunner struct {
 	codes  map[string]int
 	errs   map[string]error
 	onStop func()
+	// endOnCheck ends these with the given code once the pass has looked at
+	// them and found them running.
+	endOnCheck map[string]int
+}
+
+func (r *exitRunner) StaleSettings(_ context.Context, inst *types.Instance) (string, error) {
+	if code, ok := r.endOnCheck[inst.ID]; ok {
+		r.codes[inst.ID] = code
+		delete(r.endOnCheck, inst.ID)
+	}
+	return "", nil
 }
 
 func (r *exitRunner) Status(ctx context.Context, inst *types.Instance) (types.InstanceStatus, error) {

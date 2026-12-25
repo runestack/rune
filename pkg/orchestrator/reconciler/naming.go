@@ -29,13 +29,16 @@ func generateInstanceName(service *types.Service, index int) string {
 	return fmt.Sprintf("%s-%d", service.Name, index)
 }
 
+// nameSuffix is random; tests replace it to make suffixes collide.
+var nameSuffix = func() string { return utils.ShortHash(uuid.NewString()) }
+
 // generateHashInstanceName builds a unique-per-lifetime name for a stateless
 // service: "{service}-{shorthash}". taken holds the names already in use within
 // this service so the (rare) suffix collision never produces two live instances
 // with the same name.
 func generateHashInstanceName(service *types.Service, taken map[string]bool) string {
 	for {
-		name := fmt.Sprintf("%s-%s", service.Name, utils.ShortHash(uuid.NewString()))
+		name := fmt.Sprintf("%s-%s", service.Name, nameSuffix())
 		if !taken[name] {
 			return name
 		}

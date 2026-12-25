@@ -17,6 +17,22 @@ import (
 	"github.com/runestack/rune/pkg/types"
 )
 
+// replacedAt follows how a kept instance ended in its message, for HowItEnded.
+const replacedAt = "; replaced at "
+
+// HowItEnded says how a kept instance that waits for its replacement ended,
+// or "" if that isn't known.
+func HowItEnded(inst *types.Instance) string {
+	if inst.StatusReason != types.ServiceReasonRestartBackoff {
+		return ""
+	}
+	how, _, _ := strings.Cut(inst.StatusMessage, replacedAt)
+	if how == inst.StatusMessage {
+		return ""
+	}
+	return how
+}
+
 // markInstanceFailedInPlace transitions a failing instance to its terminal
 // tombstone state — Status=Failed, FailedAt=now, FailureReason — while
 // LEAVING ITS CONTAINER ALONE. The container has already been Stopped by
@@ -40,6 +56,7 @@ func (c *Controller) markInstanceFailedInPlace(ctx context.Context, service *typ
 	// to the LastLogs snapshot only to find the field empty —
 	// defeating the whole point of preserving the postmortem.
 	c.snapshotInstanceLogs(ctx, instance)
+	how := c.howItEnded(ctx, instance, restartReason)
 	now := time.Now()
 	base := fmt.Sprintf("Preserved for postmortem after %s", restartReason)
 	msg := base
@@ -62,6 +79,10 @@ func (c *Controller) markInstanceFailedInPlace(ctx context.Context, service *typ
 			fresh.StatusReason = types.ServiceReasonRestartBackoff
 			msg = fmt.Sprintf("Replaced at %s, after %d failures in a row (%s)",
 				at.UTC().Format(time.RFC3339), failureStreak(&fresh, now), restartReason)
+			if how != "" {
+				msg = fmt.Sprintf("%s%s%s, after %d failures in a row",
+					how, replacedAt, at.UTC().Format(time.RFC3339), failureStreak(&fresh, now))
+			}
 		}
 		fresh.StatusMessage = msg
 		return nil

@@ -2,12 +2,15 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/runestack/rune/pkg/log"
 	instancectl "github.com/runestack/rune/pkg/orchestrator/instance"
+	"github.com/runestack/rune/pkg/orchestrator/queue"
 	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -51,12 +54,19 @@ func pauseFixture(t *testing.T, stateful bool, first string) (context.Context, *
 	switch first {
 	case "crash":
 		rn.codes["api-1"] = 3
+	case "exit 0":
+		rn.codes["api-1"] = 0 // shows as stopped, not failed
 	case "health check":
 		inst, err := st.GetInstanceByID(ctx, "default", "api-1")
 		require.NoError(t, err)
 		require.NoError(t, r.instanceController.(*instancectl.Controller).RestartInstance(ctx, inst, instancectl.RestartReasonHealthCheckFailure))
 	}
-	require.NoError(t, r.reconcileService(ctx, svc))
+	// The second pass is the one the kept record's change starts: one that
+	// ended with code 0 shows as stopped, and is only found ended when the
+	// first pass comes to update it.
+	for range 2 {
+		require.NoError(t, r.reconcileService(ctx, svc))
+	}
 	next := holder(t, ctx, st, "api-1")
 	require.NotNil(t, next, "the first restart doesn't wait")
 	require.NotEqual(t, "api-1", next.ID)
@@ -70,7 +80,7 @@ func pauseFixture(t *testing.T, stateful bool, first string) (context.Context, *
 // in memory, so a runed restart doesn't end the pause; and the other replicas
 // go on.
 func TestReconcile_PausesARestartAfterFailingAgainSoon(t *testing.T) {
-	ways := []string{"crash", "health check"}
+	ways := []string{"crash", "exit 0", "health check"}
 	for _, first := range ways {
 		for _, again := range ways {
 			for _, stateful := range []bool{false, true} {
@@ -88,6 +98,8 @@ func pausesARestart(t *testing.T, stateful bool, first, again string) {
 	switch again {
 	case "crash":
 		rn.codes[next.ID] = 3
+	case "exit 0":
+		rn.codes[next.ID] = 0
 	case "health check":
 		// The health controller drains the instance before it
 		// stops it; the service is reconciled meanwhile.
@@ -111,7 +123,10 @@ func pausesARestart(t *testing.T, stateful bool, first, again string) {
 	require.NoError(t, err)
 	assert.Equal(t, types.ServiceStatusDeploying, svcNow.Status)
 	assert.Equal(t, types.ServiceReasonRestartBackoff, svcNow.StatusReason)
-	assert.Contains(t, svcNow.StatusMessage, "api-1 keeps failing; it is replaced at ")
+	how := map[string]string{"crash": "its container exited with code 3", "exit 0": "its container exited with code 0",
+		"health check": "its health check failed"}[again]
+	// A cast that starts during the pause sees no crash: this says why it waits.
+	assert.Contains(t, svcNow.StatusMessage, "api-1 keeps failing: "+how+"; it is replaced at ")
 	assert.Len(t, events.failures(), 2, "each failure once")
 	original, err := st.GetInstanceByID(ctx, "default", "api-1")
 	require.NoError(t, err)
@@ -233,4 +248,156 @@ func TestReconcile_APauseWhileDependenciesAreNotReady(t *testing.T) {
 			assert.NotNil(t, holder(t, ctx, st, "api-1"))
 		})
 	}
+}
+
+// A container can end after the pass read the runner, and is then only found
+// ended when the pass comes to update it. It ends as any other that crashed:
+// its record is kept, and the replacement waits as after any failure.
+func TestReconcile_EndingAfterThePassReadTheRunner(t *testing.T) {
+	for _, code := range []int{0, 3} {
+		t.Run(fmt.Sprintf("code=%d", code), func(t *testing.T) {
+			ctx, st, rn, r, svc, events, next := pauseFixture(t, false, "crash")
+			rn.endOnCheck = map[string]int{next.ID: code}
+			for range 2 {
+				require.NoError(t, r.reconcileService(ctx, svc))
+			}
+			assert.Nil(t, holder(t, ctx, st, "api-1"), "it waits")
+			kept, err := st.GetInstanceByID(ctx, "default", next.ID)
+			require.NoError(t, err)
+			assert.Equal(t, types.InstanceStatusFailed, kept.Status)
+			assert.Len(t, events.failures(), 2)
+		})
+	}
+}
+
+// Whoever scales a stopped service up again means it to start at once.
+func TestReconcile_AStopEndsAPause(t *testing.T) {
+	for _, stateful := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateful=%v", stateful), func(t *testing.T) {
+			ctx, st, rn, r, svc, _, next := pauseFixture(t, stateful, "crash")
+			rn.codes[next.ID] = 3
+			require.NoError(t, r.reconcileService(ctx, svc))
+			require.Nil(t, holder(t, ctx, st, "api-1"))
+			for _, scale := range []int{0, 3} {
+				svc.Scale = scale
+				svc.Metadata.Generation++
+				require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+				for range 2 {
+					require.NoError(t, r.reconcileService(ctx, svc))
+				}
+			}
+			assert.NotNil(t, holder(t, ctx, st, "api-1"), "it doesn't wait")
+			svcNow, err := st.GetService(ctx, "default", "api")
+			require.NoError(t, err)
+			assert.NotEqual(t, types.ServiceReasonRestartBackoff, svcNow.StatusReason)
+		})
+	}
+}
+
+// A paused slot of a stateful service keeps its place in a scale down: the
+// replica that holds its data is the one to come back, not a higher one.
+func TestReconcile_APausedSlotKeepsItsPlaceInAScaleDown(t *testing.T) {
+	ctx, st, rn, r, svc, _, next := pauseFixture(t, true, "crash")
+	rn.codes[next.ID] = 3
+	require.NoError(t, r.reconcileService(ctx, svc))
+	require.Nil(t, holder(t, ctx, st, "api-1"))
+
+	svc.Scale = 2
+	svc.Metadata.Generation++
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+	for range 2 {
+		require.NoError(t, r.reconcileService(ctx, svc))
+	}
+	assert.Nil(t, holder(t, ctx, st, "api-2"), "removed for the paused slot")
+	assert.NotNil(t, holder(t, ctx, st, "api-0"))
+	assert.Nil(t, holder(t, ctx, st, "api-1"), "it still waits")
+	svcNow, err := st.GetService(ctx, "default", "api")
+	require.NoError(t, err)
+	assert.Equal(t, types.ServiceReasonRestartBackoff, svcNow.StatusReason, "not done")
+}
+
+// After the clock was set back, the end of a pause can lie hours ahead.
+func TestReconcile_TheClockSetBackDoesntHoldASlot(t *testing.T) {
+	ctx, st, rn, r, svc, _, next := pauseFixture(t, false, "crash")
+	rn.codes[next.ID] = 3
+	require.NoError(t, r.reconcileService(ctx, svc))
+	require.Nil(t, holder(t, ctx, st, "api-1"))
+	kept, err := st.GetInstanceByID(ctx, "default", next.ID)
+	require.NoError(t, err)
+	ahead := func(at time.Time) time.Time { return at.Add(2 * time.Hour) }
+	kept.CreatedAt, *kept.FailedAt = ahead(kept.CreatedAt), ahead(*kept.FailedAt)
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", kept.ID, kept))
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.NotNil(t, holder(t, ctx, st, "api-1"))
+}
+
+// keptOps fails every restart with err, as when the container can't be stopped
+// or another teardown of it runs.
+type keptOps struct {
+	InstanceOps
+	err error
+}
+
+func (k keptOps) RestartInstance(context.Context, *types.Instance, instancectl.RestartReason) error {
+	return k.err
+}
+
+// A crashed container that couldn't be stopped may still run: nothing may start
+// beside it, on the same volume if it has one.
+func TestReconcile_NoReplacementBesideAContainerThatMayRun(t *testing.T) {
+	for name, err := range map[string]error{"kept": instancectl.ErrInstanceKept, "stop failed": errors.New("daemon busy")} {
+		for _, stateful := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stateful=%v", name, stateful), func(t *testing.T) {
+				ctx, st, rn, r, svc, _ := failureFixture(t, stateful)
+				r.instanceController = keptOps{InstanceOps: r.instanceController, err: err}
+				rn.codes["api-1"] = 3
+				for range 2 {
+					require.NoError(t, r.reconcileService(ctx, svc))
+				}
+				for _, inst := range liveInstances(t, ctx, st) {
+					if inst.ID != "api-1" {
+						assert.NotEqual(t, "api-1", inst.Name, "started beside it")
+					}
+				}
+			})
+		}
+	}
+}
+
+// The service is woken when the first of its pauses ends, not the last.
+func TestHoldPaused_WakesAtTheFirstEnd(t *testing.T) {
+	r := &Reconciler{logger: log.NewTestLogger(), queue: queue.New("t", queue.DefaultRateLimiter())}
+	t.Cleanup(r.queue.ShutDown)
+	svc := &types.Service{Name: "api", Namespace: "default"}
+	now := time.Now()
+	err := r.holdPaused(svc, []pausedSlot{{Name: "api-1", Until: now.Add(time.Hour)}, {Name: "api-0", Until: now.Add(50 * time.Millisecond)}})
+	assert.Contains(t, err.Error(), "api-0 keeps failing")
+	woken := make(chan string, 1)
+	go func() { key, _ := r.queue.Get(); woken <- key }()
+	select {
+	case key := <-woken:
+		assert.Equal(t, serviceKey(svc), key)
+	case <-time.After(5 * time.Second):
+		t.Fatal("not woken")
+	}
+}
+
+// A new instance never takes the name of a paused one: it would count as its
+// replacement, and start without the pause.
+func TestReconcile_ANewNameIsNeverAPausedOne(t *testing.T) {
+	ctx, st, rn, r, svc, _, next := pauseFixture(t, false, "crash")
+	rn.codes[next.ID] = 3
+	require.NoError(t, r.reconcileService(ctx, svc))
+	require.Nil(t, holder(t, ctx, st, "api-1"))
+
+	suffixes := []string{"1", "new"} // the paused name first
+	old := nameSuffix
+	nameSuffix = func() string { s := suffixes[0]; suffixes = suffixes[1:]; return s }
+	t.Cleanup(func() { nameSuffix = old })
+	svc.Scale = 4
+	svc.Metadata.Generation++
+	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Nil(t, holder(t, ctx, st, "api-1"), "it still waits")
+	assert.NotNil(t, holder(t, ctx, st, "api-new"))
 }

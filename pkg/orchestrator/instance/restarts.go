@@ -129,8 +129,12 @@ func restartPause(n int) time.Duration {
 // One still being stopped counts as ending now: the health controller drains
 // it first, and a replacement started meanwhile wouldn't wait at all.
 func RestartAt(service *types.Service, inst *types.Instance) time.Time {
-	ended, ok := stoppedForRestart(inst, time.Now())
-	if !ok || !failedThisVersion(service, inst) {
+	now := time.Now()
+	ended, ok := stoppedForRestart(inst, now)
+	// An end after now means the clock was set back since, by an unknown
+	// amount: waiting for it would hold the slot for as long, and waiting from
+	// now would start over on every pass.
+	if !ok || !failedThisVersion(service, inst) || ended.After(now) {
 		return time.Time{}
 	}
 	pause := restartPause(failureStreak(inst, ended))
@@ -138,4 +142,19 @@ func RestartAt(service *types.Service, inst *types.Instance) time.Time {
 		return time.Time{}
 	}
 	return ended.Add(pause)
+}
+
+// ForgetStreak makes the replacement of a kept instance start at once, and
+// reports whether it changed it.
+func ForgetStreak(inst *types.Instance) bool {
+	if inst.Metadata == nil || inst.Metadata.RestartStreak == 0 {
+		return false
+	}
+	inst.Metadata.RestartStreak = 0
+	if inst.StatusReason == types.ServiceReasonRestartBackoff {
+		inst.StatusReason = ""
+		inst.StatusMessage = "Not replaced: the service was stopped"
+	}
+	inst.UpdatedAt = time.Now()
+	return true
 }

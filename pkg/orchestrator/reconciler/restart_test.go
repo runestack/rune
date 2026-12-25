@@ -478,5 +478,6 @@ func TestRestart_SurvivesAStaleCopy(t *testing.T) {
 	sr.stuck = false
 	sr.stopped("api-0")
 	require.NoError(t, ensureWith(ctx, r, svc, data))
+	require.NoError(t, r.reconcileService(ctx, svc)) // which its record's change starts
 	assert.Equal(t, 1, restarts(only(t, ctx, st)))
 }

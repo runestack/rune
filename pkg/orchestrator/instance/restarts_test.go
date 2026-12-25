@@ -76,3 +76,15 @@ func TestRestartAt(t *testing.T) {
 	at := RestartAt(svc, stopping)
 	assert.False(t, at.Before(before.Add(10*time.Second)), "got %v", at)
 }
+
+// The longest pause ends while the instance still counts as waiting for its
+// replacement: past that, its slot would be filled at once, as a new one.
+func TestRestarted_RemembersThroughTheLongestPause(t *testing.T) {
+	now := time.Now()
+	ended := now.Add(-restartPauseMax + time.Second)
+	inst := types.Instance{ID: "a", Name: "api-0", Status: types.InstanceStatusFailed, FailedAt: &ended,
+		CreatedAt: ended.Add(-time.Minute), FailureReason: string(RestartReasonFailure),
+		Metadata: &types.InstanceMetadata{RestartStreak: 20}}
+	assert.Len(t, Restarted([]types.Instance{inst}, now), 1)
+	assert.True(t, RestartAt(&types.Service{}, &inst).After(now), "still paused")
+}
