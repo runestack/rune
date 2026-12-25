@@ -193,10 +193,6 @@ func (i *Instance) IsReady() bool {
 	return i.ReadyChangedAt == nil || i.Ready
 }
 
-// CountsTowardScale reports whether the instance fills one of its service's
-// slots. Deleted instances don't, nor do failed ones kept for postmortem,
-// which FailedAt marks. A failed instance without it is one the reconciler
-// still has to replace.
 // A kept failure record's message says how it ended, followed by one of these.
 const (
 	ReplacedAt     = "; replaced at "
@@ -216,6 +212,10 @@ func (i *Instance) HowItEnded() string {
 	return how
 }
 
+// CountsTowardScale reports whether the instance fills one of its service's
+// slots. Deleted instances don't, nor do failed ones kept for postmortem,
+// which FailedAt marks. A failed instance without it is one the reconciler
+// still has to replace.
 func (i *Instance) CountsTowardScale() bool {
 	if i.Status == InstanceStatusDeleted {
 		return false

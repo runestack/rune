@@ -427,9 +427,15 @@ func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Servi
 	now := time.Now()
 
 	views := make([]instanceView, 0, len(instanceData.Instances))
+	left := instanceData.Instances[:0]
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
 		verdict := r.classify(ctx, service, inst, instanceData)
+		if verdict.Class == instancectl.CompatGone {
+			continue
+		}
+		left = append(left, *inst)
+		inst = &left[len(left)-1]
 		if verdict.Class == instancectl.CompatUnknown && service.Scale > 0 {
 			r.logger.Warn("Leaving the instances as they are: the runner doesn't say whether one is running",
 				log.Str("service", service.Name),
@@ -455,6 +461,7 @@ func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Servi
 		}
 		views = append(views, v)
 	}
+	instanceData.Instances = left // views[i] is of Instances[i]
 	r.wakeWhenAvailable(service, views)
 	return views, nil
 }
@@ -495,4 +502,6 @@ var classNames = map[instancectl.CompatClass]string{
 	instancectl.CompatOutdated: "outdated",
 	instancectl.CompatStale:    "stale",
 	instancectl.CompatUnknown:  "unknown",
+	instancectl.CompatStopping: "stopping",
+	instancectl.CompatGone:     "gone",
 }

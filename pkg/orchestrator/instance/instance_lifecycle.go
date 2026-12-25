@@ -522,6 +522,8 @@ func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service,
 		// The template could be outdated, and stamping it as current below
 		// would keep the old container for good.
 		return fmt.Errorf("%w: %s: %s", ErrUnknownState, instance.ID, verdict.Reason)
+	case CompatStopping, CompatGone:
+		return nil // stopped by a teardown, which finishes it
 	}
 
 	// For compatible instances, we can apply in-place updates

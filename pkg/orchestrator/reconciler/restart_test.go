@@ -145,9 +145,13 @@ func TestRestart_IsNotCutShort(t *testing.T) {
 				require.NoError(t, err)
 				data.Instances[0].Status = types.InstanceStatusRunning
 				sr.stopped("api-0")
-				require.NoError(t, ensureWith(ctx, r, svc, data))
+				err = ensureWith(ctx, r, svc, data)
 				if kind != "stateless" {
+					// It waits for the restart, as for any container being stopped.
+					assert.ErrorContains(t, err, "an old container may still be running")
 					assert.Len(t, sr.CreatedInstances, 1)
+				} else {
+					require.NoError(t, err)
 				}
 				return nil
 			}
@@ -157,6 +161,58 @@ func TestRestart_IsNotCutShort(t *testing.T) {
 			assert.Len(t, sr.CreatedInstances, 2)
 			assert.Equal(t, 1, restarts(only(t, ctx, st)))
 			assert.NotContains(t, sr.RemovedInstances, "api-0", "kept for its logs")
+		})
+	}
+}
+
+// The restart can end while the pass asks the runner: the container is stopped,
+// no teardown runs any more, and only the pass's copy still says Running. It is
+// no crash, and the record kept for its logs stays.
+func TestRestart_EndingWhileTheRunnerIsAsked(t *testing.T) {
+	for _, kind := range restartKinds {
+		t.Run(kind, func(t *testing.T) {
+			ctx, st, sr, r, svc := restartFixture(t, kind)
+			data, err := r.getServiceInstances(ctx, svc)
+			require.NoError(t, err)
+			ic := r.instanceController.(*instancectl.Controller)
+			sr.onStatus = func(id string) {
+				if id != "api-0" {
+					return
+				}
+				sr.onStatus = nil
+				require.NoError(t, ic.RestartInstance(ctx, only(t, ctx, st), instancectl.RestartReasonHealthCheckFailure))
+				sr.stopped("api-0")
+			}
+			require.NoError(t, ensureWith(ctx, r, svc, data))
+			require.Nil(t, sr.onStatus, "the runner wasn't asked")
+			require.NoError(t, r.reconcileService(ctx, svc))
+			assert.Len(t, sr.CreatedInstances, 2)
+			assert.Equal(t, 1, restarts(only(t, ctx, st)))
+			assert.Equal(t, 1, streak(only(t, ctx, st)), "counted twice")
+			kept, err := st.GetInstanceByID(ctx, "default", "api-0")
+			require.NoError(t, err)
+			assert.Equal(t, types.InstanceStatusFailed, kept.Status)
+			assert.NotContains(t, sr.RemovedInstances, "api-0", "kept for its logs")
+		})
+	}
+}
+
+// Its record can also be gone by then: the pass leaves it out, and waits for
+// nothing.
+func TestRestart_RemovedWhileTheRunnerIsAsked(t *testing.T) {
+	for _, kind := range restartKinds {
+		t.Run(kind, func(t *testing.T) {
+			ctx, st, sr, r, svc := restartFixture(t, kind)
+			data, err := r.getServiceInstances(ctx, svc)
+			require.NoError(t, err)
+			sr.onStatus = func(id string) {
+				sr.onStatus = nil
+				sr.stopped(id)
+				require.NoError(t, st.Delete(ctx, types.ResourceTypeInstance, "default", id))
+			}
+			require.NoError(t, ensureWith(ctx, r, svc, data))
+			require.Nil(t, sr.onStatus, "the runner wasn't asked")
+			assert.Empty(t, sr.RemovedInstances, "torn down again")
 		})
 	}
 }
@@ -477,7 +533,8 @@ func TestRestart_SurvivesAStaleCopy(t *testing.T) {
 	require.Error(t, ic.RestartInstance(ctx, only(t, ctx, st), instancectl.RestartReasonHealthCheckFailure))
 	sr.stuck = false
 	sr.stopped("api-0")
-	require.NoError(t, ensureWith(ctx, r, svc, data))
+	// Its record says it is being stopped, whatever the copy says.
+	assert.ErrorContains(t, ensureWith(ctx, r, svc, data), "an old container may still be running")
 	require.NoError(t, r.reconcileService(ctx, svc)) // which its record's change starts
 	assert.Equal(t, 1, restarts(only(t, ctx, st)))
 }

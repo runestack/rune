@@ -308,6 +308,9 @@ func (r *Reconciler) computeUpdateStatus(ctx context.Context, service *types.Ser
 	for i := range instanceData.Instances {
 		inst := &instanceData.Instances[i]
 		class := r.classify(ctx, service, inst, instanceData).Class
+		if class == instancectl.CompatGone {
+			continue
+		}
 		if class == instancectl.CompatUnknown && service.Scale > 0 {
 			// Nothing was learned about the update, so it is where it was.
 			return service.Update, service.Update != nil && service.StatusReason == types.ServiceReasonUpdateStalled

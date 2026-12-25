@@ -728,3 +728,27 @@ func TestPlanUpdate_Property_AlwaysConverges(t *testing.T) {
 			trial, maxTicks, scale, params.Extra, params.Dip, params.Type, dumpViews(insts))
 	}
 }
+
+// stoppingView is an instance whose record still says Running while runed
+// stops its container.
+func stoppingView(name string, ageSeconds int) instanceView {
+	inst := &types.Instance{ID: name, Name: name, Status: types.InstanceStatusRunning,
+		CreatedAt: planBase.Add(-time.Duration(ageSeconds) * time.Second)}
+	return newInstanceView(inst, instancectl.CompatStopping, 0, planBase)
+}
+
+// One that is being stopped is one of those that go: no healthy one goes too.
+func TestPlanUpdate_ScaleDownCountsOneBeingStoppedAsGone(t *testing.T) {
+	insts := []instanceView{view("A", instancectl.CompatOK, true, 40), stoppingView("B", 10)}
+	p := planUpdate(updateInput{Scale: 1, Params: surgeable(), Instances: insts, Now: planBase})
+	assert.Empty(t, p.Retire)
+	assert.Zero(t, p.Create)
+}
+
+// Nor does it serve during an update: the only one that does stays until its
+// replacement is ready.
+func TestPlanUpdate_OneBeingStoppedIsNotAvailable(t *testing.T) {
+	insts := []instanceView{view("A", instancectl.CompatOutdated, true, 40), stoppingView("B", 10)}
+	p := planUpdate(updateInput{Scale: 2, Params: exclusive(), Instances: insts, Now: planBase})
+	assert.NotContains(t, retireNames(p), "A")
+}

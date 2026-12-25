@@ -61,9 +61,7 @@ func pauseFixture(t *testing.T, stateful bool, first string) (context.Context, *
 		require.NoError(t, err)
 		require.NoError(t, r.instanceController.(*instancectl.Controller).RestartInstance(ctx, inst, instancectl.RestartReasonHealthCheckFailure))
 	}
-	// The second pass is the one the kept record's change starts: one that
-	// ended with code 0 shows as stopped, and is only found ended when the
-	// first pass comes to update it.
+	// The second pass is the one the kept record's change starts.
 	for range 2 {
 		require.NoError(t, r.reconcileService(ctx, svc))
 	}

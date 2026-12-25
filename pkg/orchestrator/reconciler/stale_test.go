@@ -38,6 +38,8 @@ type staleRunner struct {
 	stops int
 	// onList runs before the containers are listed.
 	onList func() error
+	// onStatus runs before it says how a container is.
+	onStatus func(id string)
 }
 
 func (r *staleRunner) Stop(ctx context.Context, inst *types.Instance, d time.Duration) error {
@@ -63,6 +65,9 @@ func (r *staleRunner) Remove(ctx context.Context, inst *types.Instance, force bo
 }
 
 func (r *staleRunner) Status(ctx context.Context, inst *types.Instance) (types.InstanceStatus, error) {
+	if r.onStatus != nil {
+		r.onStatus(inst.ID)
+	}
 	if r.noAnswer != nil && (r.mute == "" || r.mute == inst.ID) {
 		return "", r.noAnswer
 	}

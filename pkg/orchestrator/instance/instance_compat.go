@@ -12,6 +12,7 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/runestack/rune/pkg/log"
 	"github.com/runestack/rune/pkg/runner"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -48,6 +49,15 @@ const (
 	// example because Docker is restarting. Replacing it could destroy a
 	// healthy instance, so the only right thing to do is to ask again later.
 	CompatUnknown
+
+	// CompatStopping — its container has ended because runed is stopping it.
+	// It serves nobody and is not broken: the teardown finishes it.
+	CompatStopping
+
+	// CompatGone — its container has ended, and its record has left the
+	// service or changed since the caller read it: a teardown has finished
+	// meanwhile. The pass leaves it out; the next one reads it again.
+	CompatGone
 )
 
 // ErrUnknownState is why an instance of class CompatUnknown is not updated.
@@ -77,6 +87,9 @@ type instanceObservation struct {
 	brokenReason  string
 	unknownReason string
 	staleReason   string
+	// ranToEnd is set for a stopped container that ran and exited with code
+	// 0, as opposed to one that was created but never started, or is paused.
+	ranToEnd bool
 }
 
 // preClassifyInstance is the store-only prefix of classification: the checks
@@ -150,6 +163,9 @@ func (c *Controller) observeInstance(ctx context.Context, instance *types.Instan
 		c.persistHealedContainerMapping(ctx, instance)
 	}
 	obs := instanceObservation{status: status}
+	if status == types.InstanceStatusStopped {
+		obs.ranToEnd = ranToEnd(ctx, r, instance)
+	}
 	if checker, ok := r.(runner.SettingsChecker); ok && status == types.InstanceStatusRunning {
 		stale, err := checker.StaleSettings(ctx, instance)
 		if err != nil {
@@ -160,6 +176,42 @@ func (c *Controller) observeInstance(ctx context.Context, instance *types.Instan
 		obs.staleReason = stale
 	}
 	return obs
+}
+
+// ranToEnd tells whether a stopped container ended by itself after it ran. A
+// runner that can't say is taken at its word.
+func ranToEnd(ctx context.Context, r runner.Runner, instance *types.Instance) bool {
+	reporter, ok := r.(runner.ExitReporter)
+	if !ok {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, exitCodeTimeout)
+	defer cancel()
+	_, ended, err := reporter.ExitCode(ctx, instance)
+	return err == nil && ended
+}
+
+// stoppedBy tells whether a container the runner reports as ended was
+// stopped by runed rather than by itself, and how the pass is to count it.
+// Asked after the runner, in this order: a teardown that ends in between has
+// written the record by then, and the caller's copy of it can be older than
+// both.
+func (c *Controller) stoppedBy(ctx context.Context, instance *types.Instance) (CompatClass, bool) {
+	if c.teardowns.active(instance.ID) {
+		return CompatStopping, true
+	}
+	fresh, err := c.store.GetInstanceByID(ctx, instance.Namespace, instance.ID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return CompatGone, true
+	case err != nil:
+		return 0, false
+	case fresh.Status == types.InstanceStatusTerminating:
+		return CompatStopping, true
+	case !fresh.CountsTowardScale() || fresh.Status != instance.Status || fresh.ContainerID != instance.ContainerID:
+		return CompatGone, true
+	}
+	return 0, false
 }
 
 // classifyObserved is the pure remainder of classification: given the
@@ -181,8 +233,9 @@ func classifyObserved(instance *types.Instance, service *types.Service, obs inst
 		return CompatVerdict{CompatUnknown, obs.unknownReason}
 	}
 
-	// Alive in the store but terminal in the runner.
-	if obs.status == types.InstanceStatusExited || obs.status == types.InstanceStatusFailed {
+	// Alive in the store but ended in the runner, also with code 0: nothing
+	// starts it again but its replacement.
+	if obs.status == types.InstanceStatusExited || obs.status == types.InstanceStatusFailed || obs.ranToEnd {
 		return CompatVerdict{CompatBroken, "instance is in terminal state in the runner"}
 	}
 
@@ -294,6 +347,11 @@ func (c *Controller) ClassifyInstance(ctx context.Context, instance *types.Insta
 	}
 	obs := c.observeInstance(ctx, instance)
 	v := classifyObserved(instance, service, obs, c.logger)
+	if v.Class == CompatBroken && obs.status != "" {
+		if class, stopped := c.stoppedBy(ctx, instance); stopped {
+			return CompatVerdict{class, "its container was stopped by runed"}
+		}
+	}
 	if v.Class == CompatStale {
 		if err := c.canRecreate(ctx, service, instance); err != nil {
 			return CompatVerdict{CompatOK, fmt.Sprintf("%s; a new one could not start: %v", v.Reason, err)}
