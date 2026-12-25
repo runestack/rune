@@ -37,3 +37,30 @@ func TestClassify_AContainerBeingStoppedIsNotBroken(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, CompatBroken, c.ClassifyInstance(ctx, fresh, svc).Class)
 }
+
+// The record can have changed since the caller read it without anybody
+// stopping the container, as when its readiness turned Starting to Running.
+func TestClassify_AContainerThatEndedAfterBecomingReadyIsBroken(t *testing.T) {
+	ctx, st, tr, c, _, insts := setupDrainFixture(t, 1, time.Millisecond)
+	svc, err := st.GetService(ctx, "default", insts[0].ServiceName)
+	require.NoError(t, err)
+	copied := *insts[0]
+	copied.Status = types.InstanceStatusStarting
+	tr.StatusResults[copied.ID] = types.InstanceStatusStopped
+	assert.Equal(t, CompatBroken, c.ClassifyInstance(ctx, &copied, svc).Class)
+}
+
+// A stop that has finished left the record Stopped: the pass leaves it out. One
+// that was Stopped already when read is replaced.
+func TestClassify_AContainerStoppedMeanwhileDropsOut(t *testing.T) {
+	ctx, st, tr, c, _, insts := setupDrainFixture(t, 1, time.Millisecond)
+	svc, err := st.GetService(ctx, "default", insts[0].ServiceName)
+	require.NoError(t, err)
+	copied := *insts[0]
+	stopped := *insts[0]
+	stopped.Status = types.InstanceStatusStopped
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", stopped.ID, &stopped))
+	tr.StatusResults[copied.ID] = types.InstanceStatusStopped
+	assert.Equal(t, CompatGone, c.ClassifyInstance(ctx, &copied, svc).Class)
+	assert.Equal(t, CompatBroken, c.ClassifyInstance(ctx, &stopped, svc).Class)
+}

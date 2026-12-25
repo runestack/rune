@@ -192,7 +192,9 @@ func ranToEnd(ctx context.Context, r runner.Runner, instance *types.Instance) bo
 }
 
 // stoppedBy tells whether a container the runner reports as ended was
-// stopped by runed rather than by itself, and how the pass is to count it.
+// stopped by runed rather than by itself, and how the pass is to count it: a
+// teardown either runs, or has left the record Stopped, kept, deleted or with
+// another container.
 // Asked after the runner, in this order: a teardown that ends in between has
 // written the record by then, and the caller's copy of it can be older than
 // both.
@@ -208,9 +210,11 @@ func (c *Controller) stoppedBy(ctx context.Context, instance *types.Instance) (C
 		return 0, false
 	case fresh.Status == types.InstanceStatusTerminating:
 		return CompatStopping, true
-	case !fresh.CountsTowardScale() || fresh.Status != instance.Status || fresh.ContainerID != instance.ContainerID:
+	case !fresh.CountsTowardScale() || fresh.ContainerID != instance.ContainerID ||
+		(fresh.Status == types.InstanceStatusStopped && instance.Status != types.InstanceStatusStopped):
 		return CompatGone, true
 	}
+	// Still the slot's, as after Starting turned to Running: it ended by itself.
 	return 0, false
 }
 

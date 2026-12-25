@@ -394,7 +394,6 @@ func (c *scalingController) CancelPendingStops(ctx context.Context, namespace, s
 // gradual stop has taken it part way down: a restart means running as before.
 // The stop's first step recorded that scale.
 func (c *scalingController) undoSteps(ctx context.Context, op *types.ScalingOperation) error {
-	c.startingAgain(ctx, op, 1)
 	var service types.Service
 	return c.store.UpdateFunc(ctx, types.ResourceTypeService, op.Namespace, op.ServiceName, &service, func() error {
 		if checkService(op, &service) != nil || service.Metadata == nil {

@@ -358,6 +358,9 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	if total > 0 {
 		var paused []pausedSlot
 		restarted, paused = r.restartedNames(ctx, service)
+		// One can have its replacement already, if moving a record's times
+		// back from after now failed to be stored.
+		restarted = slices.DeleteFunc(restarted, func(name string) bool { return taken[name] })
 		for _, p := range paused {
 			taken[p.Name] = true // a new instance doesn't take the name over
 		}
@@ -437,6 +440,7 @@ func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Servi
 		left = append(left, *inst)
 		inst = &left[len(left)-1]
 		if verdict.Class == instancectl.CompatUnknown && service.Scale > 0 {
+			instanceData.Instances = left
 			r.logger.Warn("Leaving the instances as they are: the runner doesn't say whether one is running",
 				log.Str("service", service.Name),
 				log.Str("instance", inst.Name),
