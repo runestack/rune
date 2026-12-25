@@ -237,12 +237,17 @@ func (r *phaseRenderer) update(running, pending int32) {
 	r.printNonTTYTransition(running, pending)
 }
 
-// finish stops the spinner (TTY) and prints a final ✓/✗ entry. Safe to call
-// without a preceding start().
-func (r *phaseRenderer) finish(ok bool, note string) {
+// stop stops the spinner (TTY) without saying how the phase ended.
+func (r *phaseRenderer) stop() {
 	if r.spin != nil {
 		r.spin.stop()
 	}
+}
+
+// finish stops the spinner (TTY) and prints a final ✓/✗ entry. Safe to call
+// without a preceding start().
+func (r *phaseRenderer) finish(ok bool, note string) {
+	r.stop()
 	dur := time.Since(r.started)
 	symbol := format.Success("✓")
 	if !ok {

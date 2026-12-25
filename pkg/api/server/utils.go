@@ -24,6 +24,11 @@ func methodToAction(method string) (string, string) {
 		return "services", "create"
 	case strings.HasPrefix(method, "/rune.api.ServiceService/Update"):
 		return "services", "update"
+	case method == generated.ServiceService_WatchServices_FullMethodName:
+		return "services", "watch"
+	case method == generated.ServiceService_WatchScaling_FullMethodName:
+		// Not watch: the built-in cast policy scales services without having it.
+		return "services", "get"
 	case strings.HasPrefix(method, "/rune.api.ServiceService/Delete"):
 		return "services", "delete"
 	case strings.HasPrefix(method, "/rune.api.ServiceService/Scale"):

@@ -1,7 +1,10 @@
 package client
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/runestack/rune/pkg/api/generated"
@@ -173,52 +176,50 @@ func (n *NamespaceClient) DeleteNamespace(name string, ignoreNotFound, force boo
 	return nil
 }
 
-// WatchNamespaces watches for namespace changes.
-func (n *NamespaceClient) WatchNamespaces(labelSelector, fieldSelector map[string]string) (<-chan *types.Namespace, error) {
+// NamespaceWatchEvent represents a namespace change event
+type NamespaceWatchEvent struct {
+	Namespace *types.Namespace
+	EventType string // "ADDED", "MODIFIED", "DELETED"
+	Error     error
+}
+
+// WatchNamespaces watches for namespace changes until ctx ends or the server
+// ends the watch, and then closes the channel. The first events are the
+// namespaces there are.
+func (n *NamespaceClient) WatchNamespaces(ctx context.Context, labelSelector, fieldSelector map[string]string) (<-chan NamespaceWatchEvent, error) {
 	n.logger.Debug("Watching namespaces")
 
-	// Create the gRPC request
-	req := &generated.WatchNamespacesRequest{
+	stream, err := n.ns.WatchNamespaces(ctx, &generated.WatchNamespacesRequest{
 		LabelSelector: labelSelector,
 		FieldSelector: fieldSelector,
-	}
-
-	// Send the request to the API server
-	ctx, cancel := n.client.Context()
-	defer cancel()
-
-	stream, err := n.ns.WatchNamespaces(ctx, req)
+	})
 	if err != nil {
 		n.logger.Error("Failed to watch namespaces", log.Err(err))
 		return nil, convertGRPCError("watch namespaces", err)
 	}
 
-	// Create a channel for the watch events
-	watchCh := make(chan *types.Namespace, 100)
-
-	// Start a goroutine to handle the stream
+	watchCh := make(chan NamespaceWatchEvent)
 	go func() {
 		defer close(watchCh)
-		defer cancel()
-
 		for {
+			event := NamespaceWatchEvent{}
 			resp, err := stream.Recv()
-			if err != nil {
-				n.logger.Error("Failed to receive watch event", log.Err(err))
+			switch {
+			case err == io.EOF || ctx.Err() != nil:
+				return
+			case err != nil:
+				event.Error = convertGRPCError("watch namespaces", err)
+			default:
+				event.EventType = strings.TrimPrefix(resp.EventType.String(), "EVENT_TYPE_")
+				event.Namespace, event.Error = ProtoToNamespace(resp.Namespace)
+			}
+
+			select {
+			case watchCh <- event:
+			case <-ctx.Done():
 				return
 			}
-
-			// Convert the proto message to a namespace
-			namespace, err := ProtoToNamespace(resp.Namespace)
 			if err != nil {
-				n.logger.Error("Failed to convert namespace proto", log.Err(err))
-				continue
-			}
-
-			// Send the namespace to the channel
-			select {
-			case watchCh <- namespace:
-			case <-ctx.Done():
 				return
 			}
 		}

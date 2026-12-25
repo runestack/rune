@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -256,117 +257,71 @@ type InstanceWatchEvent struct {
 	Error     error
 }
 
-// WatchInstances watches instances for changes and returns a channel of events.
-// Note: This simulates watch by polling the list endpoint, since we need to regenerate
-// the protobuf code to include the new WatchInstances API.
-func (i *InstanceClient) WatchInstances(namespace, serviceID, labelSelector, fieldSelector string) (<-chan InstanceWatchEvent, error) {
+// WatchInstances polls for changes to instances until ctx ends or a poll fails,
+// and then closes the channel. The first events are the instances there are.
+func (i *InstanceClient) WatchInstances(ctx context.Context, namespace, serviceID, labelSelector, fieldSelector string) <-chan InstanceWatchEvent {
 	i.logger.Debug("Watching instances",
 		log.Str("namespace", namespace),
 		log.Str("serviceID", serviceID),
 		log.Str("labelSelector", labelSelector),
 		log.Str("fieldSelector", fieldSelector))
 
-	// Create a channel for watch events
 	eventCh := make(chan InstanceWatchEvent)
-
-	// Create a context with the client timeout - we'll use this for the initial list
-	ctx, cancel := i.client.Context()
-	defer cancel()
-
-	// Do an initial list to get the current state
-	instances, err := i.ListInstances(namespace, serviceID, labelSelector, fieldSelector)
-	if err != nil {
-		return nil, fmt.Errorf("failed to perform initial list for watch: %w", err)
-	}
-
-	// Start a goroutine to poll for changes and send them to the channel
 	go func() {
 		defer close(eventCh)
-
-		// Keep track of instances we've seen
-		knownInstances := make(map[string]*types.Instance)
-		for _, instance := range instances {
-			// Send initial ADDED events for all instances
-			eventCh <- InstanceWatchEvent{
-				Instance:  instance,
-				EventType: "ADDED",
-				Error:     nil,
-			}
-			knownInstances[instance.ID] = instance
-		}
-
-		// Poll every 2 seconds
-		ticker := time.NewTicker(2 * time.Second)
+		ticker := time.NewTicker(instancePollInterval)
 		defer ticker.Stop()
 
+		var known []*types.Instance
 		for {
+			current, err := i.ListInstances(namespace, serviceID, labelSelector, fieldSelector)
+			events := instanceChanges(known, current)
+			if err != nil {
+				events = []InstanceWatchEvent{{Error: err}}
+			}
+			for _, event := range events {
+				select {
+				case eventCh <- event:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+			known = current
+
 			select {
 			case <-ticker.C:
-				// Create a new context for each poll
-				_, pollCancel := i.client.Context()
-				defer pollCancel()
-
-				// List instances again
-				currentInstances, err := i.ListInstances(namespace, serviceID, labelSelector, fieldSelector)
-				if err != nil {
-					// Send error event and continue
-					eventCh <- InstanceWatchEvent{
-						Error: fmt.Errorf("error during watch poll: %w", err),
-					}
-					continue
-				}
-
-				// Track instances we've seen in this poll
-				seenInstances := make(map[string]bool)
-
-				// Look for new or modified instances
-				for _, instance := range currentInstances {
-					seenInstances[instance.ID] = true
-
-					if prev, exists := knownInstances[instance.ID]; exists {
-						// Check if the instance has changed
-						if !instanceEquals(prev, instance) {
-							// Send MODIFIED event
-							eventCh <- InstanceWatchEvent{
-								Instance:  instance,
-								EventType: "MODIFIED",
-								Error:     nil,
-							}
-							knownInstances[instance.ID] = instance
-						}
-					} else {
-						// New instance, send ADDED event
-						eventCh <- InstanceWatchEvent{
-							Instance:  instance,
-							EventType: "ADDED",
-							Error:     nil,
-						}
-						knownInstances[instance.ID] = instance
-					}
-				}
-
-				// Look for deleted instances
-				for id, instance := range knownInstances {
-					if _, exists := seenInstances[id]; !exists {
-						// Instance was deleted, send DELETED event
-						eventCh <- InstanceWatchEvent{
-							Instance:  instance,
-							EventType: "DELETED",
-							Error:     nil,
-						}
-						delete(knownInstances, id)
-					}
-				}
-
 			case <-ctx.Done():
-				// Client context canceled
-				i.logger.Debug("Watch context cancelled")
 				return
 			}
 		}
 	}()
+	return eventCh
+}
 
-	return eventCh, nil
+const instancePollInterval = 2 * time.Second
+
+// instanceChanges lists what happened between two polls.
+func instanceChanges(before, now []*types.Instance) []InstanceWatchEvent {
+	known := make(map[string]*types.Instance, len(before))
+	for _, instance := range before {
+		known[instance.ID] = instance
+	}
+	var events []InstanceWatchEvent
+	for _, instance := range now {
+		if prev, exists := known[instance.ID]; !exists {
+			events = append(events, InstanceWatchEvent{Instance: instance, EventType: "ADDED"})
+		} else if !instanceEquals(prev, instance) {
+			events = append(events, InstanceWatchEvent{Instance: instance, EventType: "MODIFIED"})
+		}
+		delete(known, instance.ID)
+	}
+	for _, instance := range known {
+		events = append(events, InstanceWatchEvent{Instance: instance, EventType: "DELETED"})
+	}
+	return events
 }
 
 // instanceEquals compares two instances to see if they're functionally equivalent

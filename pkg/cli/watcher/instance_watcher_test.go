@@ -24,12 +24,12 @@ func newFakeInstanceWatcher() *fakeInstanceWatcher {
 	return &fakeInstanceWatcher{ch: make(chan apiClient.InstanceWatchEvent, 10)}
 }
 
-func (f *fakeInstanceWatcher) WatchInstances(namespace, serviceId, labelSelector, fieldSelector string) (<-chan apiClient.InstanceWatchEvent, error) {
+func (f *fakeInstanceWatcher) WatchInstances(_ context.Context, namespace, serviceId, labelSelector, fieldSelector string) <-chan apiClient.InstanceWatchEvent {
 	f.lastArgs.namespace = namespace
 	f.lastArgs.serviceID = serviceId
 	f.lastArgs.labelSelector = labelSelector
 	f.lastArgs.fieldSelector = fieldSelector
-	return f.ch, nil
+	return f.ch
 }
 
 func TestInstanceWatcherAdapter_ForwardsEvents(t *testing.T) {
