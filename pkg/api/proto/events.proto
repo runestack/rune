@@ -14,6 +14,12 @@ service EventService {
   // set) or of the namespace, newest first. With after_seq, it returns the
   // events after that number instead, oldest first.
   rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+
+  // ListInstanceFailures returns only the events that say why an instance
+  // couldn't start, crashed or was replaced. Whoever may list the instances of a
+  // namespace may call it, while ListEvents needs the right to read everything.
+  // Newest first; with after_seq, the events after that number, oldest first.
+  rpc ListInstanceFailures(ListInstanceFailuresRequest) returns (ListInstanceFailuresResponse);
 }
 
 // Event mirrors pkg/types.Event. Wire form — see pkg/types/event.go
@@ -69,4 +75,22 @@ message ListEventsResponse {
   // as the next after_seq. Absent when for is set, and from servers that don't
   // know after_seq.
   optional int64 last_seq = 3;
+}
+
+message ListInstanceFailuresRequest {
+  // Empty means every namespace, and needs the right to list instances in all.
+  string namespace = 1;
+  // Limit caps the number of events returned. 0 uses a server default, and
+  // the server returns 1000 at most.
+  int32 limit = 2;
+  // To follow the failures: the last_seq of the previous response. There can be
+  // more until last_seq stays the same.
+  optional int64 after_seq = 3;
+}
+
+message ListInstanceFailuresResponse {
+  repeated Event events = 1;
+  // The highest number in events, else after_seq, else 0. Pass it as the next
+  // after_seq.
+  int64 last_seq = 2;
 }

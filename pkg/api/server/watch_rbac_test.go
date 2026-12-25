@@ -270,7 +270,7 @@ func (o *storedServices) ListServices(ctx context.Context, namespace string) ([]
 	return services, o.st.List(ctx, types.ResourceTypeService, namespace, &services)
 }
 
-func newWatchServer(t *testing.T) *watchServer {
+func newWatchServer(t *testing.T, opts ...Option) *watchServer {
 	t.Helper()
 	ctx := context.Background()
 	st := store.NewBadgerStore(log.NewTestLogger())
@@ -289,8 +289,8 @@ func newWatchServer(t *testing.T) *watchServer {
 		require.NoError(t, lis.Close())
 	}
 	var err error
-	w.srv, err = New(WithAuth(nil), WithStore(st), WithLogger(log.NewTestLogger()), WithGRPCAddr(addrs[0]),
-		WithHTTPAddr(addrs[1]), WithUI(UIOptions{Enabled: true}), WithOrchestrator(w.orch))
+	w.srv, err = New(append(opts, WithAuth(nil), WithStore(st), WithLogger(log.NewTestLogger()), WithGRPCAddr(addrs[0]),
+		WithHTTPAddr(addrs[1]), WithUI(UIOptions{Enabled: true}), WithOrchestrator(w.orch))...)
 	require.NoError(t, err)
 	require.NoError(t, w.srv.Start(wiring.Node{}))
 	t.Cleanup(func() { _ = w.srv.Stop(); _ = st.Close() })

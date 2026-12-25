@@ -38,6 +38,9 @@ func (l *recordingEventLog) ListLatest(context.Context, string, int) ([]types.Ev
 func (l *recordingEventLog) ListSince(context.Context, string, int64, int) ([]types.Event, int64, error) {
 	return nil, 0, nil
 }
+func (l *recordingEventLog) ListInstanceFailures(context.Context, string, *int64, int) ([]types.Event, int64, error) {
+	return nil, 0, nil
+}
 func (l *recordingEventLog) LoadCursor(context.Context, string) (int64, error) { return 0, nil }
 func (l *recordingEventLog) SaveCursor(context.Context, string, int64) error   { return nil }
 

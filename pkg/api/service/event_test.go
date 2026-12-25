@@ -83,3 +83,53 @@ func TestProtoEvents_WhyAnInstanceEnded(t *testing.T) {
 	assert.Zero(t, *out[0].ExitCode)
 	assert.Nil(t, out[1].ExitCode)
 }
+
+func TestListInstanceFailures(t *testing.T) {
+	ctx := context.Background()
+	_, err := NewEventService(nil, log.GetDefaultLogger()).ListInstanceFailures(ctx, &generated.ListInstanceFailuresRequest{})
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	rec, err := events.NewRecorder(db, log.GetDefaultLogger(), events.Options{})
+	require.NoError(t, err)
+	code := int32(3)
+	for i := range 1100 {
+		require.NoError(t, rec.Emit(ctx, types.Event{Namespace: "prod", Kind: "Instance", Name: "web-0", Service: "web", UID: "id",
+			Level: types.EventLevelError, Reason: "InstanceCrashed", Message: fmt.Sprint(i), TemplateGeneration: 7, ExitCode: &code}))
+	}
+	svc := NewEventService(rec, log.GetDefaultLogger())
+	list := func(namespace string, limit int32, after *int64) (int, int64) {
+		resp, err := svc.ListInstanceFailures(ctx, &generated.ListInstanceFailuresRequest{Namespace: namespace, Limit: limit, AfterSeq: after})
+		require.NoError(t, err)
+		for _, ev := range resp.Events {
+			require.Equal(t, []any{"web", int64(7), proto.Int32(3)}, []any{ev.Service, ev.TemplateGeneration, ev.ExitCode})
+		}
+		return len(resp.Events), resp.LastSeq
+	}
+	for _, tc := range []struct {
+		namespace string
+		limit     int32
+		after     *int64
+		n         int
+		last      int64
+	}{
+		{"prod", 0, nil, 20, 1100},
+		{"prod", -1, proto.Int64(0), 20, 20},
+		{"prod", 5000, proto.Int64(0), maxEventLimit, 1000},
+		{"prod", 5000, proto.Int64(1000), 100, 1100},
+		{"prod", 5, proto.Int64(1100), 0, 1100},
+		{"test", 5, nil, 0, 0},
+		{"", 5, nil, 5, 1100},
+		{"*", 5, nil, 5, 1100},
+		{"all", 5, nil, 5, 1100},
+	} {
+		n, last := list(tc.namespace, tc.limit, tc.after)
+		assert.Equal(t, []int64{int64(tc.n), tc.last}, []int64{int64(n), last}, "%+v", tc)
+	}
+	for _, namespace := range []string{"prod/Instance", "/"} {
+		_, err = svc.ListInstanceFailures(ctx, &generated.ListInstanceFailuresRequest{Namespace: namespace})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	}
+}

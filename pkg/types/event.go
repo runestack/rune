@@ -14,6 +14,16 @@ const (
 	EventLevelError EventLevel = "ERR"
 )
 
+// Reasons of warnings that an instance has to be replaced. All other events
+// about failed instances are errors.
+const (
+	EventReasonInstanceLost = "InstanceLost"
+	// EventReasonInstanceStoppedWhileDown is for containers that ended while
+	// runed was down, as all do in a reboot; a crash in that time looks the same.
+	// Docker restarting while runed runs is not told apart from a crash.
+	EventReasonInstanceStoppedWhileDown = "InstanceStoppedWhileDown"
+)
+
 // Event is one entry in a resource's time-ordered diagnostic trail
 // (RUNE-126 Phase 2). Controllers emit an Event on every state
 // transition and reconcile error; the EventRecorder folds, persists
@@ -73,4 +83,12 @@ type Event struct {
 	// ExitCode is how the instance's container or process ended, nil if unknown
 	// or not applicable.
 	ExitCode *int32 `json:"exitCode,omitempty" yaml:"exitCode,omitempty"`
+}
+
+// IsInstanceFailure reports whether e says why an instance failed. Whoever may
+// list instances may read these events, so adding to them is a decision about
+// access.
+func (e *Event) IsInstanceFailure() bool {
+	return e.Kind == "Instance" && (e.Level == EventLevelError ||
+		e.Reason == EventReasonInstanceLost || e.Reason == EventReasonInstanceStoppedWhileDown)
 }

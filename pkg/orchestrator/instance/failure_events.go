@@ -16,12 +16,9 @@ import (
 // on them.
 const (
 	eventInstanceCrashed   = "InstanceCrashed"
-	eventInstanceLost      = "InstanceLost"
+	eventInstanceLost      = types.EventReasonInstanceLost
 	eventHealthCheckFailed = "HealthCheckFailed"
-	// For containers that ended while runed was down, as all do in a reboot;
-	// a crash in that time looks the same. Docker restarting while runed
-	// runs is not told apart from a crash.
-	eventStoppedWhileDown = "InstanceStoppedWhileDown"
+	eventStoppedWhileDown  = types.EventReasonInstanceStoppedWhileDown
 )
 
 const exitCodeTimeout = 3 * time.Second

@@ -53,6 +53,9 @@ type watchedNamespace struct {
 	blind  string // why its events can't be followed, if so
 	late   bool   // it hadn't begun when the cast started
 	unread string // why the last read failed, if it did
+	// allEvents is set if the server has no list of only the failures. Reading
+	// all events needs a right that few CI tokens have.
+	allEvents bool
 }
 
 type watchedService struct {
@@ -168,11 +171,11 @@ func (w *crashWatcher) begin(ctx context.Context) {
 			if ns.blind != "" {
 				return
 			}
-			resp, err := w.events.ListEvents(ctx, &generated.ListEventsRequest{Namespace: ns.name, Limit: 1})
+			_, last, err := w.list(ctx, ns, nil, 1)
 			if err != nil {
 				ns.blind = whyUnread(err)
 			}
-			ns.last = resp.GetLastSeq()
+			ns.last = last
 		}()
 	}
 	limit, cancel := context.WithTimeout(ctx, crashTimeBefore)
@@ -188,6 +191,21 @@ func (w *crashWatcher) begin(ctx context.Context) {
 			ns.late = true
 		}
 	}
+}
+
+// list returns the newest events of the namespace, or with after those after that
+// number, and the number to go on with. Not all are failures if the server has no
+// list of only those, or the caller may read events but not list instances.
+func (w *crashWatcher) list(ctx context.Context, ns *watchedNamespace, after *int64, limit int32) ([]*generated.Event, int64, error) {
+	if !ns.allEvents {
+		resp, err := w.events.ListInstanceFailures(ctx, &generated.ListInstanceFailuresRequest{Namespace: ns.name, AfterSeq: after, Limit: limit})
+		if code := status.Code(err); code != codes.Unimplemented && code != codes.PermissionDenied {
+			return resp.GetEvents(), resp.GetLastSeq(), err
+		}
+		ns.allEvents = true
+	}
+	resp, err := w.events.ListEvents(ctx, &generated.ListEventsRequest{Namespace: ns.name, AfterSeq: after, Limit: limit})
+	return resp.GetEvents(), resp.GetLastSeq(), err
 }
 
 func whyUnread(err error) string {
@@ -216,14 +234,13 @@ func (w *crashWatcher) poll(ctx context.Context) {
 // read takes the next events of the namespace, and reports whether there may be
 // more.
 func (w *crashWatcher) read(ctx context.Context, ns *watchedNamespace) bool {
-	resp, err := w.events.ListEvents(ctx, &generated.ListEventsRequest{
-		Namespace: ns.name, AfterSeq: &ns.last, Limit: crashEventLimit})
+	events, last, err := w.list(ctx, ns, &ns.last, crashEventLimit)
 	if err != nil {
 		ns.unread = whyUnread(err)
 		return false // the next poll tries again
 	}
 	ns.unread = ""
-	for _, ev := range resp.Events {
+	for _, ev := range events {
 		s := ns.services[ev.Service]
 		switch {
 		case s == nil || !isFailure(ev):
@@ -233,8 +250,8 @@ func (w *crashWatcher) read(ctx context.Context, ns *watchedNamespace) bool {
 			s.held = append(s.held, ev)
 		}
 	}
-	more := resp.GetLastSeq() != ns.last
-	ns.last = resp.GetLastSeq()
+	more := last != ns.last
+	ns.last = last
 	return more
 }
 

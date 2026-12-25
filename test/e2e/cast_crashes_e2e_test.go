@@ -64,12 +64,15 @@ func TestCast_ShowsWhyAServiceCrashes(t *testing.T) {
 		t.Errorf("want the crash shown again:\n%s", r)
 	}
 
-	// A CI token may cast, but not read events.
+	// The right to list instances is enough, which every CI token has.
 	cleanUp("cast-ci")
 	ci := pinnedCastToken(t, ctx, "ci", "default")
-	r = ci.Run(t, "cast", write("cast-ci", "exit 5"), "--release", "cast-ci", "--timeout", "8s")
-	if r.Succeeded() || !r.Contains("no permission to read events") || r.Contains("with code 5") {
-		t.Errorf("want to be told why nothing is shown:\n%s", r)
+	r = ci.Run(t, "cast", write("cast-ci", "exit 5"), "--release", "cast-ci", "--timeout", "10s")
+	if r.Succeeded() || r.Contains("no permission") || r.Count("with code 5") != 1 {
+		t.Errorf("want the crash shown to a CI token:\n%s", r)
+	}
+	if r := ci.Run(t, "get", "events", "-n", "default"); r.Succeeded() {
+		t.Errorf("want all events to stay closed to it:\n%s", r)
 	}
 
 	// The rollback stops the healthy service, which must not look like a crash.

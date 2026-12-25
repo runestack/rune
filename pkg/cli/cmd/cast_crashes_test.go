@@ -34,6 +34,8 @@ type crashServer struct {
 	broken   bool // events can't be read
 	noGet    bool // a service can't be read
 	frozen   bool // it doesn't answer
+	// noFailures is why it doesn't list only the failures, OK if it does.
+	noFailures codes.Code
 	// afterwards is how long a call goes on after its caller gave up.
 	afterwards time.Duration
 	calls      map[string]int
@@ -67,18 +69,60 @@ func (s *crashServer) set(what *bool, to bool) {
 	*what = to
 }
 
+// readable returns an error if events can't be read. The caller holds s.mu.
+func (s *crashServer) readable() error {
+	s.calls["events"]++
+	if s.broken {
+		return status.Error(codes.Internal, "read stored events: broken")
+	}
+	if s.denied {
+		return status.Error(codes.PermissionDenied, "no")
+	}
+	return nil
+}
+
+func (s *crashServer) ListInstanceFailures(ctx context.Context, req *generated.ListInstanceFailuresRequest, _ ...grpc.CallOption) (*generated.ListInstanceFailuresResponse, error) {
+	if s.noFailures != codes.OK {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.calls["no failures"]++
+		return nil, status.Error(s.noFailures, "no")
+	}
+	if !s.answers(ctx) {
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.readable(); err != nil {
+		return nil, err
+	}
+	resp := &generated.ListInstanceFailuresResponse{LastSeq: req.GetAfterSeq()}
+	for i, ev := range s.log {
+		e := types.Event{Kind: ev.Kind, Level: types.EventLevel(ev.Level), Reason: ev.Reason}
+		if ev.Namespace != req.Namespace || !e.IsInstanceFailure() || int64(i) < req.GetAfterSeq() {
+			continue
+		}
+		if req.AfterSeq == nil {
+			resp.LastSeq = int64(i) + 1 // the last one, as Limit is 1
+			continue
+		}
+		if len(resp.Events) == s.pageSize {
+			break
+		}
+		resp.Events, resp.LastSeq = append(resp.Events, ev), int64(i)+1
+	}
+	return resp, nil
+}
+
 func (s *crashServer) ListEvents(ctx context.Context, req *generated.ListEventsRequest, _ ...grpc.CallOption) (*generated.ListEventsResponse, error) {
 	if !s.answers(ctx) {
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.calls["events"]++
-	if s.broken {
-		return nil, status.Error(codes.Internal, "read stored events: broken")
-	}
-	if s.denied {
-		return nil, status.Error(codes.PermissionDenied, "no")
+	s.calls["all events"]++
+	if err := s.readable(); err != nil {
+		return nil, err
 	}
 	resp := &generated.ListEventsResponse{}
 	last := int64(len(s.log))
@@ -180,7 +224,14 @@ func watch(t *testing.T, s *crashServer, result error, during func(), services .
 var errVerify = errors.New("release verify timed out")
 
 func TestWatchCrashes_ShowsEachFailureOnce(t *testing.T) {
+	for _, noFailures := range []codes.Code{codes.OK, codes.Unimplemented, codes.PermissionDenied} {
+		t.Run(noFailures.String(), func(t *testing.T) { showsEachFailureOnce(t, noFailures) })
+	}
+}
+
+func showsEachFailureOnce(t *testing.T, noFailures codes.Code) {
 	s := newCrashServer()
+	s.noFailures = noFailures
 	s.log = []*generated.Event{crash("web-old", 9, 1)}
 	info, down := failure("web-info", "", "Instance running", 1), failure("web-down", "InstanceStoppedWhileDown", "stopped", 1)
 	info.Level, down.Level = "INFO", "WARN"
@@ -203,6 +254,8 @@ func TestWatchCrashes_ShowsEachFailureOnce(t *testing.T) {
 	// No summary when it came up after all.
 	out = watch(t, s, nil, func() { s.emit(failure("web-e", "HealthCheckFailed", "its health check failed", 1)) }, "prod/web")
 	assert.Equal(t, "  ✗ web-e: its health check failed\n", out)
+	assert.Equal(t, noFailures != codes.OK, s.called("all events") > 0)
+	assert.LessOrEqual(t, s.called("no failures"), 2, "once per cast")
 }
 
 func TestWatchCrashes_FailureRightBeforeTheEnd(t *testing.T) {
@@ -317,16 +370,21 @@ func TestWatchCrashes_NamesTheNamespaceIfThereAreSeveral(t *testing.T) {
 }
 
 func TestWatchCrashes_SaysWhyItCannot(t *testing.T) {
-	for want, change := range map[string]func(*crashServer){
-		"no permission to read events":   func(s *crashServer) { s.denied = true },
-		"the server is too old for that": func(s *crashServer) { s.tooOld = true },
+	const denied, tooOld = "no permission to read events", "the server is too old for that"
+	for _, tc := range []struct {
+		why    string
+		change func(*crashServer)
+	}{
+		{denied, func(s *crashServer) { s.denied = true }},
+		{denied, func(s *crashServer) { s.denied, s.noFailures = true, codes.Unimplemented }},
+		{tooOld, func(s *crashServer) { s.tooOld = true }},
 	} {
 		s := newCrashServer()
-		change(s)
+		tc.change(s)
 		out := watch(t, s, errVerify, func() { s.emit(crash("web-a", 1, 1)) }, "prod/web")
-		want = "  Can't show why services in prod don't come up: " + want + "\n"
+		want := "  Can't show why services in prod don't come up: " + tc.why + "\n"
 		assert.Equal(t, want, out)
-		assert.LessOrEqual(t, s.calls["events"], 1, "it doesn't ask again")
+		assert.LessOrEqual(t, s.calls["events"], 2, "it asks each call once")
 		assert.Equal(t, want, watch(t, s, fmt.Errorf("%w after 1s", client.ErrCastTimeout), func() {}, "prod/web"))
 
 		assert.Empty(t, watch(t, s, errors.New("the plan has changed"), func() {}, "prod/web"), "a cast that didn't wait")

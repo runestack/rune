@@ -65,8 +65,9 @@ var methodDiskUse = map[string]diskUse{
 	"ConfigmapService/ListConfigmapVersions": diskReads,
 	"ConfigmapService/RollbackConfigmap":     diskAdds,
 
-	"DescribeService/Describe": diskReads,
-	"EventService/ListEvents":  diskReads,
+	"DescribeService/Describe":          diskReads,
+	"EventService/ListEvents":           diskReads,
+	"EventService/ListInstanceFailures": diskReads,
 
 	"HealthService/GetHealth":        diskReads,
 	"HealthService/GetServerVersion": diskReads,
