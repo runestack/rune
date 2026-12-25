@@ -86,7 +86,8 @@ func TestRestartInstance_LeavesARunningTeardownAlone(t *testing.T) {
 			sr.during = func() {
 				stopped = true
 				failing := *inst
-				require.NoError(t, c.RestartInstance(ctx, &failing, RestartReasonHealthCheckFailure))
+				// The reconciler waits for the other teardown then.
+				require.ErrorIs(t, c.RestartInstance(ctx, &failing, RestartReasonHealthCheckFailure), ErrInstanceKept)
 				got, err := st.GetInstanceByID(ctx, "default", "a")
 				require.NoError(t, err)
 				assert.NotEqual(t, types.InstanceStatusFailed, got.Status, "marked for a replacement")

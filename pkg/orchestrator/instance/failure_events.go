@@ -29,38 +29,40 @@ const exitCodeTimeout = 3 * time.Second
 // RecordFailure records why an instance that the caller is about to replace
 // isn't running any more. It records nothing if the runner can't tell, or if
 // the instance was already being torn down: whatever ended it was no crash
-// then, and the first event about it has the reason.
-func (c *Controller) RecordFailure(ctx context.Context, instance *types.Instance) {
+// then, and the first event about it has the reason. It tells whether the
+// instance crashed: ended by itself with an exit code while runed ran.
+func (c *Controller) RecordFailure(ctx context.Context, instance *types.Instance) (crashed bool) {
 	if c.teardowns.active(instance.ID) {
-		return
+		return false
 	}
 	// The caller's copy can be older than a restart that stopped the container.
 	current, err := c.store.GetInstanceByID(ctx, instance.Namespace, instance.ID)
 	if err != nil {
-		return
+		return false
 	}
 	switch current.Status {
 	case types.InstanceStatusTerminating, types.InstanceStatusStopped, types.InstanceStatusFailed,
 		types.InstanceStatusExited, types.InstanceStatusStalled, types.InstanceStatusDeleted:
-		return
+		return false
 	}
-	c.recordExit(ctx, current)
+	_, crashed = c.recordExit(ctx, current)
+	return crashed
 }
 
-// recordExit reports false if the instance hasn't ended, as far as the runner
-// can tell.
-func (c *Controller) recordExit(ctx context.Context, instance *types.Instance) bool {
+// recordExit reports whether the instance has ended, as far as the runner can
+// tell, and whether that was a crash.
+func (c *Controller) recordExit(ctx context.Context, instance *types.Instance) (ended, crashed bool) {
 	// Without a container of its own, the runner can find that of an init step.
 	if instance.ContainerEverCreatedAt == nil {
-		return false
+		return false, false
 	}
 	r, err := c.runnerManager.GetInstanceRunner(instance)
 	if err != nil {
-		return false
+		return false, false
 	}
 	reporter, ok := r.(runner.ExitReporter)
 	if !ok {
-		return false
+		return false, false
 	}
 	what := "container"
 	if instance.Runner == types.RunnerTypeProcess {
@@ -76,16 +78,16 @@ func (c *Controller) recordExit(ctx context.Context, instance *types.Instance) b
 	case err != nil:
 		c.logger.Debug("Cannot tell how an instance ended",
 			log.Str("instance", instance.ID), log.Err(err))
-		return false
+		return false, false
 	case !ended:
-		return false
+		return false, false
 	default:
-		c.emitEnded(instance, what, code)
+		return true, c.emitEnded(instance, what, code)
 	}
-	return true
+	return true, false
 }
 
-func (c *Controller) emitEnded(instance *types.Instance, what string, code int) {
+func (c *Controller) emitEnded(instance *types.Instance, what string, code int) (crashed bool) {
 	ev := types.Event{Level: types.EventLevelError, Reason: eventInstanceCrashed,
 		Message: fmt.Sprintf("its %s exited", what)}
 	if StoppedWhileDown(instance) {
@@ -102,4 +104,5 @@ func (c *Controller) emitEnded(instance *types.Instance, what string, code int) 
 		}
 	}
 	c.emitEvent(ev, instance)
+	return ev.Reason == eventInstanceCrashed
 }

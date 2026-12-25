@@ -187,20 +187,42 @@ func (r *Reconciler) getServiceInstances(ctx context.Context, service *types.Ser
 }
 
 // restartedNames returns the names of the service's instances that were stopped
-// for a restart and that nothing has replaced yet.
-func (r *Reconciler) restartedNames(ctx context.Context, service *types.Service) []string {
+// for a restart and that nothing has replaced yet: those whose replacement may
+// start now, and those that must wait after failing again too soon.
+func (r *Reconciler) restartedNames(ctx context.Context, service *types.Service) (ready []string, paused []pausedSlot) {
 	var all []types.Instance
 	if err := r.store.List(ctx, types.ResourceTypeInstance, service.Namespace, &all); err != nil {
 		r.logger.Warn("Failed to look up restarted instances",
 			log.Str("service", service.Name), log.Err(err))
-		return nil
+		return nil, nil
 	}
 	all = slices.DeleteFunc(all, func(inst types.Instance) bool { return inst.ServiceID != service.ID })
-	var names []string
-	for _, inst := range instancectl.Restarted(all, time.Now()) {
-		names = append(names, inst.Name)
+	now := time.Now()
+	for _, inst := range instancectl.Restarted(all, now) {
+		if at := instancectl.RestartAt(service, &inst); at.After(now) {
+			paused = append(paused, pausedSlot{Name: inst.Name, Until: at})
+			continue
+		}
+		ready = append(ready, inst.Name)
 	}
-	return names
+	return ready, paused
+}
+
+// pausedSlot is an instance name that waits before its replacement starts.
+type pausedSlot struct {
+	Name  string
+	Until time.Time
+}
+
+// holdPaused wakes the service when the first pause is over, and gives the
+// reason for its status.
+func (r *Reconciler) holdPaused(service *types.Service, paused []pausedSlot) error {
+	first := slices.MinFunc(paused, func(a, b pausedSlot) int { return a.Until.Compare(b.Until) })
+	if r.queue != nil {
+		r.queue.AddAfter(serviceKey(service), time.Until(first.Until))
+	}
+	return restartPaused(fmt.Sprintf("%s keeps failing; it is replaced at %s",
+		first.Name, first.Until.UTC().Format(time.RFC3339)))
 }
 
 func runnerTypeOf(service *types.Service) types.RunnerType {

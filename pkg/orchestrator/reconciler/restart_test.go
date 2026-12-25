@@ -79,6 +79,8 @@ func TestRestart_MakesOneReplacement(t *testing.T) {
 			ic := r.instanceController.(*instancectl.Controller)
 			for n := 1; n <= 3; n++ {
 				old := only(t, ctx, st)
+				old.CreatedAt = time.Now().Add(-11 * time.Minute) // long enough not to wait
+				require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", old.ID, old))
 				created := len(sr.CreatedInstances)
 				sr.StopFunc = func(context.Context, *types.Instance, time.Duration) error {
 					sr.StopFunc = nil
@@ -98,7 +100,7 @@ func TestRestart_MakesOneReplacement(t *testing.T) {
 				now := only(t, ctx, st)
 				assert.NotEqual(t, old.ID, now.ID)
 				assert.Equal(t, old.Name, now.Name)
-				assert.Equal(t, n, restarts(now), "the restart backoff continues from this")
+				assert.Equal(t, n, restarts(now), "the count goes on")
 				kept, err := st.GetInstanceByID(ctx, "default", old.ID)
 				require.NoError(t, err)
 				assert.Equal(t, types.InstanceStatusFailed, kept.Status, "kept for its logs")

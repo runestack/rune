@@ -382,7 +382,7 @@ func (c *FakeController) RepublishServiceByInstance(_ context.Context, _ *types.
 }
 
 // RecordFailure is a no-op on the fake.
-func (c *FakeController) RecordFailure(context.Context, *types.Instance) {}
+func (c *FakeController) RecordFailure(context.Context, *types.Instance) bool { return false }
 
 // EmitInstanceEvent is a no-op on the fake.
 func (c *FakeController) EmitInstanceEvent(types.EventLevel, *types.Instance, string, string) {}

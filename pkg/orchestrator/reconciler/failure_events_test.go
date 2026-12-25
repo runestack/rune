@@ -23,9 +23,9 @@ import (
 // can't be looked up.
 type exitRunner struct {
 	*runner.TestRunner
-	codes    map[string]int
-	errs     map[string]error
-	onRemove func()
+	codes  map[string]int
+	errs   map[string]error
+	onStop func()
 }
 
 func (r *exitRunner) Status(ctx context.Context, inst *types.Instance) (types.InstanceStatus, error) {
@@ -48,6 +48,9 @@ func (r *exitRunner) ExitCode(_ context.Context, inst *types.Instance) (int, boo
 
 // Stop ends a container as a signal does.
 func (r *exitRunner) Stop(ctx context.Context, inst *types.Instance, d time.Duration) error {
+	if r.onStop != nil {
+		r.onStop()
+	}
 	if _, ended := r.codes[inst.ID]; !ended {
 		r.codes[inst.ID] = 137
 	}
@@ -68,13 +71,6 @@ func (r *exitRunner) List(ctx context.Context, ns string) ([]*types.Instance, er
 		out = append(out, inst)
 	}
 	return out, err
-}
-
-func (r *exitRunner) Remove(ctx context.Context, inst *types.Instance, force bool) error {
-	if r.onRemove != nil {
-		r.onRemove()
-	}
-	return r.TestRunner.Remove(ctx, inst, force)
 }
 
 func failureFixture(t *testing.T, stateful bool) (context.Context, *store.TestStore, *exitRunner, *Reconciler, *types.Service, *recordingEventLog) {
@@ -152,7 +148,7 @@ func TestReconcile_RecordsWhyAnInstanceIsReplaced(t *testing.T) {
 				}
 				inst, err = st.GetInstanceByID(ctx, "default", "api-1")
 				require.NoError(t, err)
-				assert.Equal(t, tc.keeps, inst.Status != types.InstanceStatusDeleted)
+				assert.Equal(t, tc.keeps, inst.CountsTowardScale())
 
 				got := events.failures()
 				if tc.reason == "" {
@@ -224,7 +220,7 @@ func TestReconcile_RecordsARepairAtItsTurn(t *testing.T) {
 	ctx, _, rn, r, svc, events := failureFixture(t, false)
 	rn.codes["api-0"], rn.codes["api-1"] = 3, 3
 	before := []int{}
-	rn.onRemove = func() { before = append(before, len(events.failures())) }
+	rn.onStop = func() { before = append(before, len(events.failures())) }
 	require.NoError(t, r.reconcileService(ctx, svc))
 	assert.Equal(t, []int{1, 2}, before)
 }

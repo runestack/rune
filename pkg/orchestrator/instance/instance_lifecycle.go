@@ -94,7 +94,7 @@ func (c *Controller) CreateInstance(ctx context.Context, service *types.Service,
 
 	copyServiceSpec(instance, service)
 
-	instance.Metadata.RestartCount = c.restartsOf(ctx, service, instanceName)
+	instance.Metadata.RestartCount, instance.Metadata.RestartStreak = c.restartsOf(ctx, service, instanceName)
 
 	// Save instance to store
 	if err := c.store.Create(ctx, types.ResourceTypeInstance, service.Namespace, instance.ID, instance); err != nil {
@@ -1022,7 +1022,8 @@ func (c *Controller) undoTeardown(ctx context.Context, service *types.Service, i
 }
 
 // RestartInstance stops an instance, if the service's restart policy allows it,
-// so that the reconciler replaces it.
+// so that the reconciler replaces it. It returns ErrInstanceKept if another
+// teardown of it is still running.
 func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instance, reason RestartReason) error {
 	c.logger.Info("Restarting instance",
 		log.Str("instance", instance.ID),
@@ -1034,7 +1035,7 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 		// could write to the same volume.
 		c.logger.Info("Skipping restart: instance is already being torn down",
 			log.Str("instance", instance.ID))
-		return nil
+		return ErrInstanceKept
 	}
 	defer end()
 
@@ -1111,8 +1112,10 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 
 	// Asked before the container is stopped. The check can also have failed
 	// because it had already ended by itself.
-	if reason == RestartReasonHealthCheckFailure && !c.recordExit(ctx, currentInstance) {
-		c.emit(types.EventLevelError, currentInstance, eventHealthCheckFailed, "its health check failed")
+	if reason == RestartReasonHealthCheckFailure {
+		if ended, _ := c.recordExit(ctx, currentInstance); !ended {
+			c.emit(types.EventLevelError, currentInstance, eventHealthCheckFailed, "its health check failed")
+		}
 	}
 
 	// Withdraw from the dataplane BEFORE stopping (RUNE-042 §4/§6.3): the
@@ -1159,9 +1162,10 @@ func (c *Controller) RestartInstance(ctx context.Context, instance *types.Instan
 	// This write is also what makes the reconciler create the replacement. It
 	// alone does: two parts of Rune that each fill the empty slot start two
 	// containers, on the same volume if it has one.
-	if err := c.markInstanceFailedInPlace(ctx, instance, reason); err != nil {
+	if err := c.markInstanceFailedInPlace(ctx, &service, instance, reason); err != nil {
 		return err
 	}
+	c.dropOlderRecords(ctx, instance)
 	c.logger.Info("Instance stopped for a restart",
 		log.Str("instance", instance.ID),
 		log.Str("reason", string(reason)))

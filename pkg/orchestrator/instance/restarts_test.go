@@ -26,3 +26,53 @@ func TestRestarted_CountsFromTheFailureNotTheDeletion(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"failed", "torn down"}, names)
 }
+
+// The first restart doesn't wait; then 10 s, doubling, up to 5 minutes.
+func TestRestartPause_Schedule(t *testing.T) {
+	var got []time.Duration
+	for n := 1; n <= 9; n++ {
+		got = append(got, restartPause(n))
+	}
+	s := time.Second
+	assert.Equal(t, []time.Duration{0, 10 * s, 20 * s, 40 * s, 80 * s, 160 * s, 300 * s, 300 * s, 300 * s}, got)
+	assert.Equal(t, restartPauseMax, restartPause(1<<40), "no overflow")
+}
+
+func TestRestartAt(t *testing.T) {
+	svc := &types.Service{Metadata: &types.ServiceMetadata{TemplateGeneration: 2}}
+	ended := time.Now()
+	inst := func(reason RestartReason, gen int64, streak int, ran time.Duration) *types.Instance {
+		return &types.Instance{FailureReason: string(reason), FailedAt: &ended, CreatedAt: ended.Add(-ran),
+			Metadata: &types.InstanceMetadata{ServiceGeneration: gen, RestartStreak: streak, RestartCount: 7}}
+	}
+	for name, tc := range map[string]struct {
+		inst *types.Instance
+		want time.Duration // -1 for none
+	}{
+		"crashed again soon":             {inst(RestartReasonFailure, 2, 1, time.Minute), 10 * time.Second},
+		"health check failed again soon": {inst(RestartReasonHealthCheckFailure, 2, 3, time.Minute), 40 * time.Second},
+		"ran long enough":                {inst(RestartReasonFailure, 2, 6, 11*time.Minute), -1},
+		"an older version":               {inst(RestartReasonFailure, 1, 6, time.Minute), -1},
+		"stopped for an update":          {inst(RestartReasonUpdate, 2, 6, time.Minute), -1},
+		// Records written before the streak existed: the count alone doesn't
+		// make it wait.
+		"no streak recorded": {inst(RestartReasonHealthCheckFailure, 2, 0, time.Minute), -1},
+	} {
+		tc.inst.Status = types.InstanceStatusFailed
+		t.Run(name, func(t *testing.T) {
+			at := RestartAt(svc, tc.inst)
+			if tc.want < 0 {
+				assert.True(t, at.IsZero(), "no pause, got %v", at)
+				return
+			}
+			assert.Equal(t, ended.Add(tc.want), at)
+		})
+	}
+
+	// Still being stopped: the pause counts from now on.
+	stopping := inst(RestartReasonHealthCheckFailure, 2, 1, time.Minute)
+	stopping.FailedAt, stopping.Status = nil, types.InstanceStatusTerminating
+	before := time.Now()
+	at := RestartAt(svc, stopping)
+	assert.False(t, at.Before(before.Add(10*time.Second)), "got %v", at)
+}
