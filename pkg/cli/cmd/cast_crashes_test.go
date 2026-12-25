@@ -34,7 +34,8 @@ type crashServer struct {
 	broken   bool // events can't be read
 	noGet    bool // a service can't be read
 	frozen   bool // it doesn't answer
-	onlyAll  bool // it has no list of only the failures
+	// noFailures is why it doesn't list only the failures, OK if it does.
+	noFailures codes.Code
 	// afterwards is how long a call goes on after its caller gave up.
 	afterwards time.Duration
 	calls      map[string]int
@@ -81,11 +82,11 @@ func (s *crashServer) readable() error {
 }
 
 func (s *crashServer) ListInstanceFailures(ctx context.Context, req *generated.ListInstanceFailuresRequest, _ ...grpc.CallOption) (*generated.ListInstanceFailuresResponse, error) {
-	if s.onlyAll {
+	if s.noFailures != codes.OK {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.calls["unimplemented"]++
-		return nil, status.Error(codes.Unimplemented, "unknown method ListInstanceFailures")
+		s.calls["no failures"]++
+		return nil, status.Error(s.noFailures, "no")
 	}
 	if !s.answers(ctx) {
 		return nil, status.FromContextError(ctx.Err()).Err()
@@ -223,14 +224,14 @@ func watch(t *testing.T, s *crashServer, result error, during func(), services .
 var errVerify = errors.New("release verify timed out")
 
 func TestWatchCrashes_ShowsEachFailureOnce(t *testing.T) {
-	for name, onlyAll := range map[string]bool{"failures": false, "all events": true} {
-		t.Run(name, func(t *testing.T) { showsEachFailureOnce(t, onlyAll) })
+	for _, noFailures := range []codes.Code{codes.OK, codes.Unimplemented, codes.PermissionDenied} {
+		t.Run(noFailures.String(), func(t *testing.T) { showsEachFailureOnce(t, noFailures) })
 	}
 }
 
-func showsEachFailureOnce(t *testing.T, onlyAll bool) {
+func showsEachFailureOnce(t *testing.T, noFailures codes.Code) {
 	s := newCrashServer()
-	s.onlyAll = onlyAll
+	s.noFailures = noFailures
 	s.log = []*generated.Event{crash("web-old", 9, 1)}
 	info, down := failure("web-info", "", "Instance running", 1), failure("web-down", "InstanceStoppedWhileDown", "stopped", 1)
 	info.Level, down.Level = "INFO", "WARN"
@@ -253,8 +254,8 @@ func showsEachFailureOnce(t *testing.T, onlyAll bool) {
 	// No summary when it came up after all.
 	out = watch(t, s, nil, func() { s.emit(failure("web-e", "HealthCheckFailed", "its health check failed", 1)) }, "prod/web")
 	assert.Equal(t, "  ✗ web-e: its health check failed\n", out)
-	assert.Equal(t, onlyAll, s.called("all events") > 0)
-	assert.LessOrEqual(t, s.called("unimplemented"), 2, "once per cast")
+	assert.Equal(t, noFailures != codes.OK, s.called("all events") > 0)
+	assert.LessOrEqual(t, s.called("no failures"), 2, "once per cast")
 }
 
 func TestWatchCrashes_FailureRightBeforeTheEnd(t *testing.T) {
@@ -375,7 +376,7 @@ func TestWatchCrashes_SaysWhyItCannot(t *testing.T) {
 		change func(*crashServer)
 	}{
 		{denied, func(s *crashServer) { s.denied = true }},
-		{denied, func(s *crashServer) { s.denied, s.onlyAll = true, true }},
+		{denied, func(s *crashServer) { s.denied, s.noFailures = true, codes.Unimplemented }},
 		{tooOld, func(s *crashServer) { s.tooOld = true }},
 	} {
 		s := newCrashServer()
@@ -383,7 +384,7 @@ func TestWatchCrashes_SaysWhyItCannot(t *testing.T) {
 		out := watch(t, s, errVerify, func() { s.emit(crash("web-a", 1, 1)) }, "prod/web")
 		want := "  Can't show why services in prod don't come up: " + tc.why + "\n"
 		assert.Equal(t, want, out)
-		assert.LessOrEqual(t, s.calls["events"], 1, "it doesn't ask again")
+		assert.LessOrEqual(t, s.calls["events"], 2, "it asks each call once")
 		assert.Equal(t, want, watch(t, s, fmt.Errorf("%w after 1s", client.ErrCastTimeout), func() {}, "prod/web"))
 
 		assert.Empty(t, watch(t, s, errors.New("the plan has changed"), func() {}, "prod/web"), "a cast that didn't wait")

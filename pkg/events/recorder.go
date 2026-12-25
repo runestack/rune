@@ -450,8 +450,8 @@ func (r *Recorder) ListSince(ctx context.Context, namespace string, cursor int64
 // ListInstanceFailures returns up to limit events of namespace, or of all when
 // it is empty, that say why an instance failed: the newest first, or with after
 // those with a higher Seq in ascending order. last is the cursor for the next
-// call: the highest Seq in evs, else after, else 0. Neither tells where other
-// events are, which the caller may not be allowed to read.
+// call: the highest Seq in evs, else after, else 0. It isn't the highest of all
+// events, as the caller may not be allowed to know about the others.
 func (r *Recorder) ListInstanceFailures(ctx context.Context, namespace string, after *int64, limit int) (evs []types.Event, last int64, err error) {
 	limit = max(limit, 1)
 	err = r.db.View(func(txn *badger.Txn) error {
@@ -470,7 +470,7 @@ func (r *Recorder) ListInstanceFailures(ctx context.Context, namespace string, a
 		if len(evs) == 0 && !known {
 			// Events expire in order, so if there are older ones, after is from
 			// another data directory, and nothing here has been read with it.
-			evs, err = failuresOf(txn, seqs, limit)
+			evs, err = failuresOf(txn, seqs[:next], limit)
 		}
 		return err
 	})

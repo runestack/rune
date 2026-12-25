@@ -190,8 +190,9 @@ func methodToAction(method string) (string, string) {
 		return "logs", "observe"
 
 	case method == generated.EventService_ListInstanceFailures_FullMethodName:
-		// It returns nothing but failures of instances, whose status message
-		// says the same (types.Event.IsInstanceFailure).
+		// It returns nothing but why instances failed: what the status message
+		// said if one couldn't start, else a fixed sentence without anything from
+		// the service (types.Event.IsInstanceFailure).
 		return "instances", "list"
 	case strings.HasPrefix(method, "/rune.api.EventService/"):
 		// RUNE-126 Phase 2. Reading the event log is the same privilege

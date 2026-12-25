@@ -195,11 +195,11 @@ func (w *crashWatcher) begin(ctx context.Context) {
 
 // list returns the newest events of the namespace, or with after those after that
 // number, and the number to go on with. Not all are failures if the server has no
-// list of only those.
+// list of only those, or the caller may read events but not list instances.
 func (w *crashWatcher) list(ctx context.Context, ns *watchedNamespace, after *int64, limit int32) ([]*generated.Event, int64, error) {
 	if !ns.allEvents {
 		resp, err := w.events.ListInstanceFailures(ctx, &generated.ListInstanceFailuresRequest{Namespace: ns.name, AfterSeq: after, Limit: limit})
-		if status.Code(err) != codes.Unimplemented {
+		if code := status.Code(err); code != codes.Unimplemented && code != codes.PermissionDenied {
 			return resp.GetEvents(), resp.GetLastSeq(), err
 		}
 		ns.allEvents = true
