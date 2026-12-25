@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	// crashExtraTime is how much longer a cast may take, before and after.
-	crashExtraTime  = 10 * time.Second
+	// How much longer a cast may take, before and after.
+	crashTimeBefore = 2 * time.Second
+	crashTimeAfter  = 3 * time.Second
+
 	crashEventLimit = 1000
 	crashLineLength = 300
 	// crashReports is how many different failures are shown per service.
@@ -45,8 +47,11 @@ type crashWatcher struct {
 type watchedNamespace struct {
 	name     string
 	services map[string]*watchedService
-	last     int64  // number of the last event read
-	blind    string // why its events can't be read, if so
+	// begun is closed once the rest is set, and before of each service.
+	begun  chan struct{}
+	last   int64  // number of the last event read
+	blind  string // why its events can't be followed, if so
+	unread string // why the last read failed, if it did
 }
 
 type watchedService struct {
@@ -63,20 +68,32 @@ type watchedService struct {
 }
 
 // watchCrashes runs apply, and shows why instances of services fail in the
-// meantime.
+// meantime. The error it returns is apply's, safe to print.
 func watchCrashes(api *client.Client, services map[string]*types.Service, show func(func(io.Writer)), apply func() error) error {
 	w := &crashWatcher{
 		events:   generated.NewEventServiceClient(api.Conn()),
 		services: generated.NewServiceServiceClient(api.Conn()),
 		show:     show,
 	}
-	return w.watch(services, apply)
+	if err := w.watch(services, apply); err != nil {
+		return castError{err}
+	}
+	return nil
 }
 
 func (w *crashWatcher) watch(services map[string]*types.Service, apply func() error) error {
-	before, cancelBefore := context.WithTimeout(context.Background(), crashExtraTime)
+	beginning, cancelBegin := context.WithCancel(context.Background())
+	w.begin(beginning, services)
+	defer func() {
+		cancelBegin()
+		// One can be renewing the login, whose new token must still be saved.
+		for _, ns := range w.namespaces {
+			<-ns.begun
+		}
+	}()
+	before, cancelBefore := context.WithTimeout(context.Background(), crashTimeBefore)
 	defer cancelBefore()
-	w.begin(before, services)
+	w.wait(before)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -99,17 +116,19 @@ func (w *crashWatcher) watch(services map[string]*types.Service, apply func() er
 	<-done
 	if err != nil {
 		// A failure can end the cast before it was seen.
-		after, cancelAfter := context.WithTimeout(context.Background(), crashExtraTime)
+		after, cancelAfter := context.WithTimeout(context.Background(), crashTimeAfter)
 		defer cancelAfter()
 		w.err = err
+		w.wait(after)
 		w.poll(after)
 		w.summarize()
 	}
 	return err
 }
 
-// begin notes where the events of each namespace end now, and which version of
-// each service there is.
+// begin starts to note, for each namespace, where its events end now and which
+// version of each service there is. Listing services can take the server a few
+// seconds, but it reads the versions first, so the cast may start meanwhile.
 func (w *crashWatcher) begin(ctx context.Context, services map[string]*types.Service) {
 	byName := map[string]*watchedNamespace{}
 	for _, svc := range services {
@@ -118,7 +137,7 @@ func (w *crashWatcher) begin(ctx context.Context, services map[string]*types.Ser
 		}
 		ns := byName[svc.Namespace]
 		if ns == nil {
-			ns = &watchedNamespace{name: svc.Namespace, services: map[string]*watchedService{}}
+			ns = &watchedNamespace{name: svc.Namespace, services: map[string]*watchedService{}, begun: make(chan struct{})}
 			byName[svc.Namespace] = ns
 		}
 		ns.services[svc.Name] = &watchedService{namespace: svc.Namespace, name: svc.Name,
@@ -127,19 +146,40 @@ func (w *crashWatcher) begin(ctx context.Context, services map[string]*types.Ser
 	for _, name := range slices.Sorted(maps.Keys(byName)) {
 		ns := byName[name]
 		w.namespaces = append(w.namespaces, ns)
-		ns.blind = w.beginNamespace(ctx, ns)
+		go func() {
+			defer close(ns.begun)
+			ns.blind = w.beginNamespace(ctx, ns)
+		}()
+	}
+}
+
+// wait returns when all namespaces have begun, or when ctx ends.
+func (w *crashWatcher) wait(ctx context.Context) {
+	for _, ns := range w.namespaces {
+		select {
+		case <-ns.begun:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (ns *watchedNamespace) hasBegun() bool {
+	select {
+	case <-ns.begun:
+		return true
+	default:
+		return false
 	}
 }
 
 func (w *crashWatcher) beginNamespace(ctx context.Context, ns *watchedNamespace) (blind string) {
 	resp, err := w.events.ListEvents(ctx, &generated.ListEventsRequest{Namespace: ns.name, Limit: 1})
-	switch {
-	case status.Code(err) == codes.PermissionDenied:
-		return "no permission to read events"
-	case err != nil:
-		return "can't read events: " + printable(status.Convert(err).Message())
-	case resp.LastSeq == nil:
-		return "the server is too old to follow its events"
+	if err != nil {
+		return whyUnread(err)
+	}
+	if resp.LastSeq == nil {
+		return serverTooOld
 	}
 	ns.last = resp.GetLastSeq()
 
@@ -155,16 +195,27 @@ func (w *crashWatcher) beginNamespace(ctx context.Context, ns *watchedNamespace)
 	return ""
 }
 
+const serverTooOld = "the server is too old for that"
+
+func whyUnread(err error) string {
+	if status.Code(err) == codes.PermissionDenied {
+		return "no permission to read events"
+	}
+	return "can't read events: " + printable(status.Convert(err).Message())
+}
+
 // poll shows what failed since the last time.
 func (w *crashWatcher) poll(ctx context.Context) {
 	for _, ns := range w.namespaces {
-		if ns.blind != "" {
+		if !ns.hasBegun() || ns.blind != "" {
 			continue
 		}
 		for w.read(ctx, ns) {
 		}
 		for _, name := range slices.Sorted(maps.Keys(ns.services)) {
-			w.settle(ctx, ns.services[name])
+			if err := w.settle(ctx, ns.services[name]); err != nil {
+				ns.unread = "can't read the service: " + printable(status.Convert(err).Message())
+			}
 		}
 	}
 }
@@ -174,10 +225,20 @@ func (w *crashWatcher) poll(ctx context.Context) {
 func (w *crashWatcher) read(ctx context.Context, ns *watchedNamespace) bool {
 	resp, err := w.events.ListEvents(ctx, &generated.ListEventsRequest{
 		Namespace: ns.name, AfterSeq: &ns.last, Limit: crashEventLimit})
-	if err != nil || resp.LastSeq == nil {
+	if err != nil {
+		ns.unread = whyUnread(err)
 		return false // the next poll tries again
 	}
+	ns.unread = ""
+	if resp.LastSeq == nil {
+		ns.blind = serverTooOld
+		return false
+	}
 	for _, ev := range resp.Events {
+		if ev.Kind == "Instance" && ev.Service == "" {
+			ns.blind = serverTooOld
+			return false
+		}
 		s := ns.services[ev.Service]
 		switch {
 		case s == nil || !isFailure(ev):
@@ -194,13 +255,16 @@ func (w *crashWatcher) read(ctx context.Context, ns *watchedNamespace) bool {
 
 // settle shows those of the held failures that are about the version being cast,
 // and forgets the rest, once the cast has written the service.
-func (w *crashWatcher) settle(ctx context.Context, s *watchedService) {
+func (w *crashWatcher) settle(ctx context.Context, s *watchedService) error {
 	if len(s.held) == 0 {
-		return
+		return nil
 	}
 	resp, err := w.services.GetService(ctx, &generated.GetServiceRequest{Namespace: s.namespace, Name: s.name})
-	if err != nil || resp.GetService().GetMetadata().GetUpdatedAt() == s.before.GetUpdatedAt() {
-		return
+	if err != nil {
+		return err
+	}
+	if resp.GetService().GetMetadata().GetUpdatedAt() == s.before.GetUpdatedAt() {
+		return nil
 	}
 	now := resp.Service.Metadata
 	for _, ev := range s.held {
@@ -212,6 +276,7 @@ func (w *crashWatcher) settle(ctx context.Context, s *watchedService) {
 		}
 	}
 	s.held = nil
+	return nil
 }
 
 func later(a, b string) bool {
@@ -234,12 +299,22 @@ func (w *crashWatcher) report(s *watchedService, ev *generated.Event) {
 		return
 	}
 	s.shown[key] = true
-	if w.err != nil && strings.Contains(w.err.Error(), ev.Message) {
-		return // it's shown with the error
+	if w.saidBy(s, ev.Message) {
+		return
 	}
 	w.show(func(out io.Writer) {
 		fmt.Fprintf(out, "  %s %s%s%s\n", format.Error("✗"), w.name(s, ev.Name), what, printable(ev.Message))
 	})
+}
+
+// saidBy reports whether the cast's own error has that message, for that service.
+func (w *crashWatcher) saidBy(s *watchedService, message string) bool {
+	if w.err == nil {
+		return false
+	}
+	ref := types.OwnerRef{ResourceType: types.ResourceTypeService, Namespace: s.namespace, Name: s.name}
+	text := w.err.Error()
+	return strings.Contains(text, ref.Key()+" ") && strings.Contains(text, message)
 }
 
 // name says which namespace it is in, if the cast has several.
@@ -250,32 +325,46 @@ func (w *crashWatcher) name(s *watchedService, name string) string {
 	return name
 }
 
-// summarize says after a failed cast how much failed, and how to see more.
+// summarize says after a failed cast how much failed, how to see more, and what
+// it couldn't read.
 func (w *crashWatcher) summarize() {
 	for _, ns := range w.namespaces {
-		if ns.blind != "" {
-			// Not for a cast that the server refused.
-			if errors.Is(w.err, client.ErrCastTimeout) || strings.Contains(w.err.Error(), "release verify") {
-				w.show(func(out io.Writer) {
-					fmt.Fprintf(out, "  Can't show why services in %s don't come up: %s\n", ns.name, ns.blind)
-				})
-			}
-			continue
-		}
 		for _, name := range slices.Sorted(maps.Keys(ns.services)) {
-			s := ns.services[name]
-			var parts []string
-			if n := len(s.failed); n > 1 {
-				parts = append(parts, fmt.Sprintf("%d instances of %s failed during this cast.", n, w.name(s, s.name)))
-			}
-			if s.withLogs != nil {
-				parts = append(parts, fmt.Sprintf("For the output of %s: rune logs %s -n %s",
-					w.name(s, s.withLogs.Name), s.withLogs.Uid, s.namespace))
-			}
-			if len(parts) > 0 {
-				w.show(func(out io.Writer) { fmt.Fprintf(out, "  %s\n", strings.Join(parts, " ")) })
-			}
+			w.summarizeService(ns.services[name])
 		}
+		unread := ns.unknown()
+		// A cast that the server refused, or couldn't take, has no failures to show.
+		waited := errors.Is(w.err, client.ErrCastTimeout) || strings.Contains(w.err.Error(), "release verify")
+		if unread != "" && waited {
+			w.show(func(out io.Writer) {
+				fmt.Fprintf(out, "  Can't show why services in %s don't come up: %s\n", ns.name, unread)
+			})
+		}
+	}
+}
+
+// unknown says why failures may be missing, or "".
+func (ns *watchedNamespace) unknown() string {
+	switch {
+	case !ns.hasBegun():
+		return "the server doesn't answer"
+	case ns.blind != "":
+		return ns.blind
+	}
+	return ns.unread
+}
+
+func (w *crashWatcher) summarizeService(s *watchedService) {
+	var parts []string
+	if n := len(s.failed); n > 1 {
+		parts = append(parts, fmt.Sprintf("%d instances of %s failed during this cast.", n, w.name(s, s.name)))
+	}
+	if s.withLogs != nil {
+		parts = append(parts, fmt.Sprintf("For the output of %s: rune logs %s -n %s",
+			w.name(s, s.withLogs.Name), s.withLogs.Uid, s.namespace))
+	}
+	if len(parts) > 0 {
+		w.show(func(out io.Writer) { fmt.Fprintf(out, "  %s\n", strings.Join(parts, " ")) })
 	}
 }
 
@@ -310,18 +399,27 @@ func failureKey(ev *generated.Event) string {
 // printable makes text from the server safe to show: one line, of a limited
 // length, without codes that change the terminal.
 func printable(s string) string {
-	s = strings.Map(func(r rune) rune {
-		switch {
-		case r == '\t' || r == '\n':
-			return ' '
-		case !unicode.IsPrint(r):
-			return -1
-		}
-		return r
-	}, stripAnsiTable(s))
-	s = strings.TrimRight(s, " ")
+	s = strings.TrimRight(strings.NewReplacer("\t", " ", "\n", " ").Replace(withoutCodes(s)), " ")
 	if runes := []rune(s); len(runes) > crashLineLength {
 		s = string(runes[:crashLineLength]) + "…"
 	}
 	return s
 }
+
+// withoutCodes removes what changes the terminal, such as colors, and keeps the
+// lines.
+func withoutCodes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\t' && r != '\n' && !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, stripAnsiTable(s))
+}
+
+// castError is a failed cast's error that is safe to print. It can quote what a
+// container was started with.
+type castError struct{ error }
+
+func (e castError) Error() string { return withoutCodes(e.error.Error()) }
+func (e castError) Unwrap() error { return e.error }
