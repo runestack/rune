@@ -24,6 +24,11 @@ const (
 	DeletionOperationStatusFailed DeletionOperationStatus = "failed"
 )
 
+// Finished reports whether the operation has ended, either way.
+func (s DeletionOperationStatus) Finished() bool {
+	return s == DeletionOperationStatusCompleted || s == DeletionOperationStatusFailed
+}
+
 // FinalizerType represents the type of cleanup operation
 type FinalizerType string
 
@@ -98,6 +103,14 @@ type DeletionOperation struct {
 
 	// Name of the service being deleted
 	ServiceName string `json:"service_name"`
+
+	// ID of the service being deleted. Another service can take the name
+	// afterwards. Empty on operations stored before it was recorded.
+	ServiceID string `json:"service_id,omitempty"`
+
+	// Requested is the service's DeletionRequested, copied here because the
+	// service's own record goes away.
+	Requested bool `json:"requested,omitempty"`
 
 	// Total number of instances to delete
 	TotalInstances int `json:"total_instances"`
@@ -179,6 +192,11 @@ type DeletionRequest struct {
 	// the delete and nothing is written. In-process callers only: the API
 	// never sets it.
 	Precondition func(*Service) error `json:"-"`
+
+	// ByCast marks a delete made by a cast, which its rollback may undo.
+	// Anyone else's delete, an uninstall's included, stands. In-process
+	// callers only, like Precondition.
+	ByCast bool `json:"-"`
 }
 
 // DeletionResponse represents the response from a deletion request

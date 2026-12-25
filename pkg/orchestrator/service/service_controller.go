@@ -37,6 +37,8 @@ type Controller interface {
 	StopService(ctx context.Context, namespace, serviceName string) error
 	DeleteService(ctx context.Context, request *types.DeletionRequest) (*types.DeletionResponse, error)
 	GetDeletionStatus(ctx context.Context, namespace, name string) (*types.DeletionOperation, error)
+	// SettleDeletionOps ends the operations of a deletion that is over.
+	SettleDeletionOps(ctx context.Context, namespace, name string)
 	listInstancesForService(ctx context.Context, namespace, serviceName string) ([]*types.Instance, error)
 }
 
@@ -698,6 +700,10 @@ func (sc *serviceController) GetDeletionStatus(ctx context.Context, namespace, n
 	return &deletionOperation, nil
 }
 
+func (sc *serviceController) SettleDeletionOps(ctx context.Context, namespace, name string) {
+	sc.rec.SettleDeletionOps(ctx, namespace, name)
+}
+
 func (sc *serviceController) listInstancesForService(ctx context.Context, namespace, serviceName string) ([]*types.Instance, error) {
 	// Get all instances
 	var instances []types.Instance
@@ -993,36 +999,33 @@ func (sc *serviceController) handleDryRunDeletion(ctx context.Context, service *
 // never leaving the store until every finalizer clears. There is no async
 // worker pool: the deletion is just reconciliation of a tombstoned service.
 func (sc *serviceController) handleRealDeletion(ctx context.Context, service *types.Service, request *types.DeletionRequest) (*types.DeletionResponse, error) {
-	// Idempotent re-issue: an already-tombstoned service is a no-op success,
-	// not an error — the teardown is already in flight (checkServiceState
-	// would otherwise reject "already deleted").
-	if service.Metadata != nil && service.Metadata.DeletionTimestamp != nil {
-		return sc.inProgressDeletionResponse(ctx, service), nil
-	}
-
 	// Validate (dependents/Force enforced upstream in the API handler; this
-	// covers service-state and existing-deletion checks).
-	errs, _ := sc.validateDeletionRequest(ctx, service, request)
-	if len(errs) > 0 {
-		return &types.DeletionResponse{
-			Status: "failed",
-			Errors: errs,
-		}, fmt.Errorf("deletion validation failed: %s", strings.Join(errs, "; "))
+	// covers service-state and existing-deletion checks). A delete that joins
+	// a teardown already running succeeds, so there is nothing to validate.
+	if service.Metadata == nil || service.Metadata.DeletionTimestamp == nil {
+		if errs, _ := sc.validateDeletionRequest(ctx, service, request); len(errs) > 0 {
+			return &types.DeletionResponse{
+				Status: "failed",
+				Errors: errs,
+			}, fmt.Errorf("deletion validation failed: %s", strings.Join(errs, "; "))
+		}
 	}
 
-	// Stamp the tombstone atomically. A concurrent re-issue that already
-	// stamped it loses the CAS race and is treated as idempotent success.
-	taskID := fmt.Sprintf("delete-%s-%s-%d", service.Namespace, service.Name, time.Now().Unix())
 	var fresh types.Service
-	raced := false
+	joined := false
 	err := sc.store.UpdateFunc(ctx, types.ResourceTypeService, service.Namespace, service.Name, &fresh, func() error {
-		raced = false
+		joined = false
 		if fresh.Metadata == nil {
 			fresh.Metadata = &types.ServiceMetadata{}
 		}
 		if fresh.Metadata.DeletionTimestamp != nil {
-			raced = true
-			return store.ErrSkipUpdate // already tombstoned by a racing re-issue
+			joined = true
+			if request.ByCast || fresh.Metadata.DeletionRequested {
+				return store.ErrSkipUpdate
+			}
+			// The teardown may be a cast's, whose rollback would undo it.
+			fresh.Metadata.DeletionRequested = true
+			return nil
 		}
 		if request.Precondition != nil {
 			if err := request.Precondition(&fresh); err != nil {
@@ -1031,6 +1034,7 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		}
 		now := time.Now()
 		fresh.Metadata.DeletionTimestamp = &now
+		fresh.Metadata.DeletionRequested = !request.ByCast
 		// The finalizers the reconciler will run, in order, from the spec
 		// being marked: one read earlier may have had no claim template yet.
 		// ServiceDeregister is NOT a finalizer — record removal is the
@@ -1046,26 +1050,39 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 			Errors: []string{fmt.Sprintf("failed to tombstone service: %v", err)},
 		}, err
 	}
+	if joined {
+		if resp, ok := sc.inProgressDeletionResponse(ctx, &fresh); ok {
+			return resp, nil
+		}
+		// No operation to follow: the request that started this one has yet to
+		// record it, or failed to.
+	}
 
-	// Compatibility shim: the DeletionOperation record the CLI/dashboard poll
-	// via GetDeletionStatus. reconcileDeletion advances it as teardown
-	// progresses. Best-effort — the tombstoned service is the source of truth.
-	deletionOperation := &types.DeletionOperation{
-		ID:               taskID,
-		Namespace:        service.Namespace,
-		ServiceName:      service.Name,
-		TotalInstances:   fresh.Scale,
-		DeletedInstances: 0,
-		FailedInstances:  0,
-		StartTime:        time.Now(),
-		Status:           types.DeletionOperationStatusDeletingInstances,
-		DryRun:           false,
-		Finalizers:       sc.createFinalizersFromTypes(sc.determineFinalizerTypes(&fresh, request.KeepVolumes)),
+	// What clients poll. The service being deleted drives the teardown, so it
+	// goes on without one, with the exception below.
+	op := &types.DeletionOperation{
+		ID:             fmt.Sprintf("delete-%s-%s-%d", service.Namespace, service.Name, time.Now().UnixNano()),
+		Namespace:      service.Namespace,
+		ServiceName:    service.Name,
+		ServiceID:      fresh.ID,
+		TotalInstances: fresh.Scale,
+		StartTime:      time.Now(),
+		Status:         types.DeletionOperationStatusDeletingInstances,
+		// Those of the teardown that runs, which one this delete joined may
+		// have started with other options.
+		Finalizers: sc.createFinalizersFromTypes(append(slices.Clone(fresh.Metadata.Finalizers), types.FinalizerTypeServiceDeregister)),
+		Requested:  fresh.Metadata.DeletionRequested,
 	}
-	if err := sc.store.Create(ctx, types.ResourceTypeDeletionOperation, service.Namespace, taskID, deletionOperation); err != nil {
-		sc.logger.Error("Failed to store deletion operation shim", log.Err(err))
-		// Non-fatal: teardown proceeds regardless.
+	if err := sc.store.Create(ctx, types.ResourceTypeDeletionOperation, service.Namespace, op.ID, op); err != nil {
+		sc.logger.Error("Failed to store deletion operation", log.Err(err))
+		if joined && !request.ByCast {
+			// Once the service is gone this is the only sign that someone
+			// besides the cast wanted it deleted. Without it the cast's
+			// rollback could bring it back, so don't accept the delete.
+			return nil, fmt.Errorf("failed to record the delete of %s/%s: %w", service.Namespace, service.Name, err)
+		}
 	}
+	sc.rec.SettleDeletionOps(ctx, service.Namespace, service.Name)
 
 	// Drive the teardown promptly (the 30s resync would otherwise pick it up).
 	sc.rec.Enqueue(service.Namespace, service.Name)
@@ -1076,12 +1093,10 @@ func (sc *serviceController) handleRealDeletion(ctx context.Context, service *ty
 		log.Any("finalizers", fresh.Metadata.Finalizers))
 
 	return &types.DeletionResponse{
-		DeletionID: taskID,
-		Status:     "in_progress",
-		Finalizers: deletionOperation.Finalizers,
-		// A racing request tombstoned it first. This one still records an
-		// operation, so the ID it returns can be polled.
-		AlreadyDeleting: raced,
+		DeletionID:      op.ID,
+		Status:          "in_progress",
+		Finalizers:      op.Finalizers,
+		AlreadyDeleting: joined,
 		Warnings:        sc.keptVolumesWarning(ctx, service),
 	}, nil
 }
@@ -1121,11 +1136,17 @@ func (sc *serviceController) abandonFinalizers(ctx context.Context, service *typ
 		var fresh types.Service
 		if err := sc.store.UpdateFunc(ctx, types.ResourceTypeService, ns, name, &fresh, func() error {
 			abandoned = nil
-			if checkErr = check(&fresh); checkErr != nil || len(fresh.Metadata.Finalizers) == 0 {
+			if checkErr = check(&fresh); checkErr != nil {
+				return store.ErrSkipUpdate
+			}
+			// With nothing left to abandon the operator still asked for the
+			// delete, and a rollback must not bring the service back.
+			if len(fresh.Metadata.Finalizers) == 0 && fresh.Metadata.DeletionRequested {
 				return store.ErrSkipUpdate
 			}
 			abandoned = fresh.Metadata.Finalizers
 			fresh.Metadata.Finalizers = nil
+			fresh.Metadata.DeletionRequested = true
 			return nil
 		}, store.WithOrchestrator()); err != nil {
 			return nil, fmt.Errorf("failed to clear finalizers for %s/%s: %w", ns, name, err)
@@ -1135,13 +1156,16 @@ func (sc *serviceController) abandonFinalizers(ctx context.Context, service *typ
 		}
 	}
 
-	resp := sc.inProgressDeletionResponse(ctx, service)
+	resp, _ := sc.inProgressDeletionResponse(ctx, service)
 	resp.Finalizers = nil
 	if dryRun {
 		resp.Status = "dry_run"
 	}
 	if len(abandoned) == 0 {
 		resp.Warnings = []string{"no finalizers left to abandon"}
+		if !dryRun {
+			sc.rec.Enqueue(ns, name)
+		}
 		return resp, nil
 	}
 
@@ -1226,25 +1250,24 @@ func deletionFinalizerList(service *types.Service, keepVolumes bool) []types.Fin
 	return fins
 }
 
-// inProgressDeletionResponse builds the idempotent-re-issue response for an
-// already-tombstoned service, reusing the existing shim operation if present.
-func (sc *serviceController) inProgressDeletionResponse(ctx context.Context, service *types.Service) *types.DeletionResponse {
-	resp := &types.DeletionResponse{
+// inProgressDeletionResponse answers a request about a service that is already
+// being deleted. ok is false if no operation follows that deletion.
+func (sc *serviceController) inProgressDeletionResponse(ctx context.Context, service *types.Service) (resp *types.DeletionResponse, ok bool) {
+	resp = &types.DeletionResponse{
 		DeletionID:      fmt.Sprintf("delete-%s-%s", service.Namespace, service.Name),
 		Status:          "in_progress",
 		AlreadyDeleting: true,
 	}
-	var ops []types.DeletionOperation
-	if err := sc.store.List(ctx, types.ResourceTypeDeletionOperation, service.Namespace, &ops); err == nil {
-		for i := range ops {
-			if ops[i].ServiceName == service.Name {
-				resp.DeletionID = ops[i].ID
-				resp.Finalizers = ops[i].Finalizers
-				break
-			}
-		}
+	ops, err := sc.rec.UnfinishedDeletionOps(ctx, service)
+	if err != nil {
+		sc.logger.Warn("Failed to look up the running deletion", log.Err(err))
 	}
-	return resp
+	if len(ops) == 0 {
+		return resp, false
+	}
+	resp.DeletionID = ops[0].ID
+	resp.Finalizers = ops[0].Finalizers
+	return resp, true
 }
 
 // checkExistingDeletion reports an error if the service is already being torn

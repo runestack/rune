@@ -159,6 +159,9 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	r.logger.Info("Starting reconciler")
 
 	r.ctx, r.cancel = store.WithCancelWaitingForDisk(ctx)
+	// A full disk must not keep runed from starting; the next start or
+	// teardown settles them again.
+	r.settleAllDeletionOps(store.RefuseWhenFull(r.ctx))
 	r.checkStoppedWhileDown(r.ctx, time.Now())
 
 	// Start the reconcile workers. queue.Work blocks until the context is

@@ -1,6 +1,7 @@
 package startup
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/pem"
@@ -25,10 +26,19 @@ import (
 const manualHost = "api.example.com"
 
 // passCountingStore counts service lists: the ingress controller makes one
-// at the start of each reconcile pass.
+// at the start of each reconcile pass. Reads of the secret named by
+// failSecret fail, or of every secret if that is "*".
 type passCountingStore struct {
 	store.Store
-	passes atomic.Int64
+	passes     atomic.Int64
+	failSecret atomic.Value
+}
+
+func (s *passCountingStore) Get(ctx context.Context, rt types.ResourceType, ns, name string, out interface{}) error {
+	if fail, _ := s.failSecret.Load().(string); rt == types.ResourceTypeSecret && (fail == "*" || fail == name) {
+		return errors.New("file with ID: 3 not found") // Badger's words for corruption
+	}
+	return s.Store.Get(ctx, rt, ns, name, out)
 }
 
 func (s *passCountingStore) ListAll(ctx context.Context, rt types.ResourceType, out interface{}) error {
@@ -39,21 +49,31 @@ func (s *passCountingStore) ListAll(ctx context.Context, rt types.ResourceType, 
 }
 
 // writeCountingCerts counts writes to the persistent cert store, and fails
-// them while failing is set. Each write takes delay.
+// them while failing is set, or after they land while failingLate is. Each
+// write takes delay. onSet, when set, sees each write first.
 type writeCountingCerts struct {
 	acmesvc.CertStore
-	writes  atomic.Int64
-	failing atomic.Bool
-	delay   time.Duration
+	writes      atomic.Int64
+	failing     atomic.Bool
+	failingLate atomic.Bool
+	delay       time.Duration
+	onSet       func(host string)
 }
 
 func (s *writeCountingCerts) Set(ctx context.Context, host string, cert, key []byte) error {
 	s.writes.Add(1)
+	if s.onSet != nil {
+		s.onSet(host)
+	}
 	time.Sleep(s.delay)
 	if s.failing.Load() {
 		return errors.New("disk full")
 	}
-	return s.CertStore.Set(ctx, host, cert, key)
+	err := s.CertStore.Set(ctx, host, cert, key)
+	if s.failingLate.Load() {
+		return errors.New("connection lost")
+	}
+	return err
 }
 
 // warnLog collects log lines.
@@ -88,9 +108,14 @@ type manualTLS struct {
 	t       *testing.T
 	st      *passCountingStore
 	secrets *repos.SecretRepo
+	gate    *store.SecretKeyGate
 	certs   *writeCountingCerts
 	loader  *ingress.CertLoader
+	router  *ingress.Router
+	cas     *ingress.ClientCARegistry
 	logs    *warnLog
+	orch    *acmesvc.Orchestrator // nil unless started with an issuer
+	retry   time.Duration         // ACME's retry delay, 20ms if unset
 }
 
 func newManualTLS(t *testing.T, iss acmesvc.Issuer, svcs ...*types.Service) *manualTLS {
@@ -108,11 +133,16 @@ func openManualTLS(t *testing.T, svcs ...*types.Service) *manualTLS {
 	t.Cleanup(func() { _ = bs.Close() })
 	kek := repos.WithKEKBytes(make([]byte, 32))
 	limits := repos.WithSecretLimits(store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256})
+	gate := &store.SecretKeyGate{}
+	st := &passCountingStore{Store: bs}
 	h := &manualTLS{
 		t:       t,
-		st:      &passCountingStore{Store: bs},
-		secrets: repos.NewSecretRepo(bs, kek, limits),
-		certs:   &writeCountingCerts{CertStore: acmesvc.NewBadgerCertStore(bs, kek, limits)},
+		st:      st,
+		secrets: repos.NewSecretRepo(st, kek, limits, repos.WithKEKGate(gate)),
+		gate:    gate,
+		certs:   &writeCountingCerts{CertStore: acmesvc.NewBadgerCertStore(bs, kek, limits, repos.WithKEKGate(gate))},
+		router:  ingress.NewRouter(),
+		cas:     ingress.NewClientCARegistry(),
 		logs:    &warnLog{},
 	}
 	h.loader = ingress.NewCertLoader(h.certs)
@@ -122,27 +152,34 @@ func openManualTLS(t *testing.T, svcs ...*types.Service) *manualTLS {
 	return h
 }
 
-// start runs the controller, and an ACME orchestrator when iss is set.
-func (h *manualTLS) start(iss acmesvc.Issuer) {
+// start runs the controller, and an ACME orchestrator when iss is set, until
+// the test ends or the returned func is called.
+func (h *manualTLS) start(iss acmesvc.Issuer) (stop func()) {
 	h.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	shim := acmeCertStoreWithReload{store: h.certs, loader: h.loader}
 	logger := log.NewLogger(log.WithOutput(h.logs))
 	var wg sync.WaitGroup
 	cfg := ingressctl.Config{
-		Router: ingress.NewRouter(), Store: h.st, Secrets: h.secrets, Certs: shim,
+		Router: h.router, Store: h.st, Secrets: h.secrets, Certs: shim, ClientCAs: h.cas,
 		Logger: logger, ReconcilePeriod: 5 * time.Millisecond,
 	}
 	if iss != nil {
-		orch := acmesvc.New(acmesvc.Config{Issuer: iss, Certs: shim, Status: nopStatus{}, Logger: logger})
-		cfg.ACME = orch
+		if h.retry == 0 {
+			h.retry = 20 * time.Millisecond
+		}
+		orch := acmesvc.New(acmesvc.Config{Issuer: iss, Certs: shim, Status: nopStatus{}, Logger: logger,
+			Retry: acmesvc.RetryPolicy{Initial: h.retry, Max: h.retry}})
+		h.orch, cfg.ACME = orch, orch
 		wg.Add(1)
 		go func() { defer wg.Done(); _ = orch.Run(ctx) }()
 	}
 	ictl := ingressctl.New(cfg)
 	wg.Add(1)
 	go func() { defer wg.Done(); ictl.Run(ctx) }()
-	h.t.Cleanup(func() { cancel(); wg.Wait() })
+	stop = func() { cancel(); wg.Wait() }
+	h.t.Cleanup(stop)
+	return stop
 }
 
 // wait lets n whole reconcile passes run.
@@ -164,6 +201,22 @@ func (h *manualTLS) put(name string, cert, key []byte) {
 	require.NoError(h.t, h.secrets.Create(ctx, sec))
 }
 
+// putUnderAnotherKey stores a secret that the harness's master key can't open.
+func (h *manualTLS) putUnderAnotherKey(name string, cert, key []byte) {
+	h.t.Helper()
+	other := repos.NewSecretRepo(h.st, repos.WithKEKBytes(bytes.Repeat([]byte{1}, 32)),
+		repos.WithSecretLimits(store.Limits{MaxObjectBytes: 1 << 20, MaxKeyNameLength: 256}))
+	require.NoError(h.t, other.Create(context.Background(), &types.Secret{Name: name, Namespace: "prod", Type: "static",
+		Data: map[string]string{"tls.crt": string(cert), "tls.key": string(key)}}))
+	_, err := h.secrets.Get(context.Background(), "prod", name)
+	require.ErrorIs(h.t, err, repos.ErrUndecryptable)
+}
+
+func (h *manualTLS) add(svc *types.Service) {
+	h.t.Helper()
+	require.NoError(h.t, h.st.Create(context.Background(), types.ResourceTypeService, svc.Namespace, svc.Name, svc))
+}
+
 func (h *manualTLS) drop(name string) {
 	h.t.Helper()
 	require.NoError(h.t, h.secrets.Delete(context.Background(), "prod", name))
@@ -172,9 +225,15 @@ func (h *manualTLS) drop(name string) {
 // repoint makes service use secret, and waits for a pass to act on it.
 func (h *manualTLS) repoint(service, secret string) {
 	h.t.Helper()
+	h.change(service, func(svc *types.Service) { svc.Expose.TLS.Secret = secret })
+}
+
+// change edits service, and waits for a pass to act on it.
+func (h *manualTLS) change(service string, edit func(*types.Service)) {
+	h.t.Helper()
 	var svc types.Service
 	require.NoError(h.t, h.st.UpdateFunc(context.Background(), types.ResourceTypeService, "prod", service, &svc, func() error {
-		svc.Expose.TLS.Secret = secret
+		edit(&svc)
 		return nil
 	}))
 	h.wait(1)
@@ -339,17 +398,16 @@ func TestManualTLS_ABadSecretLeavesAnACMECertOnTheSameHost(t *testing.T) {
 	assert.EqualValues(t, 1, iss.calls.Load())
 }
 
-// A manual service listed before an ACME one on the same host stores its
-// cert before the ACME request is submitted, so ACME reuses it. Submitted
-// first, ACME would issue and overwrite it.
-func TestManualTLS_AManualCertIsStoredBeforeACMEAsks(t *testing.T) {
+// ACME is not asked for a cert on a host with a manual one, even while that
+// one is still being stored.
+func TestManualTLS_AManualCertKeepsACMEFromIssuing(t *testing.T) {
 	manual, manualKey := selfSigned(t, manualHost, 1)
 	issued, issuedKey := selfSigned(t, manualHost, 2)
 	iss := &countingIssuer{cert: issued, key: issuedKey}
 	h := openManualTLS(t,
 		exposed("api", "/api", manualMode("api-tls")),
 		exposed("web", "/", &types.ExposeServiceTLS{Mode: types.ExposeTLSModeACME}))
-	h.certs.delay = 50 * time.Millisecond // leaves ACME time to issue, were it asked first
+	h.certs.delay = 50 * time.Millisecond // leaves ACME time to issue, were it asked
 	h.put("api-tls", manual, manualKey)
 	h.start(iss)
 	h.wait(20)
@@ -409,4 +467,25 @@ func TestManualTLS_AServiceGoneAfterAFailedWriteGivesTheHostBack(t *testing.T) {
 	h.certs.failing.Store(false)
 	h.wait(1)
 	h.served(web, "once the other service is gone")
+}
+
+// A write that fails may still have landed. When the service whose cert it
+// replaced comes back, that cert is written again.
+func TestManualTLS_AFailedWriteThatLandedIsReplaced(t *testing.T) {
+	first, firstKey := selfSigned(t, manualHost, 1)
+	second, secondKey := selfSigned(t, manualHost, 2)
+	a, b := exposed("a", "/a", manualMode("a-tls")), exposed("b", "/b", manualMode("b-tls"))
+	h := openManualTLS(t, a, b)
+	h.put("a-tls", first, firstKey)
+	h.put("b-tls", second, secondKey)
+	h.start(nil)
+	h.wait(2)
+	h.certs.failingLate.Store(true)
+	require.NoError(t, h.st.Delete(context.Background(), types.ResourceTypeService, "prod", "a"))
+	h.wait(2)
+	h.add(a)
+	h.wait(1)
+	h.certs.failingLate.Store(false)
+	h.wait(2)
+	h.served(first, "once its service is back")
 }
