@@ -341,7 +341,7 @@ func TestWatchCrashes_ReadingFailsLater(t *testing.T) {
 	}, "prod/web")
 	assert.Equal(t, `  ✗ web-a: its container exited with code 1
   For the output of web-a: rune logs id-web-a -n prod
-  Can't show why services in prod don't come up: can't read events: read stored events: broken
+  More may have failed in prod: can't read events: read stored events: broken
 `, out)
 
 	s = newCrashServer()
@@ -360,7 +360,7 @@ func TestWatchCrashes_ReadingFailsLater(t *testing.T) {
 		s.mu.Unlock()
 		s.emit()
 	}, "prod/web")
-	assert.NotContains(t, out, "Can't show")
+	assert.NotContains(t, out, "can't read")
 	assert.Contains(t, out, "✗ web-a")
 }
 

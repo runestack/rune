@@ -329,15 +329,20 @@ func (w *crashWatcher) name(s *watchedService, name string) string {
 // it couldn't read.
 func (w *crashWatcher) summarize() {
 	for _, ns := range w.namespaces {
+		problem := "Can't show why services in %s don't come up: %s"
 		for _, name := range slices.Sorted(maps.Keys(ns.services)) {
-			w.summarizeService(ns.services[name])
+			s := ns.services[name]
+			w.summarizeService(s)
+			if len(s.failed) > 0 {
+				problem = "More may have failed in %s: %s"
+			}
 		}
 		unread := ns.unknown()
 		// A cast that the server refused, or couldn't take, has no failures to show.
 		waited := errors.Is(w.err, client.ErrCastTimeout) || strings.Contains(w.err.Error(), "release verify")
 		if unread != "" && waited {
 			w.show(func(out io.Writer) {
-				fmt.Fprintf(out, "  Can't show why services in %s don't come up: %s\n", ns.name, unread)
+				fmt.Fprintf(out, "  "+problem+"\n", ns.name, unread)
 			})
 		}
 	}
