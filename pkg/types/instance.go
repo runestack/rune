@@ -1,6 +1,8 @@
 package types
 
 import (
+	"strings"
+
 	"fmt"
 	"time"
 )
@@ -195,6 +197,25 @@ func (i *Instance) IsReady() bool {
 // slots. Deleted instances don't, nor do failed ones kept for postmortem,
 // which FailedAt marks. A failed instance without it is one the reconciler
 // still has to replace.
+// A kept failure record's message says how it ended, followed by one of these.
+const (
+	ReplacedAt     = "; replaced at "
+	ReplacedAtOnce = "; replaced at once"
+)
+
+// HowItEnded says how an instance kept after a failure ended, or "" if its
+// record doesn't say.
+func (i *Instance) HowItEnded() string {
+	if i.Status != InstanceStatusFailed || i.FailedAt == nil {
+		return ""
+	}
+	how, _, found := strings.Cut(i.StatusMessage, ReplacedAt) // ReplacedAtOnce too
+	if !found {
+		return ""
+	}
+	return how
+}
+
 func (i *Instance) CountsTowardScale() bool {
 	if i.Status == InstanceStatusDeleted {
 		return false

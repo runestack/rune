@@ -32,7 +32,6 @@ const reconcileWorkerCount = 4
 type InstanceOps interface {
 	CreateInstance(ctx context.Context, service *types.Service, instanceName string, ordinal int) (*types.Instance, error)
 	RetryCreateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error
-	RecreateInstance(ctx context.Context, service *types.Service, instance *types.Instance) (*types.Instance, error)
 	UpdateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error
 	StopInstance(ctx context.Context, instance *types.Instance) error
 	DeleteInstance(ctx context.Context, instance *types.Instance) error

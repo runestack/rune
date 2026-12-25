@@ -479,23 +479,6 @@ func (c *Controller) removeFailedAttemptContainer(ctx context.Context, instance 
 	return nil
 }
 
-// RecreateInstance destroys an existing instance and creates a new one with the same name
-func (c *Controller) RecreateInstance(ctx context.Context, service *types.Service, existingInstance *types.Instance) (*types.Instance, error) {
-	instanceName := existingInstance.Name
-	c.logger.Info("Recreating instance",
-		log.Str("service", service.Name),
-		log.Str("namespace", service.Namespace),
-		log.Str("instance", instanceName))
-
-	// Delete the existing instance
-	if err := c.RetireInstance(ctx, existingInstance, true); err != nil {
-		return nil, fmt.Errorf("failed to delete instance for recreation: %w", err)
-	}
-
-	// Create a new instance — same logical slot, so carry the ordinal forward.
-	return c.CreateInstance(ctx, service, instanceName, existingInstance.Ordinal)
-}
-
 // UpdateInstance updates an existing instance
 func (c *Controller) UpdateInstance(ctx context.Context, service *types.Service, instance *types.Instance) error {
 	c.logger.Debug("Checking instance for updates",

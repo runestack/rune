@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/api/client"
+	"github.com/runestack/rune/pkg/api/generated"
 	"github.com/runestack/rune/pkg/cli/format"
 	"github.com/runestack/rune/pkg/release"
 	"github.com/runestack/rune/pkg/types"
@@ -302,7 +303,7 @@ func runCast(ctx context.Context, args []string, opts *castOptions) error {
 		counted := func(print func(io.Writer)) { shownAny = true; show(print) }
 		err := watchCrashes(apiClient, plan, payloads.Services, counted, apply)
 		if !shownAny && castWaited(err) {
-			showPauses(client.NewServiceClient(apiClient).GetService, payloads.Services, show)
+			showLastFailures(castState(apiClient), payloads.Services, show)
 		}
 		return err
 	}
@@ -693,18 +694,55 @@ func castWaited(err error) bool {
 	return err != nil && (errors.Is(err, client.ErrCastTimeout) || strings.Contains(err.Error(), "release verify"))
 }
 
-// showPauses says why a cast that failed showed nothing: an instance that
-// keeps failing can wait for its replacement for the whole cast, so none of
-// its crashes falls inside it. The service says how it ended last.
-func showPauses(get func(namespace, name string) (*types.Service, error), services map[string]*types.Service, show func(func(io.Writer))) {
+// serviceState is what the cast reads back about a service it waited for:
+// the service, and its instances, kept records included.
+type serviceState func(namespace, name string) (*types.Service, []*types.Instance, error)
+
+func castState(api *client.Client) serviceState {
+	return func(namespace, name string) (*types.Service, []*types.Instance, error) {
+		resp, err := generated.NewServiceServiceClient(api.Conn()).GetService(context.Background(),
+			&generated.GetServiceRequest{Namespace: namespace, Name: name})
+		if err != nil {
+			return nil, nil, err
+		}
+		svc := &types.Service{Namespace: namespace, Name: name,
+			Metadata: &types.ServiceMetadata{TemplateGeneration: resp.GetService().GetMetadata().GetTemplateGeneration()}}
+		instances, err := client.NewInstanceClient(api).ListInstances(namespace, name, "", "")
+		return svc, instances, err
+	}
+}
+
+// showLastFailures says why a cast that timed out showed nothing: an instance
+// that keeps failing can wait for its replacement for the whole cast, so none
+// of its crashes falls inside it. The newest record kept after a failure of
+// the version being cast says how it ended.
+func showLastFailures(state serviceState, services map[string]*types.Service, show func(func(io.Writer))) {
 	for _, key := range slices.Sorted(maps.Keys(services)) {
 		svc := services[key]
-		now, err := get(svc.Namespace, svc.Name)
-		if err != nil || now.StatusReason != types.ServiceReasonRestartBackoff {
+		now, instances, err := state(svc.Namespace, svc.Name)
+		if err != nil {
 			continue
 		}
-		show(func(out io.Writer) {
-			fmt.Fprintf(out, "  %s %s: %s\n", format.Error("✗"), svc.Name, printable(now.StatusMessage))
-		})
+		if last := lastFailure(now, instances); last != nil {
+			show(func(out io.Writer) {
+				fmt.Fprintf(out, "  %s %s: %s\n", format.Error("✗"), last.Name, printable(last.HowItEnded()))
+			})
+		}
 	}
+}
+
+// lastFailure is the newest instance of the service's current version that
+// was kept after a failure and says how it ended.
+func lastFailure(svc *types.Service, instances []*types.Instance) *types.Instance {
+	var last *types.Instance
+	for _, inst := range instances {
+		if inst.HowItEnded() == "" || inst.ServiceName != svc.Name ||
+			(svc.Metadata != nil && inst.Metadata != nil && inst.Metadata.ServiceGeneration < svc.Metadata.TemplateGeneration) {
+			continue
+		}
+		if last == nil || inst.FailedAt.After(*last.FailedAt) {
+			last = inst
+		}
+	}
+	return last
 }

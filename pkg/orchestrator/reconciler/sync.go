@@ -70,7 +70,7 @@ func (r *Reconciler) reconcileService(ctx context.Context, service *types.Servic
 	// planner yet (Phase 5), so nothing else would remove instances above the
 	// desired scale.
 	if service.Scale == 0 {
-		r.forgetPauses(ctx, service)
+		instancectl.ForgetPauses(ctx, r.store, service, r.logger)
 	}
 	if serviceHasStableIdentity(service) {
 		if err := r.scaleDownService(ctx, service); err != nil {
@@ -202,9 +202,14 @@ func (r *Reconciler) restartedNames(ctx context.Context, service *types.Service)
 	}
 	all = slices.DeleteFunc(all, func(inst types.Instance) bool { return inst.ServiceID != service.ID })
 	now := time.Now()
+	for i := range all {
+		if instancectl.PullBack(&all[i], now) {
+			r.pullBack(ctx, &all[i], now)
+		}
+	}
 	for _, inst := range instancectl.Restarted(all, now) {
 		if at := instancectl.RestartAt(service, &inst); at.After(now) {
-			paused = append(paused, pausedSlot{Name: inst.Name, Until: at, How: instancectl.HowItEnded(&inst)})
+			paused = append(paused, pausedSlot{Name: inst.Name, Until: at, How: inst.HowItEnded()})
 			continue
 		}
 		ready = append(ready, inst.Name)
@@ -212,29 +217,19 @@ func (r *Reconciler) restartedNames(ctx context.Context, service *types.Service)
 	return ready, paused
 }
 
-// forgetPauses lets a stopped service start at once when it is scaled up again:
-// whoever does that means it to, as after `rune restart`.
-func (r *Reconciler) forgetPauses(ctx context.Context, service *types.Service) {
-	var all []types.Instance
-	if err := r.store.List(ctx, types.ResourceTypeInstance, service.Namespace, &all); err != nil {
-		return
-	}
-	all = slices.DeleteFunc(all, func(inst types.Instance) bool { return inst.ServiceID != service.ID })
-	for _, inst := range instancectl.Restarted(all, time.Now()) {
-		if instancectl.RestartAt(service, &inst).IsZero() {
-			continue
+// pullBack stores the times PullBack moved. If that fails, this pass goes by
+// them anyway and the next one tries again.
+func (r *Reconciler) pullBack(ctx context.Context, inst *types.Instance, now time.Time) {
+	r.logger.Warn("A kept instance ended after now; was the clock set back?",
+		log.Str("instance", inst.Name), log.Str("now", now.Format(time.RFC3339)))
+	var fresh types.Instance
+	if err := r.store.UpdateFunc(ctx, types.ResourceTypeInstance, inst.Namespace, inst.ID, &fresh, func() error {
+		if !instancectl.PullBack(&fresh, now) {
+			return store.ErrSkipUpdate
 		}
-		var fresh types.Instance
-		err := r.store.UpdateFunc(ctx, types.ResourceTypeInstance, inst.Namespace, inst.ID, &fresh, func() error {
-			if !instancectl.ForgetStreak(&fresh) {
-				return store.ErrSkipUpdate
-			}
-			return nil
-		})
-		if err != nil {
-			r.logger.Warn("Failed to forget the pause of a stopped service",
-				log.Str("instance", inst.ID), log.Err(err))
-		}
+		return nil
+	}); err != nil {
+		r.logger.Warn("Failed to move the times of a kept instance", log.Str("instance", inst.ID), log.Err(err))
 	}
 }
 

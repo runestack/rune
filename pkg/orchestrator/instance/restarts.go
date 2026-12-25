@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/runestack/rune/pkg/log"
+	"github.com/runestack/rune/pkg/store"
 	"github.com/runestack/rune/pkg/types"
 )
 
@@ -131,10 +132,7 @@ func restartPause(n int) time.Duration {
 func RestartAt(service *types.Service, inst *types.Instance) time.Time {
 	now := time.Now()
 	ended, ok := stoppedForRestart(inst, now)
-	// An end after now means the clock was set back since, by an unknown
-	// amount: waiting for it would hold the slot for as long, and waiting from
-	// now would start over on every pass.
-	if !ok || !failedThisVersion(service, inst) || ended.After(now) {
+	if !ok || !failedThisVersion(service, inst) {
 		return time.Time{}
 	}
 	pause := restartPause(failureStreak(inst, ended))
@@ -142,6 +140,50 @@ func RestartAt(service *types.Service, inst *types.Instance) time.Time {
 		return time.Time{}
 	}
 	return ended.Add(pause)
+}
+
+// PullBack moves the times of a record kept after a failure that lie after now
+// to now, and says if it did. They do after the clock was set back: the
+// record would hold its slot until then, and stay newer than its replacements.
+func PullBack(inst *types.Instance, now time.Time) bool {
+	if inst.FailedAt == nil {
+		return false
+	}
+	moved := false
+	for _, at := range []*time.Time{&inst.CreatedAt, inst.FailedAt, &inst.UpdatedAt} {
+		if at.After(now) {
+			*at, moved = now, true
+		}
+	}
+	return moved
+}
+
+// ForgetPauses lets a stopped service start at once when it is scaled up again:
+// whoever does that means it to, as after `rune restart`. Whatever raises the
+// scale from 0 calls it first, so the pass that the write starts finds no
+// pause; a pass that sees the service at 0 calls it too.
+func ForgetPauses(ctx context.Context, st store.Store, service *types.Service, logger log.Logger) {
+	var all []types.Instance
+	if err := st.List(ctx, types.ResourceTypeInstance, service.Namespace, &all); err != nil {
+		return
+	}
+	all = slices.DeleteFunc(all, func(inst types.Instance) bool { return inst.ServiceID != service.ID })
+	for _, inst := range Restarted(all, time.Now()) {
+		if RestartAt(service, &inst).IsZero() {
+			continue
+		}
+		var fresh types.Instance
+		err := st.UpdateFunc(ctx, types.ResourceTypeInstance, inst.Namespace, inst.ID, &fresh, func() error {
+			if !ForgetStreak(&fresh) {
+				return store.ErrSkipUpdate
+			}
+			return nil
+		})
+		if err != nil {
+			logger.Warn("Failed to forget the pause of a stopped service",
+				log.Str("instance", inst.ID), log.Err(err))
+		}
+	}
 }
 
 // ForgetStreak makes the replacement of a kept instance start at once, and

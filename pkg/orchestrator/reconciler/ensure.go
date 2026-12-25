@@ -187,7 +187,7 @@ func (r *Reconciler) slotHolder(ctx context.Context, service *types.Service, dat
 func (r *Reconciler) endBroken(ctx context.Context, service *types.Service, inst *types.Instance, keepIfRunning bool) (mayRun bool) {
 	r.healthController.RemoveInstance(inst.ID)
 	crashed := inst.ServiceID == service.ID && r.instanceController.RecordFailure(ctx, inst)
-	if !crashed || service.RestartPolicy == types.RestartPolicyNever {
+	if !crashed {
 		return r.retire(ctx, inst, keepIfRunning)
 	}
 	err := r.instanceController.RestartInstance(ctx, inst, instancectl.RestartReasonFailure)
@@ -358,9 +358,6 @@ func (r *Reconciler) ensureStatelessInstances(ctx context.Context, service *type
 	if total > 0 {
 		var paused []pausedSlot
 		restarted, paused = r.restartedNames(ctx, service)
-		// One can have its replacement already: after the clock was set back,
-		// that looks older than the record it replaced.
-		restarted = slices.DeleteFunc(restarted, func(name string) bool { return taken[name] })
 		for _, p := range paused {
 			taken[p.Name] = true // a new instance doesn't take the name over
 		}

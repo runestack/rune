@@ -316,8 +316,10 @@ func TestReconcile_APausedSlotKeepsItsPlaceInAScaleDown(t *testing.T) {
 	assert.Equal(t, types.ServiceReasonRestartBackoff, svcNow.StatusReason, "not done")
 }
 
-// After the clock was set back, the end of a pause can lie hours ahead.
-func TestReconcile_TheClockSetBackDoesntHoldASlot(t *testing.T) {
+// After the clock was set back, a kept record lies in the future: it would
+// hold its slot until then and stay newer than every replacement, also after
+// `rune restart`. A pass moves it to now once, so the pause is a normal one.
+func TestReconcile_TheClockSetBackGivesANormalPause(t *testing.T) {
 	ctx, st, rn, r, svc, _, next := pauseFixture(t, false, "crash")
 	rn.codes[next.ID] = 3
 	require.NoError(t, r.reconcileService(ctx, svc))
@@ -325,15 +327,22 @@ func TestReconcile_TheClockSetBackDoesntHoldASlot(t *testing.T) {
 	kept, err := st.GetInstanceByID(ctx, "default", next.ID)
 	require.NoError(t, err)
 	ahead := func(at time.Time) time.Time { return at.Add(2 * time.Hour) }
-	kept.CreatedAt, *kept.FailedAt = ahead(kept.CreatedAt), ahead(*kept.FailedAt)
+	kept.CreatedAt, *kept.FailedAt, kept.UpdatedAt = ahead(kept.CreatedAt), ahead(*kept.FailedAt), ahead(kept.UpdatedAt)
 	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", kept.ID, kept))
-	require.NoError(t, r.reconcileService(ctx, svc))
-	assert.NotNil(t, holder(t, ctx, st, "api-1"))
 
-	// Its replacement now looks older than it, which must not make the name
-	// look free again.
-	svc.Scale = 4
+	require.NoError(t, r.reconcileService(ctx, svc))
+	assert.Nil(t, holder(t, ctx, st, "api-1"), "no pause")
+	kept, err = st.GetInstanceByID(ctx, "default", next.ID)
+	require.NoError(t, err)
+	now := time.Now()
+	assert.False(t, kept.CreatedAt.After(now) || kept.FailedAt.After(now) || kept.UpdatedAt.After(now), "still ahead")
+	at := instancectl.RestartAt(svc, kept)
+	assert.WithinDuration(t, now.Add(10*time.Second), at, 2*time.Second, "not the second pause in a row")
+
+	// `rune restart`, then scale up: one api-1, newer than the record.
 	svc.Metadata.Generation++
+	svc.Metadata.TemplateGeneration = svc.Metadata.Generation
+	svc.Scale = 4
 	require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
 	for range 2 {
 		require.NoError(t, r.reconcileService(ctx, svc))
@@ -344,7 +353,7 @@ func TestReconcile_TheClockSetBackDoesntHoldASlot(t *testing.T) {
 			named++
 		}
 	}
-	assert.Equal(t, 1, named, "two instances named api-1")
+	assert.Equal(t, 1, named, "api-1 not replaced, or twice")
 }
 
 // keptOps fails every restart with err, as when the container can't be stopped
