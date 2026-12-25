@@ -347,6 +347,67 @@ func TestShouldAllocateTTY(t *testing.T) {
 	}
 }
 
+func TestShouldAutoAllocateTTY(t *testing.T) {
+	tests := []struct {
+		name     string
+		command  []string
+		stdin    bool
+		terminal bool
+		expected bool
+	}{
+		{
+			name:     "shell without -i on a terminal",
+			command:  []string{"sh"},
+			terminal: true,
+			expected: true,
+		},
+		{
+			name:     "shell with piped stdin -i",
+			command:  []string{"sh"},
+			stdin:    true,
+			terminal: false,
+			expected: false,
+		},
+		{
+			name:     "shell with terminal stdin -i",
+			command:  []string{"sh"},
+			stdin:    true,
+			terminal: true,
+			expected: true,
+		},
+		{
+			name:     "cat with piped stdin -i stays non-TTY",
+			command:  []string{"cat"},
+			stdin:    true,
+			terminal: false,
+			expected: false,
+		},
+		{
+			name:     "cat on terminal without -i stays non-TTY",
+			command:  []string{"cat"},
+			terminal: true,
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := shouldAutoAllocateTTY(tt.command, tt.stdin, tt.terminal); got != tt.expected {
+				t.Errorf("shouldAutoAllocateTTY(%v, %v, %v) = %v, want %v", tt.command, tt.stdin, tt.terminal, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestExecLongHelpMentionsStdin(t *testing.T) {
+	long := newExecCmd().Long
+	for _, want := range []string{"-i/--stdin", "rune exec -i"} {
+		if !strings.Contains(long, want) {
+			t.Errorf("exec long help does not mention %q", want)
+		}
+	}
+}
+
 func TestIsInstanceID(t *testing.T) {
 	tests := []struct {
 		name     string

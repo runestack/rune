@@ -329,11 +329,12 @@ func (s *ExecSession) RunInteractive() error {
 }
 
 // RunNonInteractive runs a non-interactive exec session. When the session was
-// started with Stdin (-i/--stdin) and this process's stdin is not a terminal
-// (a pipe, a file or /dev/null), its contents are forwarded to the remote
-// process and the send side is closed at EOF so reads finish.
+// started with Stdin (-i/--stdin), this process's stdin is forwarded to the
+// remote process and the send side is closed at EOF so reads finish. The flag
+// is explicit, so a terminal stdin is forwarded too (for example
+// `rune exec -i svc -- cat`); only auto-TTY selection checks for a terminal.
 func (s *ExecSession) RunNonInteractive() error {
-	if s.stdin && !term.IsTerminal(int(os.Stdin.Fd())) {
+	if s.stdin {
 		go s.forwardStdin(os.Stdin)
 	}
 	return s.runNonInteractive()
