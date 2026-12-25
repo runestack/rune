@@ -6,6 +6,7 @@ import (
 
 	"github.com/runestack/rune/pkg/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // A failed instance is deleted when its retention ends, long after it was
@@ -87,4 +88,27 @@ func TestRestarted_RemembersThroughTheLongestPause(t *testing.T) {
 		Metadata: &types.InstanceMetadata{RestartStreak: 20}}
 	assert.Len(t, Restarted([]types.Instance{inst}, now), 1)
 	assert.True(t, RestartAt(&types.Service{}, &inst).After(now), "still paused")
+}
+
+// After the clock was set back, a record that ended a slot lies in the future,
+// also one deleted while it was stopped for a restart, which has no FailedAt.
+func TestPullBack_MovesTheTimesOfAnEndedRecordToNow(t *testing.T) {
+	now := time.Now()
+	ahead := now.Add(time.Hour)
+	at := func() *time.Time { t := ahead; return &t }
+	kept := types.Instance{Status: types.InstanceStatusFailed, FailedAt: at(), CreatedAt: ahead, UpdatedAt: ahead}
+	deleted := types.Instance{Status: types.InstanceStatusDeleted, CreatedAt: ahead, UpdatedAt: ahead,
+		FailureReason: string(RestartReasonHealthCheckFailure), Metadata: &types.InstanceMetadata{DeletionTimestamp: at()}}
+	running := types.Instance{Status: types.InstanceStatusRunning, CreatedAt: ahead, UpdatedAt: ahead}
+
+	require.True(t, PullBack(&kept, now))
+	assert.Equal(t, now, *kept.FailedAt)
+	assert.Equal(t, now, kept.CreatedAt)
+	require.True(t, PullBack(&deleted, now))
+	assert.Equal(t, now, *deleted.Metadata.DeletionTimestamp)
+	ended, ok := stoppedForRestart(&deleted, now)
+	assert.True(t, ok)
+	assert.Equal(t, now, ended)
+	assert.False(t, PullBack(&running, now), "a live one isn't the clock's to move")
+	assert.False(t, PullBack(&kept, now), "once")
 }

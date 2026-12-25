@@ -705,7 +705,7 @@ func castState(api *client.Client) serviceState {
 		if err != nil {
 			return nil, nil, err
 		}
-		svc := &types.Service{Namespace: namespace, Name: name,
+		svc := &types.Service{Namespace: namespace, Name: name, Scale: int(resp.GetService().GetScale()),
 			Metadata: &types.ServiceMetadata{TemplateGeneration: resp.GetService().GetMetadata().GetTemplateGeneration()}}
 		instances, err := client.NewInstanceClient(api).ListInstances(namespace, name, "", "")
 		return svc, instances, err
@@ -715,7 +715,9 @@ func castState(api *client.Client) serviceState {
 // showLastFailures says why a cast that timed out showed nothing: an instance
 // that keeps failing can wait for its replacement for the whole cast, so none
 // of its crashes falls inside it. The newest record kept after a failure of
-// the version being cast says how it ended.
+// the version being cast says how it ended, or else the count of ready
+// replicas does. A service that has all its replicas of that version ready
+// isn't what the cast waited for, whatever failed before.
 func showLastFailures(state serviceState, services map[string]*types.Service, show func(func(io.Writer))) {
 	for _, key := range slices.Sorted(maps.Keys(services)) {
 		svc := services[key]
@@ -723,12 +725,36 @@ func showLastFailures(state serviceState, services map[string]*types.Service, sh
 		if err != nil {
 			continue
 		}
+		ready := readyOf(now, instances)
+		if ready >= now.Scale {
+			continue
+		}
+		name, why := now.Name, fmt.Sprintf("%d of %d ready", ready, now.Scale)
 		if last := lastFailure(now, instances); last != nil {
-			show(func(out io.Writer) {
-				fmt.Fprintf(out, "  %s %s: %s\n", format.Error("✗"), last.Name, printable(last.HowItEnded()))
-			})
+			name, why = last.Name, printable(last.HowItEnded())
+		}
+		show(func(out io.Writer) {
+			fmt.Fprintf(out, "  %s %s: %s\n", format.Error("✗"), name, why)
+		})
+	}
+}
+
+// readyOf counts the service's ready instances of its current version. Not by
+// its status: a cast resets that.
+func readyOf(svc *types.Service, instances []*types.Instance) int {
+	ready := 0
+	for _, inst := range instances {
+		if current(svc, inst) && inst.Status == types.InstanceStatusRunning && inst.IsReady() {
+			ready++
 		}
 	}
+	return ready
+}
+
+// current tells whether inst is of the service's current version. The server
+// lists only the service's instances.
+func current(svc *types.Service, inst *types.Instance) bool {
+	return svc.Metadata == nil || inst.Metadata == nil || inst.Metadata.ServiceGeneration >= svc.Metadata.TemplateGeneration
 }
 
 // lastFailure is the newest instance of the service's current version that
@@ -736,8 +762,7 @@ func showLastFailures(state serviceState, services map[string]*types.Service, sh
 func lastFailure(svc *types.Service, instances []*types.Instance) *types.Instance {
 	var last *types.Instance
 	for _, inst := range instances {
-		if inst.HowItEnded() == "" || inst.ServiceName != svc.Name ||
-			(svc.Metadata != nil && inst.Metadata != nil && inst.Metadata.ServiceGeneration < svc.Metadata.TemplateGeneration) {
+		if inst.HowItEnded() == "" || !current(svc, inst) {
 			continue
 		}
 		if last == nil || inst.FailedAt.After(*last.FailedAt) {

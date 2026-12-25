@@ -64,3 +64,17 @@ func TestClassify_AContainerStoppedMeanwhileDropsOut(t *testing.T) {
 	assert.Equal(t, CompatGone, c.ClassifyInstance(ctx, &copied, svc).Class)
 	assert.Equal(t, CompatBroken, c.ClassifyInstance(ctx, &stopped, svc).Class)
 }
+
+// A record that has another container since the caller read it was replaced
+// meanwhile: the ended container is not the slot's any more.
+func TestClassify_AReplacedContainerDropsOut(t *testing.T) {
+	ctx, st, tr, c, _, insts := setupDrainFixture(t, 1, time.Millisecond)
+	svc, err := st.GetService(ctx, "default", insts[0].ServiceName)
+	require.NoError(t, err)
+	copied := *insts[0]
+	replaced := *insts[0]
+	replaced.ContainerID = "another"
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", replaced.ID, &replaced))
+	tr.StatusResults[copied.ID] = types.InstanceStatusStopped
+	assert.Equal(t, CompatGone, c.ClassifyInstance(ctx, &copied, svc).Class)
+}

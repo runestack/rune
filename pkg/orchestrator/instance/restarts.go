@@ -142,15 +142,22 @@ func RestartAt(service *types.Service, inst *types.Instance) time.Time {
 	return ended.Add(pause)
 }
 
-// PullBack moves the times of a record kept after a failure that lie after now
-// to now, and says if it did. They do after the clock was set back: the
-// record would hold its slot until then, and stay newer than its replacements.
+// PullBack moves the times of a record kept after a failure, or deleted after a
+// restart, that lie after now to now, and says if it did. They do after the
+// clock was set back: the record would hold its slot until then, and stay
+// newer than its replacements.
 func PullBack(inst *types.Instance, now time.Time) bool {
-	if inst.FailedAt == nil {
+	times := []*time.Time{&inst.CreatedAt, &inst.UpdatedAt}
+	switch {
+	case inst.FailedAt != nil:
+		times = append(times, inst.FailedAt)
+	case inst.Status == types.InstanceStatusDeleted && inst.Metadata != nil && inst.Metadata.DeletionTimestamp != nil:
+		times = append(times, inst.Metadata.DeletionTimestamp) // stopped for a restart, then deleted
+	default:
 		return false
 	}
 	moved := false
-	for _, at := range []*time.Time{&inst.CreatedAt, inst.FailedAt, &inst.UpdatedAt} {
+	for _, at := range times {
 		if at.After(now) {
 			*at, moved = now, true
 		}
@@ -159,9 +166,9 @@ func PullBack(inst *types.Instance, now time.Time) bool {
 }
 
 // ForgetPauses lets a stopped service start at once when it is scaled up again:
-// whoever does that means it to, as after `rune restart`. Whatever raises the
-// scale from 0 calls it first, so the pass that the write starts finds no
-// pause; a pass that sees the service at 0 calls it too.
+// whoever does that means it to, as after `rune restart`. A scale or a cast of
+// a service at 0 calls it before writing, so the pass that the write starts
+// finds no pause; a pass that sees the service at 0 calls it too.
 func ForgetPauses(ctx context.Context, st store.Store, service *types.Service, logger log.Logger) {
 	var all []types.Instance
 	if err := st.List(ctx, types.ResourceTypeInstance, service.Namespace, &all); err != nil {

@@ -3,6 +3,8 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,4 +139,52 @@ func TestReconcile_EndingBeforeTheUpdateKeepsWhatMayRun(t *testing.T) {
 	left, err := st.GetInstanceByID(ctx, "default", "api-1")
 	require.NoError(t, err)
 	assert.Equal(t, types.InstanceStatusTerminating, left.Status)
+}
+
+// When the runner gives no answer for one instance, the pass changes none, but
+// still finishes the teardowns abandoned mid-flight, also of those listed after
+// the silent one.
+func TestReconcile_ASilentInstanceLeavesTheOthersToBeReaped(t *testing.T) {
+	ctx, st, sr, r, svc := repairFixture(t, false)
+	stuck, err := st.GetInstanceByID(ctx, "default", "api-1")
+	require.NoError(t, err)
+	stuck.Status = types.InstanceStatusTerminating
+	require.NoError(t, st.Update(ctx, types.ResourceTypeInstance, "default", stuck.ID, stuck))
+	sr.noAnswer, sr.mute = errors.New("daemon busy"), "api-0"
+	data, err := r.getServiceInstances(ctx, svc)
+	require.NoError(t, err)
+	slices.SortFunc(data.Instances, func(a, b types.Instance) int { return strings.Compare(a.Name, b.Name) })
+	require.Equal(t, "api-0", data.Instances[0].Name, "the silent one first")
+
+	assert.Error(t, r.ensureStatelessInstances(ctx, svc, data, false))
+	assert.Contains(t, sr.RemovedInstances, "api-1", "reaped, though listed after the silent one")
+	assert.Len(t, data.Instances, 3)
+}
+
+// A record that a teardown has removed since the pass read it is left out: it
+// neither holds a slot nor counts as serving in the update's status.
+func TestReconcile_ARecordGoneMeanwhileIsLeftOut(t *testing.T) {
+	t.Run("pass", func(t *testing.T) {
+		ctx, st, rn, r, svc, _ := endedFixture(t)
+		data, err := r.getServiceInstances(ctx, svc)
+		require.NoError(t, err)
+		require.NoError(t, st.Delete(ctx, types.ResourceTypeInstance, "default", "api-1"))
+		_ = r.ensureStatelessInstances(ctx, svc, data, false)
+		assert.Len(t, rn.CreatedInstances, 3, "its slot isn't filled")
+		assert.NotContains(t, rn.RemovedInstances, "api-1", "torn down again")
+	})
+	t.Run("status", func(t *testing.T) {
+		ctx, st, _, r, svc, _ := endedFixture(t)
+		svc.Image = "app:v2"
+		svc.Metadata.Generation++
+		svc.Metadata.TemplateGeneration = svc.Metadata.Generation
+		require.NoError(t, st.Update(ctx, types.ResourceTypeService, "default", svc.Name, svc))
+		data, err := r.getServiceInstances(ctx, svc)
+		require.NoError(t, err)
+		require.NoError(t, st.Delete(ctx, types.ResourceTypeInstance, "default", "api-1"))
+		upd, _ := r.computeUpdateStatus(ctx, svc, data)
+		require.NotNil(t, upd)
+		assert.Equal(t, 1, upd.Outdated)
+		assert.Equal(t, 1, upd.Available)
+	})
 }

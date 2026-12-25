@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +69,46 @@ func TestCast_ShowsTheLastFailureWhenItTimedOut(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A service that is ready isn't why the cast waited, whatever failed before;
+// one that isn't is named, with how it ended last if it failed.
+func TestShowLastFailures_NamesOnlyServicesNotReady(t *testing.T) {
+	at := time.Now()
+	failed := func(name string) *types.Instance {
+		return &types.Instance{Name: name + "-1", ServiceName: name, Status: types.InstanceStatusFailed, FailedAt: &at,
+			StatusMessage: "its container exited with code 3; replaced at once", Metadata: &types.InstanceMetadata{ServiceGeneration: 2}}
+	}
+	ready := func(name string, ok bool) *types.Instance {
+		return &types.Instance{Name: name + "-2", ServiceName: name, Status: types.InstanceStatusRunning, Ready: ok, ReadyChangedAt: &at,
+			Metadata: &types.InstanceMetadata{ServiceGeneration: 2}}
+	}
+	instances := map[string][]*types.Instance{
+		"a": {failed("a"), ready("a", true)},
+		"b": {failed("b"), ready("b", false)},
+		"c": {failed("c")},                   // its only slot waits
+		"d": {failed("d"), ready("d", true)}, // one of its two slots waits
+		"e": {ready("e", false)},             // never ready, never failed
+	}
+	state := func(ns, name string) (*types.Service, []*types.Instance, error) {
+		scale := 1
+		if name == "d" {
+			scale = 2
+		}
+		return &types.Service{Namespace: ns, Name: name, Scale: scale, Metadata: &types.ServiceMetadata{TemplateGeneration: 2}}, instances[name], nil
+	}
+	services := map[string]*types.Service{}
+	for name := range instances {
+		services["prod/"+name] = &types.Service{Namespace: "prod", Name: name}
+	}
+	var out strings.Builder
+	showLastFailures(state, services, func(print func(io.Writer)) { print(&out) })
+	shown := stripANSI(out.String())
+	assert.NotContains(t, shown, "a-1")
+	assert.Contains(t, shown, "✗ b-1: its container exited with code 3")
+	assert.Contains(t, shown, "✗ c-1: its container exited with code 3")
+	assert.Contains(t, shown, "✗ d-1: its container exited with code 3")
+	assert.Contains(t, shown, "✗ e: 0 of 1 ready")
 }
 
 // Only a cast that waited for its services and timed out has a pause to show.

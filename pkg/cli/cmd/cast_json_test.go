@@ -35,7 +35,11 @@ type serviceServer struct {
 }
 
 func (s serviceServer) GetService(ctx context.Context, req *generated.GetServiceRequest) (*generated.ServiceResponse, error) {
-	return s.from.GetService(ctx, req)
+	resp, err := s.from.GetService(ctx, req)
+	if err == nil {
+		resp.Service.Scale = 1 // as the file cast asks
+	}
+	return resp, err
 }
 
 // startCrashServer has the CLI talk to a server with those events and services,

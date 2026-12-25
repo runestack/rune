@@ -440,7 +440,8 @@ func (r *Reconciler) classifyInstances(ctx context.Context, service *types.Servi
 		left = append(left, *inst)
 		inst = &left[len(left)-1]
 		if verdict.Class == instancectl.CompatUnknown && service.Scale > 0 {
-			instanceData.Instances = left
+			// Those not looked at yet stay, for reapStuckTerminating.
+			instanceData.Instances = append(left, instanceData.Instances[i+1:]...)
 			r.logger.Warn("Leaving the instances as they are: the runner doesn't say whether one is running",
 				log.Str("service", service.Name),
 				log.Str("instance", inst.Name),
