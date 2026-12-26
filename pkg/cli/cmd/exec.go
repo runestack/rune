@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ type parsedExecOptions struct {
 	env     map[string]string
 	tty     bool
 	timeout time.Duration
+	stdin   bool
 }
 
 type execOptions struct {
@@ -34,6 +36,7 @@ type execOptions struct {
 	noTTY   bool
 	timeout string
 	debug   bool
+	stdin   bool
 }
 
 // execCmd represents the exec command
@@ -56,8 +59,12 @@ stops parsing flags. Anything after '--' is passed verbatim to the target:
   rune exec api -- ls -la /app
   rune exec api -- bash -c "echo hi"
 
-Rune's own flags (-n, --workdir, --env, --timeout, --no-tty, --api-server,
--t) work in any position before '--'.
+Local stdin is only read when you pass -i/--stdin. It is sent to the remote
+command and closed at EOF. With -i and piped or redirected stdin, the command
+stays non-interactive; add -t explicitly if you need a TTY.
+
+Rune's own flags (-n, --workdir, --env, --timeout, --no-tty, -i/--stdin,
+--api-server, -t) work in any position before '--'.
 
 Examples:
   # Open an interactive shell (defaults to bash, falling back to sh)
@@ -80,6 +87,9 @@ Examples:
   # Disable TTY for non-interactive commands
   rune exec api --no-tty -- python script.py
 
+  # Forward piped stdin to the remote command
+  cat data.txt | rune exec -i api -- cat
+
   # Set a timeout for the exec session
   rune exec api --timeout=30s -- python long-running-script.py`,
 		Aliases: []string{"e"},
@@ -99,6 +109,7 @@ Examples:
 	cmd.Flags().BoolVarP(&opts.tty, "tty", "t", false, "allocate a pseudo-TTY (defaults to true for interactive commands)")
 	cmd.Flags().BoolVar(&opts.noTTY, "no-tty", false, "disable TTY allocation for non-interactive commands")
 	cmd.Flags().StringVar(&opts.timeout, "timeout", "5m", "timeout for the exec session")
+	cmd.Flags().BoolVarP(&opts.stdin, "stdin", "i", false, "read stdin and send it to the remote command (closes at EOF)")
 	cmd.Flags().BoolVar(&opts.debug, "debug", false, "spawn an inspection container for a Failed instance (postmortem); replaces the entrypoint with `sleep infinity` so the inner app does not re-run. Requires an instance ID, not a service name")
 	cmd.Flags().StringVar(&opts.addressOverride, "api-server", "", "address of the API server")
 
@@ -202,7 +213,7 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 
 	// If neither --tty nor --no-tty explicitly set, auto-detect based on the command
 	if !opts.noTTY && !opts.tty {
-		parsedOpts.tty = shouldAllocateTTY(command)
+		parsedOpts.tty = shouldAutoAllocateTTY(command, parsedOpts.stdin, term.IsTerminal(int(os.Stdin.Fd())))
 	}
 
 	// Initialize the session
@@ -213,6 +224,7 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 		TTY:        parsedOpts.tty,
 		Timeout:    parsedOpts.timeout,
 		Debug:      opts.debug,
+		Stdin:      parsedOpts.stdin,
 	}
 
 	// Set terminal size if TTY is enabled
@@ -227,10 +239,22 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 		return fmt.Errorf("failed to initialize exec session: %w", err)
 	}
 
-	// Set up signal handling for graceful shutdown
-	sigChan := make(chan os.Signal, 1)
+	// Set up signal handling for graceful shutdown: forward local interrupts
+	// to the remote process so Ctrl-C and SIGTERM end the command.
+	sigChan := make(chan os.Signal, 2)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigChan)
+	sessionDone := make(chan struct{})
+	defer close(sessionDone)
+	interruptDone := make(chan error, 1)
+	var interruptOnce sync.Once
+	interrupt := func(code int) {
+		interruptOnce.Do(func() {
+			interruptDone <- &client.ExitError{Code: code}
+			cancel()
+		})
+	}
+	go relayExecSignals(sigChan, sessionDone, session.SendSignal, interrupt)
 
 	// Run the session
 	var sessionErr error
@@ -238,6 +262,14 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 		sessionErr = session.RunInteractive()
 	} else {
 		sessionErr = session.RunNonInteractive()
+	}
+
+	// A local interrupt cancels the stream and wins over the cancellation
+	// error it caused, so Ctrl-C exits with 130 and still runs cleanup.
+	select {
+	case err := <-interruptDone:
+		return err
+	default:
 	}
 
 	// Check for context cancellation
@@ -255,6 +287,64 @@ func runExec(cmd *cobra.Command, args []string, opts *execOptions) error {
 	return sessionErr
 }
 
+// relayExecSignals forwards local SIGINT/SIGTERM to the remote process until
+// the exec session ends. The first signal is sent from its own goroutine so a
+// blocked stdin send cannot stop the relay from seeing a second Ctrl-C, which
+// cancels the session instead of calling os.Exit and skipping terminal cleanup.
+func relayExecSignals(sigChan <-chan os.Signal, done <-chan struct{}, send func(string) error, onInterrupt func(int)) {
+	signals := 0
+	for {
+		select {
+		case sig, ok := <-sigChan:
+			if !ok || sig == nil {
+				return
+			}
+			signals++
+			if signals > 1 {
+				onInterrupt(execSignalExitCode(sig))
+				return
+			}
+			go forwardExecSignal(sig, send, onInterrupt)
+		case <-done:
+			return
+		}
+	}
+}
+
+// forwardExecSignal sends one signal. When the send side is closed (stdin
+// reached EOF) or the stream has failed, the signal cannot reach the remote
+// process, so end the session locally with the conventional signal exit code.
+func forwardExecSignal(sig os.Signal, send func(string) error, onInterrupt func(int)) {
+	if err := send(execSignalName(sig)); err != nil {
+		onInterrupt(execSignalExitCode(sig))
+	}
+}
+
+// execSignalExitCode returns 128+signal, the shell's exit status for a process
+// ended by that signal.
+func execSignalExitCode(sig os.Signal) int {
+	switch sig {
+	case syscall.SIGINT:
+		return 130
+	case syscall.SIGTERM:
+		return 143
+	default:
+		return 1
+	}
+}
+
+// execSignalName maps a local signal to the name the exec service expects.
+func execSignalName(sig os.Signal) string {
+	switch sig {
+	case syscall.SIGINT:
+		return "SIGINT"
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	default:
+		return sig.String()
+	}
+}
+
 func initializeExecSession(session *client.ExecSession, resolvedTarget *resolvedResourceTarget, execOptions *client.ExecOptions) error {
 	if resolvedTarget.targetType == types.ResourceTypeInstance {
 		return session.InitializeInstanceTarget(resolvedTarget.target, resolvedTarget.namespace, execOptions)
@@ -267,6 +357,7 @@ func parseExecOptions(opts *execOptions) (*parsedExecOptions, error) {
 	parsedOpts := &parsedExecOptions{
 		workdir: opts.workdir,
 		tty:     opts.tty,
+		stdin:   opts.stdin,
 	}
 
 	// Parse timeout
@@ -293,6 +384,16 @@ func parseExecOptions(opts *execOptions) (*parsedExecOptions, error) {
 	}
 
 	return parsedOpts, nil
+}
+
+// shouldAutoAllocateTTY applies the default TTY choice. With -i/--stdin and a
+// non-terminal stdin (a pipe, file or /dev/null), a TTY would make interactive
+// setup fail with "failed to make terminal raw", so keep the session non-TTY.
+func shouldAutoAllocateTTY(command []string, stdin bool, stdinIsTerminal bool) bool {
+	if stdin && !stdinIsTerminal {
+		return false
+	}
+	return shouldAllocateTTY(command)
 }
 
 // shouldAllocateTTY determines if TTY allocation is appropriate for the command.
