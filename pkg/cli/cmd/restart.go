@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -248,24 +249,54 @@ func restartTimeoutError(instanceClient *client.InstanceClient, serviceName, nam
 }
 
 // restartProblems summarizes non-Running replacement instances for the
-// timeout error message.
+// timeout error message. A slot waiting out a restart pause has no instance,
+// only the record kept after its last failure, so the newest of those of the
+// restarted version say how it ended.
 func restartProblems(instanceClient *client.InstanceClient, serviceName, namespace string, templateGen int64) string {
 	instances, err := instanceClient.ListInstances(namespace, serviceName, "", "")
 	if err != nil {
 		return ""
 	}
 	var problems []string
+	named := map[string]bool{}
+	var kept []*types.Instance
 	for _, inst := range instances {
-		if !inst.CountsTowardScale() || inst.Status == types.InstanceStatusRunning {
+		if inst.Metadata == nil || inst.Metadata.ServiceGeneration < templateGen {
 			continue
 		}
-		gen := int64(0)
-		if inst.Metadata != nil {
-			gen = inst.Metadata.ServiceGeneration
-		}
-		if gen >= templateGen {
+		switch {
+		case inst.Status == types.InstanceStatusRunning:
+			named[inst.Name] = true // its slot is fine, whatever failed before
+		case inst.CountsTowardScale():
 			problems = append(problems, fmt.Sprintf("%s (%s)", inst.Name, inst.Status))
+			named[inst.Name] = true
+		case inst.Status == types.InstanceStatusFailed:
+			kept = append(kept, inst)
 		}
+	}
+	slices.SortFunc(kept, func(a, b *types.Instance) int {
+		if c := b.FailedAt.Compare(*a.FailedAt); c != 0 {
+			return c
+		}
+		return b.CreatedAt.Compare(a.CreatedAt)
+	})
+	for _, inst := range kept {
+		if named[inst.Name] {
+			continue
+		}
+		named[inst.Name] = true
+		if inst.StatusMessage == "" {
+			problems = append(problems, fmt.Sprintf("%s (%s)", inst.Name, inst.Status))
+		} else {
+			problems = append(problems, fmt.Sprintf("%s (%s: %s)", inst.Name, inst.Status, printable(inst.StatusMessage)))
+		}
+	}
+	if len(problems) > maxRestartProblems {
+		problems = append(problems[:maxRestartProblems], fmt.Sprintf("%d more", len(problems)-maxRestartProblems))
 	}
 	return strings.Join(problems, ", ")
 }
+
+// maxRestartProblems bounds the timeout message, as the server bounds the
+// problems it reports to `rune scale`.
+const maxRestartProblems = 3
