@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"errors"
-	"fmt"
 	"os"
 
 	"github.com/runestack/rune/pkg/api/client"
@@ -48,9 +47,9 @@ func Execute() {
 			os.Exit(exit.ExitCode())
 		}
 		if st, ok := status.FromError(err); ok {
-			fmt.Printf("Error: %s\n", st.Message())
+			rootCmd.PrintErrf("Error: %s\n", st.Message())
 		} else {
-			fmt.Println(err)
+			rootCmd.PrintErrln(err)
 		}
 		os.Exit(1)
 	}
@@ -120,7 +119,7 @@ func initConfig() {
 		// Find home directory.
 		home, err := os.UserHomeDir()
 		if err != nil {
-			fmt.Println(err)
+			rootCmd.PrintErrln(err)
 			os.Exit(1)
 		}
 
@@ -133,13 +132,13 @@ func initConfig() {
 	// If a config file is found, read it in.
 	if err := viper.ReadInConfig(); err == nil {
 		if verbose {
-			fmt.Println("Using config file:", viper.ConfigFileUsed())
+			rootCmd.PrintErrln("Using config file:", viper.ConfigFileUsed())
 		}
 	}
 
 	// Mirror current context into viper keys for global access
 	if err := loadCurrentContextIntoViper(); err != nil {
-		fmt.Println(err)
+		rootCmd.PrintErrln(err)
 		os.Exit(1)
 	}
 
@@ -161,7 +160,7 @@ func configureLogLevel() {
 	// Parse and set the log level
 	level, err := log.ParseLevel(levelStr)
 	if err != nil {
-		fmt.Printf("Invalid log level: %s, defaulting to 'info'\n", levelStr)
+		rootCmd.PrintErrf("Invalid log level: %s, defaulting to 'info'\n", levelStr)
 		level = log.InfoLevel
 	}
 

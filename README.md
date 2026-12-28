@@ -243,6 +243,11 @@ rune cast runeset/ --render
 
 ### Interactive Debugging
 
+Rune writes CLI errors and configuration diagnostics to stderr. Redirecting
+stdout keeps those messages out of the command output. When a remote command
+exits with a non-zero status, `rune exec` passes that status through without
+printing an extra error.
+
 ```bash
 # Open an interactive shell (bash if present, else sh) — no command needed
 rune exec api
