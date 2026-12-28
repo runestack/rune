@@ -799,9 +799,23 @@ func monitorDeletion(ctx context.Context, serviceClient *client.ServiceClient, n
 	if err != nil {
 		return fmt.Errorf("failed to watch service: %w", err)
 	}
-	defer cancelWatch() // Ensure we clean up the watch when done
+	defer func() {
+		cancelWatch()
+		// WatchServices may already be sending when the status check wins.
+		for range eventCh {
+		}
+	}()
 
-	// Set a timeout to avoid waiting forever
+	// WatchServices returns before the server subscribes. A service deleted
+	// after GetService but before the initial snapshot produces no event.
+	// Check the operation while the watch is silent, then rely on events.
+	recheck := time.NewTimer(time.Second)
+	defer recheck.Stop()
+	var result <-chan bool
+	completed := func() bool {
+		status, err := serviceClient.GetDeletionStatus(namespace, deletionID)
+		return err == nil && status.GetOperation().GetStatus() == "completed"
+	}
 	timeout := time.After(30 * time.Second)
 
 	for {
@@ -809,10 +823,23 @@ func monitorDeletion(ctx context.Context, serviceClient *client.ServiceClient, n
 		case <-ctx.Done():
 			return ctx.Err()
 
+		case <-recheck.C:
+			// A slow status call must not block cancellation or watch events.
+			// Buffer its answer in case the watch takes over in the meantime.
+			answer := make(chan bool, 1)
+			result = answer
+			go func() { answer <- completed() }()
+
+		case done := <-result:
+			if done {
+				fmt.Println("✓ Deletion completed successfully")
+				return nil
+			}
+			result = nil
+			recheck.Reset(time.Second)
+
 		case <-timeout:
-			// Check deletion status one more time before timing out
-			statusResp, err := serviceClient.GetDeletionStatus(namespace, deletionID)
-			if err == nil && statusResp.Operation.Status == "completed" {
+			if result == nil && completed() {
 				fmt.Println("✓ Deletion completed successfully")
 				return nil
 			}
@@ -820,9 +847,10 @@ func monitorDeletion(ctx context.Context, serviceClient *client.ServiceClient, n
 			return nil
 
 		case event, ok := <-eventCh:
+			recheck.Stop()
+			result = nil
 			if !ok {
 				// Channel closed, service watch ended - this likely means the service was deleted
-				cancelWatch()
 				fmt.Println("✓ Deletion completed successfully")
 				return nil
 			}
@@ -836,8 +864,6 @@ func monitorDeletion(ctx context.Context, serviceClient *client.ServiceClient, n
 				// Service is being modified (probably status updates during deletion)
 				fmt.Printf("Service status: %s\n", event.Service.Status)
 			case "DELETED":
-				// Service has been deleted - cancel watch and return
-				cancelWatch()
 				fmt.Println("✓ Service deleted successfully")
 				return nil
 			}
